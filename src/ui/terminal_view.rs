@@ -8,14 +8,16 @@ use crate::vt::{
     RETTY_FLAG_STRIKETHROUGH, RETTY_FLAG_UNDERLINE, RettyImagePlacement,
 };
 use gpui::{
-    bounds, canvas, div, fill, point, prelude::*, px, rgb, rgba, size, Bounds, ContentMask,
-    Context, Corners, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, IntoElement,
-    KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString, StrikethroughStyle,
-    TextAlign, TextRun, UnderlineStyle, Window,
+    bounds, canvas, div, fill, outline, point, prelude::*, px, rgb, rgba, size, BorderStyle,
+    Bounds, ContentMask, Context, Corners, ElementInputHandler, EntityInputHandler, FocusHandle,
+    Focusable, Font, FontFallbacks, FontStyle, FontWeight, Hsla, IntoElement, KeyDownEvent,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, StrikethroughStyle, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window,
 };
 use smallvec::SmallVec;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Default)]
@@ -66,6 +68,8 @@ pub struct TerminalView {
     pressed_button: Option<MouseButton>,
     selection: Option<((u16, u16), (u16, u16))>,
     selecting: bool,
+    /// In-progress IME composition (e.g. Chinese Pinyin preedit), drawn underlined at the cursor.
+    marked_text: Option<String>,
 
     // Cached GPU textures for Kitty Graphics Protocol keyed by (image_id, generation)
     kitty_cache: HashMap<(u32, u64), Arc<RenderImage>>,
@@ -104,7 +108,33 @@ impl TerminalView {
             pressed_button: None,
             selection: None,
             selecting: false,
+            marked_text: None,
             kitty_cache: HashMap::new(),
+        }
+    }
+
+    pub fn copy_to_clipboard(&self, cx: &mut Context<Self>) {
+        let frame = self.state.snapshot_frame();
+        let text = if let Some((a, b)) = self.selection {
+            frame.range_text(a, b)
+        } else {
+            frame.plain_text()
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+    }
+
+    pub fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard() {
+            if let Some(text) = item.text() {
+                self.state.scroll_bottom();
+                self.selection = None;
+                self.backend.send(HostCommand::PasteBlock {
+                    host_id: self.host_id.clone(),
+                    session_id: self.session_id.clone(),
+                    block_id: self.block_id.clone(),
+                    text,
+                });
+            }
         }
     }
 
@@ -251,33 +281,34 @@ impl TerminalView {
         };
 
         if platform_mod && ks.key.eq_ignore_ascii_case("v") {
-            if let Some(item) = cx.read_from_clipboard() {
-                if let Some(text) = item.text() {
-                    self.state.scroll_bottom();
-                    self.selection = None;
-                    self.backend.send(HostCommand::PasteBlock {
-                        host_id: self.host_id.clone(),
-                        session_id: self.session_id.clone(),
-                        block_id: self.block_id.clone(),
-                        text,
-                    });
-                }
-            }
+            self.paste_from_clipboard(cx);
             cx.stop_propagation();
             return;
         }
         if platform_mod && ks.key.eq_ignore_ascii_case("c") {
-            let frame = self.state.snapshot_frame();
-            let text = if let Some((a, b)) = self.selection {
-                frame.range_text(a, b)
-            } else {
-                frame.plain_text()
-            };
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            self.copy_to_clipboard(cx);
             cx.stop_propagation();
             return;
         }
         if ks.modifiers.platform {
+            return;
+        }
+
+        // While an IME composition is active, let the OS IME handle plain keys (Backspace/Enter/letters).
+        if self.marked_text.is_some() && !ks.modifiers.control && !ks.modifiers.alt {
+            return;
+        }
+
+        let is_plain_printable = ks.key_char.as_deref().is_some_and(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.key.eq_ignore_ascii_case("enter")
+            && !ks.key.eq_ignore_ascii_case("return")
+            && !ks.key.eq_ignore_ascii_case("tab")
+            && !ks.key.eq_ignore_ascii_case("escape")
+            && !ks.key.eq_ignore_ascii_case("backspace");
+        // Plain printable keys flow through EntityInputHandler::replace_text_in_range so Chinese IME works natively!
+        if is_plain_printable {
             return;
         }
 
@@ -417,6 +448,99 @@ impl Focusable for TerminalView {
     }
 }
 
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        _range: Range<usize>,
+        _adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.marked_text.clone()
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self.marked_text.as_deref().map(|s| s.encode_utf16().count()).unwrap_or(0);
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked_text.as_deref().map(|s| 0..s.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_text.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = None;
+        if !text.is_empty() {
+            self.state.scroll_bottom();
+            self.selection = None;
+            self.send_bytes(text.as_bytes());
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = if new_text.is_empty() {
+            None
+        } else {
+            Some(new_text.to_string())
+        };
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let frame = self.state.snapshot_frame();
+        let ox = self.metrics.origin_x + self.metrics.pad_x;
+        let oy = self.metrics.origin_y + self.metrics.pad_y;
+        let cw = self.metrics.cell_w.max(8.0);
+        let ch = self.metrics.cell_h.max(16.0);
+        let cx_px = ox + frame.cursor_x as f32 * cw;
+        let cy_px = oy + frame.cursor_y.saturating_sub(self.metrics.row_start) as f32 * ch;
+        Some(bounds(point(px(cx_px), px(cy_px)), size(px(cw), px(ch))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(0)
+    }
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = self.state.snapshot_frame();
@@ -425,15 +549,34 @@ impl Render for TerminalView {
         let is_live = status == StreamStatus::Live;
         let font_size = px(self.font_size);
         let theme = self.theme;
-        let is_focused = self.focus_handle.is_focused(window) || self.focused_pane;
+        let is_focused = window.is_window_active() && (self.focus_handle.is_focused(window) || self.focused_pane);
         let scrolled_back = !frame.viewport_active && frame.scrollback_rows > 0;
         let selection = self.selection;
+        let marked_text = self.marked_text.clone();
+        let focus_handle_for_ime = self.focus_handle.clone();
         let entity = cx.entity().clone();
+        let entity_for_paint = entity.clone();
+
+        let cjk_fallbacks = if cfg!(target_os = "macos") {
+            FontFallbacks::from_fonts(vec![
+                "PingFang SC".into(),
+                "Hiragino Sans GB".into(),
+                "Apple Color Emoji".into(),
+            ])
+        } else if cfg!(target_os = "windows") {
+            FontFallbacks::from_fonts(vec![
+                "Microsoft YaHei UI".into(),
+                "SimSun".into(),
+                "Segoe UI Emoji".into(),
+            ])
+        } else {
+            FontFallbacks::from_fonts(vec!["Noto Sans CJK SC".into(), "Noto Color Emoji".into()])
+        };
 
         let base_font = Font {
             family: self.font_family.clone(),
             features: gpui::FontFeatures::default(),
-            fallbacks: None,
+            fallbacks: Some(cjk_fallbacks),
             weight: FontWeight::NORMAL,
             style: FontStyle::Normal,
         };
@@ -525,6 +668,11 @@ impl Render for TerminalView {
                         (m, base_font.clone())
                     },
                     move |canvas_bounds, (m, base_font), window, cx| {
+                        window.handle_input(
+                            &focus_handle_for_ime,
+                            ElementInputHandler::new(canvas_bounds, entity_for_paint.clone()),
+                            cx,
+                        );
                         window.with_content_mask(Some(ContentMask { bounds: canvas_bounds }), |window| {
                             let ox = m.origin_x + m.pad_x;
                             let oy = m.origin_y + m.pad_y;
@@ -693,7 +841,7 @@ impl Render for TerminalView {
                             // 2b. Kitty Graphics ABOVE_TEXT (layer 2)
                             paint_kitty_layer(&kitty_draw, 2, ox, oy, cell_w, cell_h, row_start, window);
 
-                            // 3. Cursor
+                            // 3. Cursor + live IME preedit overlay
                             if frame.cursor_visible
                                 && frame.cursor_x < visible_cols
                                 && frame.cursor_y >= row_start
@@ -701,17 +849,46 @@ impl Render for TerminalView {
                             {
                                 let cx_px = ox + frame.cursor_x as f32 * cell_w;
                                 let cy_px = oy + (frame.cursor_y - row_start) as f32 * cell_h;
-                                let cursor_color: Hsla = if is_focused {
-                                    rgba((frame.cursor_rgb << 8) | 0xCC).into()
+                                let block_rect = bounds(point(px(cx_px), px(cy_px)), size(px(cell_w), px(cell_h)));
+                                if let Some(ref preedit) = marked_text {
+                                    let run = TextRun {
+                                        len: preedit.len(),
+                                        font: base_font.clone(),
+                                        color: default_fg.into(),
+                                        background_color: Some(rgb(theme.sidebar_active).into()),
+                                        underline: Some(UnderlineStyle {
+                                            thickness: px(1.5),
+                                            color: Some(rgb(theme.accent).into()),
+                                            wavy: false,
+                                        }),
+                                        strikethrough: None,
+                                    };
+                                    let shaped = window.text_system().shape_line(
+                                        SharedString::from(preedit.clone()),
+                                        font_size,
+                                        &[run],
+                                        None,
+                                    );
+                                    let _ = shaped.paint(
+                                        point(px(cx_px), px(cy_px)),
+                                        px(cell_h),
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                } else if !is_focused || frame.cursor_style == 3 {
+                                    let outline_color: Hsla = rgba((frame.cursor_rgb << 8) | 0xD8).into();
+                                    window.paint_quad(outline(block_rect, outline_color, BorderStyle::Solid));
                                 } else {
-                                    rgba((frame.cursor_rgb << 8) | 0x55).into()
-                                };
-                                let rect = match frame.cursor_style {
-                                    0 => bounds(point(px(cx_px), px(cy_px + 1.0)), size(px(2.0), px(cell_h - 2.0))),
-                                    2 => bounds(point(px(cx_px), px(cy_px + cell_h - 2.0)), size(px(cell_w), px(2.0))),
-                                    _ => bounds(point(px(cx_px), px(cy_px)), size(px(cell_w), px(cell_h))),
-                                };
-                                window.paint_quad(fill(rect, cursor_color));
+                                    let cursor_color: Hsla = rgba((frame.cursor_rgb << 8) | 0xCC).into();
+                                    let rect = match frame.cursor_style {
+                                        0 => bounds(point(px(cx_px), px(cy_px + 1.0)), size(px(2.0), px(cell_h - 2.0))),
+                                        2 => bounds(point(px(cx_px), px(cy_px + cell_h - 2.0)), size(px(cell_w), px(2.0))),
+                                        _ => block_rect,
+                                    };
+                                    window.paint_quad(fill(rect, cursor_color));
+                                }
                             }
                         });
                     },

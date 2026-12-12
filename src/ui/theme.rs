@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use gpui::{div, px, rgb, rgba, Hsla, IntoElement, ParentElement, Styled};
+use gpui::{rgb, rgba, Hsla, IntoElement};
 
 /// Color tokens matched directly to Rex (macOS) dark & light surfaces plus curated themes.
 #[derive(Clone, Copy, Debug)]
@@ -245,37 +245,22 @@ impl Theme {
     }
 }
 
-/// Brand mark & subtle badge color for programs (matching Rex macOS's rounded-square sidebar/tab badges).
+/// Rex official brand program icon card (Claude, Codex, OpenCode, Gemini, Antigravity, Neovim, etc.).
 pub fn program_badge(program: &str, theme: &Theme) -> impl IntoElement {
-    let (glyph, bg, fg): (&str, u32, u32) = match program {
-        "claude" | "claude-code" => ("✦", if theme.dark { 0x3D2620 } else { 0xFCEAE4 }, 0xD97757),
-        "opencode" => ("OC", if theme.dark { 0x2B2E35 } else { 0xE6E8EE }, if theme.dark { 0xD0D4DC } else { 0x2C303A }),
-        "codex" => ("CX", if theme.dark { 0x1E332B } else { 0xE4F5EC }, 0x3CA875),
-        "gemini" => ("◆", if theme.dark { 0x202D42 } else { 0xE6EFFD }, 0x4A8BF5),
-        "node" | "npm" | "bun" => ("N", if theme.dark { 0x233425 } else { 0xE5F4E7 }, 0x4CAE55),
-        "python" | "python3" => ("py", if theme.dark { 0x223040 } else { 0xE4EFFA }, 0x488ED6),
-        "cargo" | "rust" | "rustc" => ("Rs", if theme.dark { 0x3A2820 } else { 0xFBECE4 }, 0xD97542),
-        "nvim" | "vim" => ("V", if theme.dark { 0x1F3527 } else { 0xE4F4EA }, 0x3FA962),
-        "git" | "lazygit" => ("G", if theme.dark { 0x3A2622 } else { 0xFCEAE6 }, 0xD95C42),
-        "docker" => ("D", if theme.dark { 0x1E2F42 } else { 0xE4EFFB }, 0x3B8CE0),
-        _ => (
-            ">_",
-            if theme.dark { 0x34363A } else { 0xE4E6EB },
-            if theme.dark { 0xB5B9C2 } else { 0x4A4E57 },
-        ),
-    };
+    let plain_bg = if theme.dark { 0x34363A } else { 0xE4E6EB };
+    let plain_fg = if theme.dark { 0xE2E5EC } else { 0x3B3F47 };
+    crate::ui::glyphs::rex_program_icon(program, 19.0, plain_bg, plain_fg)
+}
 
-    div()
-        .w(px(18.0))
-        .h(px(18.0))
-        .rounded(px(5.0))
-        .bg(rgb(bg))
-        .text_color(rgb(fg))
-        .text_size(px(9.5))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .child(glyph.to_string())
+/// Stacked Rex official brand program icon cards for multi-pane tabs or sessions.
+pub fn stacked_program_badges(
+    programs: &[String],
+    size_px: f32,
+    ring_bg: u32,
+    theme: &Theme,
+    fill_duplicates: bool,
+) -> impl IntoElement {
+    let plain_bg = if theme.dark { 0x34363A } else { 0xE4E6EB };
+    let plain_fg = if theme.dark { 0xE2E5EC } else { 0x3B3F47 };
+    crate::ui::glyphs::rex_stacked_icons(programs, size_px, ring_bg, plain_bg, plain_fg, fill_duplicates)
 }

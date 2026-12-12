@@ -1,19 +1,21 @@
-use crate::config::{normalize_host_url, AppConfig, HostConfig};
+use crate::config::{normalize_host_url, AppAction, AppConfig, HostConfig, Shortcut};
+use crate::menu;
 use crate::rex::protocol::{status_rank, LayoutNode, SessionSummary, WindowView};
 use crate::state::host::{
     block_title, display_program, pretty_path, program_name, representative_block, window_title,
     Backend, BlockMeta, ConnStatus, HostCommand, HostSnapshot,
 };
 use crate::ui::drag::{compute_reorder_before, DragGhostView, DragPane, DragSession, DragTab};
+use crate::ui::i18n::Lang;
 use crate::ui::icons::{icon_sidebar, icon_split_down, icon_split_right, icon_zoom};
 use crate::ui::terminal_view::TerminalView;
-use crate::ui::theme::{program_badge, Theme};
+use crate::ui::theme::{program_badge, stacked_program_badges, Theme};
 use gpui::{
     div, ease_out_quint, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement, Context,
     Entity, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, Render,
     SharedString, Window,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +26,21 @@ const FONT_CHOICES: &[&str] = &["Menlo", "SF Mono", "JetBrains Mono", "Cascadia 
 enum SettingsTab {
     Appearance,
     Hosts,
+}
+
+#[derive(Clone)]
+struct ExitingSession {
+    host_id: String,
+    session_id: String,
+    label: String,
+}
+
+#[derive(Clone)]
+struct ExitingTab {
+    session_id: String,
+    window_id: String,
+    title: String,
+    program: String,
 }
 
 /// Root 3-level Rex macOS-styled workspace:
@@ -43,10 +60,37 @@ pub struct WorkspaceView {
 
     sidebar_open: bool,
     sidebar_anim_gen: usize,
-    agents_only: bool,
+
+    // Top-bar Eye popover (all waiting/active agents across hosts)
+    waiting_open: bool,
+
+    // Top-bar ⌘ Action Menu (command palette with inline shortcut editing)
+    action_menu_open: bool,
+    action_query: String,
+    action_selected_idx: usize,
+    recording_action: Option<AppAction>,
 
     // Cached TerminalView entities per (host_id, block_id)
     terminals: HashMap<(String, String), Entity<TerminalView>>,
+
+    // Transition tracking for session/tab/pane add, remove, zoom, and move animations
+    seeded_hosts: HashSet<String>,
+    known_sessions: HashSet<(String, String)>,
+    entering_sessions: HashSet<(String, String)>,
+    exiting_sessions: Vec<ExitingSession>,
+
+    known_windows: HashSet<String>,
+    entering_windows: HashSet<String>,
+    exiting_tabs: Vec<ExitingTab>,
+
+    known_blocks: HashMap<String, String>, // block_id -> window_id
+    entering_blocks: HashSet<String>,
+    closing_blocks: HashSet<String>,
+    moved_blocks: HashMap<String, usize>,
+    move_anim_seq: usize,
+
+    last_zoomed: HashMap<String, Option<String>>, // window_id -> zoomed_block_id
+    zoom_anim_gen: usize,
 
     // Settings modal state (Appearance & Themes + Hosts manager)
     settings_open: Option<SettingsTab>,
@@ -94,8 +138,26 @@ impl WorkspaceView {
             focused_block_id: None,
             sidebar_open,
             sidebar_anim_gen: 0,
-            agents_only: false,
+            waiting_open: false,
+            action_menu_open: false,
+            action_query: String::new(),
+            action_selected_idx: 0,
+            recording_action: None,
             terminals: HashMap::new(),
+            seeded_hosts: HashSet::new(),
+            known_sessions: HashSet::new(),
+            entering_sessions: HashSet::new(),
+            exiting_sessions: Vec::new(),
+            known_windows: HashSet::new(),
+            entering_windows: HashSet::new(),
+            exiting_tabs: Vec::new(),
+            known_blocks: HashMap::new(),
+            entering_blocks: HashSet::new(),
+            closing_blocks: HashSet::new(),
+            moved_blocks: HashMap::new(),
+            move_anim_seq: 0,
+            last_zoomed: HashMap::new(),
+            zoom_anim_gen: 0,
             settings_open: None,
             add_host_address: String::new(),
             add_host_label: String::new(),
@@ -109,7 +171,8 @@ impl WorkspaceView {
     }
 
     fn refresh_from_backend(&mut self, cx: &mut Context<Self>) {
-        self.snapshots = self.backend.snapshots();
+        let prev = std::mem::replace(&mut self.snapshots, self.backend.snapshots());
+        self.track_transitions(&prev, cx);
         self.ensure_valid_selection();
 
         let font_size = self.config.font_size;
@@ -123,6 +186,245 @@ impl WorkspaceView {
                 cx.notify();
             });
         }
+        cx.notify();
+    }
+
+    /// Detect newly added, removed, moved, or zoomed sessions/tabs/panes to trigger GPUI animations.
+    fn track_transitions(&mut self, prev: &[HostSnapshot], cx: &mut Context<Self>) {
+        let mut added_sessions = Vec::new();
+        let mut removed_sessions = Vec::new();
+        let mut added_windows = Vec::new();
+        let mut removed_tabs = Vec::new();
+        let mut added_blocks = Vec::new();
+        let mut moved_block_ids = Vec::new();
+        let mut zoom_changed = false;
+
+        for h in &self.snapshots {
+            if h.status != ConnStatus::Online {
+                continue;
+            }
+            let hid = &h.config.id;
+            let first_load = !self.seeded_hosts.contains(hid);
+            let prev_host = prev.iter().find(|p| p.config.id == *hid);
+
+            let current_sids: HashSet<String> = h.sessions.iter().map(|s| s.session_id.clone()).collect();
+            for s in &h.sessions {
+                let key = (hid.clone(), s.session_id.clone());
+                if !self.known_sessions.contains(&key) {
+                    self.known_sessions.insert(key.clone());
+                    if !first_load {
+                        added_sessions.push(key);
+                    }
+                }
+            }
+            if !first_load {
+                if let Some(ph) = prev_host {
+                    for old_s in &ph.sessions {
+                        if !current_sids.contains(&old_s.session_id) {
+                            self.known_sessions.remove(&(hid.clone(), old_s.session_id.clone()));
+                            removed_sessions.push(ExitingSession {
+                                host_id: hid.clone(),
+                                session_id: old_s.session_id.clone(),
+                                label: if old_s.label.trim().is_empty() {
+                                    "Default".to_string()
+                                } else {
+                                    old_s.label.clone()
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+
+            let mut current_wids = HashSet::new();
+            let mut current_bids = HashSet::new();
+            for (sid, view) in &h.views {
+                let prev_view = prev_host.and_then(|ph| ph.views.get(sid));
+                for w in &view.windows {
+                    current_wids.insert(w.window_id.clone());
+                    if !self.known_windows.contains(&w.window_id) {
+                        self.known_windows.insert(w.window_id.clone());
+                        if !first_load {
+                            added_windows.push(w.window_id.clone());
+                        }
+                    }
+                    // Detect zoom / unzoom changes
+                    let prev_z = self.last_zoomed.insert(w.window_id.clone(), w.zoomed_block_id.clone());
+                    if !first_load {
+                        if let Some(old_z) = prev_z {
+                            if old_z != w.zoomed_block_id {
+                                zoom_changed = true;
+                            }
+                        }
+                    }
+                    for b in w.terminal_blocks() {
+                        current_bids.insert(b.block_id.clone());
+                        match self.known_blocks.get(&b.block_id) {
+                            None => {
+                                self.known_blocks.insert(b.block_id.clone(), w.window_id.clone());
+                                if !first_load {
+                                    added_blocks.push(b.block_id.clone());
+                                }
+                            }
+                            Some(old_wid) if old_wid != &w.window_id => {
+                                self.known_blocks.insert(b.block_id.clone(), w.window_id.clone());
+                                if !first_load {
+                                    moved_block_ids.push(b.block_id.clone());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !first_load {
+                    if let Some(pv) = prev_view {
+                        for old_w in &pv.windows {
+                            if !current_wids.contains(&old_w.window_id) {
+                                self.known_windows.remove(&old_w.window_id);
+                                self.last_zoomed.remove(&old_w.window_id);
+                                if !self.exiting_tabs.iter().any(|et| et.window_id == old_w.window_id) {
+                                    let meta = prev_host
+                                        .and_then(|ph| representative_block(old_w, &ph.blocks).and_then(|id| ph.blocks.get(&id)));
+                                    removed_tabs.push(ExitingTab {
+                                        session_id: sid.clone(),
+                                        window_id: old_w.window_id.clone(),
+                                        title: window_title(old_w, meta),
+                                        program: program_name(meta),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.closing_blocks.retain(|bid| current_bids.contains(bid));
+            self.seeded_hosts.insert(hid.clone());
+        }
+
+        if zoom_changed {
+            self.zoom_anim_gen = self.zoom_anim_gen.wrapping_add(1);
+        }
+        for bid in moved_block_ids {
+            self.mark_block_moved(bid);
+        }
+        for key in added_sessions {
+            self.entering_sessions.insert(key.clone());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(240)).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.entering_sessions.remove(&key);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        for ex in removed_sessions {
+            let sid = ex.session_id.clone();
+            let hid = ex.host_id.clone();
+            self.exiting_sessions.push(ex);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(190)).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.exiting_sessions.retain(|e| !(e.host_id == hid && e.session_id == sid));
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        for wid in added_windows {
+            self.entering_windows.insert(wid.clone());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(220)).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.entering_windows.remove(&wid);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        for ex in removed_tabs {
+            let wid = ex.window_id.clone();
+            self.exiting_tabs.push(ex);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(180)).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.exiting_tabs.retain(|e| e.window_id != wid);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        for bid in added_blocks {
+            self.entering_blocks.insert(bid.clone());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(240)).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.entering_blocks.remove(&bid);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn mark_block_moved(&mut self, block_id: String) {
+        self.move_anim_seq = self.move_anim_seq.wrapping_add(1);
+        self.moved_blocks.insert(block_id, self.move_anim_seq);
+    }
+
+    /// Animate a pane fading/shrinking out smoothly for 130ms before sending CloseBlock to Rex.
+    fn close_block_animated(&mut self, host_id: String, session_id: String, block_id: String, cx: &mut Context<Self>) {
+        if !self.closing_blocks.insert(block_id.clone()) {
+            return;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(130)).await;
+            let _ = this.update(cx, |v, cx| {
+                v.backend.send(HostCommand::CloseBlock {
+                    host_id,
+                    session_id,
+                    block_id: block_id.clone(),
+                });
+                v.closing_blocks.remove(&block_id);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Animate a tab shrinking out smoothly as CloseWindow is sent to Rex.
+    fn close_window_animated(
+        &mut self,
+        host_id: String,
+        session_id: String,
+        window_id: String,
+        title: String,
+        program: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.exiting_tabs.iter().any(|e| e.window_id == window_id) {
+            self.exiting_tabs.push(ExitingTab {
+                session_id: session_id.clone(),
+                window_id: window_id.clone(),
+                title,
+                program,
+            });
+            let wid = window_id.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(170)).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.exiting_tabs.retain(|e| e.window_id != wid);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        self.backend.send(HostCommand::CloseWindow {
+            host_id,
+            session_id,
+            window_id,
+        });
         cx.notify();
     }
 
@@ -273,6 +575,17 @@ impl WorkspaceView {
         self.refresh_from_backend(cx);
     }
 
+    fn lang(&self) -> Lang {
+        Lang::resolve(&self.config.language)
+    }
+
+    fn select_language(&mut self, lang_code: &str, cx: &mut Context<Self>) {
+        self.config.language = lang_code.to_string();
+        let _ = self.config.save();
+        menu::apply_menus(self.lang(), cx);
+        cx.notify();
+    }
+
     fn select_font_family(&mut self, family: &str, cx: &mut Context<Self>) {
         self.config.font_family = family.to_string();
         let _ = self.config.save();
@@ -286,6 +599,9 @@ impl WorkspaceView {
     }
 
     fn open_settings(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.waiting_open = false;
+        self.action_menu_open = false;
+        self.recording_action = None;
         self.settings_open = Some(tab);
         self.add_host_error = None;
         if tab == SettingsTab::Hosts {
@@ -293,6 +609,170 @@ impl WorkspaceView {
         }
         window.focus(&self.modal_focus, cx);
         cx.notify();
+    }
+
+    fn toggle_waiting_popover(&mut self, cx: &mut Context<Self>) {
+        self.waiting_open = !self.waiting_open;
+        if self.waiting_open {
+            self.action_menu_open = false;
+            self.recording_action = None;
+            self.settings_open = None;
+        }
+        cx.notify();
+    }
+
+    fn open_action_menu(&mut self, cx: &mut Context<Self>) {
+        self.action_menu_open = !self.action_menu_open;
+        if self.action_menu_open {
+            self.waiting_open = false;
+            self.settings_open = None;
+            self.action_query.clear();
+            self.action_selected_idx = 0;
+            self.recording_action = None;
+        } else {
+            self.recording_action = None;
+        }
+        cx.notify();
+    }
+
+    fn filtered_actions(&self) -> Vec<AppAction> {
+        let lang = self.lang();
+        let q = self.action_query.trim().to_ascii_lowercase();
+        AppAction::ALL
+            .iter()
+            .copied()
+            .filter(|&a| {
+                if q.is_empty() {
+                    return true;
+                }
+                let sc = self
+                    .config
+                    .shortcut_for(a)
+                    .map(|s| s.to_spec())
+                    .unwrap_or_default();
+                a.title().to_ascii_lowercase().contains(&q)
+                    || lang.action_title(a).to_ascii_lowercase().contains(&q)
+                    || a.category().to_ascii_lowercase().contains(&q)
+                    || lang.action_category(a).to_ascii_lowercase().contains(&q)
+                    || sc.contains(&q)
+            })
+            .collect()
+    }
+
+    fn run_action(&mut self, action: AppAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            AppAction::ActionMenu => self.open_action_menu(cx),
+            AppAction::ShowWaiting => self.toggle_waiting_popover(cx),
+            AppAction::ToggleSidebar => self.toggle_sidebar(cx),
+            AppAction::NewTab => {
+                if let (Some(hid), Some(sid)) = (self.selected_host_id.clone(), self.selected_session_id.clone()) {
+                    self.backend.send(HostCommand::NewWindow { host_id: hid, session_id: sid });
+                }
+            }
+            AppAction::SplitRight | AppAction::SplitDown => {
+                if let (Some(hid), Some(sid), Some(bid)) = (
+                    self.selected_host_id.clone(),
+                    self.selected_session_id.clone(),
+                    self.focused_block_id.clone(),
+                ) {
+                    let dir = if action == AppAction::SplitDown { "vertical" } else { "horizontal" };
+                    self.backend.send(HostCommand::SplitBlock {
+                        host_id: hid,
+                        session_id: sid,
+                        anchor_block_id: bid,
+                        direction: dir.into(),
+                    });
+                }
+            }
+            AppAction::ZoomPane => {
+                if let (Some(hid), Some(sid), Some(bid)) = (
+                    self.selected_host_id.clone(),
+                    self.selected_session_id.clone(),
+                    self.focused_block_id.clone(),
+                ) {
+                    self.zoom_anim_gen = self.zoom_anim_gen.wrapping_add(1);
+                    self.backend.send(HostCommand::ZoomBlock {
+                        host_id: hid,
+                        session_id: sid,
+                        block_id: bid,
+                    });
+                    cx.notify();
+                }
+            }
+            AppAction::ClosePane => {
+                if let (Some(hid), Some(sid), Some(bid)) = (
+                    self.selected_host_id.clone(),
+                    self.selected_session_id.clone(),
+                    self.focused_block_id.clone(),
+                ) {
+                    self.close_block_animated(hid, sid, bid, cx);
+                }
+            }
+            AppAction::CloseTab => {
+                if let (Some(hid), Some(sid), Some(wid)) = (
+                    self.selected_host_id.clone(),
+                    self.selected_session_id.clone(),
+                    self.selected_window_id.clone(),
+                ) {
+                    self.close_window_animated(hid, sid, wid, "Tab".into(), String::new(), cx);
+                }
+            }
+            AppAction::NextTab | AppAction::PrevTab => {
+                if let (Some(hid), Some(sid)) = (self.selected_host_id.as_deref(), self.selected_session_id.as_deref()) {
+                    if let Some(h) = self.snapshots.iter().find(|h| h.config.id == hid) {
+                        if let Some(v) = h.views.get(sid) {
+                            if v.windows.len() > 1 {
+                                let cur = self
+                                    .selected_window_id
+                                    .as_deref()
+                                    .and_then(|wid| v.windows.iter().position(|w| w.window_id == wid))
+                                    .unwrap_or(0);
+                                let next = if action == AppAction::NextTab {
+                                    (cur + 1) % v.windows.len()
+                                } else {
+                                    (cur + v.windows.len() - 1) % v.windows.len()
+                                };
+                                let wid = v.windows[next].window_id.clone();
+                                self.select_window(wid, cx);
+                            }
+                        }
+                    }
+                }
+            }
+            AppAction::NewSession => {
+                let target_host = self.selected_host_id.clone().or_else(|| {
+                    self.snapshots
+                        .iter()
+                        .find(|h| h.status == ConnStatus::Online)
+                        .map(|h| h.config.id.clone())
+                });
+                if let Some(hid) = target_host {
+                    self.backend.send(HostCommand::NewSession {
+                        host_id: hid,
+                        label: None,
+                    });
+                }
+            }
+            AppAction::SyncHosts => {
+                if let Some(hid) = self
+                    .snapshots
+                    .iter()
+                    .find(|h| h.status == ConnStatus::Online)
+                    .map(|h| h.config.id.clone())
+                {
+                    self.backend.send(HostCommand::ImportHosts { from_host_id: hid });
+                }
+            }
+            AppAction::ManageHosts => self.open_settings(SettingsTab::Hosts, window, cx),
+            AppAction::FontIncrease => self.step_font_size(1.0, cx),
+            AppAction::FontDecrease => self.step_font_size(-1.0, cx),
+            AppAction::FontReset => {
+                self.config.font_size = 13.0;
+                let _ = self.config.save();
+                self.refresh_from_backend(cx);
+            }
+            AppAction::OpenSettings => self.open_settings(SettingsTab::Appearance, window, cx),
+        }
     }
 
     fn get_or_create_terminal(
@@ -321,72 +801,96 @@ impl WorkspaceView {
 
     fn handle_global_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        if self.action_menu_open {
+            self.handle_action_menu_key(ev, window, cx);
+            return;
+        }
+        if self.waiting_open {
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.waiting_open = false;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.settings_open.is_some() {
             self.handle_settings_key(ev, cx);
             return;
         }
-        let cmd = if cfg!(target_os = "macos") {
-            ks.modifiers.platform
-        } else {
-            ks.modifiers.control && ks.modifiers.shift
-        };
-        if !cmd {
+        if let Some(action) = self.config.match_action(ks) {
+            self.run_action(action, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_action_menu_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        // Inline shortcut recording mode!
+        if let Some(target_action) = self.recording_action {
+            cx.stop_propagation();
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.recording_action = None;
+                cx.notify();
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("backspace") && !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
+                self.config.set_shortcut(target_action, None);
+                let _ = self.config.save();
+                self.recording_action = None;
+                cx.notify();
+                return;
+            }
+            if let Some(shortcut) = Shortcut::from_keystroke(ks) {
+                self.config.set_shortcut(target_action, Some(shortcut));
+                let _ = self.config.save();
+                self.recording_action = None;
+                cx.notify();
+            }
             return;
         }
+
+        cx.stop_propagation();
         match ks.key.to_ascii_lowercase().as_str() {
-            "," => {
-                self.open_settings(SettingsTab::Appearance, window, cx);
-                cx.stop_propagation();
+            "escape" => {
+                self.action_menu_open = false;
+                cx.notify();
             }
-            "b" => {
-                self.toggle_sidebar(cx);
-                cx.stop_propagation();
-            }
-            "t" => {
-                if let (Some(hid), Some(sid)) = (self.selected_host_id.clone(), self.selected_session_id.clone()) {
-                    self.backend.send(HostCommand::NewWindow { host_id: hid, session_id: sid });
-                    cx.stop_propagation();
+            "down" => {
+                let len = self.filtered_actions().len();
+                if len > 0 {
+                    self.action_selected_idx = (self.action_selected_idx + 1) % len;
+                    cx.notify();
                 }
             }
-            "d" => {
-                if let (Some(hid), Some(sid), Some(bid)) = (
-                    self.selected_host_id.clone(),
-                    self.selected_session_id.clone(),
-                    self.focused_block_id.clone(),
-                ) {
-                    let dir = if ks.modifiers.shift { "vertical" } else { "horizontal" };
-                    self.backend.send(HostCommand::SplitBlock {
-                        host_id: hid,
-                        session_id: sid,
-                        anchor_block_id: bid,
-                        direction: dir.into(),
-                    });
-                    cx.stop_propagation();
+            "up" => {
+                let len = self.filtered_actions().len();
+                if len > 0 {
+                    self.action_selected_idx = (self.action_selected_idx + len - 1) % len;
+                    cx.notify();
                 }
             }
-            "w" => {
-                if let (Some(hid), Some(sid), Some(bid)) = (
-                    self.selected_host_id.clone(),
-                    self.selected_session_id.clone(),
-                    self.focused_block_id.clone(),
-                ) {
-                    self.backend.send(HostCommand::CloseBlock {
-                        host_id: hid,
-                        session_id: sid,
-                        block_id: bid,
-                    });
-                    cx.stop_propagation();
+            "enter" | "return" => {
+                let items = self.filtered_actions();
+                if let Some(&act) = items.get(self.action_selected_idx) {
+                    self.action_menu_open = false;
+                    self.run_action(act, window, cx);
+                    cx.notify();
                 }
             }
-            "=" | "+" => {
-                self.step_font_size(1.0, cx);
-                cx.stop_propagation();
+            "backspace" => {
+                self.action_query.pop();
+                self.action_selected_idx = 0;
+                cx.notify();
             }
-            "-" => {
-                self.step_font_size(-1.0, cx);
-                cx.stop_propagation();
+            _ => {
+                if let Some(ch) = ks.key_char.as_deref() {
+                    if !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt && !ch.chars().any(|c| c.is_control()) {
+                        self.action_query.push_str(ch);
+                        self.action_selected_idx = 0;
+                        cx.notify();
+                    }
+                }
             }
-            _ => {}
         }
     }
 
@@ -479,7 +983,8 @@ impl WorkspaceView {
         let t = self.theme;
         let selected_hid = self.selected_host_id.clone();
         let selected_sid = self.selected_session_id.clone();
-        let agents_only = self.agents_only;
+        let waiting_open = self.waiting_open;
+        let action_menu_open = self.action_menu_open;
         let snapshots = self.snapshots.clone();
         let target_open = self.sidebar_open;
         let anim_id = SharedString::from(format!("sidebar-slide-{}", self.sidebar_anim_gen));
@@ -514,6 +1019,7 @@ impl WorkspaceView {
                 }
             }
         }
+        let has_waiting = !attentions.is_empty();
 
         let first_online_host = snapshots
             .iter()
@@ -560,9 +1066,9 @@ impl WorkspaceView {
                             .items_center()
                             .gap(px(2.0))
                             .child(
-                                // Active-agents filter eye icon with subtle blue dot badge (like Rex.app!)
+                                // Eye icon: opens the Waiting / Needs-Attention agents popover across all hosts
                                 div()
-                                    .id("filter-agents")
+                                    .id("eye-waiting-btn")
                                     .relative()
                                     .w(px(26.0))
                                     .h(px(26.0))
@@ -571,31 +1077,29 @@ impl WorkspaceView {
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(13.0))
-                                    .when(agents_only, |el| el.bg(rgb(t.sidebar_active)).text_color(rgb(t.accent)))
-                                    .when(!agents_only, |el| el.text_color(rgb(t.text_dim)))
+                                    .when(waiting_open, |el| el.bg(rgb(t.sidebar_active)).text_color(rgb(t.accent)))
+                                    .when(!waiting_open, |el| el.text_color(rgb(t.text_dim)))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(rgb(t.sidebar_hover)).text_color(rgb(t.text)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.agents_only = !this.agents_only;
-                                        cx.notify();
-                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_waiting_popover(cx)))
                                     .child("◉")
-                                    .when(any_active_agent, |el| {
+                                    .when(has_waiting || any_active_agent, |el| {
                                         el.child(
                                             div()
                                                 .absolute()
                                                 .top(px(4.0))
                                                 .right(px(4.0))
-                                                .w(px(5.0))
-                                                .h(px(5.0))
+                                                .w(px(5.5))
+                                                .h(px(5.5))
                                                 .rounded(px(99.0))
-                                                .bg(rgb(t.accent)),
+                                                .bg(rgb(if has_waiting { t.blocked } else { t.accent })),
                                         )
                                     }),
                             )
                             .child(
+                                // ⌘ Command icon: opens Rex-style Action Menu with direct inline shortcut editing
                                 div()
-                                    .id("top-settings")
+                                    .id("top-action-menu")
                                     .w(px(26.0))
                                     .h(px(26.0))
                                     .rounded(px(7.0))
@@ -603,12 +1107,11 @@ impl WorkspaceView {
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(13.0))
-                                    .text_color(rgb(t.text_dim))
+                                    .when(action_menu_open, |el| el.bg(rgb(t.sidebar_active)).text_color(rgb(t.accent)))
+                                    .when(!action_menu_open, |el| el.text_color(rgb(t.text_dim)))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(rgb(t.sidebar_hover)).text_color(rgb(t.text)))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_settings(SettingsTab::Appearance, window, cx);
-                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_action_menu(cx)))
                                     .child("⌘"),
                             )
                             .child(
@@ -720,29 +1223,7 @@ impl WorkspaceView {
                             ConnStatus::Online => t.text_dim,
                         };
                         let session_ids: Vec<String> = host.sessions.iter().map(|s| s.session_id.clone()).collect();
-                        let sessions_to_show: Vec<SessionSummary> = host
-                            .sessions
-                            .iter()
-                            .filter(|s| {
-                                if !agents_only {
-                                    return true;
-                                }
-                                host.views
-                                    .get(&s.session_id)
-                                    .map(|v| {
-                                        v.windows.iter().any(|w| {
-                                            w.terminal_blocks().iter().any(|b| {
-                                                host.blocks
-                                                    .get(&b.block_id)
-                                                    .and_then(|m| m.top_status())
-                                                    .is_some()
-                                            })
-                                        })
-                                    })
-                                    .unwrap_or(false)
-                            })
-                            .cloned()
-                            .collect();
+                        let sessions_to_show: Vec<SessionSummary> = host.sessions.clone();
 
                         div()
                             .flex()
@@ -834,10 +1315,11 @@ impl WorkspaceView {
                                     .filter_map(|m| m.top_status())
                                     .max_by_key(|s| status_rank(&s.state))
                                     .map(|s| s.state.clone());
-                                let rep_prog = metas
-                                    .first()
+                                let session_programs: Vec<String> = metas
+                                    .iter()
                                     .map(|m| program_name(Some(m)))
-                                    .unwrap_or_default();
+                                    .collect();
+                                let row_ring = if is_sel { t.sidebar_active } else { t.sidebar_bg };
                                 let label = if session.label.trim().is_empty() {
                                     "Default".to_string()
                                 } else {
@@ -872,8 +1354,9 @@ impl WorkspaceView {
                                 let sids_drop = session_ids.clone();
                                 let hid_check = hid.clone();
                                 let sid_check = sid.clone();
+                                let is_entering = self.entering_sessions.contains(&(hid.clone(), sid.clone()));
 
-                                div()
+                                let row = div()
                                     .id(SharedString::from(format!("sess-{hid}-{sid}")))
                                     .px(px(10.0))
                                     .py(px(7.0))
@@ -914,7 +1397,7 @@ impl WorkspaceView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_session(hid_click.clone(), sid_click.clone(), cx);
                                     }))
-                                    .child(program_badge(&rep_prog, &t))
+                                    .child(stacked_program_badges(&session_programs, 20.0, row_ring, &t, false))
                                     .child(
                                         div()
                                             .flex_1()
@@ -971,8 +1454,55 @@ impl WorkspaceView {
                                                 .text_color(rgb(t.text_faint))
                                                 .child(format!("{win_count}")),
                                         )
-                                    })
+                                    });
+
+                                if is_entering {
+                                    div()
+                                        .overflow_hidden()
+                                        .child(row)
+                                        .with_animation(
+                                            SharedString::from(format!("sess-in-{hid}-{sid}")),
+                                            Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                                            |el, d| el.max_h(px(56.0 * d)).opacity(d),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    row.into_any_element()
+                                }
                             }))
+                            // Smoothly collapsing ghost rows for recently removed sessions
+                            .children(
+                                self.exiting_sessions
+                                    .iter()
+                                    .filter(|e| e.host_id == hid)
+                                    .cloned()
+                                    .map(|ex| {
+                                        div()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .px(px(10.0))
+                                                    .py(px(7.0))
+                                                    .rounded(px(12.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(9.0))
+                                                    .child(program_badge("", &t))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .text_color(rgb(t.text_dim))
+                                                            .truncate()
+                                                            .child(ex.label),
+                                                    ),
+                                            )
+                                            .with_animation(
+                                                SharedString::from(format!("sess-out-{}-{}", ex.host_id, ex.session_id)),
+                                                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                                                |el, d| el.max_h(px(48.0 * (1.0 - d))).opacity(1.0 - d),
+                                            )
+                                    }),
+                            )
                     })),
             )
             // Bottom bar matching Rex.app: bottom-left Settings icon, bottom-right Sync & Hosts (globe) icons!
@@ -1127,7 +1657,18 @@ impl WorkspaceView {
                         let meta = rep_bid.as_deref().and_then(|id| host.blocks.get(id));
                         let prog = program_name(meta);
                         let title = window_title(w, meta);
-                        let pane_count = w.terminal_blocks().len();
+                        let term_blocks = w.terminal_blocks();
+                        let pane_count = term_blocks.len();
+                        let mut pane_programs: Vec<String> = Vec::with_capacity(pane_count);
+                        if let Some(ref rbid) = rep_bid {
+                            pane_programs.push(program_name(host.blocks.get(rbid)));
+                        }
+                        for b in &term_blocks {
+                            if rep_bid.as_deref() != Some(b.block_id.as_str()) {
+                                pane_programs.push(program_name(host.blocks.get(&b.block_id)));
+                            }
+                        }
+                        let tab_ring = if is_sel { t.tab_active_bg } else { t.tabbar_bg };
                         let top_state = meta.and_then(|m| m.top_status()).map(|s| s.state.clone());
 
                         let drag_tab = DragTab {
@@ -1158,8 +1699,11 @@ impl WorkspaceView {
                         let sid_pane_drop = sid.clone();
                         let wid_pane_drop = wid.clone();
                         let anchor_bid = rep_bid.clone();
+                        let title_close = title.clone();
+                        let prog_close = prog.clone();
+                        let is_entering_tab = self.entering_windows.contains(&wid);
 
-                        div()
+                        let tab_el = div()
                             .id(SharedString::from(format!("tab-{wid}")))
                             .h(px(30.0))
                             .px(px(11.0))
@@ -1217,6 +1761,7 @@ impl WorkspaceView {
                                 }
                                 if let Some(anchor) = anchor_bid.clone() {
                                     if anchor != drag.block_id {
+                                        this.mark_block_moved(drag.block_id.clone());
                                         this.backend.send(HostCommand::MoveBlock {
                                             host_id: hid_pane_drop.clone(),
                                             session_id: sid_pane_drop.clone(),
@@ -1238,7 +1783,7 @@ impl WorkspaceView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_window(wid_sel.clone(), cx);
                             }))
-                            .child(program_badge(&prog, &t))
+                            .child(stacked_program_badges(&pane_programs, 18.0, tab_ring, &t, true))
                             .child(
                                 div()
                                     .max_w(px(170.0))
@@ -1248,7 +1793,7 @@ impl WorkspaceView {
                                     .truncate()
                                     .child(title),
                             )
-                            .when(pane_count > 1, |el| {
+                            .when(pane_count > 3, |el| {
                                 el.child(
                                     div()
                                         .px(px(5.0))
@@ -1257,7 +1802,7 @@ impl WorkspaceView {
                                         .bg(rgb(t.sidebar_active))
                                         .text_size(px(9.5))
                                         .text_color(rgb(t.accent))
-                                        .child(format!("{pane_count}")),
+                                        .child(format!("+{}", pane_count - 3)),
                                 )
                             })
                             .when_some(top_state.as_deref(), |el, st| match st {
@@ -1281,15 +1826,69 @@ impl WorkspaceView {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.backend.send(HostCommand::CloseWindow {
-                                            host_id: hid_close.clone(),
-                                            session_id: sid_close.clone(),
-                                            window_id: wid_close.clone(),
-                                        });
+                                        this.close_window_animated(
+                                            hid_close.clone(),
+                                            sid_close.clone(),
+                                            wid_close.clone(),
+                                            title_close.clone(),
+                                            prog_close.clone(),
+                                            cx,
+                                        );
                                     }))
                                     .child("×"),
-                            )
+                            );
+
+                        if is_entering_tab {
+                            div()
+                                .overflow_hidden()
+                                .flex_shrink_0()
+                                .child(tab_el)
+                                .with_animation(
+                                    SharedString::from(format!("tab-in-{wid}")),
+                                    Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
+                                    |el, d| el.max_w(px(230.0 * d)).opacity(d),
+                                )
+                                .into_any_element()
+                        } else {
+                            tab_el.into_any_element()
+                        }
                     }))
+                    // Smoothly shrinking ghost tabs for recently closed windows
+                    .children(
+                        self.exiting_tabs
+                            .iter()
+                            .filter(|et| et.session_id == sid)
+                            .cloned()
+                            .map(|ex| {
+                                div()
+                                    .overflow_hidden()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .h(px(30.0))
+                                            .px(px(11.0))
+                                            .rounded(px(10.0))
+                                            .bg(rgb(t.tab_hover_bg))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .child(program_badge(&ex.program, &t))
+                                            .child(
+                                                div()
+                                                    .max_w(px(140.0))
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .truncate()
+                                                    .child(ex.title),
+                                            ),
+                                    )
+                                    .with_animation(
+                                        SharedString::from(format!("tab-out-{}", ex.window_id)),
+                                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                                        |el, d| el.max_w(px(180.0 * (1.0 - d))).opacity(1.0 - d),
+                                    )
+                            }),
+                    )
                     .child({
                         let hid_new = hid.clone();
                         let sid_new = sid.clone();
@@ -1320,6 +1919,7 @@ impl WorkspaceView {
                             })
                             .on_drop(cx.listener(move |this, drag: &DragPane, _, _| {
                                 if drag.host_id == hid_drop && drag.session_id == sid_drop {
+                                    this.mark_block_moved(drag.block_id.clone());
                                     this.backend.send(HostCommand::BreakPaneToNewWindow {
                                         host_id: hid_drop.clone(),
                                         session_id: sid_drop.clone(),
@@ -1433,10 +2033,13 @@ impl WorkspaceView {
         let bid_drop = bid.clone();
 
         let pane_group = SharedString::from(format!("pane-grp-{hid}-{bid}"));
-        let _ = pane_count;
+        let is_entering_pane = self.entering_blocks.contains(&bid);
+        let is_closing_pane = self.closing_blocks.contains(&bid);
+        let moved_seq = self.moved_blocks.get(&bid).copied();
+        let can_zoom = pane_count > 1 || is_zoomed;
 
         // Each split pane is its own modern floating rounded-[12px] card with unified background!
-        div()
+        let card = div()
             .id(SharedString::from(format!("pane-{hid}-{bid}")))
             .group(pane_group.clone())
             .size_full()
@@ -1473,7 +2076,9 @@ impl WorkspaceView {
                 if drag.host_id != hid_drop || drag.session_id != sid_drop || drag.block_id == bid_drop {
                     return;
                 }
+                this.mark_block_moved(drag.block_id.clone());
                 if drag.source_window_id == wid_drop {
+                    this.mark_block_moved(bid_drop.clone());
                     this.backend.send(HostCommand::SwapBlocks {
                         host_id: hid_drop.clone(),
                         session_id: sid_drop.clone(),
@@ -1552,6 +2157,7 @@ impl WorkspaceView {
                                 format!("split-h-{bid}"),
                                 icon_split_right(t.text_dim),
                                 t,
+                                true,
                                 cx.listener(move |this, _, _, _| {
                                     this.backend.send(HostCommand::SplitBlock {
                                         host_id: hid_split_h.clone(),
@@ -1565,6 +2171,7 @@ impl WorkspaceView {
                                 format!("split-v-{bid}"),
                                 icon_split_down(t.text_dim),
                                 t,
+                                true,
                                 cx.listener(move |this, _, _, _| {
                                     this.backend.send(HostCommand::SplitBlock {
                                         host_id: hid_split_v.clone(),
@@ -1576,38 +2183,78 @@ impl WorkspaceView {
                             ))
                             .child(pane_icon_btn(
                                 format!("zoom-{bid}"),
-                                icon_zoom(is_zoomed, t.text_dim),
+                                icon_zoom(is_zoomed, if can_zoom { t.text_dim } else { t.text_faint }),
                                 t,
-                                cx.listener(move |this, _, _, _| {
+                                can_zoom,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.zoom_anim_gen = this.zoom_anim_gen.wrapping_add(1);
                                     this.backend.send(HostCommand::ZoomBlock {
                                         host_id: hid_zoom.clone(),
                                         session_id: sid_zoom.clone(),
                                         block_id: bid_zoom.clone(),
                                     });
+                                    cx.notify();
                                 }),
                             ))
                             .child(pane_icon_btn(
                                 format!("close-{bid}"),
                                 div().text_size(px(14.0)).text_color(rgb(t.text_dim)).child("×"),
                                 t,
-                                cx.listener(move |this, _, _, _| {
-                                    this.backend.send(HostCommand::CloseBlock {
-                                        host_id: hid_close.clone(),
-                                        session_id: sid_close.clone(),
-                                        block_id: bid_close.clone(),
-                                    });
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.close_block_animated(
+                                        hid_close.clone(),
+                                        sid_close.clone(),
+                                        bid_close.clone(),
+                                        cx,
+                                    );
                                 }),
                             )),
                     ),
             )
             // Live libghostty-vt GPU terminal canvas (seamless continuation of pane_bg)
-            .child(div().flex_1().w_full().pb(px(4.0)).overflow_hidden().child(terminal_entity))
+            .child(div().flex_1().w_full().pb(px(4.0)).overflow_hidden().child(terminal_entity));
+
+        if is_closing_pane {
+            div()
+                .size_full()
+                .child(card)
+                .with_animation(
+                    SharedString::from(format!("pane-out-{bid}")),
+                    Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
+                    |el, d| el.p(px(10.0 * d)).opacity(1.0 - d),
+                )
+                .into_any_element()
+        } else if is_entering_pane {
+            div()
+                .size_full()
+                .child(card)
+                .with_animation(
+                    SharedString::from(format!("pane-in-{bid}")),
+                    Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                    |el, d| el.p(px(10.0 * (1.0 - d))).opacity(0.25 + 0.75 * d),
+                )
+                .into_any_element()
+        } else if let Some(seq) = moved_seq {
+            div()
+                .size_full()
+                .child(card)
+                .with_animation(
+                    SharedString::from(format!("pane-move-{bid}-{seq}")),
+                    Animation::new(Duration::from_millis(210)).with_easing(ease_out_quint()),
+                    |el, d| el.p(px(8.0 * (1.0 - d))).opacity(0.6 + 0.4 * d),
+                )
+                .into_any_element()
+        } else {
+            card.into_any_element()
+        }
     }
 
     // ---- Settings Modal (Appearance/Themes + Host Management) ----
 
     fn render_settings_modal(&self, tab: SettingsTab, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let lang = self.lang();
         let first_online_host = self
             .snapshots
             .iter()
@@ -1619,17 +2266,22 @@ impl WorkspaceView {
                 let current_id = self.theme.id;
                 let font_size = self.config.font_size;
                 let current_font = self.config.font_family.clone();
+                let current_lang = self.config.language.clone();
 
                 div()
                     .id("settings-appearance-scroll")
                     .flex_1()
+                    .min_w(px(0.0))
                     .overflow_y_scroll()
+                    .overflow_x_hidden()
                     .p(px(20.0))
                     .flex()
                     .flex_col()
-                    .gap(px(18.0))
+                    .gap(px(16.0))
+                    // Language selector
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
@@ -1638,7 +2290,53 @@ impl WorkspaceView {
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.text))
-                                    .child("Theme"),
+                                    .child(lang.pick("Language", "语言")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .children(
+                                        [
+                                            ("auto", lang.pick("Auto (System)", "跟随系统")),
+                                            ("en", "English"),
+                                            ("zh", "简体中文"),
+                                        ]
+                                        .into_iter()
+                                        .map(|(code, label)| {
+                                            let active = current_lang == code;
+                                            div()
+                                                .id(SharedString::from(format!("lang-{code}")))
+                                                .px(px(11.0))
+                                                .py(px(6.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(if active { t.sidebar_active } else { t.pane_bg }))
+                                                .border_1()
+                                                .border_color(rgb(if active { t.accent } else { t.border_subtle }))
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(if active { t.text } else { t.text_dim }))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_language(code, cx);
+                                                }))
+                                                .child(label)
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .child(lang.pick("Theme", "主题")),
                             )
                             .child(
                                 div()
@@ -1662,7 +2360,6 @@ impl WorkspaceView {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.select_theme(th, cx);
                                             }))
-                                            // Mini window preview swatch
                                             .child(
                                                 div()
                                                     .h(px(44.0))
@@ -1720,6 +2417,7 @@ impl WorkspaceView {
                     // Font size stepper
                     .child(
                         div()
+                            .w_full()
                             .p(px(12.0))
                             .rounded(px(10.0))
                             .bg(rgb(t.pane_bg))
@@ -1732,8 +2430,8 @@ impl WorkspaceView {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.text)).child("Font size"))
-                                    .child(div().text_size(px(11.0)).text_color(rgb(t.text_dim)).child("Use ⌘+ / ⌘- anytime to zoom")),
+                                    .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.text)).child(lang.pick("Font size", "字体大小")))
+                                    .child(div().text_size(px(11.0)).text_color(rgb(t.text_dim)).child(lang.pick("Use ⌘+ / ⌘- anytime to zoom", "随时可用 ⌘+ / ⌘- 缩放"))),
                             )
                             .child(
                                 div()
@@ -1785,6 +2483,7 @@ impl WorkspaceView {
                     // Font family pills
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
@@ -1793,7 +2492,7 @@ impl WorkspaceView {
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.text))
-                                    .child("Terminal Font"),
+                                    .child(lang.pick("Terminal Font", "终端字体")),
                             )
                             .child(
                                 div()
@@ -1830,28 +2529,34 @@ impl WorkspaceView {
                 div()
                     .id("settings-hosts-scroll")
                     .flex_1()
+                    .min_w(px(0.0))
                     .overflow_y_scroll()
+                    .overflow_x_hidden()
                     .p(px(20.0))
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    // Configured hosts list
+                    // Configured hosts list header
                     .child(
                         div()
+                            .w_full()
+                            .min_w(px(0.0))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.text))
-                                    .child("Configured Hosts"),
+                                    .child(lang.pick("Configured Hosts", "已配置的主机")),
                             )
                             .when_some(first_online_host, |el, hid| {
                                 el.child(
                                     div()
                                         .id("settings-sync-hosts")
+                                        .flex_shrink_0()
                                         .px(px(10.0))
                                         .py(px(4.0))
                                         .rounded(px(7.0))
@@ -1864,12 +2569,16 @@ impl WorkspaceView {
                                                 from_host_id: hid.clone(),
                                             });
                                         }))
-                                        .child("Sync from rex hosts"),
+                                        .child(lang.pick("Sync from rex hosts", "从 rex hosts 同步")),
                                 )
                             }),
                     )
+                    // Host list card (strictly constrained to container width!)
                     .child(
                         div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
                             .rounded(px(10.0))
                             .bg(rgb(t.pane_bg))
                             .border_1()
@@ -1885,21 +2594,25 @@ impl WorkspaceView {
                                     ConnStatus::Offline => t.blocked,
                                 };
                                 div()
+                                    .w_full()
+                                    .min_w(px(0.0))
                                     .px(px(12.0))
                                     .py(px(9.0))
                                     .when(i > 0, |el| el.border_t_1().border_color(rgb(t.border_subtle)))
                                     .flex()
                                     .items_center()
                                     .gap(px(10.0))
-                                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(dot_color)))
+                                    .child(div().w(px(7.0)).h(px(7.0)).flex_shrink_0().rounded(px(99.0)).bg(rgb(dot_color)))
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w(px(0.0))
                                             .overflow_hidden()
                                             .flex()
                                             .flex_col()
                                             .child(
                                                 div()
+                                                    .w_full()
                                                     .text_size(px(12.5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(t.text))
@@ -1908,6 +2621,7 @@ impl WorkspaceView {
                                             )
                                             .child(
                                                 div()
+                                                    .w_full()
                                                     .text_size(px(11.0))
                                                     .text_color(rgb(t.text_dim))
                                                     .truncate()
@@ -1918,6 +2632,7 @@ impl WorkspaceView {
                                                 |el, err| {
                                                     el.child(
                                                         div()
+                                                            .w_full()
                                                             .text_size(px(10.5))
                                                             .text_color(rgb(t.error))
                                                             .truncate()
@@ -1931,6 +2646,7 @@ impl WorkspaceView {
                                             .id(SharedString::from(format!("host-recon-{hid_re}")))
                                             .w(px(24.0))
                                             .h(px(24.0))
+                                            .flex_shrink_0()
                                             .rounded(px(6.0))
                                             .flex()
                                             .items_center()
@@ -1951,6 +2667,7 @@ impl WorkspaceView {
                                             .id(SharedString::from(format!("host-del-{hid_rm}")))
                                             .w(px(24.0))
                                             .h(px(24.0))
+                                            .flex_shrink_0()
                                             .rounded(px(6.0))
                                             .flex()
                                             .items_center()
@@ -1968,9 +2685,11 @@ impl WorkspaceView {
                                     )
                             })),
                     )
-                    // Add host form
+                    // Add host form (strictly constrained to container width!)
                     .child(
                         div()
+                            .w_full()
+                            .min_w(px(0.0))
                             .p(px(14.0))
                             .rounded(px(10.0))
                             .bg(rgb(t.pane_bg))
@@ -1984,17 +2703,24 @@ impl WorkspaceView {
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.text))
-                                    .child("Add Host"),
+                                    .child(lang.pick("Add Host", "添加主机")),
                             )
                             .child(
                                 div()
+                                    .w_full()
                                     .text_size(px(11.0))
                                     .text_color(rgb(t.text_dim))
-                                    .child("Supports Tailscale (mac-rex.tail1234.ts.net), SSH (ssh://user@host or ~/.ssh/config alias), HTTP, or local://."),
+                                    .child(lang.pick(
+                                        "Tailscale (host.ts.net), SSH (ssh://user@host or alias), HTTP, or local://",
+                                        "支持 Tailscale (host.ts.net)、SSH (ssh://user@host 或别名)、HTTP 或 local://",
+                                    )),
                             )
                             .child(
                                 div()
                                     .id("field-addr")
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
                                     .h(px(32.0))
                                     .px(px(10.0))
                                     .rounded(px(8.0))
@@ -2009,20 +2735,24 @@ impl WorkspaceView {
                                         this.add_host_focus_field = 0;
                                         cx.notify();
                                     }))
-                                    .child(if self.add_host_address.is_empty() {
-                                        if addr_active {
-                                            "▎ssh://user@host or mac-rex.tail1234.ts.net".to_string()
-                                        } else {
-                                            "ssh://user@host or mac-rex.tail1234.ts.net".to_string()
-                                        }
-                                    } else if addr_active {
-                                        format!("{}▎", self.add_host_address)
-                                    } else {
-                                        self.add_host_address.clone()
-                                    }),
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .child(if self.add_host_address.is_empty() {
+                                                let ph = lang.pick("ssh://user@host or mac-rex.tail1234.ts.net", "ssh://user@host 或 Tailscale 域名");
+                                                if addr_active { format!("▎{ph}") } else { ph.to_string() }
+                                            } else if addr_active {
+                                                format!("{}▎", self.add_host_address)
+                                            } else {
+                                                self.add_host_address.clone()
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w(px(0.0))
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
@@ -2030,6 +2760,8 @@ impl WorkspaceView {
                                         div()
                                             .id("field-label")
                                             .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
                                             .h(px(32.0))
                                             .px(px(10.0))
                                             .rounded(px(8.0))
@@ -2044,17 +2776,23 @@ impl WorkspaceView {
                                                 this.add_host_focus_field = 1;
                                                 cx.notify();
                                             }))
-                                            .child(if self.add_host_label.is_empty() {
-                                                "Name (optional)".to_string()
-                                            } else if lbl_active {
-                                                format!("{}▎", self.add_host_label)
-                                            } else {
-                                                self.add_host_label.clone()
-                                            }),
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .truncate()
+                                                    .child(if self.add_host_label.is_empty() {
+                                                        lang.pick("Name (optional)", "名称（可选）").to_string()
+                                                    } else if lbl_active {
+                                                        format!("{}▎", self.add_host_label)
+                                                    } else {
+                                                        self.add_host_label.clone()
+                                                    }),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .id("modal-connect")
+                                            .flex_shrink_0()
                                             .h(px(32.0))
                                             .px(px(14.0))
                                             .rounded(px(8.0))
@@ -2067,11 +2805,11 @@ impl WorkspaceView {
                                             .text_color(rgb(0xFFFFFF))
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| this.submit_add_host(cx)))
-                                            .child("Add"),
+                                            .child(lang.pick("Add", "添加")),
                                     ),
                             )
                             .when_some(self.add_host_error.clone(), |el, err| {
-                                el.child(div().text_size(px(11.0)).text_color(rgb(t.error)).child(err))
+                                el.child(div().w_full().text_size(px(11.0)).text_color(rgb(t.error)).child(err))
                             }),
                     )
                     .into_any_element()
@@ -2098,7 +2836,8 @@ impl WorkspaceView {
             .child(
                 div()
                     .w(px(660.0))
-                    .h(px(500.0))
+                    .max_w(px(660.0))
+                    .h(px(520.0))
                     .rounded(px(14.0))
                     .bg(rgb(t.sidebar_bg))
                     .border_1()
@@ -2111,7 +2850,8 @@ impl WorkspaceView {
                     // Left settings navigation rail (macOS / Rex Settings style)
                     .child(
                         div()
-                            .w(px(164.0))
+                            .w(px(156.0))
+                            .flex_shrink_0()
                             .h_full()
                             .p(px(12.0))
                             .border_r_1()
@@ -2126,11 +2866,11 @@ impl WorkspaceView {
                                     .text_size(px(14.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.text))
-                                    .child("Settings"),
+                                    .child(lang.pick("Settings", "设置")),
                             )
                             .child(settings_nav_item(
                                 "nav-appearance",
-                                "☀  Appearance",
+                                lang.pick("☀  Appearance", "☀  外观"),
                                 tab == SettingsTab::Appearance,
                                 t,
                                 cx.listener(|this, _, _, cx| {
@@ -2140,7 +2880,7 @@ impl WorkspaceView {
                             ))
                             .child(settings_nav_item(
                                 "nav-hosts",
-                                "◎  Hosts",
+                                lang.pick("◎  Hosts", "◎  主机"),
                                 tab == SettingsTab::Hosts,
                                 t,
                                 cx.listener(|this, _, _, cx| {
@@ -2163,11 +2903,528 @@ impl WorkspaceView {
                                         this.settings_open = None;
                                         cx.notify();
                                     }))
-                                    .child("Done"),
+                                    .child(lang.pick("Done", "完成")),
                             ),
                     )
                     // Right settings body
                     .child(content),
+            )
+    }
+
+    // ---- Top-Left Eye Popover: All Waiting / Needs-Attention Agents ----
+
+    fn render_waiting_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        struct WaitingItem {
+            host_id: String,
+            session_id: String,
+            window_id: String,
+            block_id: String,
+            host_label: String,
+            session_label: String,
+            tab_label: String,
+            title: String,
+            detail: String,
+            program: String,
+            state: String,
+        }
+
+        let mut waiting: Vec<WaitingItem> = Vec::new();
+        let mut active: Vec<WaitingItem> = Vec::new();
+
+        for h in &self.snapshots {
+            if h.status != ConnStatus::Online {
+                continue;
+            }
+            for s in &h.sessions {
+                let s_label = if s.label.trim().is_empty() {
+                    "Default".to_string()
+                } else {
+                    s.label.clone()
+                };
+                let Some(v) = h.views.get(&s.session_id) else { continue };
+                for w in &v.windows {
+                    let rep_meta = representative_block(w, &h.blocks).and_then(|id| h.blocks.get(&id));
+                    let tab_label = window_title(w, rep_meta);
+                    for b in w.terminal_blocks() {
+                        let Some(m) = h.blocks.get(&b.block_id) else { continue };
+                        let Some(st) = m.top_status() else { continue };
+                        let reason = match (st.state.as_str(), st.kind.as_deref()) {
+                            ("blocked", Some("permission")) => lang.pick("Waiting for permission", "等待授权"),
+                            ("blocked", Some("question")) => lang.pick("Waiting for answer", "等待回答"),
+                            ("blocked", Some("auth")) => lang.pick("Waiting for auth", "等待认证"),
+                            ("blocked", _) => lang.pick("Waiting for you", "等待处理"),
+                            ("error", _) => lang.pick("Failed", "失败"),
+                            ("working", _) => lang.pick("Working", "运行中"),
+                            ("done", _) => lang.pick("Done", "已完成"),
+                            _ => "",
+                        };
+                        let detail = match st.msg.as_deref().filter(|msg| !msg.trim().is_empty()) {
+                            Some(msg) if !reason.is_empty() => format!("{reason} · {msg}"),
+                            Some(msg) => msg.to_string(),
+                            None => reason.to_string(),
+                        };
+                        let item = WaitingItem {
+                            host_id: h.config.id.clone(),
+                            session_id: s.session_id.clone(),
+                            window_id: w.window_id.clone(),
+                            block_id: b.block_id.clone(),
+                            host_label: h.config.label.clone(),
+                            session_label: s_label.clone(),
+                            tab_label: tab_label.clone(),
+                            title: block_title(Some(m)),
+                            detail,
+                            program: program_name(Some(m)),
+                            state: st.state.clone(),
+                        };
+                        if st.state == "blocked" || st.state == "error" {
+                            waiting.push(item);
+                        } else {
+                            active.push(item);
+                        }
+                    }
+                }
+            }
+        }
+        waiting.sort_by(|a, b| status_rank(&b.state).cmp(&status_rank(&a.state)));
+        active.sort_by(|a, b| status_rank(&b.state).cmp(&status_rank(&a.state)));
+
+        let render_row = |item: WaitingItem, t: Theme, cx: &mut Context<Self>| {
+            let hid = item.host_id;
+            let sid = item.session_id;
+            let wid = item.window_id;
+            let bid = item.block_id;
+            let dot_color = match item.state.as_str() {
+                "blocked" => t.blocked,
+                "error" => t.error,
+                "working" => t.working,
+                "done" => t.online,
+                _ => t.text_faint,
+            };
+            let breadcrumb = format!("{} · {} · {}", item.host_label, item.session_label, item.tab_label);
+            div()
+                .id(SharedString::from(format!("wait-item-{hid}-{bid}")))
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(9.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.waiting_open = false;
+                    this.focus_pane(hid.clone(), sid.clone(), wid.clone(), bid.clone(), cx);
+                }))
+                .child(program_badge(&item.program, &t))
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(t.text))
+                                .truncate()
+                                .child(item.title),
+                        )
+                        .when(!item.detail.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(dot_color))
+                                    .truncate()
+                                    .child(item.detail),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(t.text_faint))
+                                .truncate()
+                                .child(breadcrumb),
+                        ),
+                )
+                .child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(dot_color)))
+        };
+
+        let waiting_count = waiting.len();
+        let active_count = active.len();
+
+        div()
+            .id("waiting-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.waiting_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(44.0))
+                    .left(px(14.0))
+                    .w(px(360.0))
+                    .max_h(px(460.0))
+                    .rounded(px(12.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .border_b_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .child(lang.pick("Waiting & Activity", "等待与运行状态")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(if waiting_count > 0 { t.blocked } else { t.text_faint }))
+                                    .child(if waiting_count > 0 {
+                                        if lang == Lang::Zh {
+                                            format!("{waiting_count} 项等待")
+                                        } else {
+                                            format!("{waiting_count} waiting")
+                                        }
+                                    } else {
+                                        lang.pick("All clear", "全部空闲").to_string()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("waiting-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .when(waiting_count == 0 && active_count == 0, |el| {
+                                el.child(
+                                    div()
+                                        .py(px(28.0))
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.text_dim))
+                                                .child(lang.pick("No agents waiting", "当前没有等待中的任务")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(t.text_faint))
+                                                .child(lang.pick("Blocked, failed, and active agents appear here.", "阻塞、失败或运行中的任务会显示在此处")),
+                                        ),
+                                )
+                            })
+                            .when(waiting_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.blocked))
+                                        .child(format!("{} ({waiting_count})", lang.pick("WAITING FOR YOU", "等待处理"))),
+                                )
+                                .children(waiting.into_iter().map(|it| render_row(it, t, cx)))
+                            })
+                            .when(active_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .pt(px(if waiting_count > 0 { 10.0 } else { 4.0 }))
+                                        .pb(px(4.0))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.text_faint))
+                                        .child(format!("{} ({active_count})", lang.pick("WORKING & DONE", "运行中与已完成"))),
+                                )
+                                .children(active.into_iter().map(|it| render_row(it, t, cx)))
+                            }),
+                    )
+                    .with_animation(
+                        "waiting-pop-in",
+                        Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                        |el, d| el.mt(px(-6.0 * (1.0 - d))).opacity(d),
+                    ),
+            )
+    }
+
+    // ---- Top-Left ⌘ Action Menu (Command Palette + Direct Inline Shortcut Editing) ----
+
+    fn render_action_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let items = self.filtered_actions();
+        let selected_idx = self.action_selected_idx.min(items.len().saturating_sub(1));
+        let recording = self.recording_action;
+
+        div()
+            .id("action-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000055))
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(64.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.action_menu_open = false;
+                    this.recording_action = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(540.0))
+                    .max_h(px(500.0))
+                    .rounded(px(14.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Search header
+                    .child(
+                        div()
+                            .h(px(44.0))
+                            .px(px(14.0))
+                            .border_b_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(div().text_size(px(14.0)).text_color(rgb(t.text_dim)).child("⌘"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(13.5))
+                                    .text_color(rgb(if self.action_query.is_empty() { t.text_faint } else { t.text }))
+                                    .child(if self.action_query.is_empty() {
+                                        lang.pick("Type an action or click a shortcut to rebind…", "输入操作名称，或点击快捷键直接修改…").to_string()
+                                    } else {
+                                        format!("{}▎", self.action_query)
+                                    }),
+                            ),
+                    )
+                    // Scrollable action rows with inline clickable keycaps
+                    .child(
+                        div()
+                            .id("action-menu-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .when(items.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .py(px(24.0))
+                                        .flex()
+                                        .justify_center()
+                                        .text_size(px(12.5))
+                                        .text_color(rgb(t.text_faint))
+                                        .child(lang.pick("No matching actions", "没有匹配的操作")),
+                                )
+                            })
+                            .children(items.into_iter().enumerate().map(|(idx, action)| {
+                                let is_sel = idx == selected_idx;
+                                let is_rec = recording == Some(action);
+                                let shortcut = self.config.shortcut_for(action);
+                                let row_group = SharedString::from(format!("act-row-{}", action.id()));
+
+                                div()
+                                    .id(SharedString::from(format!("act-{}", action.id())))
+                                    .group(row_group.clone())
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(9.0))
+                                    .when(is_rec, |el| {
+                                        el.bg(rgba(t.accent_soft))
+                                            .border_1()
+                                            .border_color(rgb(t.accent))
+                                    })
+                                    .when(!is_rec && is_sel, |el| el.bg(rgb(t.sidebar_active)))
+                                    .when(!is_rec && !is_sel, |el| el.hover(move |s| s.bg(rgb(t.sidebar_hover))))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.recording_action.is_some() {
+                                            this.recording_action = None;
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.action_menu_open = false;
+                                        this.run_action(action, window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(if is_sel || is_rec { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                                    .text_color(rgb(t.text))
+                                                    .truncate()
+                                                    .child(lang.action_title(action)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(t.text_faint))
+                                                    .child(lang.action_category(action)),
+                                            ),
+                                    )
+                                    // Clickable keycap pill: click directly to record/edit shortcut inline!
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("bind-{}", action.id())))
+                                            .flex_shrink_0()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .when(is_rec, |el| {
+                                                el.bg(rgb(t.accent))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .child(lang.pick("Press keys… (⌫ clear)", "请按快捷键… (⌫ 清除)"))
+                                            })
+                                            .when(!is_rec, |el| {
+                                                el.hover(move |s| s.bg(rgb(t.pane_bg)).border_1().border_color(rgb(t.accent)))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.recording_action = Some(action);
+                                                        this.action_selected_idx = idx;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if let Some(sc) = shortcut {
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(3.0))
+                                                            .children(sc.display_caps().into_iter().map(|cap| {
+                                                                div()
+                                                                    .min_w(px(20.0))
+                                                                    .px(px(5.0))
+                                                                    .py(px(1.5))
+                                                                    .rounded(px(5.0))
+                                                                    .bg(rgb(t.pane_bg))
+                                                                    .border_1()
+                                                                    .border_color(rgb(t.border_subtle))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(rgb(t.text_dim))
+                                                                    .child(cap)
+                                                            }))
+                                                            .into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(rgb(t.text_faint))
+                                                            .opacity(0.0)
+                                                            .group_hover(row_group, |s| s.opacity(1.0))
+                                                            .child(lang.pick("Set shortcut", "设置快捷键"))
+                                                            .into_any_element()
+                                                    })
+                                            }),
+                                    )
+                            })),
+                    )
+                    // Footer with shortcut-editing hint + Reset defaults
+                    .child(
+                        div()
+                            .h(px(36.0))
+                            .px(px(14.0))
+                            .border_t_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(t.text_faint))
+                                    .child(if recording.is_some() {
+                                        lang.pick("Press new key combo · ⌫ Clear · Esc Cancel", "按下新组合键 · ⌫ 清除 · Esc 取消")
+                                    } else {
+                                        lang.pick("Click any shortcut to rebind · ↵ Run · Esc Close", "点击快捷键修改 · ↵ 执行 · Esc 关闭")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("reset-shortcuts")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(t.text_dim))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)).text_color(rgb(t.text)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.keybindings.clear();
+                                        this.recording_action = None;
+                                        let _ = this.config.save();
+                                        cx.notify();
+                                    }))
+                                    .child(lang.pick("Reset shortcuts", "恢复默认快捷键")),
+                            ),
+                    )
+                    .with_animation(
+                        "action-menu-in",
+                        Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                        |el, d| el.mt(px(-10.0 * (1.0 - d))).opacity(d),
+                    ),
             )
     }
 }
@@ -2198,6 +3455,7 @@ fn pane_icon_btn(
     id: String,
     icon: impl IntoElement,
     theme: Theme,
+    enabled: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -2208,13 +3466,16 @@ fn pane_icon_btn(
         .flex()
         .items_center()
         .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(rgb(theme.sidebar_hover)))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |ev, w, cx| {
-            cx.stop_propagation();
-            on_click(ev, w, cx);
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(rgb(theme.sidebar_hover)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |ev, w, cx| {
+                    cx.stop_propagation();
+                    on_click(ev, w, cx);
+                })
         })
+        .when(!enabled, |el| el.opacity(0.32))
         .child(icon)
 }
 
@@ -2287,6 +3548,21 @@ impl Render for WorkspaceView {
                     .into_any_element()
             };
 
+            let zoom_gen = self.zoom_anim_gen;
+            let animated_body: AnyElement = if zoom_gen > 0 {
+                div()
+                    .size_full()
+                    .child(body)
+                    .with_animation(
+                        SharedString::from(format!("pane-zoom-{zoom_gen}")),
+                        Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
+                        |el, d| el.p(px(12.0 * (1.0 - d))).opacity(0.65 + 0.35 * d),
+                    )
+                    .into_any_element()
+            } else {
+                body
+            };
+
             div()
                 .flex_1()
                 .h_full()
@@ -2304,7 +3580,7 @@ impl Render for WorkspaceView {
                         .pb(px(10.0))
                         .pt(px(2.0))
                         .overflow_hidden()
-                        .child(body),
+                        .child(animated_body),
                 )
                 .into_any_element()
         } else {
@@ -2348,12 +3624,47 @@ impl Render for WorkspaceView {
             .size_full()
             .bg(rgb(t.workspace_bg))
             .track_focus(&self.root_focus)
-            .on_key_down(cx.listener(Self::handle_global_key))
+            .capture_key_down(cx.listener(Self::handle_global_key))
+            // Standard macOS / desktop menu bar action handlers
+            .on_action(cx.listener(|this, _: &menu::OpenSettings, w, cx| this.run_action(AppAction::OpenSettings, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::OpenActionMenu, w, cx| this.run_action(AppAction::ActionMenu, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::ShowWaiting, w, cx| this.run_action(AppAction::ShowWaiting, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::ToggleSidebar, w, cx| this.run_action(AppAction::ToggleSidebar, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::NewSession, w, cx| this.run_action(AppAction::NewSession, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::NewTab, w, cx| this.run_action(AppAction::NewTab, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::SplitRight, w, cx| this.run_action(AppAction::SplitRight, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::SplitDown, w, cx| this.run_action(AppAction::SplitDown, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::ZoomPane, w, cx| this.run_action(AppAction::ZoomPane, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::ClosePane, w, cx| this.run_action(AppAction::ClosePane, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::CloseTab, w, cx| this.run_action(AppAction::CloseTab, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::NextTab, w, cx| this.run_action(AppAction::NextTab, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::PrevTab, w, cx| this.run_action(AppAction::PrevTab, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::FontIncrease, w, cx| this.run_action(AppAction::FontIncrease, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::FontDecrease, w, cx| this.run_action(AppAction::FontDecrease, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::FontReset, w, cx| this.run_action(AppAction::FontReset, w, cx)))
+            .on_action(cx.listener(|_, _: &menu::Minimize, w, _| w.minimize_window()))
+            .on_action(cx.listener(|_, _: &menu::ZoomWindow, w, _| w.zoom_window()))
+            .on_action(cx.listener(|this, _: &menu::CopyText, _, cx| {
+                if let (Some(hid), Some(bid)) = (this.selected_host_id.clone(), this.focused_block_id.clone()) {
+                    if let Some(term) = this.terminals.get(&(hid, bid)).cloned() {
+                        term.update(cx, |tv, cx| tv.copy_to_clipboard(cx));
+                    }
+                }
+            }))
+            .on_action(cx.listener(|this, _: &menu::PasteText, _, cx| {
+                if let (Some(hid), Some(bid)) = (this.selected_host_id.clone(), this.focused_block_id.clone()) {
+                    if let Some(term) = this.terminals.get(&(hid, bid)).cloned() {
+                        term.update(cx, |tv, cx| tv.paste_from_clipboard(cx));
+                    }
+                }
+            }))
             .flex()
             .flex_row()
             .overflow_hidden()
             .child(self.render_sidebar(cx))
             .child(right_pane)
+            .when(self.waiting_open, |el| el.child(self.render_waiting_popover(cx)))
+            .when(self.action_menu_open, |el| el.child(self.render_action_menu(cx)))
             .when_some(self.settings_open, |el, tab| el.child(self.render_settings_modal(tab, cx)))
     }
 }

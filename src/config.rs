@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -57,8 +58,15 @@ pub struct AppConfig {
     pub font_size: f32,
     #[serde(default = "default_font_family")]
     pub font_family: String,
+    /// UI language: `"auto"`, `"en"`, or `"zh"`.
+    #[serde(default = "default_language")]
+    pub language: String,
     #[serde(default = "default_true")]
     pub sidebar_open: bool,
+    /// User-customized shortcuts keyed by `AppAction::id()` (e.g. `"new_tab" -> "cmd+t"`).
+    /// An empty string explicitly unbinds a default shortcut.
+    #[serde(default)]
+    pub keybindings: HashMap<String, String>,
 }
 
 fn default_theme() -> String {
@@ -83,6 +91,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_language() -> String {
+    "auto".to_string()
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -90,8 +102,357 @@ impl Default for AppConfig {
             theme: default_theme(),
             font_size: default_font_size(),
             font_family: default_font_family(),
+            language: default_language(),
             sidebar_open: true,
+            keybindings: HashMap::new(),
         }
+    }
+}
+
+/// Every built-in Retty action shown in the ⌘ Action Menu, each with an editable keyboard shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppAction {
+    ActionMenu,
+    ShowWaiting,
+    ToggleSidebar,
+    NewTab,
+    SplitRight,
+    SplitDown,
+    ZoomPane,
+    ClosePane,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    NewSession,
+    SyncHosts,
+    ManageHosts,
+    FontIncrease,
+    FontDecrease,
+    FontReset,
+    OpenSettings,
+}
+
+impl AppAction {
+    pub const ALL: &'static [AppAction] = &[
+        Self::NewTab,
+        Self::SplitRight,
+        Self::SplitDown,
+        Self::ZoomPane,
+        Self::ClosePane,
+        Self::CloseTab,
+        Self::NextTab,
+        Self::PrevTab,
+        Self::NewSession,
+        Self::ToggleSidebar,
+        Self::ShowWaiting,
+        Self::SyncHosts,
+        Self::ManageHosts,
+        Self::FontIncrease,
+        Self::FontDecrease,
+        Self::FontReset,
+        Self::OpenSettings,
+        Self::ActionMenu,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ActionMenu => "action_menu",
+            Self::ShowWaiting => "show_waiting",
+            Self::ToggleSidebar => "toggle_sidebar",
+            Self::NewTab => "new_tab",
+            Self::SplitRight => "split_right",
+            Self::SplitDown => "split_down",
+            Self::ZoomPane => "zoom_pane",
+            Self::ClosePane => "close_pane",
+            Self::CloseTab => "close_tab",
+            Self::NextTab => "next_tab",
+            Self::PrevTab => "prev_tab",
+            Self::NewSession => "new_session",
+            Self::SyncHosts => "sync_hosts",
+            Self::ManageHosts => "manage_hosts",
+            Self::FontIncrease => "font_increase",
+            Self::FontDecrease => "font_decrease",
+            Self::FontReset => "font_reset",
+            Self::OpenSettings => "open_settings",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::ActionMenu => "Open Action Menu",
+            Self::ShowWaiting => "Show Waiting Agents",
+            Self::ToggleSidebar => "Toggle Sidebar",
+            Self::NewTab => "New Tab",
+            Self::SplitRight => "Split Pane Right",
+            Self::SplitDown => "Split Pane Down",
+            Self::ZoomPane => "Zoom / Restore Pane",
+            Self::ClosePane => "Close Pane",
+            Self::CloseTab => "Close Tab",
+            Self::NextTab => "Next Tab",
+            Self::PrevTab => "Previous Tab",
+            Self::NewSession => "New Session",
+            Self::SyncHosts => "Sync Hosts from Rex",
+            Self::ManageHosts => "Manage Hosts",
+            Self::FontIncrease => "Increase Font Size",
+            Self::FontDecrease => "Decrease Font Size",
+            Self::FontReset => "Reset Font Size",
+            Self::OpenSettings => "Open Settings",
+        }
+    }
+
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::NewTab
+            | Self::SplitRight
+            | Self::SplitDown
+            | Self::ZoomPane
+            | Self::ClosePane
+            | Self::CloseTab
+            | Self::NextTab
+            | Self::PrevTab => "Tabs & Panes",
+            Self::NewSession | Self::SyncHosts | Self::ManageHosts => "Sessions & Hosts",
+            Self::ToggleSidebar
+            | Self::ShowWaiting
+            | Self::FontIncrease
+            | Self::FontDecrease
+            | Self::FontReset
+            | Self::OpenSettings
+            | Self::ActionMenu => "View & App",
+        }
+    }
+
+    pub fn default_shortcut(self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            match self {
+                Self::ActionMenu => "cmd+k",
+                Self::ShowWaiting => "cmd+shift+a",
+                Self::ToggleSidebar => "cmd+b",
+                Self::NewTab => "cmd+t",
+                Self::SplitRight => "cmd+d",
+                Self::SplitDown => "cmd+shift+d",
+                Self::ZoomPane => "cmd+shift+z",
+                Self::ClosePane => "cmd+w",
+                Self::CloseTab => "cmd+shift+w",
+                Self::NextTab => "cmd+shift+]",
+                Self::PrevTab => "cmd+shift+[",
+                Self::NewSession => "cmd+n",
+                Self::SyncHosts => "",
+                Self::ManageHosts => "cmd+shift+h",
+                Self::FontIncrease => "cmd+=",
+                Self::FontDecrease => "cmd+-",
+                Self::FontReset => "cmd+0",
+                Self::OpenSettings => "cmd+,",
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            match self {
+                Self::ActionMenu => "ctrl+shift+p",
+                Self::ShowWaiting => "ctrl+shift+a",
+                Self::ToggleSidebar => "ctrl+shift+b",
+                Self::NewTab => "ctrl+shift+t",
+                Self::SplitRight => "ctrl+shift+d",
+                Self::SplitDown => "ctrl+alt+d",
+                Self::ZoomPane => "ctrl+shift+z",
+                Self::ClosePane => "ctrl+shift+w",
+                Self::CloseTab => "ctrl+alt+w",
+                Self::NextTab => "ctrl+tab",
+                Self::PrevTab => "ctrl+shift+tab",
+                Self::NewSession => "ctrl+shift+n",
+                Self::SyncHosts => "",
+                Self::ManageHosts => "ctrl+shift+h",
+                Self::FontIncrease => "ctrl+=",
+                Self::FontDecrease => "ctrl+-",
+                Self::FontReset => "ctrl+0",
+                Self::OpenSettings => "ctrl+,",
+            }
+        }
+    }
+}
+
+/// Canonical keyboard shortcut representation (e.g. `cmd+shift+d`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shortcut {
+    pub platform: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub key: String,
+}
+
+impl Shortcut {
+    pub fn parse(spec: &str) -> Option<Self> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut s = Self {
+            platform: false,
+            control: false,
+            alt: false,
+            shift: false,
+            key: String::new(),
+        };
+        for part in trimmed.split('+') {
+            let p = part.trim().to_ascii_lowercase();
+            match p.as_str() {
+                "cmd" | "super" | "meta" | "platform" => s.platform = true,
+                "ctrl" | "control" => s.control = true,
+                "alt" | "opt" | "option" => s.alt = true,
+                "shift" => s.shift = true,
+                "" => {
+                    // Handle `cmd++` where the key itself is `+`
+                    if s.key.is_empty() {
+                        s.key = "+".into();
+                    }
+                }
+                other => s.key = other.to_string(),
+            }
+        }
+        if s.key.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    pub fn to_spec(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.platform {
+            parts.push("cmd");
+        }
+        if self.control {
+            parts.push("ctrl");
+        }
+        if self.alt {
+            parts.push("alt");
+        }
+        if self.shift {
+            parts.push("shift");
+        }
+        parts.push(&self.key);
+        parts.join("+")
+    }
+
+    /// Format into individual keycap labels for display in the Action Menu (e.g. `["⌘", "⇧", "D"]`).
+    pub fn display_caps(&self) -> Vec<String> {
+        let mut caps = Vec::new();
+        if cfg!(target_os = "macos") {
+            if self.control {
+                caps.push("⌃".into());
+            }
+            if self.alt {
+                caps.push("⌥".into());
+            }
+            if self.shift {
+                caps.push("⇧".into());
+            }
+            if self.platform {
+                caps.push("⌘".into());
+            }
+        } else {
+            if self.control {
+                caps.push("Ctrl".into());
+            }
+            if self.alt {
+                caps.push("Alt".into());
+            }
+            if self.shift {
+                caps.push("Shift".into());
+            }
+            if self.platform {
+                caps.push("Win".into());
+            }
+        }
+        let key_cap = match self.key.as_str() {
+            "enter" | "return" => "↵".into(),
+            "tab" => "⇥".into(),
+            "escape" => "Esc".into(),
+            "backspace" => "⌫".into(),
+            "space" => "Space".into(),
+            "up" => "↑".into(),
+            "down" => "↓".into(),
+            "left" => "←".into(),
+            "right" => "→".into(),
+            other => other.to_ascii_uppercase(),
+        };
+        caps.push(key_cap);
+        caps
+    }
+
+    pub fn matches_keystroke(&self, ks: &gpui::Keystroke) -> bool {
+        let k = ks.key.to_ascii_lowercase();
+        let key_match = self.key == k || (self.key == "=" && k == "+");
+        key_match
+            && self.platform == ks.modifiers.platform
+            && self.control == ks.modifiers.control
+            && self.alt == ks.modifiers.alt
+            && self.shift == ks.modifiers.shift
+    }
+
+    /// Build a recordable shortcut from a GPUI keystroke (requires at least one modifier or F-key).
+    pub fn from_keystroke(ks: &gpui::Keystroke) -> Option<Self> {
+        let key = ks.key.to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "" | "shift" | "control" | "ctrl" | "alt" | "option" | "platform" | "super" | "cmd" | "meta"
+        ) {
+            return None;
+        }
+        let is_fn_key = key.starts_with('f') && key[1..].parse::<u8>().is_ok();
+        let has_mod = ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt;
+        if !has_mod && !is_fn_key {
+            return None;
+        }
+        Some(Self {
+            platform: ks.modifiers.platform,
+            control: ks.modifiers.control,
+            alt: ks.modifiers.alt,
+            shift: ks.modifiers.shift,
+            key,
+        })
+    }
+}
+
+impl AppConfig {
+    pub fn shortcut_for(&self, action: AppAction) -> Option<Shortcut> {
+        let spec = self
+            .keybindings
+            .get(action.id())
+            .map(String::as_str)
+            .unwrap_or_else(|| action.default_shortcut());
+        Shortcut::parse(spec)
+    }
+
+    pub fn set_shortcut(&mut self, action: AppAction, shortcut: Option<Shortcut>) {
+        match shortcut {
+            Some(sc) => {
+                let spec = sc.to_spec();
+                // Avoid conflicts: clear any other action currently bound to the same shortcut
+                for &other in AppAction::ALL {
+                    if other != action {
+                        if let Some(existing) = self.shortcut_for(other) {
+                            if existing == sc {
+                                self.keybindings.insert(other.id().to_string(), String::new());
+                            }
+                        }
+                    }
+                }
+                self.keybindings.insert(action.id().to_string(), spec);
+            }
+            None => {
+                self.keybindings.insert(action.id().to_string(), String::new());
+            }
+        }
+    }
+
+    pub fn match_action(&self, ks: &gpui::Keystroke) -> Option<AppAction> {
+        AppAction::ALL.iter().copied().find(|&action| {
+            self.shortcut_for(action)
+                .map(|sc| sc.matches_keystroke(ks))
+                .unwrap_or(false)
+        })
     }
 }
 
@@ -190,4 +551,32 @@ pub fn urls_to_try(url: &str) -> Vec<String> {
         }
     }
     vec![url.to_string()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_parse_rebind_and_resolve_conflicts() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            cfg.shortcut_for(AppAction::NewTab),
+            Shortcut::parse(AppAction::NewTab.default_shortcut())
+        );
+
+        let custom = Shortcut::parse("cmd+shift+k").unwrap();
+        assert_eq!(custom.to_spec(), "cmd+shift+k");
+        cfg.set_shortcut(AppAction::NewTab, Some(custom.clone()));
+        assert_eq!(cfg.shortcut_for(AppAction::NewTab), Some(custom.clone()));
+
+        // Rebinding another action to the same shortcut clears the previous owner
+        cfg.set_shortcut(AppAction::SplitRight, Some(custom.clone()));
+        assert_eq!(cfg.shortcut_for(AppAction::SplitRight), Some(custom));
+        assert_eq!(cfg.shortcut_for(AppAction::NewTab), None);
+
+        // Clearing an action explicitly unbinds it even if it had a default
+        cfg.set_shortcut(AppAction::ClosePane, None);
+        assert_eq!(cfg.shortcut_for(AppAction::ClosePane), None);
+    }
 }

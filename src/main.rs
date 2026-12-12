@@ -1,4 +1,5 @@
 mod config;
+mod menu;
 mod rex;
 mod state;
 mod ui;
@@ -6,6 +7,7 @@ mod vt;
 
 use crate::config::AppConfig;
 use crate::state::host::Backend;
+use crate::ui::i18n::Lang;
 use crate::ui::theme::Theme;
 use crate::ui::workspace::WorkspaceView;
 use gpui::{
@@ -16,11 +18,15 @@ fn main() {
     vt::init_kitty_graphics();
     let config = AppConfig::load();
     let theme = Theme::by_name(&config.theme);
+    let lang = Lang::resolve(&config.language);
     let backend = Backend::start(config.clone(), (theme.term_fg, theme.term_bg, theme.term_cursor));
 
     gpui_platform::application()
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            menu::init_app_menu_handlers(cx);
+            menu::apply_menus(lang, cx);
+
             let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
