@@ -1,4 +1,5 @@
 mod config;
+mod herdr;
 mod menu;
 mod rex;
 mod state;

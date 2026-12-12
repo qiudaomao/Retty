@@ -1,7 +1,10 @@
 #![allow(dead_code)]
-use crate::config::{urls_to_try, AppConfig, HostConfig};
+use crate::config::{urls_to_try, AppConfig, HostBackend, HostConfig};
+use crate::herdr::client::HerdrClient;
+use crate::herdr::layout::HerdrHostLayout;
+use crate::herdr::protocol::{ChannelPacket, HcEventMsg, HcForeground, HcStatus, HcTerminal};
 use crate::rex::control::ControlClient;
-use crate::rex::data::{run_block_stream, LiveTerminalState};
+use crate::rex::data::{run_block_stream, LiveTerminalState, StreamStatus};
 use crate::rex::protocol::{
     status_rank, AttachResult, BootstrapResult, ProcessResult, ProgramStatus, ProgramStatusList,
     PwdResult, RemoteHostList, SessionList, SessionSummary, SessionView, TicketResult, TitleResult,
@@ -102,8 +105,20 @@ pub enum HostCommand {
     MoveSession { host_id: String, session_id: String, before_session_id: Option<String> },
 }
 
+struct HerdrHostRuntime {
+    client: Arc<Mutex<Option<HerdrClient>>>,
+    layout: Arc<Mutex<HerdrHostLayout>>,
+    terminals: Arc<Mutex<HashMap<String, HcTerminal>>>,
+    attached_channels: Arc<Mutex<HashMap<String, u32>>>,
+}
+
+enum HostDriver {
+    Rex(Arc<Mutex<Option<ControlClient>>>),
+    Herdr(Arc<HerdrHostRuntime>),
+}
+
 struct RunningHost {
-    client: Arc<Mutex<Option<ControlClient>>>,
+    driver: HostDriver,
     cancel: watch::Sender<bool>,
     reconnect_tx: mpsc::UnboundedSender<()>,
 }
@@ -251,18 +266,31 @@ impl Backend {
             }
         });
 
-        // Spawn the Rex data stream task
+        // Spawn the Rex or herdr-core data stream task
         let host_id_s = host_id.to_string();
         let sid_s = session_id.to_string();
         let bid_s = block_id.to_string();
-        let base_url = self
+        let host_snap = self
             .snapshots()
             .into_iter()
-            .find(|h| h.config.id == host_id_s)
+            .find(|h| h.config.id == host_id_s);
+        let backend_kind = host_snap
+            .as_ref()
+            .map(|h| h.config.backend)
+            .unwrap_or(HostBackend::Rex);
+        let base_url = host_snap
             .map(|h| h.active_url)
             .unwrap_or_else(|| "local://".to_string());
         let running_hosts = self.running_hosts.clone();
         let st_clone = state.clone();
+
+        if backend_kind == HostBackend::HerdrCore {
+            self.rt.spawn(async move {
+                run_herdr_terminal_stream(running_hosts, host_id_s, bid_s, st_clone, cancel_rx)
+                    .await;
+            });
+            return state;
+        }
 
         self.rt.spawn(async move {
             run_block_stream(
@@ -278,7 +306,10 @@ impl Backend {
                         let client = {
                             let guard = rh.lock().await;
                             let entry = guard.get(&hid).ok_or_else(|| anyhow::anyhow!("unknown host"))?;
-                            let c = entry.client.lock().await.clone();
+                            let HostDriver::Rex(slot) = &entry.driver else {
+                                return Err(anyhow::anyhow!("not a rex host"));
+                            };
+                            let c = slot.lock().await.clone();
                             c.ok_or_else(|| anyhow::anyhow!("host offline"))?
                         };
                         let res: TicketResult = client
@@ -330,6 +361,10 @@ impl Backend {
     }
 
     fn spawn_host_loop(self: &Arc<Self>, config: HostConfig) {
+        if config.backend == HostBackend::HerdrCore {
+            self.spawn_herdr_host_loop(config);
+            return;
+        }
         let b = self.clone();
         let host_id = config.id.clone();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -343,7 +378,7 @@ impl Backend {
             rh.lock().await.insert(
                 hid_map,
                 RunningHost {
-                    client: slot_for_map,
+                    driver: HostDriver::Rex(slot_for_map),
                     cancel: cancel_tx,
                     reconnect_tx,
                 },
@@ -720,11 +755,278 @@ impl Backend {
         });
     }
 
+    fn spawn_herdr_host_loop(self: &Arc<Self>, config: HostConfig) {
+        let b = self.clone();
+        let host_id = config.id.clone();
+        let url = config.url.clone();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (reconnect_tx, mut reconnect_rx) = mpsc::unbounded_channel();
+
+        let runtime = Arc::new(HerdrHostRuntime {
+            client: Arc::new(Mutex::new(None)),
+            layout: Arc::new(Mutex::new(HerdrHostLayout::load_for_host(&host_id))),
+            terminals: Arc::new(Mutex::new(HashMap::new())),
+            attached_channels: Arc::new(Mutex::new(HashMap::new())),
+        });
+
+        let rh = self.running_hosts.clone();
+        let rt_for_map = runtime.clone();
+        let hid_map = host_id.clone();
+        self.rt.spawn(async move {
+            rh.lock().await.insert(
+                hid_map,
+                RunningHost {
+                    driver: HostDriver::Herdr(rt_for_map),
+                    cancel: cancel_tx,
+                    reconnect_tx,
+                },
+            );
+
+            let mut attempts = 0u32;
+            loop {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                b.update_host(&host_id, |h| {
+                    h.status = ConnStatus::Connecting;
+                    h.active_url = url.clone();
+                });
+
+                match HerdrClient::connect(&url).await {
+                    Ok(client) => {
+                        *runtime.client.lock().await = Some(client.clone());
+                        match client.subscribe().await {
+                            Ok((sub, mut ev_rx)) => {
+                                attempts = 0;
+                                {
+                                    let mut map = runtime.terminals.lock().await;
+                                    map.clear();
+                                    for t in sub.terminals {
+                                        if t.is_live() {
+                                            map.insert(t.address.clone(), t);
+                                        }
+                                    }
+                                }
+                                b.sync_herdr_snapshot(&host_id, &runtime, true).await;
+
+                                loop {
+                                    tokio::select! {
+                                        _ = cancel_rx.changed() => {
+                                            *runtime.client.lock().await = None;
+                                            runtime.attached_channels.lock().await.clear();
+                                            return;
+                                        }
+                                        Some(()) = reconnect_rx.recv() => {
+                                            break;
+                                        }
+                                        ev = ev_rx.recv() => {
+                                            match ev {
+                                                Some(msg) => {
+                                                    b.apply_herdr_event(&host_id, &runtime, msg).await;
+                                                }
+                                                None => break,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                b.update_host(&host_id, |h| {
+                                    h.status = ConnStatus::Offline;
+                                    h.error = Some(e.to_string());
+                                });
+                            }
+                        }
+                        *runtime.client.lock().await = None;
+                        runtime.attached_channels.lock().await.clear();
+                    }
+                    Err(e) => {
+                        b.update_host(&host_id, |h| {
+                            h.status = ConnStatus::Offline;
+                            h.error = Some(e.to_string());
+                        });
+                    }
+                }
+
+                let wait = Duration::from_millis((500u64 << attempts.min(5)).min(15_000));
+                attempts = attempts.saturating_add(1);
+                tokio::select! {
+                    _ = sleep(wait) => {}
+                    Some(()) = reconnect_rx.recv() => { attempts = 0; }
+                    _ = cancel_rx.changed() => break,
+                }
+            }
+        });
+    }
+
+    async fn apply_herdr_event(&self, host_id: &str, runtime: &HerdrHostRuntime, msg: HcEventMsg) {
+        let mut dirty = false;
+        let mut layout_changed = false;
+        match msg {
+            HcEventMsg::Heartbeat => return,
+            HcEventMsg::Missed { terminals, .. } => {
+                let mut map = runtime.terminals.lock().await;
+                map.clear();
+                for t in terminals {
+                    if t.is_live() {
+                        map.insert(t.address.clone(), t);
+                    }
+                }
+                dirty = true;
+                layout_changed = true;
+            }
+            HcEventMsg::Event {
+                event_type,
+                terminal,
+                data,
+                ..
+            } => {
+                let mut map = runtime.terminals.lock().await;
+                match event_type.as_str() {
+                    "created" => {
+                        if let Ok(t) = serde_json::from_value::<HcTerminal>(data) {
+                            if t.is_live() {
+                                map.insert(t.address.clone(), t);
+                                dirty = true;
+                                layout_changed = true;
+                            }
+                        }
+                    }
+                    "title" => {
+                        if let Some(addr) = terminal {
+                            if let Some(t) = map.get_mut(&addr) {
+                                if let Some(title) = data.get("title").and_then(|v| v.as_str()) {
+                                    t.title = title.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    "foreground" => {
+                        if let Some(addr) = terminal {
+                            if let Some(t) = map.get_mut(&addr) {
+                                if data.is_null() {
+                                    t.foreground = None;
+                                } else if let Ok(fg) = serde_json::from_value::<HcForeground>(data) {
+                                    t.foreground = Some(fg);
+                                }
+                                dirty = true;
+                            }
+                        }
+                    }
+                    "status" => {
+                        if let Some(addr) = terminal {
+                            if let Some(t) = map.get_mut(&addr) {
+                                let record_id = data.get("id").and_then(|v| v.as_str()).map(String::from);
+                                let status_val = data.get("status").cloned().unwrap_or(data);
+                                if status_val.is_null() {
+                                    if let Some(rid) = record_id {
+                                        t.records.remove(&rid);
+                                    } else {
+                                        t.status = None;
+                                    }
+                                } else if let Ok(st) = serde_json::from_value::<HcStatus>(status_val) {
+                                    if let Some(rid) = record_id {
+                                        t.records.insert(rid, st);
+                                    } else {
+                                        t.status = Some(st);
+                                    }
+                                }
+                                dirty = true;
+                            }
+                        }
+                    }
+                    "size" => {
+                        if let Some(addr) = terminal {
+                            if let Some(t) = map.get_mut(&addr) {
+                                if let Some(c) = data.get("cols").and_then(|v| v.as_u64()) {
+                                    t.cols = c as u16;
+                                }
+                                if let Some(r) = data.get("rows").and_then(|v| v.as_u64()) {
+                                    t.rows = r as u16;
+                                }
+                                dirty = true;
+                            }
+                        }
+                    }
+                    "finished" | "removed" => {
+                        if let Some(addr) = terminal {
+                            if map.remove(&addr).is_some() {
+                                dirty = true;
+                                layout_changed = true;
+                            }
+                        }
+                    }
+                    "restarted" => {
+                        if let Some(addr) = terminal {
+                            if let Ok(t) = serde_json::from_value::<HcTerminal>(data) {
+                                map.insert(addr, t);
+                                dirty = true;
+                                layout_changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if dirty {
+            self.sync_herdr_snapshot(host_id, runtime, layout_changed).await;
+        }
+    }
+
+    async fn sync_herdr_snapshot(&self, host_id: &str, runtime: &HerdrHostRuntime, persist_layout: bool) {
+        let terms_snapshot: Vec<HcTerminal> = {
+            let map = runtime.terminals.lock().await;
+            let mut list: Vec<HcTerminal> = map.values().filter(|t| t.is_live()).cloned().collect();
+            list.sort_by(|a, b| sort_herdr_addr(&a.address, &b.address));
+            list
+        };
+        let live_addrs: Vec<String> = terms_snapshot.iter().map(|t| t.address.clone()).collect();
+
+        let (sessions, views, blocks) = {
+            let mut layout = runtime.layout.lock().await;
+            layout.reconcile(&live_addrs);
+            if persist_layout {
+                layout.save_for_host(host_id);
+            }
+            let (sessions, views) = layout.to_rex_views();
+            let mut blocks = HashMap::new();
+            for term in &terms_snapshot {
+                let sid = layout
+                    .session_of_block(&term.address)
+                    .unwrap_or_else(|| "hc-default".to_string());
+                blocks.insert(term.address.clone(), term.to_block_meta(&sid));
+            }
+            (sessions, views, blocks)
+        };
+
+        self.update_host(host_id, |h| {
+            h.status = ConnStatus::Online;
+            h.error = None;
+            h.sessions = sessions;
+            h.views = views;
+            h.blocks = blocks;
+        });
+    }
+
     async fn client_for(&self, host_id: &str) -> Option<ControlClient> {
         let guard = self.running_hosts.lock().await;
         let rh = guard.get(host_id)?;
-        let c = rh.client.lock().await.clone();
+        let HostDriver::Rex(slot) = &rh.driver else {
+            return None;
+        };
+        let c = slot.lock().await.clone();
         c
+    }
+
+    async fn herdr_for(&self, host_id: &str) -> Option<Arc<HerdrHostRuntime>> {
+        let guard = self.running_hosts.lock().await;
+        let rh = guard.get(host_id)?;
+        let HostDriver::Herdr(rt) = &rh.driver else {
+            return None;
+        };
+        Some(rt.clone())
     }
 
     async fn handle_command(self: &Arc<Self>, cmd: HostCommand) {
@@ -737,7 +1039,10 @@ impl Backend {
             HostCommand::AddHost { config } => {
                 let mut added = false;
                 if let Ok(mut snaps) = self.snapshots.write() {
-                    if !snaps.iter().any(|h| h.config.url.eq_ignore_ascii_case(&config.url)) {
+                    if !snaps.iter().any(|h| {
+                        h.config.backend == config.backend
+                            && h.config.url.eq_ignore_ascii_case(&config.url)
+                    }) {
                         snaps.push(HostSnapshot::new(config.clone()));
                         added = true;
                     }
@@ -755,6 +1060,7 @@ impl Backend {
                 if let Ok(mut snaps) = self.snapshots.write() {
                     snaps.retain(|h| h.config.id != host_id);
                 }
+                HerdrHostLayout::remove_host(&host_id);
                 self.persist_hosts();
                 self.notify_ui();
             }
@@ -781,6 +1087,7 @@ impl Backend {
                                     id: uuid::Uuid::new_v4().to_string(),
                                     label: remote.label,
                                     url,
+                                    backend: HostBackend::Rex,
                                     icon: remote.icon,
                                 };
                                 self.send(HostCommand::AddHost { config: cfg });
@@ -790,6 +1097,18 @@ impl Backend {
                 }
             }
             HostCommand::NewSession { host_id, label } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    let client = rt.client.lock().await.clone();
+                    if let Some(c) = client {
+                        if let Ok(term) = c.run_shell(None, 100, 32).await {
+                            let addr = term.address.clone();
+                            rt.terminals.lock().await.insert(addr.clone(), term);
+                            rt.layout.lock().await.add_session(label, addr);
+                            self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                        }
+                    }
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let mut p = json!({
                         "initial_windows": [{ "layout": { "block": { "flavor": SHELL_FLAVOR } } }]
@@ -801,6 +1120,22 @@ impl Backend {
                 }
             }
             HostCommand::NewWindow { host_id, session_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    let client = rt.client.lock().await.clone();
+                    if let Some(c) = client {
+                        if let Ok(term) = c.run_shell(None, 100, 32).await {
+                            let addr = term.address.clone();
+                            rt.terminals.lock().await.insert(addr.clone(), term);
+                            let mut layout = rt.layout.lock().await;
+                            if layout.add_window(&session_id, addr.clone()).is_none() {
+                                layout.add_session(None, addr);
+                            }
+                            drop(layout);
+                            self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                        }
+                    }
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call(
@@ -815,6 +1150,31 @@ impl Backend {
                 }
             }
             HostCommand::SplitBlock { host_id, session_id, anchor_block_id, direction } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    let client = rt.client.lock().await.clone();
+                    if let Some(c) = client {
+                        let cwd = {
+                            let terms = rt.terminals.lock().await;
+                            terms.get(&anchor_block_id).and_then(|t| {
+                                t.foreground
+                                    .as_ref()
+                                    .map(|f| f.cwd.clone())
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| (!t.cwd.is_empty()).then(|| t.cwd.clone()))
+                            })
+                        };
+                        if let Ok(term) = c.run_shell(cwd.as_deref(), 100, 32).await {
+                            let addr = term.address.clone();
+                            rt.terminals.lock().await.insert(addr.clone(), term);
+                            rt.layout
+                                .lock()
+                                .await
+                                .split_block(&session_id, &anchor_block_id, addr, &direction);
+                            self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                        }
+                    }
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call(
@@ -831,6 +1191,17 @@ impl Backend {
                 }
             }
             HostCommand::CloseBlock { host_id, session_id, block_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    self.drop_terminal(&host_id, &block_id);
+                    rt.layout.lock().await.remove_block(&block_id);
+                    rt.terminals.lock().await.remove(&block_id);
+                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let client = rt.client.lock().await.clone();
+                    if let Some(c) = client {
+                        let _ = c.kill_and_rm(&block_id).await;
+                    }
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call("block.close", Some(json!({ "session_id": session_id, "block_id": block_id })))
@@ -838,6 +1209,24 @@ impl Backend {
                 }
             }
             HostCommand::CloseWindow { host_id, session_id, window_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    let blocks = rt.layout.lock().await.remove_window(&session_id, &window_id);
+                    {
+                        let mut terms = rt.terminals.lock().await;
+                        for bid in &blocks {
+                            self.drop_terminal(&host_id, bid);
+                            terms.remove(bid);
+                        }
+                    }
+                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let client = rt.client.lock().await.clone();
+                    if let Some(c) = client {
+                        for bid in blocks {
+                            let _ = c.kill_and_rm(&bid).await;
+                        }
+                    }
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call("session.close_window", Some(json!({ "session_id": session_id, "window_id": window_id })))
@@ -845,6 +1234,11 @@ impl Backend {
                 }
             }
             HostCommand::ZoomBlock { host_id, session_id, block_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    rt.layout.lock().await.toggle_zoom(&session_id, &block_id);
+                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call("session.zoom_block", Some(json!({ "session_id": session_id, "block_id": block_id })))
@@ -852,6 +1246,11 @@ impl Backend {
                 }
             }
             HostCommand::OwnBlock { host_id, session_id, block_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    rt.layout.lock().await.focus_block(&session_id, &block_id);
+                    self.sync_herdr_snapshot(&host_id, &rt, false).await;
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call(
@@ -862,6 +1261,29 @@ impl Backend {
                 }
             }
             HostCommand::ResizeBlock { host_id, session_id, block_id, cols, rows, cell_w, cell_h } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    let client = rt.client.lock().await.clone();
+                    let ch = rt.attached_channels.lock().await.get(&block_id).copied();
+                    if let (Some(c), Some(ch)) = (client, ch) {
+                        c.send_resize(ch, cols, rows);
+                    }
+                    // Resize local libghostty-vt immediately so rendering matches without lag
+                    if let Ok(map) = self.terminals.lock() {
+                        if let Some(term) = map.get(&(host_id.clone(), block_id.clone())) {
+                            if let Ok(mut rc) = term.state.remote_cols.lock() {
+                                *rc = cols;
+                            }
+                            if let Ok(mut rr) = term.state.remote_rows.lock() {
+                                *rr = rows;
+                            }
+                            if let Ok(mut vt) = term.state.vt.lock() {
+                                vt.resize(cols, rows, cell_w, cell_h);
+                            }
+                            term.state.rerender();
+                        }
+                    }
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call(
@@ -887,6 +1309,14 @@ impl Backend {
                 }
             }
             HostCommand::WriteBlock { host_id, session_id, block_id, text } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    let client = rt.client.lock().await.clone();
+                    let ch = rt.attached_channels.lock().await.get(&block_id).copied();
+                    if let (Some(c), Some(ch)) = (client, ch) {
+                        c.send_data(ch, text.as_bytes());
+                    }
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call(
@@ -901,6 +1331,14 @@ impl Backend {
                 }
             }
             HostCommand::PasteBlock { host_id, session_id, block_id, text } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    let client = rt.client.lock().await.clone();
+                    let ch = rt.attached_channels.lock().await.get(&block_id).copied();
+                    if let (Some(c), Some(ch)) = (client, ch) {
+                        c.send_data(ch, text.as_bytes());
+                    }
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call(
@@ -915,6 +1353,18 @@ impl Backend {
                 }
             }
             HostCommand::WheelBlock { host_id, session_id, block_id, x, y, delta_y } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    // For alt-screen apps on herdr-core (less, vim, htop), send arrow up/down sequences
+                    let client = rt.client.lock().await.clone();
+                    let ch = rt.attached_channels.lock().await.get(&block_id).copied();
+                    if let (Some(c), Some(ch)) = (client, ch) {
+                        let seq: &[u8] = if delta_y < 0 { b"\x1b[A" } else { b"\x1b[B" };
+                        for _ in 0..delta_y.unsigned_abs().min(5) {
+                            c.send_data(ch, seq);
+                        }
+                    }
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call(
@@ -937,6 +1387,17 @@ impl Backend {
                 }
             }
             HostCommand::MoveBlock { host_id, session_id, block_id, anchor_block_id, direction, side } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    rt.layout.lock().await.move_block(
+                        &session_id,
+                        &block_id,
+                        &anchor_block_id,
+                        &direction,
+                        &side,
+                    );
+                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call(
@@ -953,6 +1414,14 @@ impl Backend {
                 }
             }
             HostCommand::SwapBlocks { host_id, session_id, block_id, other_block_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    rt.layout
+                        .lock()
+                        .await
+                        .swap_blocks(&session_id, &block_id, &other_block_id);
+                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call(
@@ -967,6 +1436,14 @@ impl Backend {
                 }
             }
             HostCommand::BreakPaneToNewWindow { host_id, session_id, block_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    rt.layout
+                        .lock()
+                        .await
+                        .break_pane_to_new_window(&session_id, &block_id);
+                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     if let Ok(created) = c
                         .call(
@@ -1006,6 +1483,15 @@ impl Backend {
                 }
             }
             HostCommand::MoveWindow { host_id, session_id, window_id, before_window_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    rt.layout.lock().await.move_window(
+                        &session_id,
+                        &window_id,
+                        before_window_id.as_deref(),
+                    );
+                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let mut p = json!({ "session_id": session_id, "window_id": window_id });
                     if let Some(before) = before_window_id {
@@ -1015,6 +1501,14 @@ impl Backend {
                 }
             }
             HostCommand::MoveSession { host_id, session_id, before_session_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    rt.layout
+                        .lock()
+                        .await
+                        .move_session(&session_id, before_session_id.as_deref());
+                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    return;
+                }
                 if let Some(c) = self.client_for(&host_id).await {
                     let mut p = json!({ "session_id": session_id });
                     if let Some(before) = before_session_id {
@@ -1152,5 +1646,321 @@ pub fn window_title(win: &WindowView, meta: Option<&BlockMeta>) -> String {
         from_block
     } else {
         label.unwrap_or("Terminal").to_string()
+    }
+}
+
+fn sort_herdr_addr(a: &str, b: &str) -> std::cmp::Ordering {
+    let num = |s: &str| -> Option<u64> { s.strip_prefix('t')?.parse::<u64>().ok() };
+    match (num(a), num(b)) {
+        (Some(na), Some(nb)) => na.cmp(&nb),
+        _ => a.cmp(b),
+    }
+}
+
+async fn run_herdr_terminal_stream(
+    running_hosts: Arc<Mutex<HashMap<String, RunningHost>>>,
+    host_id: String,
+    block_id: String,
+    state: Arc<LiveTerminalState>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let mut attempts = 0u32;
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        let runtime = {
+            let guard = running_hosts.lock().await;
+            guard.get(&host_id).and_then(|rh| match &rh.driver {
+                HostDriver::Herdr(rt) => Some(rt.clone()),
+                _ => None,
+            })
+        };
+        let Some(rt) = runtime else {
+            state.set_status(StreamStatus::Ended);
+            return;
+        };
+        let client = rt.client.lock().await.clone();
+        let Some(client) = client else {
+            state.set_status(StreamStatus::Connecting);
+            tokio::select! {
+                _ = sleep(Duration::from_millis(350)) => continue,
+                _ = cancel_rx.changed() => return,
+            }
+        };
+
+        let (cols, rows) = (
+            state.remote_cols.lock().map(|c| *c).unwrap_or(100),
+            state.remote_rows.lock().map(|r| *r).unwrap_or(32),
+        );
+
+        match client.attach_terminal(&block_id, cols, rows, 2000).await {
+            Ok(mut attached) => {
+                attempts = 0;
+                let ch = attached.channel;
+                rt.attached_channels.lock().await.insert(block_id.clone(), ch);
+                let init_cols = attached.terminal.cols.max(2);
+                let init_rows = attached.terminal.rows.max(2);
+                if let Ok(mut rc) = state.remote_cols.lock() {
+                    *rc = init_cols;
+                }
+                if let Ok(mut rr) = state.remote_rows.lock() {
+                    *rr = init_rows;
+                }
+                if let Ok(mut vt) = state.vt.lock() {
+                    vt.resize(init_cols, init_rows, 0, 0);
+                }
+                state.set_status(StreamStatus::Live);
+
+                let mut ended_cleanly = false;
+                loop {
+                    tokio::select! {
+                        _ = cancel_rx.changed() => {
+                            client.send_close(ch);
+                            rt.attached_channels.lock().await.remove(&block_id);
+                            return;
+                        }
+                        pkt = attached.rx.recv() => {
+                            match pkt {
+                                Some(ChannelPacket::Data(bytes)) => {
+                                    if let Ok(mut vt) = state.vt.lock() {
+                                        vt.write(&bytes);
+                                    }
+                                    state.rerender();
+                                }
+                                Some(ChannelPacket::Resize { cols: c, rows: r }) => {
+                                    let c = c.max(2);
+                                    let r = r.max(2);
+                                    if let Ok(mut rc) = state.remote_cols.lock() {
+                                        *rc = c;
+                                    }
+                                    if let Ok(mut rr) = state.remote_rows.lock() {
+                                        *rr = r;
+                                    }
+                                    if let Ok(mut vt) = state.vt.lock() {
+                                        vt.resize(c, r, 0, 0);
+                                    }
+                                    state.rerender();
+                                }
+                                Some(ChannelPacket::Close(_)) => {
+                                    ended_cleanly = true;
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                    }
+                }
+
+                rt.attached_channels.lock().await.remove(&block_id);
+                if ended_cleanly {
+                    state.set_status(StreamStatus::Ended);
+                    return;
+                }
+                state.set_status(StreamStatus::Reconnecting("herdr-core reconnecting…".into()));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("not_found") || msg.contains("finished") {
+                    state.set_status(StreamStatus::Ended);
+                    return;
+                }
+                state.set_status(StreamStatus::Reconnecting(msg));
+            }
+        }
+
+        let wait = Duration::from_millis((400u64 << attempts.min(4)).min(5_000));
+        attempts = attempts.saturating_add(1);
+        tokio::select! {
+            _ = sleep(wait) => {}
+            _ = cancel_rx.changed() => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::herdr::client::local_herdr_available;
+
+    #[test]
+    fn live_local_herdr_core_backend_workspace_lifecycle() {
+        if !local_herdr_available() {
+            eprintln!("skipping live local herdr-core Backend test (not installed)");
+            return;
+        }
+
+        let host_id = format!("test-hc-{}", uuid::Uuid::new_v4().simple());
+        let cfg = AppConfig {
+            hosts: vec![HostConfig {
+                id: host_id.clone(),
+                label: "Local HC Test".into(),
+                url: "local://".into(),
+                backend: HostBackend::HerdrCore,
+                icon: None,
+            }],
+            ..AppConfig::default()
+        };
+
+        let backend = Backend::start(cfg, (0xE6E8EC, 0x17181B, 0x5B9BF8));
+
+        // 1. Wait for host to come online and populate existing local herdr-core terminals
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut online = false;
+        while std::time::Instant::now() < deadline {
+            let snaps = backend.snapshots();
+            if let Some(h) = snaps.iter().find(|h| h.config.id == host_id) {
+                if h.status == ConnStatus::Online {
+                    online = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(online, "expected local herdr-core host to become Online");
+
+        let before_blocks: HashSet<String> = backend
+            .snapshots()
+            .into_iter()
+            .find(|h| h.config.id == host_id)
+            .map(|h| h.blocks.keys().cloned().collect())
+            .unwrap_or_default();
+
+        // 2. Create a new Session on local herdr-core -> spawns a new terminal
+        backend.send(HostCommand::NewSession {
+            host_id: host_id.clone(),
+            label: Some("TestHC".into()),
+        });
+
+        let mut new_sid = None;
+        let mut new_bid = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(h) = backend.snapshots().into_iter().find(|h| h.config.id == host_id) {
+                if let Some(s) = h.sessions.iter().find(|s| s.label == "TestHC") {
+                    if let Some(v) = h.views.get(&s.session_id) {
+                        if let Some(b) = v.windows.first().and_then(|w| w.terminal_blocks().first().copied()) {
+                            new_sid = Some(s.session_id.clone());
+                            new_bid = Some(b.block_id.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let sid = new_sid.expect("expected new herdr-core session to be created");
+        let bid = new_bid.expect("expected new herdr-core terminal block");
+        assert!(!before_blocks.contains(&bid));
+
+        // 3. Attach live terminal stream, send ResizeBlock + WriteBlock, verify libghostty-vt output
+        let term_state = backend.ensure_terminal(&host_id, &sid, &bid);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if term_state.status() == StreamStatus::Live {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        assert_eq!(term_state.status(), StreamStatus::Live);
+
+        backend.send(HostCommand::ResizeBlock {
+            host_id: host_id.clone(),
+            session_id: sid.clone(),
+            block_id: bid.clone(),
+            cols: 90,
+            rows: 26,
+            cell_w: 8,
+            cell_h: 16,
+        });
+        backend.send(HostCommand::WriteBlock {
+            host_id: host_id.clone(),
+            session_id: sid.clone(),
+            block_id: bid.clone(),
+            text: "echo BACKEND_HERDR_OK\r".into(),
+        });
+
+        let mut saw_output = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if term_state.snapshot_frame().plain_text().contains("BACKEND_HERDR_OK") {
+                saw_output = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(saw_output, "expected libghostty-vt to render BACKEND_HERDR_OK");
+
+        // 4. Split the pane horizontally -> creates second terminal in same window
+        backend.send(HostCommand::SplitBlock {
+            host_id: host_id.clone(),
+            session_id: sid.clone(),
+            anchor_block_id: bid.clone(),
+            direction: "horizontal".into(),
+        });
+
+        let mut split_bid = None;
+        let mut win_id = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(h) = backend.snapshots().into_iter().find(|h| h.config.id == host_id) {
+                if let Some(v) = h.views.get(&sid) {
+                    if let Some(w) = v.windows.first() {
+                        let blocks = w.terminal_blocks();
+                        if blocks.len() == 2 {
+                            win_id = Some(w.window_id.clone());
+                            split_bid = blocks.iter().find(|b| b.block_id != bid).map(|b| b.block_id.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let wid = win_id.expect("expected 2-pane split window");
+        let _sbid = split_bid.expect("expected second pane in split");
+
+        // 5. Zoom + unzoom works on herdr-core split pane
+        backend.send(HostCommand::ZoomBlock {
+            host_id: host_id.clone(),
+            session_id: sid.clone(),
+            block_id: bid.clone(),
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut zoomed = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(h) = backend.snapshots().into_iter().find(|h| h.config.id == host_id) {
+                if h.views
+                    .get(&sid)
+                    .and_then(|v| v.windows.first())
+                    .and_then(|w| w.zoomed_block_id.as_deref())
+                    == Some(bid.as_str())
+                {
+                    zoomed = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert!(zoomed, "expected ZoomBlock to zoom pane on herdr-core");
+
+        // 6. Close the entire window -> kills & removes BOTH test terminals cleanly
+        backend.send(HostCommand::CloseWindow {
+            host_id: host_id.clone(),
+            session_id: sid.clone(),
+            window_id: wid,
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(h) = backend.snapshots().into_iter().find(|h| h.config.id == host_id) {
+                if !h.views.contains_key(&sid) {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // Give async kill_and_rm RPCs a moment to finish on daemon and clean up test layout
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        HerdrHostLayout::remove_host(&host_id);
     }
 }

@@ -4,6 +4,15 @@ use std::fs;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+/// Backend daemon protocol for a configured host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostBackend {
+    #[default]
+    Rex,
+    HerdrCore,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostConfig {
     pub id: String,
@@ -11,16 +20,32 @@ pub struct HostConfig {
     /// `local://`, `unix:///...`, `https://...`, `http://...`, or `ssh://[user@]host[:port]`
     pub url: String,
     #[serde(default)]
+    pub backend: HostBackend,
+    #[serde(default)]
     pub icon: Option<String>,
 }
 
 impl HostConfig {
+    #[allow(dead_code)]
     pub fn new(label: impl Into<String>, url: impl Into<String>) -> Self {
+        Self::new_with_backend(label, url, HostBackend::Rex)
+    }
+
+    pub fn new_with_backend(
+        label: impl Into<String>,
+        url: impl Into<String>,
+        backend: HostBackend,
+    ) -> Self {
         let raw_url = url.into();
-        let normalized = normalize_host_url(&raw_url).unwrap_or(raw_url);
+        let normalized = normalize_host_url_for_backend(&raw_url, backend).unwrap_or(raw_url);
         let lbl = label.into();
         let label = if lbl.trim().is_empty() {
-            host_label_from(&normalized)
+            let base = host_label_from(&normalized);
+            if backend == HostBackend::HerdrCore && normalized.starts_with("local://") {
+                format!("{base} (herdr-core)")
+            } else {
+                base
+            }
         } else {
             lbl.trim().to_string()
         };
@@ -28,6 +53,7 @@ impl HostConfig {
             id: Uuid::new_v4().to_string(),
             label,
             url: normalized,
+            backend,
             icon: None,
         }
     }
@@ -43,6 +69,23 @@ impl HostConfig {
                 "Local".to_string()
             },
             url: "local://".to_string(),
+            backend: HostBackend::Rex,
+            icon: Some("laptop".to_string()),
+        }
+    }
+
+    pub fn local_herdr_core() -> Self {
+        Self {
+            id: "local-herdr-core".to_string(),
+            label: if cfg!(target_os = "macos") {
+                "This Mac (herdr-core)".to_string()
+            } else if cfg!(target_os = "windows") {
+                "This PC (herdr-core)".to_string()
+            } else {
+                "Local (herdr-core)".to_string()
+            },
+            url: "local://".to_string(),
+            backend: HostBackend::HerdrCore,
             icon: Some("laptop".to_string()),
         }
     }
@@ -486,6 +529,39 @@ impl AppConfig {
         fs::write(path, json)?;
         Ok(())
     }
+}
+
+/// Normalize a host address for a specific backend (`Rex` or `HerdrCore`).
+/// For `HerdrCore`, bare hostnames / `user@host` / SSH aliases default to `ssh://...`
+/// (while `local://` and `unix://` are accepted directly).
+pub fn normalize_host_url_for_backend(input: &str, backend: HostBackend) -> Result<String, String> {
+    let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Enter a host address".into());
+    }
+    if backend == HostBackend::HerdrCore {
+        if trimmed.eq_ignore_ascii_case("local") || trimmed.eq_ignore_ascii_case("local://") {
+            return Ok("local://".into());
+        }
+        if trimmed.to_ascii_lowercase().starts_with("unix://") {
+            return Ok(trimmed.to_string());
+        }
+        let rest = if trimmed.to_ascii_lowercase().starts_with("ssh://") {
+            &trimmed[6..]
+        } else if trimmed.contains("://") {
+            return Err("herdr-core supports ssh://user@host, ~/.ssh/config alias, local://, or unix://".into());
+        } else {
+            trimmed
+        };
+        if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("Invalid ssh:// address (use ssh://user@host or ~/.ssh/config alias)".into());
+        }
+        if rest.starts_with('@') || rest.ends_with('@') || rest.contains('/') {
+            return Err("Invalid ssh:// address (use ssh://user@host[:port])".into());
+        }
+        return Ok(format!("ssh://{rest}"));
+    }
+    normalize_host_url(input)
 }
 
 /// Normalize a host address into `local://`, `unix://...`, `https://...`, `http://...`, or `ssh://...`.

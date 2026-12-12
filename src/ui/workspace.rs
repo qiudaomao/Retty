@@ -1,4 +1,7 @@
-use crate::config::{normalize_host_url, AppAction, AppConfig, HostConfig, Shortcut};
+use crate::config::{
+    normalize_host_url_for_backend, AppAction, AppConfig, HostBackend, HostConfig, Shortcut,
+};
+use crate::herdr::client::local_herdr_available;
 use crate::menu;
 use crate::rex::protocol::{status_rank, LayoutNode, SessionSummary, WindowView};
 use crate::state::host::{
@@ -96,6 +99,7 @@ pub struct WorkspaceView {
     settings_open: Option<SettingsTab>,
     add_host_address: String,
     add_host_label: String,
+    add_host_backend: HostBackend,
     add_host_focus_field: usize, // 0 = address, 1 = label
     add_host_error: Option<String>,
     modal_focus: FocusHandle,
@@ -161,6 +165,7 @@ impl WorkspaceView {
             settings_open: None,
             add_host_address: String::new(),
             add_host_label: String::new(),
+            add_host_backend: HostBackend::Rex,
             add_host_focus_field: 0,
             add_host_error: None,
             modal_focus,
@@ -961,9 +966,10 @@ impl WorkspaceView {
     }
 
     fn submit_add_host(&mut self, cx: &mut Context<Self>) {
-        match normalize_host_url(&self.add_host_address) {
+        let backend = self.add_host_backend;
+        match normalize_host_url_for_backend(&self.add_host_address, backend) {
             Ok(url) => {
-                let cfg = HostConfig::new(self.add_host_label.clone(), url);
+                let cfg = HostConfig::new_with_backend(self.add_host_label.clone(), url, backend);
                 self.backend.send(HostCommand::AddHost { config: cfg });
                 self.add_host_address.clear();
                 self.add_host_label.clear();
@@ -1024,6 +1030,10 @@ impl WorkspaceView {
         let first_online_host = snapshots
             .iter()
             .find(|h| h.status == ConnStatus::Online)
+            .map(|h| h.config.id.clone());
+        let first_online_rex_host = snapshots
+            .iter()
+            .find(|h| h.status == ConnStatus::Online && h.config.backend == HostBackend::Rex)
             .map(|h| h.config.id.clone());
         let new_session_host = selected_hid.clone().or_else(|| first_online_host.clone());
 
@@ -1250,7 +1260,20 @@ impl WorkspaceView {
                                                     .text_color(rgb(t.text_dim))
                                                     .truncate()
                                                     .child(host.config.label.clone()),
-                                            ),
+                                            )
+                                            .when(host.config.backend == HostBackend::HerdrCore, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(0.5))
+                                                        .rounded(px(4.0))
+                                                        .bg(rgb(t.sidebar_hover))
+                                                        .text_size(px(9.5))
+                                                        .text_color(rgb(t.accent))
+                                                        .child("hc"),
+                                                )
+                                            }),
                                     )
                                     .child({
                                         let hid_btn = hid.clone();
@@ -1536,7 +1559,7 @@ impl WorkspaceView {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .when_some(first_online_host, |el, hid| {
+                            .when_some(first_online_rex_host, |el, hid| {
                                 el.child(
                                     div()
                                         .id("footer-sync-hosts")
@@ -2255,11 +2278,15 @@ impl WorkspaceView {
     fn render_settings_modal(&self, tab: SettingsTab, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let lang = self.lang();
-        let first_online_host = self
+        let first_online_rex_host = self
             .snapshots
             .iter()
-            .find(|h| h.status == ConnStatus::Online)
+            .find(|h| h.status == ConnStatus::Online && h.config.backend == HostBackend::Rex)
             .map(|h| h.config.id.clone());
+        let show_add_local_herdr = local_herdr_available()
+            && !self.snapshots.iter().any(|h| {
+                h.config.backend == HostBackend::HerdrCore && h.config.url.starts_with("local://")
+            });
 
         let content: AnyElement = match tab {
             SettingsTab::Appearance => {
@@ -2524,6 +2551,7 @@ impl WorkspaceView {
             SettingsTab::Hosts => {
                 let addr_active = self.add_host_focus_field == 0;
                 let lbl_active = self.add_host_focus_field == 1;
+                let add_backend = self.add_host_backend;
                 let snaps = self.snapshots.clone();
 
                 div()
@@ -2542,6 +2570,7 @@ impl WorkspaceView {
                             .w_full()
                             .min_w(px(0.0))
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
@@ -2552,26 +2581,53 @@ impl WorkspaceView {
                                     .text_color(rgb(t.text))
                                     .child(lang.pick("Configured Hosts", "已配置的主机")),
                             )
-                            .when_some(first_online_host, |el, hid| {
-                                el.child(
-                                    div()
-                                        .id("settings-sync-hosts")
-                                        .flex_shrink_0()
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(7.0))
-                                        .bg(rgb(t.sidebar_hover))
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(t.accent))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.backend.send(HostCommand::ImportHosts {
-                                                from_host_id: hid.clone(),
-                                            });
-                                        }))
-                                        .child(lang.pick("Sync from rex hosts", "从 rex hosts 同步")),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when(show_add_local_herdr, |el| {
+                                        el.child(
+                                            div()
+                                                .id("settings-add-local-herdr")
+                                                .flex_shrink_0()
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(7.0))
+                                                .bg(rgb(t.sidebar_hover))
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(t.accent))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.backend.send(HostCommand::AddHost {
+                                                        config: HostConfig::local_herdr_core(),
+                                                    });
+                                                }))
+                                                .child(lang.pick("+ Local herdr-core", "+ 本地 herdr-core")),
+                                        )
+                                    })
+                                    .when_some(first_online_rex_host, |el, hid| {
+                                        el.child(
+                                            div()
+                                                .id("settings-sync-hosts")
+                                                .flex_shrink_0()
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(7.0))
+                                                .bg(rgb(t.sidebar_hover))
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(t.accent))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    this.backend.send(HostCommand::ImportHosts {
+                                                        from_host_id: hid.clone(),
+                                                    });
+                                                }))
+                                                .child(lang.pick("Sync rex hosts", "同步 rex hosts")),
+                                        )
+                                    }),
+                            ),
                     )
                     // Host list card (strictly constrained to container width!)
                     .child(
@@ -2588,6 +2644,7 @@ impl WorkspaceView {
                             .children(snaps.into_iter().enumerate().map(|(i, h)| {
                                 let hid_re = h.config.id.clone();
                                 let hid_rm = h.config.id.clone();
+                                let is_hc = h.config.backend == HostBackend::HerdrCore;
                                 let dot_color = match h.status {
                                     ConnStatus::Online => t.online,
                                     ConnStatus::Connecting => t.text_faint,
@@ -2613,11 +2670,29 @@ impl WorkspaceView {
                                             .child(
                                                 div()
                                                     .w_full()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(t.text))
-                                                    .truncate()
-                                                    .child(h.config.label.clone()),
+                                                    .min_w(px(0.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(t.text))
+                                                            .truncate()
+                                                            .child(h.config.label.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(rgb(t.sidebar_hover))
+                                                            .text_size(px(9.5))
+                                                            .text_color(rgb(if is_hc { t.accent } else { t.text_faint }))
+                                                            .child(if is_hc { "herdr-core" } else { "rex" }),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -2700,20 +2775,69 @@ impl WorkspaceView {
                             .gap(px(10.0))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text))
-                                    .child(lang.pick("Add Host", "添加主机")),
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text))
+                                            .child(lang.pick("Add Host", "添加主机")),
+                                    )
+                                    // Backend protocol selector: Rex vs herdr-core (SSH / local)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .p(px(2.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(t.sidebar_bg))
+                                            .border_1()
+                                            .border_color(rgb(t.border_subtle))
+                                            .children([
+                                                (HostBackend::Rex, "Rex"),
+                                                (HostBackend::HerdrCore, "herdr-core"),
+                                            ].into_iter().map(|(bk, lbl)| {
+                                                let active = add_backend == bk;
+                                                div()
+                                                    .id(SharedString::from(format!("add-bk-{lbl}")))
+                                                    .px(px(9.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgb(if active { t.sidebar_active } else { t.sidebar_bg }))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                                    .text_color(rgb(if active { t.text } else { t.text_dim }))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.add_host_backend = bk;
+                                                        this.add_host_error = None;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lbl)
+                                            })),
+                                    ),
                             )
                             .child(
                                 div()
                                     .w_full()
                                     .text_size(px(11.0))
                                     .text_color(rgb(t.text_dim))
-                                    .child(lang.pick(
-                                        "Tailscale (host.ts.net), SSH (ssh://user@host or alias), HTTP, or local://",
-                                        "支持 Tailscale (host.ts.net)、SSH (ssh://user@host 或别名)、HTTP 或 local://",
-                                    )),
+                                    .child(if add_backend == HostBackend::HerdrCore {
+                                        lang.pick(
+                                            "Connect to herdr-core via SSH (ssh://user@host or alias), local://, or unix://",
+                                            "通过 SSH（ssh://user@host 或别名）、local:// 或 unix:// 连接 herdr-core",
+                                        )
+                                    } else {
+                                        lang.pick(
+                                            "Tailscale (host.ts.net), SSH (ssh://user@host or alias), HTTP, or local://",
+                                            "支持 Tailscale (host.ts.net)、SSH (ssh://user@host 或别名)、HTTP 或 local://",
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -2740,7 +2864,11 @@ impl WorkspaceView {
                                             .w_full()
                                             .truncate()
                                             .child(if self.add_host_address.is_empty() {
-                                                let ph = lang.pick("ssh://user@host or mac-rex.tail1234.ts.net", "ssh://user@host 或 Tailscale 域名");
+                                                let ph = if add_backend == HostBackend::HerdrCore {
+                                                    lang.pick("ssh://user@host, alias, or local://", "ssh://user@host、SSH 别名或 local://")
+                                                } else {
+                                                    lang.pick("ssh://user@host or mac-rex.tail1234.ts.net", "ssh://user@host 或 Tailscale 域名")
+                                                };
                                                 if addr_active { format!("▎{ph}") } else { ph.to_string() }
                                             } else if addr_active {
                                                 format!("{}▎", self.add_host_address)
