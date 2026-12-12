@@ -1432,18 +1432,18 @@ impl WorkspaceView {
         let wid_drop = wid.clone();
         let bid_drop = bid.clone();
 
+        let pane_group = SharedString::from(format!("pane-grp-{hid}-{bid}"));
+        let _ = pane_count;
+
         // Each split pane is its own modern floating rounded-[12px] card with unified background!
         div()
             .id(SharedString::from(format!("pane-{hid}-{bid}")))
+            .group(pane_group.clone())
             .size_full()
             .rounded(px(12.0))
             .bg(rgb(t.pane_bg))
             .border_1()
-            .border_color(if pane_count > 1 && is_focused {
-                rgba((t.accent << 8) | 0x88)
-            } else {
-                rgb(t.border_subtle).into()
-            })
+            .border_color(rgb(t.border_subtle))
             .shadow_xs()
             .flex()
             .flex_col()
@@ -1539,12 +1539,15 @@ impl WorkspaceView {
                                 )
                             }),
                     )
-                    // Rex macOS top-right crisp geometric buttons: Split Right, Split Down, Zoom, Close
+                    // Rex macOS top-right crisp geometric buttons: hidden when unfocused & not hovered
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(3.0))
+                            .when(!is_focused, |el| {
+                                el.opacity(0.0).group_hover(pane_group, |s| s.opacity(1.0))
+                            })
                             .child(pane_icon_btn(
                                 format!("split-h-{bid}"),
                                 icon_split_right(t.text_dim),
