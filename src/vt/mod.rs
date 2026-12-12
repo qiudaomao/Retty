@@ -1,0 +1,370 @@
+#![allow(dead_code)]
+pub mod ffi;
+
+use std::ffi::c_void;
+
+pub use ffi::{
+    RETTY_FLAG_BG_CUSTOM, RETTY_FLAG_BOLD, RETTY_FLAG_DIM, RETTY_FLAG_FG_CUSTOM,
+    RETTY_FLAG_INVERSE, RETTY_FLAG_INVISIBLE, RETTY_FLAG_ITALIC, RETTY_FLAG_SPACER_TAIL,
+    RETTY_FLAG_STRIKETHROUGH, RETTY_FLAG_UNDERLINE, RettyCell, RettyImagePlacement,
+};
+
+pub const DEFAULT_SCROLLBACK: u32 = 10_000;
+
+extern "C" fn decode_png_callback(
+    png_data: *const u8,
+    png_len: usize,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_rgba: *mut *mut u8,
+    out_rgba_len: *mut usize,
+) -> bool {
+    if png_data.is_null() || png_len == 0 {
+        return false;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(png_data, png_len) };
+    let Ok(img) = image::load_from_memory_with_format(slice, image::ImageFormat::Png) else {
+        return false;
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut boxed = rgba.into_raw().into_boxed_slice();
+    let len = boxed.len();
+    let ptr = boxed.as_mut_ptr();
+    std::mem::forget(boxed);
+    unsafe {
+        *out_w = w;
+        *out_h = h;
+        *out_rgba = ptr;
+        *out_rgba_len = len;
+    }
+    true
+}
+
+extern "C" fn free_png_callback(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        unsafe {
+            let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len));
+        }
+    }
+}
+
+/// Register the process-global PNG decoder with libghostty-vt so Kitty Graphics PNGs (`f=100`) decode natively.
+pub fn init_kitty_graphics() {
+    unsafe {
+        ffi::retty_sys_set_png_decoder(decode_png_callback, free_png_callback);
+    }
+}
+
+pub fn ghostty_key_from_name(name: &str) -> u32 {
+    let lower = name.to_ascii_lowercase();
+    unsafe { ffi::retty_key_from_name(lower.as_ptr(), lower.len()) }
+}
+
+/// Owned snapshot of a rendered terminal frame, including visible Kitty Graphics placements.
+#[derive(Clone, Debug)]
+pub struct RenderedFrame {
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor_x: u16,
+    pub cursor_y: u16,
+    pub cursor_visible: bool,
+    pub cursor_style: u8,
+    pub viewport_active: bool,
+    pub scrollback_rows: u32,
+    pub default_fg: u32,
+    pub default_bg: u32,
+    pub cursor_rgb: u32,
+    pub cells: Vec<RettyCell>,
+    pub utf8: Vec<u8>,
+    pub images: Vec<RettyImagePlacement>,
+}
+
+impl Default for RenderedFrame {
+    fn default() -> Self {
+        Self {
+            cols: 80,
+            rows: 24,
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_visible: false,
+            cursor_style: 1,
+            viewport_active: true,
+            scrollback_rows: 0,
+            default_fg: 0xE6E8EC,
+            default_bg: 0x17181B,
+            cursor_rgb: 0x5B9BF8,
+            cells: Vec::new(),
+            utf8: Vec::new(),
+            images: Vec::new(),
+        }
+    }
+}
+
+impl RenderedFrame {
+    #[inline]
+    pub fn cell(&self, col: u16, row: u16) -> Option<&RettyCell> {
+        let idx = row as usize * self.cols as usize + col as usize;
+        self.cells.get(idx)
+    }
+
+    #[inline]
+    pub fn cell_str(&self, cell: &RettyCell) -> &str {
+        if cell.utf8_len == 0 {
+            return "";
+        }
+        let start = cell.utf8_offset as usize;
+        let end = start + cell.utf8_len as usize;
+        self.utf8
+            .get(start..end)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("")
+    }
+
+    pub fn plain_text(&self) -> String {
+        self.range_text((0, 0), (self.cols.saturating_sub(1), self.rows.saturating_sub(1)))
+    }
+
+    /// Extract text in inclusive `(col, row)` selection range.
+    pub fn range_text(&self, a: (u16, u16), b: (u16, u16)) -> String {
+        let ((sc, sr), (ec, er)) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
+        let mut out = String::new();
+        for row in sr..=er.min(self.rows.saturating_sub(1)) {
+            let c0 = if row == sr { sc } else { 0 };
+            let c1 = if row == er { ec.min(self.cols.saturating_sub(1)) } else { self.cols.saturating_sub(1) };
+            let mut line = String::new();
+            for col in c0..=c1 {
+                if let Some(c) = self.cell(col, row) {
+                    if (c.flags & RETTY_FLAG_SPACER_TAIL) != 0 {
+                        continue;
+                    }
+                    let s = self.cell_str(c);
+                    if s.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(s);
+                    }
+                }
+            }
+            out.push_str(line.trim_end());
+            if row < er {
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
+pub struct VtTerminal {
+    ptr: *mut c_void,
+}
+
+unsafe impl Send for VtTerminal {}
+
+impl VtTerminal {
+    pub fn new(cols: u16, rows: u16) -> Option<Self> {
+        let ptr = unsafe { ffi::retty_term_new(cols.max(2), rows.max(1), DEFAULT_SCROLLBACK) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn from_snapshot(bytes: &[u8]) -> Option<Self> {
+        let ptr = unsafe { ffi::retty_term_from_snapshot(bytes.as_ptr(), bytes.len(), DEFAULT_SCROLLBACK) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            unsafe { ffi::retty_term_write(self.ptr, bytes.as_ptr(), bytes.len()) };
+        }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32) {
+        if cols > 0 && rows > 0 {
+            unsafe { ffi::retty_term_resize(self.ptr, cols, rows, cell_w_px, cell_h_px) };
+        }
+    }
+
+    pub fn scroll_delta(&mut self, delta_lines: i32) {
+        unsafe { ffi::retty_term_scroll_delta(self.ptr, delta_lines) };
+    }
+
+    pub fn scroll_bottom(&mut self) {
+        unsafe { ffi::retty_term_scroll_bottom(self.ptr) };
+    }
+
+    pub fn set_default_colors(&mut self, fg_rgb: u32, bg_rgb: u32, cursor_rgb: u32) {
+        unsafe { ffi::retty_term_set_default_colors(self.ptr, fg_rgb, bg_rgb, cursor_rgb) };
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        unsafe { ffi::retty_term_is_alt_screen(self.ptr) }
+    }
+
+    pub fn mouse_tracking(&self) -> bool {
+        unsafe { ffi::retty_term_mouse_tracking(self.ptr) }
+    }
+
+    pub fn copy_kitty_rgba(&self, image_id: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len = 0usize;
+        let ok = unsafe { ffi::retty_term_copy_kitty_rgba(self.ptr, image_id, &mut w, &mut h, &mut ptr, &mut len) };
+        if !ok || ptr.is_null() || len == 0 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        unsafe { ffi::retty_free_bytes(ptr) };
+        Some((w, h, bytes))
+    }
+
+    pub fn render(&mut self) -> Option<RenderedFrame> {
+        let mut raw = ffi::RettyFrame::default();
+        let ok = unsafe { ffi::retty_term_render(self.ptr, &mut raw) };
+        if !ok {
+            return None;
+        }
+        let cells = if raw.cells.is_null() || raw.cell_count == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(raw.cells, raw.cell_count) }.to_vec()
+        };
+        let utf8 = if raw.utf8.is_null() || raw.utf8_len == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(raw.utf8, raw.utf8_len) }.to_vec()
+        };
+        let images = if raw.images.is_null() || raw.image_count == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(raw.images, raw.image_count) }.to_vec()
+        };
+        Some(RenderedFrame {
+            cols: raw.cols,
+            rows: raw.rows,
+            cursor_x: raw.cursor_x,
+            cursor_y: raw.cursor_y,
+            cursor_visible: raw.cursor_visible != 0,
+            cursor_style: raw.cursor_style,
+            viewport_active: raw.viewport_active != 0,
+            scrollback_rows: raw.scrollback_rows,
+            default_fg: raw.default_fg_rgb,
+            default_bg: raw.default_bg_rgb,
+            cursor_rgb: raw.cursor_rgb,
+            cells,
+            utf8,
+            images,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_mouse(
+        &mut self,
+        action: u8,
+        button: u8,
+        mods: u16,
+        any_button_pressed: bool,
+        x_px: f32,
+        y_px: f32,
+        screen_w_px: u32,
+        screen_h_px: u32,
+        cell_w_px: u32,
+        cell_h_px: u32,
+    ) -> Option<Vec<u8>> {
+        let mut out = [0u8; 64];
+        let n = unsafe {
+            ffi::retty_term_encode_mouse(
+                self.ptr,
+                action,
+                button,
+                mods,
+                any_button_pressed,
+                x_px,
+                y_px,
+                screen_w_px,
+                screen_h_px,
+                cell_w_px,
+                cell_h_px,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        if n == 0 {
+            None
+        } else {
+            Some(out[..n].to_vec())
+        }
+    }
+
+    pub fn encode_key(
+        &mut self,
+        ghostty_key: u32,
+        mods: u16,
+        consumed_mods: u16,
+        utf8: &str,
+        unshifted_cp: u32,
+    ) -> Option<Vec<u8>> {
+        let mut out = [0u8; 128];
+        let bytes = utf8.as_bytes();
+        let n = unsafe {
+            ffi::retty_term_encode_key(
+                self.ptr,
+                ghostty_key,
+                mods,
+                consumed_mods,
+                bytes.as_ptr(),
+                bytes.len(),
+                unshifted_cp,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        if n == 0 {
+            None
+        } else {
+            Some(out[..n].to_vec())
+        }
+    }
+}
+
+impl Drop for VtTerminal {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::retty_term_free(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_vt_output_and_kitty_graphics_via_libghostty() {
+        init_kitty_graphics();
+        let mut term = VtTerminal::new(40, 10).expect("create libghostty terminal");
+        term.write(b"\x1b[32mHello\x1b[0m Retty!\r\n");
+        // Send a 2x2 red RGBA Kitty graphics image (f=32, s=2, v=2, a=T, i=42)
+        // 16 bytes of [255, 0, 0, 255] * 4, base64-encoded
+        let pixels: Vec<u8> = [255u8, 0, 0, 255].repeat(4);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &pixels);
+        let cmd = format!("\x1b_Ga=T,f=32,s=2,v=2,i=42;{b64}\x1b\\");
+        term.write(cmd.as_bytes());
+        let frame = term.render().expect("render frame");
+        assert!(frame.plain_text().contains("Hello Retty!"));
+        assert_eq!(frame.images.len(), 1, "expected 1 Kitty graphics placement");
+        assert_eq!(frame.images[0].image_id, 42);
+        let (w, h, rgba) = term.copy_kitty_rgba(42).expect("fetch kitty rgba pixels");
+        assert_eq!((w, h, rgba.len()), (2, 2, 16));
+        assert_eq!(&rgba[0..4], &[255, 0, 0, 255]);
+    }
+}

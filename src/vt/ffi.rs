@@ -1,0 +1,154 @@
+#![allow(dead_code)]
+use std::ffi::c_void;
+
+pub const RETTY_FLAG_BOLD: u16 = 1 << 0;
+pub const RETTY_FLAG_ITALIC: u16 = 1 << 1;
+pub const RETTY_FLAG_UNDERLINE: u16 = 1 << 2;
+pub const RETTY_FLAG_STRIKETHROUGH: u16 = 1 << 3;
+pub const RETTY_FLAG_INVERSE: u16 = 1 << 4;
+pub const RETTY_FLAG_DIM: u16 = 1 << 5;
+pub const RETTY_FLAG_INVISIBLE: u16 = 1 << 6;
+pub const RETTY_FLAG_WIDE: u16 = 1 << 7;
+pub const RETTY_FLAG_SPACER_TAIL: u16 = 1 << 8;
+pub const RETTY_FLAG_FG_CUSTOM: u16 = 1 << 9;
+pub const RETTY_FLAG_BG_CUSTOM: u16 = 1 << 10;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RettyCell {
+    pub utf8_offset: u32,
+    pub utf8_len: u16,
+    pub flags: u16,
+    pub fg_rgb: u32,
+    pub bg_rgb: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RettyImagePlacement {
+    pub image_id: u32,
+    pub generation: u64,
+    pub layer: u8,
+    pub z: i32,
+    pub viewport_col: i32,
+    pub viewport_row: i32,
+    pub cell_offset_x: u32,
+    pub cell_offset_y: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct RettyFrame {
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor_x: u16,
+    pub cursor_y: u16,
+    pub cursor_visible: u8,
+    pub cursor_style: u8,
+    pub cursor_blinking: u8,
+    pub viewport_active: u8,
+    pub scrollback_rows: u32,
+    pub default_fg_rgb: u32,
+    pub default_bg_rgb: u32,
+    pub cursor_rgb: u32,
+    pub cells: *const RettyCell,
+    pub cell_count: usize,
+    pub utf8: *const u8,
+    pub utf8_len: usize,
+    pub images: *const RettyImagePlacement,
+    pub image_count: usize,
+}
+
+impl Default for RettyFrame {
+    fn default() -> Self {
+        Self {
+            cols: 0,
+            rows: 0,
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_visible: 0,
+            cursor_style: 1,
+            cursor_blinking: 0,
+            viewport_active: 1,
+            scrollback_rows: 0,
+            default_fg_rgb: 0xE6E8EC,
+            default_bg_rgb: 0x17181B,
+            cursor_rgb: 0x5B9BF8,
+            cells: std::ptr::null(),
+            cell_count: 0,
+            utf8: std::ptr::null(),
+            utf8_len: 0,
+            images: std::ptr::null(),
+            image_count: 0,
+        }
+    }
+}
+
+pub type RettyPngDecodeCb = extern "C" fn(
+    png_data: *const u8,
+    png_len: usize,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_rgba: *mut *mut u8,
+    out_rgba_len: *mut usize,
+) -> bool;
+
+pub type RettyPngFreeCb = extern "C" fn(ptr: *mut u8, len: usize);
+
+extern "C" {
+    pub fn retty_sys_set_png_decoder(decode_cb: RettyPngDecodeCb, free_cb: RettyPngFreeCb);
+    pub fn retty_term_new(cols: u16, rows: u16, scrollback_lines: u32) -> *mut c_void;
+    pub fn retty_term_free(term: *mut c_void);
+    pub fn retty_term_write(term: *mut c_void, data: *const u8, len: usize);
+    pub fn retty_term_resize(term: *mut c_void, cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32);
+    pub fn retty_term_reset(term: *mut c_void);
+    pub fn retty_term_scroll_delta(term: *mut c_void, delta_lines: i32);
+    pub fn retty_term_scroll_bottom(term: *mut c_void);
+    pub fn retty_term_set_default_colors(term: *mut c_void, fg_rgb: u32, bg_rgb: u32, cursor_rgb: u32);
+    pub fn retty_term_render(term: *mut c_void, out: *mut RettyFrame) -> bool;
+    pub fn retty_term_copy_kitty_rgba(
+        term: *mut c_void,
+        image_id: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_rgba: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> bool;
+    pub fn retty_free_bytes(ptr: *mut u8);
+    pub fn retty_term_is_alt_screen(term: *mut c_void) -> bool;
+    pub fn retty_term_mouse_tracking(term: *mut c_void) -> bool;
+    pub fn retty_term_encode_mouse(
+        term: *mut c_void,
+        action: u8,
+        button: u8,
+        mods: u16,
+        any_button_pressed: bool,
+        x_px: f32,
+        y_px: f32,
+        screen_w_px: u32,
+        screen_h_px: u32,
+        cell_w_px: u32,
+        cell_h_px: u32,
+        out_buf: *mut u8,
+        out_cap: usize,
+    ) -> usize;
+    pub fn retty_term_encode_key(
+        term: *mut c_void,
+        ghostty_key: u32,
+        mods: u16,
+        consumed_mods: u16,
+        utf8: *const u8,
+        utf8_len: usize,
+        unshifted_cp: u32,
+        out_buf: *mut u8,
+        out_cap: usize,
+    ) -> usize;
+    pub fn retty_key_from_name(name: *const u8, len: usize) -> u32;
+    pub fn retty_term_from_snapshot(bytes: *const u8, len: usize, scrollback_lines: u32) -> *mut c_void;
+}

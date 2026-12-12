@@ -1,0 +1,740 @@
+// Thin C11 bridge between Retty (Rust) and libghostty-vt.
+// Compiled by build.rs against the pinned Ghostty headers so every struct layout
+// and enum matches libghostty-vt with zero ABI drift on macOS and Windows.
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <ghostty/vt.h>
+
+// Packed style flags passed to Rust per cell.
+enum {
+    RETTY_FLAG_BOLD          = 1u << 0,
+    RETTY_FLAG_ITALIC        = 1u << 1,
+    RETTY_FLAG_UNDERLINE     = 1u << 2,
+    RETTY_FLAG_STRIKETHROUGH = 1u << 3,
+    RETTY_FLAG_INVERSE       = 1u << 4,
+    RETTY_FLAG_DIM           = 1u << 5,
+    RETTY_FLAG_INVISIBLE     = 1u << 6,
+    RETTY_FLAG_WIDE          = 1u << 7,
+    RETTY_FLAG_SPACER_TAIL   = 1u << 8,
+    RETTY_FLAG_FG_CUSTOM     = 1u << 9,
+    RETTY_FLAG_BG_CUSTOM     = 1u << 10,
+};
+
+typedef struct {
+    uint32_t utf8_offset;
+    uint16_t utf8_len;
+    uint16_t flags;
+    uint32_t fg_rgb;
+    uint32_t bg_rgb;
+} RettyCell;
+
+typedef struct {
+    uint32_t image_id;
+    uint64_t generation;
+    uint8_t  layer; // 0=below_bg, 1=below_text, 2=above_text
+    int32_t  z;
+    int32_t  viewport_col;
+    int32_t  viewport_row;
+    uint32_t cell_offset_x;
+    uint32_t cell_offset_y;
+    uint32_t pixel_width;
+    uint32_t pixel_height;
+    uint32_t src_x;
+    uint32_t src_y;
+    uint32_t src_w;
+    uint32_t src_h;
+} RettyImagePlacement;
+
+typedef struct {
+    uint16_t cols;
+    uint16_t rows;
+    uint16_t cursor_x;
+    uint16_t cursor_y;
+    uint8_t  cursor_visible;
+    uint8_t  cursor_style;
+    uint8_t  cursor_blinking;
+    uint8_t  viewport_active;
+    uint32_t scrollback_rows;
+    uint32_t default_fg_rgb;
+    uint32_t default_bg_rgb;
+    uint32_t cursor_rgb;
+    const RettyCell* cells;
+    size_t cell_count;
+    const uint8_t* utf8;
+    size_t utf8_len;
+    const RettyImagePlacement* images;
+    size_t image_count;
+} RettyFrame;
+
+typedef struct {
+    GhosttyTerminal terminal;
+    GhosttyRenderState render;
+    GhosttyRenderStateRowIterator render_rows;
+    GhosttyRenderStateRowCells render_cells;
+    GhosttyRenderStateImageIterator render_images;
+    GhosttyKeyEncoder key_encoder;
+    GhosttyKeyEvent key_event;
+    GhosttyMouseEncoder mouse_encoder;
+    GhosttyMouseEvent mouse_event;
+    GhosttyColorRgb palette[256];
+    GhosttyColorRgb default_fg;
+    GhosttyColorRgb default_bg;
+    GhosttyColorRgb default_cursor;
+
+    RettyCell* cells;
+    size_t cells_cap;
+    uint8_t* utf8;
+    size_t utf8_len;
+    size_t utf8_cap;
+    RettyImagePlacement* images;
+    size_t images_len;
+    size_t images_cap;
+} RettyTerm;
+
+// Rust-supplied PNG decoder callback for Kitty Graphics Protocol (f=100).
+typedef bool (*RettyPngDecodeCb)(
+    const uint8_t* png_data,
+    size_t png_len,
+    uint32_t* out_w,
+    uint32_t* out_h,
+    uint8_t** out_rgba,
+    size_t* out_rgba_len
+);
+
+typedef void (*RettyPngFreeCb)(uint8_t* ptr, size_t len);
+
+static RettyPngDecodeCb g_png_decode_cb = NULL;
+static RettyPngFreeCb g_png_free_cb = NULL;
+
+static bool ghostty_png_bridge(
+    void* userdata,
+    const GhosttyAllocator* allocator,
+    const uint8_t* data,
+    size_t data_len,
+    GhosttySysImage* out
+) {
+    (void)userdata;
+    if (!g_png_decode_cb || !g_png_free_cb || !data || data_len == 0 || !out) return false;
+    uint32_t w = 0, h = 0;
+    uint8_t* rgba = NULL;
+    size_t rgba_len = 0;
+    if (!g_png_decode_cb(data, data_len, &w, &h, &rgba, &rgba_len) || !rgba || rgba_len == 0) {
+        return false;
+    }
+    uint8_t* dst = (uint8_t*)ghostty_alloc(allocator, rgba_len);
+    if (!dst) {
+        g_png_free_cb(rgba, rgba_len);
+        return false;
+    }
+    memcpy(dst, rgba, rgba_len);
+    g_png_free_cb(rgba, rgba_len);
+    out->width = w;
+    out->height = h;
+    out->data = dst;
+    out->data_len = rgba_len;
+    return true;
+}
+
+void retty_sys_set_png_decoder(RettyPngDecodeCb decode_cb, RettyPngFreeCb free_cb) {
+    g_png_decode_cb = decode_cb;
+    g_png_free_cb = free_cb;
+    GhosttySysDecodePngFn fn = decode_cb ? ghostty_png_bridge : NULL;
+    ghostty_sys_set(GHOSTTY_SYS_OPT_DECODE_PNG, &fn);
+}
+
+static uint32_t pack_rgb(GhosttyColorRgb c) {
+    return ((uint32_t)c.r << 16) | ((uint32_t)c.g << 8) | (uint32_t)c.b;
+}
+
+static size_t encode_utf8(uint32_t cp, uint8_t out[4]) {
+    if (cp < 0x80) {
+        out[0] = (uint8_t)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (uint8_t)(0xC0 | (cp >> 6));
+        out[1] = (uint8_t)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = (uint8_t)(0xE0 | (cp >> 12));
+        out[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (uint8_t)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (uint8_t)(0xF0 | (cp >> 18));
+    out[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (uint8_t)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static bool append_utf8_cp(RettyTerm* term, uint32_t cp) {
+    uint8_t tmp[4];
+    size_t n = encode_utf8(cp, tmp);
+    if (term->utf8_len + n > term->utf8_cap) {
+        size_t next = term->utf8_cap ? term->utf8_cap * 2 : 8192;
+        while (next < term->utf8_len + n) next *= 2;
+        uint8_t* grown = (uint8_t*)realloc(term->utf8, next);
+        if (!grown) return false;
+        term->utf8 = grown;
+        term->utf8_cap = next;
+    }
+    memcpy(term->utf8 + term->utf8_len, tmp, n);
+    term->utf8_len += n;
+    return true;
+}
+
+static bool append_image_placement(RettyTerm* term, const RettyImagePlacement* p) {
+    if (term->images_len + 1 > term->images_cap) {
+        size_t next = term->images_cap ? term->images_cap * 2 : 8;
+        RettyImagePlacement* grown = (RettyImagePlacement*)realloc(term->images, next * sizeof(RettyImagePlacement));
+        if (!grown) return false;
+        term->images = grown;
+        term->images_cap = next;
+    }
+    term->images[term->images_len++] = *p;
+    return true;
+}
+
+static RettyTerm* wrap_terminal(GhosttyTerminal t, uint32_t scrollback_lines) {
+    RettyTerm* term = (RettyTerm*)calloc(1, sizeof(RettyTerm));
+    if (!term) return NULL;
+    term->terminal = t;
+    size_t lines = (size_t)scrollback_lines;
+    ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines);
+    ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, NULL);
+    uint64_t kitty_limit = 64ULL * 1024ULL * 1024ULL;
+    ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &kitty_limit);
+    if (ghostty_render_state_new(NULL, &term->render) != GHOSTTY_SUCCESS) term->render = NULL;
+    if (ghostty_render_state_row_iterator_new(NULL, &term->render_rows) != GHOSTTY_SUCCESS) term->render_rows = NULL;
+    if (ghostty_render_state_row_cells_new(NULL, &term->render_cells) != GHOSTTY_SUCCESS) term->render_cells = NULL;
+    if (ghostty_render_state_image_iterator_new(NULL, &term->render_images) != GHOSTTY_SUCCESS) term->render_images = NULL;
+    term->default_fg = (GhosttyColorRgb){230, 232, 238};
+    term->default_bg = (GhosttyColorRgb){23, 24, 27};
+    term->default_cursor = (GhosttyColorRgb){91, 155, 248};
+    return term;
+}
+
+RettyTerm* retty_term_new(uint16_t cols, uint16_t rows, uint32_t scrollback_lines) {
+    GhosttyTerminal t = NULL;
+    if (ghostty_terminal_new(NULL, &t, cols, rows) != GHOSTTY_SUCCESS || !t) return NULL;
+    ghostty_terminal_resize(t, cols, rows, 8, 16);
+    RettyTerm* wrapped = wrap_terminal(t, scrollback_lines);
+    if (!wrapped) ghostty_terminal_free(t);
+    return wrapped;
+}
+
+void retty_term_free(RettyTerm* term) {
+    if (!term) return;
+    if (term->mouse_event) ghostty_mouse_event_free(term->mouse_event);
+    if (term->mouse_encoder) ghostty_mouse_encoder_free(term->mouse_encoder);
+    if (term->key_event) ghostty_key_event_free(term->key_event);
+    if (term->key_encoder) ghostty_key_encoder_free(term->key_encoder);
+    if (term->render_images) ghostty_render_state_image_iterator_free(term->render_images);
+    if (term->render_cells) ghostty_render_state_row_cells_free(term->render_cells);
+    if (term->render_rows) ghostty_render_state_row_iterator_free(term->render_rows);
+    if (term->render) ghostty_render_state_free(term->render);
+    if (term->terminal) ghostty_terminal_free(term->terminal);
+    free(term->cells);
+    free(term->utf8);
+    free(term->images);
+    free(term);
+}
+
+void retty_term_write(RettyTerm* term, const uint8_t* data, size_t len) {
+    if (!term || !data || len == 0) return;
+    ghostty_terminal_vt_write(term->terminal, data, len);
+}
+
+void retty_term_resize(RettyTerm* term, uint16_t cols, uint16_t rows, uint32_t cell_w_px, uint32_t cell_h_px) {
+    if (!term || cols == 0 || rows == 0) return;
+    ghostty_terminal_resize(term->terminal, cols, rows, cell_w_px, cell_h_px);
+}
+
+void retty_term_reset(RettyTerm* term) {
+    if (!term) return;
+    ghostty_terminal_reset(term->terminal);
+}
+
+void retty_term_scroll_delta(RettyTerm* term, int32_t delta_lines) {
+    if (!term || delta_lines == 0) return;
+    GhosttyTerminalScrollViewport sv = {
+        .tag = GHOSTTY_SCROLL_VIEWPORT_DELTA,
+        .value = {.delta = (intptr_t)delta_lines},
+    };
+    ghostty_terminal_scroll_viewport(term->terminal, sv);
+}
+
+void retty_term_scroll_bottom(RettyTerm* term) {
+    if (!term) return;
+    GhosttyTerminalScrollViewport sv = {.tag = GHOSTTY_SCROLL_VIEWPORT_BOTTOM};
+    ghostty_terminal_scroll_viewport(term->terminal, sv);
+}
+
+void retty_term_set_default_colors(RettyTerm* term, uint32_t fg_rgb, uint32_t bg_rgb, uint32_t cursor_rgb) {
+    if (!term) return;
+    term->default_fg = (GhosttyColorRgb){(uint8_t)(fg_rgb >> 16), (uint8_t)(fg_rgb >> 8), (uint8_t)fg_rgb};
+    term->default_bg = (GhosttyColorRgb){(uint8_t)(bg_rgb >> 16), (uint8_t)(bg_rgb >> 8), (uint8_t)bg_rgb};
+    term->default_cursor = (GhosttyColorRgb){(uint8_t)(cursor_rgb >> 16), (uint8_t)(cursor_rgb >> 8), (uint8_t)cursor_rgb};
+    ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, &term->default_fg);
+    ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, &term->default_bg);
+    ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, &term->default_cursor);
+}
+
+static bool resolve_style_color(const RettyTerm* term, GhosttyStyleColor color, uint32_t* out_rgb) {
+    switch (color.tag) {
+        case GHOSTTY_STYLE_COLOR_PALETTE:
+            *out_rgb = pack_rgb(term->palette[color.value.palette]);
+            return true;
+        case GHOSTTY_STYLE_COLOR_RGB:
+            *out_rgb = pack_rgb(color.value.rgb);
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool retty_term_render(RettyTerm* term, RettyFrame* out) {
+    if (!term || !out || !term->render || !term->render_rows || !term->render_cells) return false;
+    if (ghostty_render_state_update(term->render, term->terminal) != GHOSTTY_SUCCESS) return false;
+
+    uint16_t cols = 0, rows = 0;
+    ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_COLS, &cols);
+    ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_ROWS, &rows);
+    size_t total = (size_t)cols * (size_t)rows;
+    if (total > term->cells_cap) {
+        RettyCell* grown = (RettyCell*)realloc(term->cells, total * sizeof(RettyCell));
+        if (!grown) return false;
+        term->cells = grown;
+        term->cells_cap = total;
+    }
+
+    GhosttyRenderStateColors colors = GHOSTTY_INIT_SIZED(GhosttyRenderStateColors);
+    if (ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors) == GHOSTTY_SUCCESS) {
+        memcpy(term->palette, colors.palette, sizeof(term->palette));
+        out->default_fg_rgb = pack_rgb(colors.foreground);
+        out->default_bg_rgb = pack_rgb(colors.background);
+        out->cursor_rgb = colors.cursor_has_value ? pack_rgb(colors.cursor) : pack_rgb(term->default_cursor);
+    } else {
+        ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, term->palette);
+        out->default_fg_rgb = pack_rgb(term->default_fg);
+        out->default_bg_rgb = pack_rgb(term->default_bg);
+        out->cursor_rgb = pack_rgb(term->default_cursor);
+    }
+
+    bool cursor_vis = false;
+    bool cursor_in_vp = false;
+    bool cursor_blink = false;
+    uint16_t cx = 0, cy = 0;
+    GhosttyRenderStateCursorVisualStyle cstyle = GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK;
+    ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_CURSOR_VISIBLE, &cursor_vis);
+    ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_HAS_VALUE, &cursor_in_vp);
+    ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_X, &cx);
+    ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_Y, &cy);
+    ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE, &cstyle);
+    ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_CURSOR_BLINKING, &cursor_blink);
+
+    bool active_vp = true;
+    size_t sb_rows = 0;
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, &active_vp);
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, &sb_rows);
+
+    term->utf8_len = 0;
+    memset(term->cells, 0, total * sizeof(RettyCell));
+
+    GhosttyRenderStateRowIterator it = term->render_rows;
+    if (ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &it) == GHOSTTY_SUCCESS) {
+        uint16_t y = 0;
+        uint32_t grapheme[32];
+        while (y < rows && ghostty_render_state_row_iterator_next(it)) {
+            GhosttyRenderStateRowCells cells = term->render_cells;
+            if (ghostty_render_state_row_get(it, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &cells) != GHOSTTY_SUCCESS) {
+                y++;
+                continue;
+            }
+            uint16_t x = 0;
+            while (x < cols && ghostty_render_state_row_cells_next(cells)) {
+                RettyCell* dst = &term->cells[(size_t)y * cols + x];
+                GhosttyCell raw;
+                if (ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW, &raw) != GHOSTTY_SUCCESS) {
+                    x++;
+                    continue;
+                }
+
+                uint16_t flags = 0;
+                GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
+                ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &wide);
+                if (wide == GHOSTTY_CELL_WIDE_WIDE) flags |= RETTY_FLAG_WIDE;
+                if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) flags |= RETTY_FLAG_SPACER_TAIL;
+
+                bool has_style = false;
+                ghostty_cell_get(raw, GHOSTTY_CELL_DATA_HAS_STYLING, &has_style);
+                if (has_style) {
+                    GhosttyStyle s = GHOSTTY_INIT_SIZED(GhosttyStyle);
+                    if (ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &s) == GHOSTTY_SUCCESS) {
+                        if (s.bold) flags |= RETTY_FLAG_BOLD;
+                        if (s.italic) flags |= RETTY_FLAG_ITALIC;
+                        if (s.underline != GHOSTTY_SGR_UNDERLINE_NONE) flags |= RETTY_FLAG_UNDERLINE;
+                        if (s.strikethrough) flags |= RETTY_FLAG_STRIKETHROUGH;
+                        if (s.inverse) flags |= RETTY_FLAG_INVERSE;
+                        if (s.faint) flags |= RETTY_FLAG_DIM;
+                        if (s.invisible) flags |= RETTY_FLAG_INVISIBLE;
+                        if (resolve_style_color(term, s.fg_color, &dst->fg_rgb)) flags |= RETTY_FLAG_FG_CUSTOM;
+                        if (resolve_style_color(term, s.bg_color, &dst->bg_rgb)) flags |= RETTY_FLAG_BG_CUSTOM;
+                    }
+                }
+
+                GhosttyCellContentTag tag = GHOSTTY_CELL_CONTENT_CODEPOINT;
+                ghostty_cell_get(raw, GHOSTTY_CELL_DATA_CONTENT_TAG, &tag);
+                if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
+                    uint8_t idx = 0;
+                    ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_PALETTE, &idx);
+                    dst->bg_rgb = pack_rgb(term->palette[idx]);
+                    flags |= RETTY_FLAG_BG_CUSTOM;
+                } else if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
+                    GhosttyColorRgb rgb = {0};
+                    ghostty_cell_get(raw, GHOSTTY_CELL_DATA_COLOR_RGB, &rgb);
+                    dst->bg_rgb = pack_rgb(rgb);
+                    flags |= RETTY_FLAG_BG_CUSTOM;
+                }
+
+                dst->utf8_offset = (uint32_t)term->utf8_len;
+                if (wide != GHOSTTY_CELL_WIDE_SPACER_TAIL && wide != GHOSTTY_CELL_WIDE_SPACER_HEAD) {
+                    if (tag == GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME) {
+                        uint32_t n = 0;
+                        ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &n);
+                        if (n > 0 && n <= 32 &&
+                            ghostty_render_state_row_cells_get(cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, grapheme) == GHOSTTY_SUCCESS) {
+                            for (uint32_t k = 0; k < n; k++) append_utf8_cp(term, grapheme[k]);
+                        }
+                    } else if (tag == GHOSTTY_CELL_CONTENT_CODEPOINT) {
+                        uint32_t cp = 0;
+                        ghostty_cell_get(raw, GHOSTTY_CELL_DATA_CODEPOINT, &cp);
+                        if (cp != 0 && cp != ' ') append_utf8_cp(term, cp);
+                    }
+                }
+                dst->utf8_len = (uint16_t)(term->utf8_len - dst->utf8_offset);
+                dst->flags = flags;
+                x++;
+            }
+            y++;
+        }
+    }
+
+    // Collect visible Kitty Graphics Protocol placements
+    term->images_len = 0;
+    if (term->render_images) {
+        GhosttyRenderStateImageIterator img_it = term->render_images;
+        if (ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR, &img_it) == GHOSTTY_SUCCESS) {
+            while (ghostty_render_state_image_iterator_next(img_it)) {
+                GhosttyImageProtocol proto = GHOSTTY_IMAGE_PROTOCOL_KITTY;
+                GhosttyRenderStateImageLayer layer = GHOSTTY_RENDER_STATE_IMAGE_LAYER_BELOW_TEXT;
+                RettyImagePlacement p = {0};
+                GhosttyRenderStateImageData keys[] = {
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_LAYER,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_Z,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_X,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_Y,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_X,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_Y,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH,
+                    GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT,
+                };
+                void* vals[] = {
+                    &proto,
+                    &p.image_id,
+                    &p.generation,
+                    &layer,
+                    &p.z,
+                    &p.viewport_col,
+                    &p.viewport_row,
+                    &p.cell_offset_x,
+                    &p.cell_offset_y,
+                    &p.pixel_width,
+                    &p.pixel_height,
+                    &p.src_x,
+                    &p.src_y,
+                    &p.src_w,
+                    &p.src_h,
+                };
+                if (ghostty_render_state_image_get_multi(img_it, 15, keys, vals, NULL) == GHOSTTY_SUCCESS &&
+                    proto == GHOSTTY_IMAGE_PROTOCOL_KITTY && p.pixel_width > 0 && p.pixel_height > 0) {
+                    p.layer = (uint8_t)layer;
+                    append_image_placement(term, &p);
+                }
+            }
+        }
+    }
+
+    ghostty_render_state_clean(term->render);
+
+    out->cols = cols;
+    out->rows = rows;
+    out->cursor_x = cx;
+    out->cursor_y = cy;
+    out->cursor_visible = (cursor_vis && cursor_in_vp) ? 1 : 0;
+    out->cursor_style = (uint8_t)cstyle;
+    out->cursor_blinking = cursor_blink ? 1 : 0;
+    out->viewport_active = active_vp ? 1 : 0;
+    out->scrollback_rows = (uint32_t)sb_rows;
+    out->cells = term->cells;
+    out->cell_count = total;
+    out->utf8 = term->utf8;
+    out->utf8_len = term->utf8_len;
+    out->images = term->images;
+    out->image_count = term->images_len;
+    return true;
+}
+
+// Fetch a Kitty image's pixels converted to packed RGBA8 (caller frees *out_rgba with retty_free_bytes).
+bool retty_term_copy_kitty_rgba(
+    RettyTerm* term,
+    uint32_t image_id,
+    uint32_t* out_w,
+    uint32_t* out_h,
+    uint8_t** out_rgba,
+    size_t* out_len
+) {
+    if (!term || !out_w || !out_h || !out_rgba || !out_len) return false;
+    GhosttyKittyGraphics storage = NULL;
+    if (ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &storage) != GHOSTTY_SUCCESS || !storage) {
+        return false;
+    }
+    GhosttyKittyGraphicsImage img = ghostty_kitty_graphics_image(storage, image_id);
+    if (!img) return false;
+
+    uint32_t w = 0, h = 0;
+    GhosttyKittyImageFormat fmt = GHOSTTY_KITTY_IMAGE_FORMAT_RGBA;
+    const uint8_t* ptr = NULL;
+    size_t len = 0;
+    GhosttyKittyGraphicsImageData keys[] = {
+        GHOSTTY_KITTY_IMAGE_DATA_WIDTH,
+        GHOSTTY_KITTY_IMAGE_DATA_HEIGHT,
+        GHOSTTY_KITTY_IMAGE_DATA_FORMAT,
+        GHOSTTY_KITTY_IMAGE_DATA_DATA_PTR,
+        GHOSTTY_KITTY_IMAGE_DATA_DATA_LEN,
+    };
+    void* vals[] = {&w, &h, &fmt, &ptr, &len};
+    if (ghostty_kitty_graphics_image_get_multi(img, 5, keys, vals, NULL) != GHOSTTY_SUCCESS || !ptr || w == 0 || h == 0) {
+        return false;
+    }
+
+    size_t px_count = (size_t)w * (size_t)h;
+    size_t rgba_len = px_count * 4;
+    uint8_t* dst = (uint8_t*)malloc(rgba_len);
+    if (!dst) return false;
+
+    if (fmt == GHOSTTY_KITTY_IMAGE_FORMAT_RGBA && len >= rgba_len) {
+        memcpy(dst, ptr, rgba_len);
+    } else if (fmt == GHOSTTY_KITTY_IMAGE_FORMAT_RGB && len >= px_count * 3) {
+        for (size_t i = 0; i < px_count; i++) {
+            dst[i * 4 + 0] = ptr[i * 3 + 0];
+            dst[i * 4 + 1] = ptr[i * 3 + 1];
+            dst[i * 4 + 2] = ptr[i * 3 + 2];
+            dst[i * 4 + 3] = 255;
+        }
+    } else if (fmt == GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA && len >= px_count * 2) {
+        for (size_t i = 0; i < px_count; i++) {
+            uint8_t g = ptr[i * 2 + 0];
+            dst[i * 4 + 0] = g;
+            dst[i * 4 + 1] = g;
+            dst[i * 4 + 2] = g;
+            dst[i * 4 + 3] = ptr[i * 2 + 1];
+        }
+    } else if (fmt == GHOSTTY_KITTY_IMAGE_FORMAT_GRAY && len >= px_count) {
+        for (size_t i = 0; i < px_count; i++) {
+            uint8_t g = ptr[i];
+            dst[i * 4 + 0] = g;
+            dst[i * 4 + 1] = g;
+            dst[i * 4 + 2] = g;
+            dst[i * 4 + 3] = 255;
+        }
+    } else {
+        free(dst);
+        return false;
+    }
+
+    *out_w = w;
+    *out_h = h;
+    *out_rgba = dst;
+    *out_len = rgba_len;
+    return true;
+}
+
+void retty_free_bytes(uint8_t* ptr) {
+    free(ptr);
+}
+
+bool retty_term_is_alt_screen(RettyTerm* term) {
+    if (!term) return false;
+    GhosttyTerminalScreen s = GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &s);
+    return s == GHOSTTY_TERMINAL_SCREEN_ALTERNATE;
+}
+
+bool retty_term_mouse_tracking(RettyTerm* term) {
+    if (!term) return false;
+    bool v = false;
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &v);
+    return v;
+}
+
+size_t retty_term_encode_mouse(
+    RettyTerm* term,
+    uint8_t action, // 0=press, 1=release, 2=motion
+    uint8_t button, // 0=none/clear, 1=left, 2=right, 3=middle
+    uint16_t mods,
+    bool any_button_pressed,
+    float x_px,
+    float y_px,
+    uint32_t screen_w_px,
+    uint32_t screen_h_px,
+    uint32_t cell_w_px,
+    uint32_t cell_h_px,
+    uint8_t* out_buf,
+    size_t out_cap
+) {
+    if (!term || !out_buf || out_cap == 0 || cell_w_px == 0 || cell_h_px == 0) return 0;
+    if (!term->mouse_encoder && ghostty_mouse_encoder_new(NULL, &term->mouse_encoder) != GHOSTTY_SUCCESS) return 0;
+    if (!term->mouse_event && ghostty_mouse_event_new(NULL, &term->mouse_event) != GHOSTTY_SUCCESS) return 0;
+
+    ghostty_mouse_encoder_setopt_from_terminal(term->mouse_encoder, term->terminal);
+    GhosttyMouseEncoderSize sz = GHOSTTY_INIT_SIZED(GhosttyMouseEncoderSize);
+    sz.screen_width = screen_w_px;
+    sz.screen_height = screen_h_px;
+    sz.cell_width = cell_w_px;
+    sz.cell_height = cell_h_px;
+    ghostty_mouse_encoder_setopt(term->mouse_encoder, GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &sz);
+    ghostty_mouse_encoder_setopt(term->mouse_encoder, GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED, &any_button_pressed);
+
+    ghostty_mouse_event_set_action(term->mouse_event, (GhosttyMouseAction)action);
+    if (button == 0) {
+        ghostty_mouse_event_clear_button(term->mouse_event);
+    } else {
+        ghostty_mouse_event_set_button(term->mouse_event, (GhosttyMouseButton)button);
+    }
+    ghostty_mouse_event_set_mods(term->mouse_event, (GhosttyMods)mods);
+    GhosttyMousePosition pos = {.x = x_px, .y = y_px};
+    ghostty_mouse_event_set_position(term->mouse_event, pos);
+
+    size_t written = 0;
+    GhosttyResult r = ghostty_mouse_encoder_encode(term->mouse_encoder, term->mouse_event, (char*)out_buf, out_cap, &written);
+    return r == GHOSTTY_SUCCESS ? written : 0;
+}
+
+size_t retty_term_encode_key(
+    RettyTerm* term,
+    uint32_t ghostty_key,
+    uint16_t mods,
+    uint16_t consumed_mods,
+    const uint8_t* utf8,
+    size_t utf8_len,
+    uint32_t unshifted_cp,
+    uint8_t* out_buf,
+    size_t out_cap
+) {
+    if (!term || !out_buf || out_cap == 0) return 0;
+    if (!term->key_encoder && ghostty_key_encoder_new(NULL, &term->key_encoder) != GHOSTTY_SUCCESS) return 0;
+    if (!term->key_event && ghostty_key_event_new(NULL, &term->key_event) != GHOSTTY_SUCCESS) return 0;
+    ghostty_key_encoder_setopt_from_terminal(term->key_encoder, term->terminal);
+    GhosttyOptionAsAlt alt = GHOSTTY_OPTION_AS_ALT_TRUE;
+    ghostty_key_encoder_setopt(term->key_encoder, GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT, &alt);
+
+    ghostty_key_event_set_action(term->key_event, GHOSTTY_KEY_ACTION_PRESS);
+    ghostty_key_event_set_key(term->key_event, (GhosttyKey)ghostty_key);
+    ghostty_key_event_set_mods(term->key_event, (GhosttyMods)mods);
+    ghostty_key_event_set_consumed_mods(term->key_event, (GhosttyMods)consumed_mods);
+    ghostty_key_event_set_utf8(term->key_event, utf8_len ? (const char*)utf8 : NULL, utf8_len);
+    ghostty_key_event_set_unshifted_codepoint(term->key_event, unshifted_cp);
+
+    size_t written = 0;
+    GhosttyResult r = ghostty_key_encoder_encode(term->key_encoder, term->key_event, (char*)out_buf, out_cap, &written);
+    ghostty_key_event_set_utf8(term->key_event, NULL, 0);
+    return r == GHOSTTY_SUCCESS ? written : 0;
+}
+
+uint32_t retty_key_from_name(const char* name, size_t len) {
+    if (!name || len == 0) return GHOSTTY_KEY_UNIDENTIFIED;
+    if (len == 1) {
+        char c = name[0];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c >= 'a' && c <= 'z') return (uint32_t)(GHOSTTY_KEY_A + (c - 'a'));
+        if (c >= '0' && c <= '9') return (uint32_t)(GHOSTTY_KEY_DIGIT_0 + (c - '0'));
+        switch (c) {
+            case '`': return GHOSTTY_KEY_BACKQUOTE;
+            case '\\': return GHOSTTY_KEY_BACKSLASH;
+            case '[': return GHOSTTY_KEY_BRACKET_LEFT;
+            case ']': return GHOSTTY_KEY_BRACKET_RIGHT;
+            case ',': return GHOSTTY_KEY_COMMA;
+            case '=': return GHOSTTY_KEY_EQUAL;
+            case '-': return GHOSTTY_KEY_MINUS;
+            case '.': return GHOSTTY_KEY_PERIOD;
+            case '\'': return GHOSTTY_KEY_QUOTE;
+            case ';': return GHOSTTY_KEY_SEMICOLON;
+            case '/': return GHOSTTY_KEY_SLASH;
+            case ' ': return GHOSTTY_KEY_SPACE;
+            default: return GHOSTTY_KEY_UNIDENTIFIED;
+        }
+    }
+    #define MATCH(lit, val) if (len == sizeof(lit) - 1 && memcmp(name, lit, sizeof(lit) - 1) == 0) return (val)
+    MATCH("backspace", GHOSTTY_KEY_BACKSPACE);
+    MATCH("enter", GHOSTTY_KEY_ENTER);
+    MATCH("return", GHOSTTY_KEY_ENTER);
+    MATCH("space", GHOSTTY_KEY_SPACE);
+    MATCH("tab", GHOSTTY_KEY_TAB);
+    MATCH("delete", GHOSTTY_KEY_DELETE);
+    MATCH("end", GHOSTTY_KEY_END);
+    MATCH("home", GHOSTTY_KEY_HOME);
+    MATCH("insert", GHOSTTY_KEY_INSERT);
+    MATCH("pagedown", GHOSTTY_KEY_PAGE_DOWN);
+    MATCH("pageup", GHOSTTY_KEY_PAGE_UP);
+    MATCH("down", GHOSTTY_KEY_ARROW_DOWN);
+    MATCH("left", GHOSTTY_KEY_ARROW_LEFT);
+    MATCH("right", GHOSTTY_KEY_ARROW_RIGHT);
+    MATCH("up", GHOSTTY_KEY_ARROW_UP);
+    MATCH("escape", GHOSTTY_KEY_ESCAPE);
+    MATCH("f1", GHOSTTY_KEY_F1);
+    MATCH("f2", GHOSTTY_KEY_F2);
+    MATCH("f3", GHOSTTY_KEY_F3);
+    MATCH("f4", GHOSTTY_KEY_F4);
+    MATCH("f5", GHOSTTY_KEY_F5);
+    MATCH("f6", GHOSTTY_KEY_F6);
+    MATCH("f7", GHOSTTY_KEY_F7);
+    MATCH("f8", GHOSTTY_KEY_F8);
+    MATCH("f9", GHOSTTY_KEY_F9);
+    MATCH("f10", GHOSTTY_KEY_F10);
+    MATCH("f11", GHOSTTY_KEY_F11);
+    MATCH("f12", GHOSTTY_KEY_F12);
+    #undef MATCH
+    return GHOSTTY_KEY_UNIDENTIFIED;
+}
+
+RettyTerm* retty_term_from_snapshot(const uint8_t* bytes, size_t len, uint32_t scrollback_lines) {
+    if (!bytes || len < 10 || memcmp(bytes, "GHOSTSNP", 8) != 0) return NULL;
+    GhosttySnapshotDecoder decoder = NULL;
+    if (ghostty_snapshot_decoder_new_buf(NULL, &decoder, bytes, len) != GHOSTTY_SUCCESS || !decoder) return NULL;
+    bool compress = true;
+    ghostty_snapshot_decoder_set(decoder, GHOSTTY_SNAPSHOT_DECODER_OPT_COMPRESS_HISTORY, &compress);
+    GhosttyTerminal t = NULL;
+    GhosttyResult r = ghostty_snapshot_decoder_decode(decoder, &t);
+    ghostty_snapshot_decoder_free(decoder);
+    if (r != GHOSTTY_SUCCESS || !t) {
+        if (t) ghostty_terminal_free(t);
+        return NULL;
+    }
+    RettyTerm* wrapped = wrap_terminal(t, scrollback_lines);
+    if (!wrapped) ghostty_terminal_free(t);
+    return wrapped;
+}

@@ -1,0 +1,231 @@
+use crate::rex::protocol::{ControlEvent, RexErrorBody, Welcome, API_REVISION, CONTROL_PROTOCOL};
+use crate::rex::transport::connect_ws;
+use anyhow::{anyhow, Result};
+use futures_util::{SinkExt, StreamExt};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::time::{timeout, Duration};
+use tokio_tungstenite::tungstenite::Message;
+
+type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
+
+/// One live Rex `/api/control` WebSocket connection.
+#[derive(Clone)]
+pub struct ControlClient {
+    tx: mpsc::UnboundedSender<Message>,
+    pending: PendingMap,
+    next_id: Arc<AtomicU64>,
+    alive: Arc<AtomicBool>,
+    pub welcome: Welcome,
+}
+
+impl ControlClient {
+    pub async fn connect(
+        base_url: &str,
+        reconnect_token: Option<&str>,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<ControlEvent>, oneshot::Receiver<String>)> {
+        let ws = connect_ws(base_url, "/api/control", CONTROL_PROTOCOL).await?;
+        let (mut sink, mut stream) = ws.split();
+
+        let mut hello = json!({
+            "type": "hello",
+            "api_revision": API_REVISION,
+            "api_min_revision": API_REVISION,
+            "client": {
+                "kind": "app",
+                "platform": if cfg!(target_os = "macos") { "macos" } else if cfg!(target_os = "windows") { "windows" } else { "linux" },
+                "name": "Retty",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        });
+        if let Some(tok) = reconnect_token {
+            hello["reconnect_token"] = Value::String(tok.to_string());
+        }
+        sink.send(Message::Text(hello.to_string().into())).await?;
+
+        // Wait for welcome frame
+        let welcome = timeout(Duration::from_secs(12), async {
+            while let Some(msg) = stream.next().await {
+                let msg = msg?;
+                if let Message::Text(text) = msg {
+                    if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                        if v.get("type").and_then(|t| t.as_str()) == Some("welcome") {
+                            if v.get("protocol").and_then(|p| p.as_str()) != Some(CONTROL_PROTOCOL) {
+                                return Err(anyhow!("unexpected control protocol"));
+                            }
+                            let c = v.get("client");
+                            return Ok(Welcome {
+                                client_id: c.and_then(|o| o.get("id")).and_then(|s| s.as_str()).map(String::from),
+                                reconnect_token: c
+                                    .and_then(|o| o.get("reconnect_token"))
+                                    .and_then(|s| s.as_str())
+                                    .map(String::from),
+                                resumed: c.and_then(|o| o.get("resumed")).and_then(|b| b.as_bool()).unwrap_or(false),
+                            });
+                        }
+                    }
+                } else if let Message::Close(frame) = msg {
+                    let reason = frame.map(|f| f.reason.to_string()).unwrap_or_default();
+                    return Err(anyhow!(if reason.is_empty() { "closed before welcome".into() } else { reason }));
+                }
+            }
+            Err(anyhow!("connection closed before welcome"))
+        })
+        .await
+        .map_err(|_| anyhow!("timed out waiting for Rex welcome"))??;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<ControlEvent>();
+        let (closed_tx, closed_rx) = oneshot::channel::<String>();
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        // Writer + periodic ping task
+        let alive_w = alive.clone();
+        tokio::spawn(async move {
+            let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
+            ping_interval.tick().await;
+            loop {
+                tokio::select! {
+                    Some(msg) = rx.recv() => {
+                        if sink.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = ping_interval.tick() => {
+                        if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    else => break,
+                }
+            }
+            alive_w.store(false, Ordering::Relaxed);
+            let _ = sink.close().await;
+        });
+
+        // Reader task
+        let pending_r = pending.clone();
+        let alive_r = alive.clone();
+        let tx_pong = tx.clone();
+        tokio::spawn(async move {
+            let mut close_reason = String::from("connection closed");
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(Message::Text(text)) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                            match v.get("type").and_then(|t| t.as_str()) {
+                                Some("response") => {
+                                    if let Some(id) = v.get("id").and_then(|s| s.as_str()) {
+                                        if let Some(waiter) = pending_r.lock().await.remove(id) {
+                                            if let Some(err_val) = v.get("error").filter(|e| e.is_object()) {
+                                                let body = serde_json::from_value::<RexErrorBody>(err_val.clone())
+                                                    .unwrap_or_else(|_| RexErrorBody {
+                                                        code: "error".into(),
+                                                        message: err_val.to_string(),
+                                                        status: 500,
+                                                    });
+                                                let _ = waiter.send(Err(anyhow!("{} ({})", body.message, body.code)));
+                                            } else {
+                                                let payload = v.get("payload").cloned().unwrap_or_else(|| json!({}));
+                                                let _ = waiter.send(Ok(payload));
+                                            }
+                                        }
+                                    }
+                                }
+                                Some("event") => {
+                                    let seq = v.get("seq").and_then(|s| s.as_i64()).unwrap_or(0);
+                                    if let Some(payload) = v.get("payload").cloned() {
+                                        let _ = ev_tx.send(ControlEvent { seq, payload });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(Message::Ping(data)) => {
+                        let _ = tx_pong.send(Message::Pong(data));
+                    }
+                    Ok(Message::Close(frame)) => {
+                        if let Some(f) = frame {
+                            if !f.reason.is_empty() {
+                                close_reason = f.reason.to_string();
+                            }
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        close_reason = e.to_string();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            alive_r.store(false, Ordering::Relaxed);
+            let mut map = pending_r.lock().await;
+            for (_, waiter) in map.drain() {
+                let _ = waiter.send(Err(anyhow!("{close_reason}")));
+            }
+            let _ = closed_tx.send(close_reason);
+        });
+
+        Ok((
+            Self {
+                tx,
+                pending,
+                next_id: Arc::new(AtomicU64::new(1)),
+                alive,
+                welcome,
+            },
+            ev_rx,
+            closed_rx,
+        ))
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    pub async fn call(&self, method: &str, payload: Option<Value>) -> Result<Value> {
+        if !self.is_alive() {
+            return Err(anyhow!("not connected"));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id.clone(), tx);
+        let mut req = json!({
+            "type": "request",
+            "id": id,
+            "method": method,
+        });
+        if let Some(p) = payload {
+            req["payload"] = p;
+        }
+        if self.tx.send(Message::Text(req.to_string().into())).is_err() {
+            self.pending.lock().await.remove(&id);
+            return Err(anyhow!("connection closed"));
+        }
+        match timeout(Duration::from_secs(15), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!("connection closed")),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(anyhow!("{method}: timed out"))
+            }
+        }
+    }
+
+    pub async fn call_as<T: DeserializeOwned>(&self, method: &str, payload: Option<Value>) -> Result<T> {
+        let val = self.call(method, payload).await?;
+        Ok(serde_json::from_value(val)?)
+    }
+
+    pub fn close(&self) {
+        self.alive.store(false, Ordering::Relaxed);
+        let _ = self.tx.send(Message::Close(None));
+    }
+}
