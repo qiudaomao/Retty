@@ -5,6 +5,8 @@ actions!(
     retty,
     [
         Quit,
+        AboutRetty,
+        CheckForUpdates,
         Hide,
         HideOthers,
         ShowAll,
@@ -67,6 +69,12 @@ pub fn apply_menus(lang: Lang, cx: &mut App) {
             name: "Retty".into(),
             disabled: false,
             items: vec![
+                MenuItem::action(lang.pick("About Retty", "关于 Retty"), AboutRetty),
+                MenuItem::action(
+                    lang.pick("Check for Updates…", "检查更新…"),
+                    CheckForUpdates,
+                ),
+                MenuItem::separator(),
                 MenuItem::action(lang.pick("Settings…", "设置…"), OpenSettings),
                 MenuItem::separator(),
                 MenuItem::os_submenu(lang.pick("Services", "服务"), SystemMenuType::Services),

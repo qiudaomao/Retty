@@ -593,6 +593,7 @@ enum RenameTarget {
 
 #[derive(Clone, Debug)]
 enum ContextMenuKind {
+    AppMenu,
     Session {
         host_id: String,
         session_id: String,
@@ -950,8 +951,9 @@ pub struct WorkspaceView {
     pane_drop_preview: Option<(String, PaneDropZone)>,
     workspace_body_bounds: Rc<Cell<Bounds<Pixels>>>,
 
-    // Settings modal state (General / Appearance / Shortcuts / Hosts)
+    // Settings & About modal state (General / Appearance / Shortcuts / Hosts)
     system_dark: bool,
+    about_open: bool,
     settings_open: Option<SettingsTab>,
     language_dropdown_open: bool,
     add_host_popup: Option<AddHostPopupTab>,
@@ -1087,6 +1089,7 @@ impl WorkspaceView {
             pane_drop_preview: None,
             workspace_body_bounds: Rc::new(Cell::new(Bounds::default())),
             system_dark,
+            about_open: false,
             settings_open: None,
             language_dropdown_open: false,
             add_host_popup: None,
@@ -2612,6 +2615,80 @@ impl WorkspaceView {
         }
     }
 
+    fn open_about_modal(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.waiting_open = false;
+        self.action_menu_open = false;
+        self.settings_open = None;
+        self.add_host_popup = None;
+        self.rename_dialog = None;
+        self.about_open = true;
+        cx.notify();
+    }
+
+    fn open_check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.about_open = false;
+        self.context_menu = None;
+        self.open_settings(SettingsTab::General, window, cx);
+        self.check_for_updates(false, cx);
+    }
+
+    fn render_dino_menu_button(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let menu_open = matches!(
+            self.context_menu.as_ref().map(|m| &m.kind),
+            Some(ContextMenuKind::AppMenu)
+        );
+        let has_update = matches!(self.update_status, UpdateStatus::Available(_));
+        div()
+            .id(id)
+            .relative()
+            .w(px(26.0))
+            .h(px(26.0))
+            .rounded(px(7.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(menu_open, |el| el.bg(rgb(t.sidebar_active)))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+            .tooltip(hover_tooltip(lang.pick("Retty Menu", "Retty 菜单"), None, t))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                if matches!(
+                    this.context_menu.as_ref().map(|m| &m.kind),
+                    Some(ContextMenuKind::AppMenu)
+                ) {
+                    this.context_menu = None;
+                    cx.notify();
+                } else {
+                    this.open_context_menu(
+                        point(px(10.0), px(40.0)),
+                        ContextMenuKind::AppMenu,
+                        cx,
+                    );
+                }
+            }))
+            .child(retty_dino_icon(20.0))
+            .when(has_update, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(2.5))
+                        .right(px(2.5))
+                        .w(px(5.5))
+                        .h(px(5.5))
+                        .rounded(px(999.0))
+                        .bg(rgb(t.accent)),
+                )
+            })
+    }
+
     fn open_context_menu(&mut self, position: Point<Pixels>, kind: ContextMenuKind, cx: &mut Context<Self>) {
         self.waiting_open = false;
         self.action_menu_open = false;
@@ -3253,6 +3330,14 @@ impl WorkspaceView {
             }
             return;
         }
+        if self.about_open {
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.about_open = false;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.context_menu.is_some() {
             if ks.key.eq_ignore_ascii_case("escape") {
                 self.context_menu = None;
@@ -3780,7 +3865,7 @@ impl WorkspaceView {
                             .items_center()
                             .gap(px(6.0))
                             .when(!cfg!(target_os = "macos"), |el| {
-                                el.child(retty_dino_icon(20.0))
+                                el.child(self.render_dino_menu_button("dino-app-menu-in", cx))
                             })
                             .child(
                                 div()
@@ -4709,7 +4794,7 @@ impl WorkspaceView {
                         .gap(px(6.0))
                         .mr(px(2.0))
                         .when(!cfg!(target_os = "macos"), |row| {
-                            row.child(retty_dino_icon(20.0))
+                            row.child(self.render_dino_menu_button("dino-app-menu-out", cx))
                         })
                         .child(
                             div()
@@ -9897,6 +9982,136 @@ impl WorkspaceView {
             )
     }
 
+    fn render_about_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let platform_label = format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH);
+        let update_btn_label = match &self.update_status {
+            UpdateStatus::Available(rel) => format!(
+                "{} v{}",
+                lang.pick("Update", "更新至"),
+                rel.version
+            ),
+            _ => lang.pick("Check for Updates", "检查更新").to_string(),
+        };
+
+        div()
+            .id("about-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(if t.dark { 0x00000072 } else { 0x00000038 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.about_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("about-card")
+                    .w(px(340.0))
+                    .p(px(24.0))
+                    .rounded(px(14.0))
+                    .bg(rgb(t.pane_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(retty_dino_icon(56.0))
+                    .child(
+                        div()
+                            .text_size(px(19.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text))
+                            .child("Retty"),
+                    )
+                    .child(
+                        div()
+                            .px(px(9.0))
+                            .py(px(2.5))
+                            .rounded(px(999.0))
+                            .bg(rgb(t.sidebar_hover))
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.text_dim))
+                            .child(format!("v{CURRENT_VERSION}  ·  {platform_label}")),
+                    )
+                    .child(
+                        div()
+                            .mt(px(2.0))
+                            .text_center()
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .text_color(rgb(t.text_dim))
+                            .child(lang.pick(
+                                "Cross-platform Rex & herdr-core terminal client built with Rust, GPUI, and libghostty-vt.",
+                                "基于 Rust、GPUI 与 libghostty-vt 构建的跨平台 Rex / herdr-core 终端客户端。",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(t.text_dim))
+                            .opacity(0.78)
+                            .child("github.com/qiudaomao/Retty"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .mt(px(8.0))
+                            .child(
+                                div()
+                                    .id("about-check-updates")
+                                    .px(px(12.0))
+                                    .py(px(6.5))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.accent))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.9))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_check_for_updates(window, cx);
+                                    }))
+                                    .child(update_btn_label),
+                            )
+                            .child(
+                                div()
+                                    .id("about-close-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.5))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.sidebar_hover))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(t.text))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.about_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(lang.pick("Close", "关闭")),
+                            ),
+                    ),
+            )
+    }
+
     fn render_context_menu(
         &self,
         menu: ContextMenuState,
@@ -9906,9 +10121,13 @@ impl WorkspaceView {
         let t = self.theme;
         let lang = self.lang();
         let vp = window.viewport_size();
-        let menu_w = 186.0f32;
+        let menu_w = match &menu.kind {
+            ContextMenuKind::AppMenu => 204.0f32,
+            _ => 186.0f32,
+        };
         let est_h = match &menu.kind {
             ContextMenuKind::Pane { .. } => 210.0f32,
+            ContextMenuKind::AppMenu => 154.0f32,
             _ => 84.0f32,
         };
         let x = f32::from(menu.position.x)
@@ -9942,6 +10161,117 @@ impl WorkspaceView {
         };
 
         let items: Vec<AnyElement> = match menu.kind {
+            ContextMenuKind::AppMenu => {
+                let sc_settings = self.shortcut_hint(AppAction::OpenSettings);
+                let has_update = matches!(self.update_status, UpdateStatus::Available(_));
+                let sep = || {
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(3.0))
+                        .bg(rgb(t.border_subtle))
+                        .into_any_element()
+                };
+                vec![
+                    ctx_item(
+                        "ctx-app-about",
+                        lang.pick("About Retty", "关于 Retty"),
+                        false,
+                        t,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            this.open_about_modal(cx);
+                        })),
+                    )
+                    .into_any_element(),
+                    div()
+                        .id("ctx-app-check-update")
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.5))
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(12.5))
+                        .text_color(rgb(t.text))
+                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_check_for_updates(window, cx);
+                        }))
+                        .child(lang.pick("Check for Updates…", "检查更新…"))
+                        .when(has_update, |el| {
+                            el.child(
+                                div()
+                                    .w(px(6.5))
+                                    .h(px(6.5))
+                                    .rounded(px(999.0))
+                                    .bg(rgb(t.accent)),
+                            )
+                        })
+                        .into_any_element(),
+                    sep(),
+                    div()
+                        .id("ctx-app-settings")
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.5))
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(12.5))
+                        .text_color(rgb(t.text))
+                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = None;
+                            this.open_settings(SettingsTab::General, window, cx);
+                        }))
+                        .child(lang.pick("Settings…", "设置…"))
+                        .when_some(sc_settings, |el, hint| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(t.text_dim))
+                                    .child(hint),
+                            )
+                        })
+                        .into_any_element(),
+                    sep(),
+                    div()
+                        .id("ctx-app-quit")
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.5))
+                        .rounded(px(7.0))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(12.5))
+                        .text_color(rgb(t.error))
+                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = None;
+                            cx.quit();
+                        }))
+                        .child(lang.pick("Quit Retty", "退出 Retty"))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(t.text_dim))
+                                .child("Alt+F4"),
+                        )
+                        .into_any_element(),
+                ]
+            }
             ContextMenuKind::Session {
                 host_id,
                 session_id,
@@ -10697,7 +11027,11 @@ impl Render for WorkspaceView {
                                     .items_center()
                                     .gap(px(6.0))
                                     .when(!self.sidebar_open, |row| {
-                                        row.child(retty_dino_icon(20.0)).child(
+                                        row.child(self.render_dino_menu_button(
+                                            "dino-app-menu-empty",
+                                            cx,
+                                        ))
+                                        .child(
                                             div()
                                                 .id("sidebar-toggle-empty")
                                                 .w(px(26.0))
@@ -10730,6 +11064,7 @@ impl Render for WorkspaceView {
         };
 
         let overlay_open = self.settings_open.is_some()
+            || self.about_open
             || self.add_host_popup.is_some()
             || self.action_menu_open
             || self.waiting_open
@@ -10792,6 +11127,8 @@ impl Render for WorkspaceView {
                 }),
             )
             // Standard macOS / desktop menu bar action handlers
+            .on_action(cx.listener(|this, _: &menu::AboutRetty, _, cx| this.open_about_modal(cx)))
+            .on_action(cx.listener(|this, _: &menu::CheckForUpdates, w, cx| this.open_check_for_updates(w, cx)))
             .on_action(cx.listener(|this, _: &menu::OpenSettings, w, cx| this.run_action(AppAction::OpenSettings, w, cx)))
             .on_action(cx.listener(|this, _: &menu::OpenActionMenu, w, cx| this.run_action(AppAction::ActionMenu, w, cx)))
             .on_action(cx.listener(|this, _: &menu::ShowWaiting, w, cx| this.run_action(AppAction::ShowWaiting, w, cx)))
@@ -10836,6 +11173,7 @@ impl Render for WorkspaceView {
             .when(self.waiting_open, |el| el.child(self.render_waiting_popover(cx)))
             .when(self.action_menu_open, |el| el.child(self.render_action_menu(cx)))
             .when_some(self.settings_open, |el, tab| el.child(self.render_settings_modal(tab, cx)))
+            .when(self.about_open, |el| el.child(self.render_about_modal(cx)))
             .when_some(self.context_menu.clone(), |el, menu| el.child(self.render_context_menu(menu, window, cx)))
             .when(self.rename_dialog.is_some(), |el| el.child(self.render_rename_dialog(cx)))
             // Topmost drag-capture shield for smooth 60fps floating move/resize & split divider drag.
