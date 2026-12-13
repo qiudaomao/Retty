@@ -585,7 +585,6 @@ impl Render for TerminalView {
             .id(SharedString::from(format!("term-{}-{}", self.host_id, self.block_id)))
             .relative()
             .size_full()
-            .bg(rgb(theme.term_bg))
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 MouseButton::Left,

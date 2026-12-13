@@ -2346,14 +2346,13 @@ impl WorkspaceView {
                 }
                 this.focus_pane(hid_drop.clone(), sid_drop.clone(), wid_drop.clone(), drag.block_id.clone(), cx);
             }))
-            // Seamless Rex macOS pane titlebar: SAME background as pane body, NO divider line!
+            // Seamless Rex macOS pane titlebar: inherits parent card's rounded pane_bg (no square corners!)
             .child(
                 div()
                     .id(SharedString::from(format!("pane-hdr-{bid}")))
                     .h(px(36.0))
                     .w_full()
                     .px(px(12.0))
-                    .bg(rgb(t.pane_bg))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2475,8 +2474,8 @@ impl WorkspaceView {
                             )),
                     ),
             )
-            // Live libghostty-vt GPU terminal canvas (seamless continuation of pane_bg)
-            .child(div().flex_1().w_full().pb(px(4.0)).overflow_hidden().child(terminal_entity));
+            // Live libghostty-vt GPU terminal canvas (seamless continuation of parent card's rounded pane_bg)
+            .child(div().flex_1().w_full().pb(px(6.0)).overflow_hidden().child(terminal_entity));
 
         if is_closing_pane {
             div()
