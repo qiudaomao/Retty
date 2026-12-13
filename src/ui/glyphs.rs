@@ -393,7 +393,7 @@ pub fn rex_session_card_icon(
 #[derive(Clone, Debug)]
 pub struct SessionIconCandidate {
     pub program: String,
-    /// Primary activity rank: 5 = blocked (waiting), 4 = error, 3 = working, 2 = done/idle status, 0 = none.
+    /// Primary activity rank: 5 = blocked (waiting), 4 = error, 3 = working, 2 = unseen, 1 = done/idle status, 0 = none.
     pub status_priority: u8,
     /// Most recent activity timestamp (epoch ms).
     pub last_activity_ms: u64,
@@ -402,10 +402,12 @@ pub struct SessionIconCandidate {
 }
 
 /// Select up to `max_count` session icons ordered with the **most active pane in front** (`idx 0`):
-/// 1. Urgent/active status (`blocked` > `error` > `working` > `done`/`idle` > none)
-/// 2. Most recent activity timestamp (`last_activity_ms` descending)
+/// 1. Live urgent/unread status (`blocked` > `error` > `working` > `unseen`)
+/// 2. Program category (AI Agent > Tool/Editor > Shell), so a background shell activity event
+///    never pushes an AI agent (e.g. Hermes, Claude, OpenCode) behind a plain shell
 /// 3. Currently focused/active pane in the session (`is_active`)
-/// 4. Program category tie-breaker (AI Agent > Tool/Editor > Shell)
+/// 4. Most recent activity timestamp (`last_activity_ms` descending)
+/// 5. Calm OSC status tie-breaker (`done`/`idle` > none)
 /// Distinct program icons appear first; remaining slots up to `min(candidates.len(), max_count)`
 /// are filled from extra panes in activity order so multi-pane sessions visibly stack up to 3.
 pub fn select_session_stack_by_activity(
@@ -415,19 +417,23 @@ pub fn select_session_stack_by_activity(
     if max_count == 0 {
         return Vec::new();
     }
-    let mut ranked: Vec<(usize, u8, u64, bool, u8, Option<&'static str>, &str)> = candidates
+    let mut ranked: Vec<(usize, u8, u8, bool, u64, u8, Option<&'static str>, &str)> = candidates
         .iter()
         .enumerate()
         .map(|(orig_idx, c)| {
             let key = resolve_glyph_name(&c.program);
             // Invert `program_priority` (0=agent, 1=tool, 2=shell) into descending tier (2=agent, 1=tool, 0=shell)
             let prog_tier = 2u8.saturating_sub(program_priority(key));
+            // Only live/urgent states (`blocked`=5, `error`=4, `working`=3, `unseen`=2) override program tier.
+            let urgent_rank = if c.status_priority >= 2 { c.status_priority } else { 0 };
+            let calm_status = u8::from(c.status_priority == 1);
             (
                 orig_idx,
-                c.status_priority,
-                c.last_activity_ms,
-                c.is_active,
+                urgent_rank,
                 prog_tier,
+                c.is_active,
+                c.last_activity_ms,
+                calm_status,
                 key,
                 c.program.as_str(),
             )
@@ -439,6 +445,7 @@ pub fn select_session_stack_by_activity(
             .then_with(|| b.2.cmp(&a.2))
             .then_with(|| b.3.cmp(&a.3))
             .then_with(|| b.4.cmp(&a.4))
+            .then_with(|| b.5.cmp(&a.5))
             .then_with(|| a.0.cmp(&b.0))
     });
 
@@ -446,7 +453,7 @@ pub fn select_session_stack_by_activity(
     let mut seen_keys: Vec<Option<&'static str>> = Vec::with_capacity(max_count);
     let mut leftovers: Vec<String> = Vec::new();
 
-    for (_, _, _, _, _, key, prog) in ranked {
+    for (_, _, _, _, _, _, key, prog) in ranked {
         if !seen_keys.contains(&key) {
             seen_keys.push(key);
             if picked.len() < max_count {
@@ -925,7 +932,8 @@ mod tests {
             vec!["claude", "opencode", "antigravity"]
         );
 
-        // When no OSC status exists, most recently active / focused pane sits in front!
+        // Calm AI agents stay ahead of tools/shells even if a shell had more recent pwd/process chatter;
+        // within the same program tier, focused/more recently active comes first!
         let plain = vec![
             SessionIconCandidate {
                 program: "claude".into(),
@@ -948,7 +956,28 @@ mod tests {
         ];
         assert_eq!(
             select_session_stack_by_activity(&plain, 3),
-            vec!["hermes", "leaf", "claude"]
+            vec!["hermes", "claude", "leaf"]
+        );
+
+        // Exact regression: hermes (already running before Retty started, last_activity_ms=0)
+        // stays in front of a newly split/active zsh shell!
+        let hermes_and_shell = vec![
+            SessionIconCandidate {
+                program: "hermes".into(),
+                status_priority: 0,
+                last_activity_ms: 0,
+                is_active: true,
+            },
+            SessionIconCandidate {
+                program: "zsh".into(),
+                status_priority: 0,
+                last_activity_ms: 99_999,
+                is_active: false,
+            },
+        ];
+        assert_eq!(
+            select_session_stack_by_activity(&hermes_and_shell, 3),
+            vec!["hermes", "zsh"]
         );
     }
 

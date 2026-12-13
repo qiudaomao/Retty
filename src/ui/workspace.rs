@@ -2671,6 +2671,7 @@ impl WorkspaceView {
                                         let single = blocks.len() == 1;
                                         for b in blocks {
                                             let meta = host.blocks.get(&b.block_id);
+                                            let mut block_unseen = false;
                                             if let Some(m) = meta {
                                                 if m.top_status().map(|s| s.state.as_str()) == Some("working") {
                                                     session_any_working = true;
@@ -2680,6 +2681,7 @@ impl WorkspaceView {
                                                     && self.focused_block_id.as_deref() == Some(b.block_id.as_str());
                                                 if m.unseen && !viewing_this {
                                                     session_has_unseen = true;
+                                                    block_unseen = true;
                                                 }
                                             }
                                             let st = meta.and_then(|m| m.primary_status());
@@ -2687,7 +2689,8 @@ impl WorkspaceView {
                                                 Some("blocked") => 5,
                                                 Some("error") => 4,
                                                 Some("working") => 3,
-                                                Some("done" | "idle") => 2,
+                                                _ if block_unseen => 2,
+                                                Some("done" | "idle") => 1,
                                                 _ => 0,
                                             };
                                             let last_activity_ms = meta
