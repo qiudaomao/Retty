@@ -847,17 +847,31 @@ impl Backend {
         }
         let b = self.clone();
         self.rt.spawn(async move {
+            let theme = b.current_theme_spec();
+            let theme_args = json!({
+                "foreground": theme.fg_hex(),
+                "background": theme.bg_hex(),
+                "cursor": theme.cursor_hex(),
+                "scheme": theme.scheme(),
+            });
             for bid in bids {
                 let payload = json!({ "session_id": sid, "block_id": bid });
+                let theme_payload = json!({
+                    "session_id": sid,
+                    "block_id": bid,
+                    "args": theme_args,
+                });
                 let m_title = format!("{TERMINAL_CREATOR}.title");
                 let m_pwd = format!("{TERMINAL_CREATOR}.pwd");
                 let m_proc = format!("{TERMINAL_CREATOR}.process");
                 let m_status = format!("{TERMINAL_CREATOR}.program_status");
-                let (title_r, pwd_r, proc_r, st_r) = tokio::join!(
+                let m_theme = format!("{TERMINAL_CREATOR}.set_theme");
+                let (title_r, pwd_r, proc_r, st_r, _) = tokio::join!(
                     client.call_as::<TitleResult>(&m_title, Some(payload.clone())),
                     client.call_as::<PwdResult>(&m_pwd, Some(payload.clone())),
                     client.call_as::<ProcessResult>(&m_proc, Some(payload.clone())),
                     client.call_as::<ProgramStatusList>(&m_status, Some(payload)),
+                    client.call(&m_theme, Some(theme_payload)),
                 );
                 b.update_host(&host_id, |h| {
                     let meta = h.blocks.entry(bid.clone()).or_insert_with(|| BlockMeta {
@@ -2122,6 +2136,7 @@ impl Backend {
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
+                    let theme = self.current_theme_spec();
                     let _ = c
                         .call(
                             &format!("{TERMINAL_CREATOR}.resize"),
@@ -2133,6 +2148,21 @@ impl Backend {
                                     "rows": rows,
                                     "cell_width_px": cell_w,
                                     "cell_height_px": cell_h,
+                                }
+                            })),
+                        )
+                        .await;
+                    let _ = c
+                        .call(
+                            &format!("{TERMINAL_CREATOR}.set_theme"),
+                            Some(json!({
+                                "session_id": session_id,
+                                "block_id": block_id,
+                                "args": {
+                                    "foreground": theme.fg_hex(),
+                                    "background": theme.bg_hex(),
+                                    "cursor": theme.cursor_hex(),
+                                    "scheme": theme.scheme(),
                                 }
                             })),
                         )

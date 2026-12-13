@@ -1076,7 +1076,38 @@ impl WorkspaceView {
             wid.as_deref(),
             cx,
         );
+        self.own_active_window_blocks();
         self.persist_last_selection();
+    }
+
+    fn own_active_window_blocks(&self) {
+        let (Some(hid), Some(sid)) = (
+            self.selected_host_id.as_deref(),
+            self.selected_session_id.as_deref(),
+        ) else {
+            return;
+        };
+        let Some(host) = self.snapshots.iter().find(|h| h.config.id == hid) else {
+            return;
+        };
+        let Some(view) = host.views.get(sid) else {
+            return;
+        };
+        let active_win = self
+            .selected_window_id
+            .as_deref()
+            .and_then(|wid| view.windows.iter().find(|w| w.window_id == wid))
+            .or_else(|| view.windows.first());
+        if let Some(win) = active_win {
+            for blk in win.terminal_blocks() {
+                self.backend.mark_seen(hid, &blk.block_id);
+                self.backend.send(HostCommand::OwnBlock {
+                    host_id: hid.to_string(),
+                    session_id: sid.to_string(),
+                    block_id: blk.block_id.clone(),
+                });
+            }
+        }
     }
 
     fn ensure_valid_selection(&mut self) {
@@ -1141,6 +1172,7 @@ impl WorkspaceView {
                 self.selected_window_id = wid;
                 self.focused_block_id = bid;
                 self.pending_terminal_focus = true;
+                self.own_active_window_blocks();
                 return;
             }
         }
@@ -1285,6 +1317,7 @@ impl WorkspaceView {
         );
         self.theme = resolved;
         self.backend.set_terminal_theme(resolved.terminal_spec());
+        self.own_active_window_blocks();
         self.refresh_from_backend(cx);
     }
 
