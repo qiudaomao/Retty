@@ -3635,9 +3635,13 @@ mod tests {
 
     #[test]
     fn live_local_rex_and_remote_discovery() {
-        let local_rex_exists = crate::rex::transport::discover_local_rex_socket()
+        #[cfg(unix)]
+        let sock_exists = crate::rex::transport::discover_local_rex_socket()
             .map(|p| p.exists())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        #[cfg(not(unix))]
+        let sock_exists = false;
+        let local_rex_exists = sock_exists
             || std::process::Command::new("rex")
                 .arg("--version")
                 .output()
