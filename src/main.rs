@@ -2,6 +2,7 @@ mod config;
 mod discovery;
 mod herdr;
 mod menu;
+mod onboarding;
 mod rex;
 mod ssh;
 mod state;
