@@ -1,6 +1,33 @@
 #![allow(dead_code)]
 use gpui::{rgb, rgba, Hsla, IntoElement};
 
+/// Terminal colors & light/dark scheme synced to libghostty-vt, Rex (`set_theme`), and herdr-core (`display`/`FACTS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalThemeSpec {
+    pub fg: u32,
+    pub bg: u32,
+    pub cursor: u32,
+    pub dark: bool,
+}
+
+impl TerminalThemeSpec {
+    pub fn fg_hex(&self) -> String {
+        format!("#{:06x}", self.fg & 0x00FF_FFFF)
+    }
+
+    pub fn bg_hex(&self) -> String {
+        format!("#{:06x}", self.bg & 0x00FF_FFFF)
+    }
+
+    pub fn cursor_hex(&self) -> String {
+        format!("#{:06x}", self.cursor & 0x00FF_FFFF)
+    }
+
+    pub fn scheme(&self) -> &'static str {
+        if self.dark { "dark" } else { "light" }
+    }
+}
+
 /// Color tokens matched directly to Rex (macOS) dark & light surfaces plus curated themes.
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
@@ -217,13 +244,89 @@ impl Theme {
         term_cursor: 0x268BD2,
     };
 
-    pub const ALL: &'static [Theme] = &[
+    pub const CATPPUCCIN_LATTE: Self = Self {
+        id: "catppuccin-latte",
+        name: "Catppuccin Latte",
+        dark: false,
+        sidebar_bg: 0xE6E9EF,
+        sidebar_hover: 0xDCE0E8,
+        sidebar_active: 0xCCD0DA,
+        workspace_bg: 0xE6E9EF,
+        tabbar_bg: 0xE6E9EF,
+        tab_active_bg: 0xEFF1F5,
+        tab_hover_bg: 0xDCE0E8,
+        pane_bg: 0xEFF1F5,
+        pane_header_bg: 0xEFF1F5,
+        pane_header_active_bg: 0xEFF1F5,
+        border: 0xBCC0CC,
+        border_subtle: 0xCCD0DA,
+        text: 0x4C4F69,
+        text_dim: 0x6C6F85,
+        text_faint: 0x9CA0B0,
+        accent: 0x1E66F5,
+        accent_soft: 0x1E66F526,
+        online: 0x40A02B,
+        working: 0x1E66F5,
+        blocked: 0xDF8E1D,
+        error: 0xD20F39,
+        term_fg: 0x4C4F69,
+        term_bg: 0xEFF1F5,
+        term_cursor: 0x1E66F5,
+    };
+
+    pub const GITHUB_LIGHT: Self = Self {
+        id: "github-light",
+        name: "GitHub Light",
+        dark: false,
+        sidebar_bg: 0xF6F8FA,
+        sidebar_hover: 0xEAEEF2,
+        sidebar_active: 0xDFE5EC,
+        workspace_bg: 0xF6F8FA,
+        tabbar_bg: 0xF6F8FA,
+        tab_active_bg: 0xFFFFFF,
+        tab_hover_bg: 0xEAEEF2,
+        pane_bg: 0xFFFFFF,
+        pane_header_bg: 0xFFFFFF,
+        pane_header_active_bg: 0xFFFFFF,
+        border: 0xD0D7DE,
+        border_subtle: 0xE1E6EC,
+        text: 0x1F2328,
+        text_dim: 0x59636E,
+        text_faint: 0x8C959F,
+        accent: 0x0969DA,
+        accent_soft: 0x0969DA22,
+        online: 0x1A7F37,
+        working: 0x0969DA,
+        blocked: 0x9A6700,
+        error: 0xCF222E,
+        term_fg: 0x1F2328,
+        term_bg: 0xFFFFFF,
+        term_cursor: 0x0969DA,
+    };
+
+    pub const DARK_THEMES: &'static [Theme] = &[
         Self::REX_DARK,
-        Self::REX_LIGHT,
         Self::TOKYO_NIGHT,
         Self::CATPPUCCIN_MOCHA,
         Self::GRUVBOX_DARK,
+    ];
+
+    pub const LIGHT_THEMES: &'static [Theme] = &[
+        Self::REX_LIGHT,
         Self::SOLARIZED_LIGHT,
+        Self::CATPPUCCIN_LATTE,
+        Self::GITHUB_LIGHT,
+    ];
+
+    pub const ALL: &'static [Theme] = &[
+        Self::REX_DARK,
+        Self::TOKYO_NIGHT,
+        Self::CATPPUCCIN_MOCHA,
+        Self::GRUVBOX_DARK,
+        Self::REX_LIGHT,
+        Self::SOLARIZED_LIGHT,
+        Self::CATPPUCCIN_LATTE,
+        Self::GITHUB_LIGHT,
     ];
 
     pub fn by_name(name: &str) -> Self {
@@ -232,6 +335,45 @@ impl Theme {
             .copied()
             .find(|t| t.id == name)
             .unwrap_or(Self::REX_DARK)
+    }
+
+    pub fn by_name_dark(name: &str) -> Self {
+        Self::DARK_THEMES
+            .iter()
+            .copied()
+            .find(|t| t.id == name)
+            .unwrap_or(Self::REX_DARK)
+    }
+
+    pub fn by_name_light(name: &str) -> Self {
+        Self::LIGHT_THEMES
+            .iter()
+            .copied()
+            .find(|t| t.id == name)
+            .unwrap_or(Self::REX_LIGHT)
+    }
+
+    /// Resolve the active Theme from `(appearance_mode, light_theme, dark_theme, system_dark)`.
+    pub fn resolve(appearance: &str, light_theme: &str, dark_theme: &str, system_dark: bool) -> Self {
+        let use_dark = match appearance {
+            "dark" => true,
+            "light" => false,
+            _ => system_dark,
+        };
+        if use_dark {
+            Self::by_name_dark(dark_theme)
+        } else {
+            Self::by_name_light(light_theme)
+        }
+    }
+
+    pub fn terminal_spec(&self) -> TerminalThemeSpec {
+        TerminalThemeSpec {
+            fg: self.term_fg,
+            bg: self.term_bg,
+            cursor: self.term_cursor,
+            dark: self.dark,
+        }
     }
 
     #[inline]

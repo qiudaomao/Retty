@@ -1,6 +1,7 @@
 use crate::herdr::protocol::{
-    ChannelPacket, Frame, HcAttachResult, HcEventMsg, HcHelloResult, HcSubscribeResult, HcTerminal,
-    FRAME_CLOSE, FRAME_DATA, FRAME_HEADER_LEN, FRAME_RESIZE,
+    ChannelPacket, Frame, HcAttachResult, HcEventMsg, HcFileReadResult, HcHelloResult,
+    HcMachineListResult, HcMachineView, HcSubscribeResult, HcTerminal, FRAME_CLOSE, FRAME_DATA,
+    FRAME_HEADER_LEN, FRAME_RESIZE,
 };
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
@@ -314,12 +315,37 @@ impl HerdrClient {
         Ok(serde_json::from_value(list)?)
     }
 
-    pub async fn run_shell(&self, cwd: Option<&str>, cols: u16, rows: u16) -> Result<HcTerminal> {
+    pub async fn list_machines(&self) -> Result<Vec<HcMachineView>> {
+        let val = self.call("machine.list", json!({})).await?;
+        let res: HcMachineListResult = serde_json::from_value(val)?;
+        Ok(res.machines)
+    }
+
+    pub async fn read_file(&self, path: &str) -> Result<String> {
+        let val = self.call("file.read", json!({ "path": path })).await?;
+        let res: HcFileReadResult = serde_json::from_value(val)?;
+        Ok(res.text)
+    }
+
+    pub async fn run_shell(
+        &self,
+        cwd: Option<&str>,
+        cols: u16,
+        rows: u16,
+        display: Option<crate::ui::theme::TerminalThemeSpec>,
+    ) -> Result<HcTerminal> {
         let mut params = json!({
             "size": { "cols": cols.max(10), "rows": rows.max(4) },
         });
         if let Some(dir) = cwd.filter(|s| !s.trim().is_empty()) {
             params["cwd"] = Value::String(dir.to_string());
+        }
+        if let Some(th) = display {
+            params["display"] = json!({
+                "fg": th.fg_hex(),
+                "bg": th.bg_hex(),
+                "cursor": th.cursor_hex(),
+            });
         }
         let val = self.call("terminal.run", params).await?;
         Ok(serde_json::from_value(val)?)
@@ -337,19 +363,23 @@ impl HerdrClient {
         cols: u16,
         rows: u16,
         history: usize,
+        display: Option<crate::ui::theme::TerminalThemeSpec>,
     ) -> Result<AttachedHerdrTerminal> {
-        let val = self
-            .call(
-                "terminal.attach",
-                json!({
-                    "terminal": address,
-                    "cols": cols.max(10),
-                    "rows": rows.max(4),
-                    "history": history,
-                    "resize_notifications": true,
-                }),
-            )
-            .await?;
+        let mut params = json!({
+            "terminal": address,
+            "cols": cols.max(10),
+            "rows": rows.max(4),
+            "history": history,
+            "resize_notifications": true,
+        });
+        if let Some(th) = display {
+            params["display"] = json!({
+                "fg": th.fg_hex(),
+                "bg": th.bg_hex(),
+                "cursor": th.cursor_hex(),
+            });
+        }
+        let val = self.call("terminal.attach", params).await?;
         let att: HcAttachResult = serde_json::from_value(val)?;
         let (tx, rx) = mpsc::unbounded_channel();
         let buffered = self.early_frames.lock().await.remove(&att.channel);
@@ -383,6 +413,17 @@ impl HerdrClient {
         let _ = self
             .writer_tx
             .send(Frame::resize(channel, cols.max(2), rows.max(2)));
+    }
+
+    pub fn send_facts(&self, channel: u32, theme: crate::ui::theme::TerminalThemeSpec) {
+        let payload = serde_json::to_vec(&json!({
+            "fg": theme.fg_hex(),
+            "bg": theme.bg_hex(),
+            "cursor": theme.cursor_hex(),
+        }));
+        if let Ok(bytes) = payload {
+            let _ = self.writer_tx.send(Frame::facts(channel, bytes));
+        }
     }
 
     pub fn send_close(&self, channel: u32) {
@@ -600,7 +641,8 @@ async fn open_local_herdr() -> Result<BoxedHerdrIo> {
     }))
 }
 
-async fn open_ssh_herdr(ssh_target: &str) -> Result<BoxedHerdrIo> {
+async fn open_ssh_herdr(ssh_target_raw: &str) -> Result<BoxedHerdrIo> {
+    let (ssh_target, jump_host) = crate::config::split_ssh_authority_and_jump(ssh_target_raw);
     let (user, host, port) = parse_ssh_target(ssh_target)?;
     let mut cmd = Command::new("ssh");
     cmd.arg("-T")
@@ -613,11 +655,24 @@ async fn open_ssh_herdr(ssh_target: &str) -> Result<BoxedHerdrIo> {
         .arg("-o")
         .arg("ServerAliveCountMax=3");
 
+    if let Some(jump) = jump_host {
+        let norm_jump = crate::config::normalize_jump_host(jump)
+            .map_err(|e| anyhow!(e))?;
+        if let Some(j) = norm_jump {
+            cmd.arg("-J").arg(j);
+        }
+    }
+
     #[cfg(unix)]
     {
-        let ctl_dir = std::env::temp_dir().join("retty-ssh");
+        use std::hash::{Hash, Hasher};
+        let ctl_dir = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("retty-ssh");
         let _ = std::fs::create_dir_all(&ctl_dir);
-        let ctl_path = ctl_dir.join("hc-%C");
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ssh_target_raw.hash(&mut hasher);
+        let ctl_path = ctl_dir.join(format!("hc-{:016x}", hasher.finish()));
         cmd.arg("-o")
             .arg("ControlMaster=auto")
             .arg("-o")
@@ -728,11 +783,15 @@ mod tests {
         let term: HcTerminal = serde_json::from_value(created).expect("parse HcTerminal");
         let addr = term.address.clone();
 
-        // Attach to it, send resize + command input, and verify output renders in libghostty-vt
+        // Attach to it, send resize + command input + live theme FACTS, and verify output renders in libghostty-vt
         let mut attached = client
-            .attach_terminal(&addr, 96, 28, 100)
+            .attach_terminal(&addr, 96, 28, 100, None)
             .await
             .expect("attach terminal");
+        client.send_facts(
+            attached.channel,
+            crate::ui::theme::Theme::REX_LIGHT.terminal_spec(),
+        );
         client.send_resize(attached.channel, 100, 30);
         client.send_data(attached.channel, b"echo RETTY_HERDR_LOCAL_TEST_OK\r");
 
@@ -771,5 +830,65 @@ mod tests {
 
         assert!(saw_marker, "expected libghostty-vt to render RETTY_HERDR_LOCAL_TEST_OK from herdr-core");
         assert!(saw_event, "expected live events for {addr} on herdr-core events.subscribe");
+    }
+
+    #[tokio::test]
+    async fn live_local_herdr_core_notifies_terminal_process_on_theme_change() {
+        if !local_herdr_available() {
+            return;
+        }
+        let client = HerdrClient::connect("local://")
+            .await
+            .expect("connect to local herdr-core");
+
+        // Shell enables DEC mode 2031 and prints the unsolicited CSI ? 997 color-scheme report it receives!
+        let cmd = r#"stty -echo raw; printf '\033[?2031hREADY\r\n'; dd bs=32 count=1 2>/dev/null | cat -v; printf '\r\nEND\r\n'; exit 0"#;
+        let dark = crate::ui::theme::Theme::REX_DARK.terminal_spec();
+        let light = crate::ui::theme::Theme::GITHUB_LIGHT.terminal_spec();
+        let created = client
+            .call(
+                "terminal.run",
+                json!({
+                    "argv": ["/bin/sh", "-c", cmd],
+                    "display": { "fg": dark.fg_hex(), "bg": dark.bg_hex(), "cursor": dark.cursor_hex() },
+                    "rm": true
+                }),
+            )
+            .await
+            .expect("spawn theme test shell");
+        let term: HcTerminal = serde_json::from_value(created).unwrap();
+        let addr = term.address.clone();
+
+        let mut attached = client
+            .attach_terminal(&addr, 80, 24, 50, Some(dark))
+            .await
+            .expect("attach theme test shell");
+
+        let mut output = String::new();
+        let mut sent_light = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(200), attached.rx.recv()).await {
+                Ok(Some(ChannelPacket::Data(bytes))) => {
+                    output.push_str(&String::from_utf8_lossy(&bytes));
+                    if !sent_light && output.contains("READY") {
+                        sent_light = true;
+                        client.send_facts(attached.channel, light);
+                    }
+                    if output.contains("[?997;2n") {
+                        break;
+                    }
+                }
+                Ok(Some(ChannelPacket::Close(_))) | Ok(None) => break,
+                _ => {}
+            }
+        }
+        client.send_close(attached.channel);
+        let _ = client.kill_and_rm(&addr).await;
+
+        assert!(
+            output.contains("[?997;2n"),
+            "expected terminal process to receive light color scheme report CSI ? 997 ; 2 n, got: {output:?}"
+        );
     }
 }

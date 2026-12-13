@@ -21,6 +21,9 @@ pub struct HostConfig {
     pub url: String,
     #[serde(default)]
     pub backend: HostBackend,
+    /// Optional OpenSSH ProxyJump (`-J`) spec, e.g. `user@bastion` or `hop1,hop2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jump_host: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
 }
@@ -36,8 +39,22 @@ impl HostConfig {
         url: impl Into<String>,
         backend: HostBackend,
     ) -> Self {
+        Self::new_full(label, url, backend, None)
+    }
+
+    pub fn new_full(
+        label: impl Into<String>,
+        url: impl Into<String>,
+        backend: HostBackend,
+        jump_host: Option<String>,
+    ) -> Self {
         let raw_url = url.into();
-        let normalized = normalize_host_url_for_backend(&raw_url, backend).unwrap_or(raw_url);
+        let (raw_base, inline_jump) = split_inline_jump(&raw_url);
+        let normalized =
+            normalize_host_url_for_backend(&raw_base, backend).unwrap_or(raw_base);
+        let resolved_jump = jump_host
+            .and_then(|j| normalize_jump_host(&j).ok().flatten())
+            .or_else(|| inline_jump.and_then(|j| normalize_jump_host(&j).ok().flatten()));
         let lbl = label.into();
         let label = if lbl.trim().is_empty() {
             let base = host_label_from(&normalized);
@@ -54,6 +71,7 @@ impl HostConfig {
             label,
             url: normalized,
             backend,
+            jump_host: resolved_jump,
             icon: None,
         }
     }
@@ -70,6 +88,7 @@ impl HostConfig {
             },
             url: "local://".to_string(),
             backend: HostBackend::Rex,
+            jump_host: None,
             icon: Some("laptop".to_string()),
         }
     }
@@ -86,8 +105,14 @@ impl HostConfig {
             },
             url: "local://".to_string(),
             backend: HostBackend::HerdrCore,
+            jump_host: None,
             icon: Some("laptop".to_string()),
         }
+    }
+
+    /// Returns the transport URL, embedding `?jump=...` for `ssh://` endpoints when `jump_host` is set.
+    pub fn transport_url(&self) -> String {
+        ssh_url_with_jump(&self.url, self.jump_host.as_deref())
     }
 }
 
@@ -95,8 +120,18 @@ impl HostConfig {
 pub struct AppConfig {
     #[serde(default)]
     pub hosts: Vec<HostConfig>,
-    #[serde(default = "default_theme")]
-    pub theme: String,
+    /// Appearance mode: `"auto"` (follow OS), `"light"`, or `"dark"`.
+    #[serde(default = "default_appearance")]
+    pub appearance: String,
+    /// Theme used when in Light appearance.
+    #[serde(default = "default_light_theme")]
+    pub light_theme: String,
+    /// Theme used when in Dark appearance.
+    #[serde(default = "default_dark_theme")]
+    pub dark_theme: String,
+    /// Legacy single-theme field kept for backward-compatible migration from older configs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
     #[serde(default = "default_font_family")]
@@ -112,7 +147,15 @@ pub struct AppConfig {
     pub keybindings: HashMap<String, String>,
 }
 
-fn default_theme() -> String {
+fn default_appearance() -> String {
+    "auto".to_string()
+}
+
+fn default_light_theme() -> String {
+    "rex-light".to_string()
+}
+
+fn default_dark_theme() -> String {
     "rex-dark".to_string()
 }
 
@@ -142,7 +185,10 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             hosts: vec![HostConfig::local_default()],
-            theme: default_theme(),
+            appearance: default_appearance(),
+            light_theme: default_light_theme(),
+            dark_theme: default_dark_theme(),
+            theme: None,
             font_size: default_font_size(),
             font_family: default_font_family(),
             language: default_language(),
@@ -512,6 +558,19 @@ impl AppConfig {
                 if cfg.hosts.is_empty() {
                     cfg.hosts.push(HostConfig::local_default());
                 }
+                // Migrate legacy single `theme` field into separate light_theme / dark_theme
+                if let Some(legacy) = cfg.theme.take() {
+                    let th = crate::ui::theme::Theme::by_name(&legacy);
+                    if th.dark {
+                        cfg.dark_theme = th.id.to_string();
+                    } else {
+                        cfg.light_theme = th.id.to_string();
+                    }
+                    // Preserve user's explicit light/dark pick if `appearance` wasn't in old file
+                    if !text.contains("\"appearance\"") {
+                        cfg.appearance = if th.dark { "dark" } else { "light" }.to_string();
+                    }
+                }
                 return cfg;
             }
         }
@@ -531,11 +590,108 @@ impl AppConfig {
     }
 }
 
+/// Split an optional `?jump=...` suffix off a raw URL (e.g. `ssh://user@target?jump=bastion`).
+pub fn split_inline_jump(input: &str) -> (String, Option<String>) {
+    let trimmed = input.trim();
+    if let Some((base, query)) = trimmed.split_once('?') {
+        for pair in query.split('&') {
+            if let Some(val) = pair.strip_prefix("jump=") {
+                if !val.trim().is_empty() {
+                    return (base.trim_end_matches('/').to_string(), Some(val.trim().to_string()));
+                }
+            }
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+/// Validate and normalize an OpenSSH ProxyJump (`-J`) specification (`bastion`, `user@bastion:2222`, or `hop1,hop2`).
+pub fn normalize_jump_host(input: &str) -> Result<Option<String>, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut hops = Vec::new();
+    for raw_hop in trimmed.split(',') {
+        let mut h = raw_hop.trim();
+        if let Some(rest) = h.strip_prefix("ssh://").or_else(|| h.strip_prefix("SSH://")) {
+            h = rest;
+        }
+        h = h.trim_end_matches('/');
+        if h.is_empty() {
+            continue;
+        }
+        if h.starts_with('-')
+            || h.starts_with('@')
+            || h.ends_with('@')
+            || h.contains('/')
+            || h.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "Invalid SSH jump host: {h} (use user@bastion[:port] or ~/.ssh/config alias)"
+            ));
+        }
+        hops.push(h.to_string());
+    }
+    if hops.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(hops.join(",")))
+    }
+}
+
+/// Embed `?jump=...` on an `ssh://` URL for passing down to SSH transports.
+pub fn ssh_url_with_jump(url: &str, jump_host: Option<&str>) -> String {
+    if url.to_ascii_lowercase().starts_with("ssh://") {
+        if let Some(j) = jump_host.map(str::trim).filter(|s| !s.is_empty()) {
+            let (base, _) = split_inline_jump(url);
+            return format!("{base}?jump={j}");
+        }
+    }
+    url.to_string()
+}
+
+/// Split the portion after `ssh://` into `(authority, Option<jump_host>)`.
+pub fn split_ssh_authority_and_jump(after_scheme: &str) -> (&str, Option<&str>) {
+    if let Some((auth, query)) = after_scheme.split_once('?') {
+        for pair in query.split('&') {
+            if let Some(val) = pair.strip_prefix("jump=") {
+                let v = val.trim();
+                if !v.is_empty() {
+                    return (auth.trim_end_matches('/'), Some(v));
+                }
+            }
+        }
+        return (auth.trim_end_matches('/'), None);
+    }
+    (after_scheme.trim_end_matches('/'), None)
+}
+
+/// Chain an existing jump host with an additional SSH hop (deduplicating adjacent identical hops).
+pub fn chain_jump_hosts(base_jump: Option<&str>, extra_hop: Option<&str>) -> Option<String> {
+    let mut hops: Vec<String> = Vec::new();
+    for part in [base_jump, extra_hop].into_iter().flatten() {
+        if let Ok(Some(norm)) = normalize_jump_host(part) {
+            for h in norm.split(',') {
+                if hops.last().map(String::as_str) != Some(h) {
+                    hops.push(h.to_string());
+                }
+            }
+        }
+    }
+    if hops.is_empty() {
+        None
+    } else {
+        Some(hops.join(","))
+    }
+}
+
 /// Normalize a host address for a specific backend (`Rex` or `HerdrCore`).
 /// For `HerdrCore`, bare hostnames / `user@host` / SSH aliases default to `ssh://...`
 /// (while `local://` and `unix://` are accepted directly).
 pub fn normalize_host_url_for_backend(input: &str, backend: HostBackend) -> Result<String, String> {
-    let trimmed = input.trim().trim_end_matches('/');
+    let (base_input, _) = split_inline_jump(input);
+    let trimmed = base_input.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("Enter a host address".into());
     }
@@ -553,7 +709,10 @@ pub fn normalize_host_url_for_backend(input: &str, backend: HostBackend) -> Resu
         } else {
             trimmed
         };
-        if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if rest.is_empty()
+            || rest.starts_with('-')
+            || rest.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
             return Err("Invalid ssh:// address (use ssh://user@host or ~/.ssh/config alias)".into());
         }
         if rest.starts_with('@') || rest.ends_with('@') || rest.contains('/') {
@@ -561,7 +720,7 @@ pub fn normalize_host_url_for_backend(input: &str, backend: HostBackend) -> Resu
         }
         return Ok(format!("ssh://{rest}"));
     }
-    normalize_host_url(input)
+    normalize_host_url(trimmed)
 }
 
 /// Normalize a host address into `local://`, `unix://...`, `https://...`, `http://...`, or `ssh://...`.
@@ -654,5 +813,40 @@ mod tests {
         // Clearing an action explicitly unbinds it even if it had a default
         cfg.set_shortcut(AppAction::ClosePane, None);
         assert_eq!(cfg.shortcut_for(AppAction::ClosePane), None);
+    }
+
+    #[test]
+    fn ssh_jump_normalization_chaining_and_separate_light_dark_themes() {
+        assert_eq!(
+            normalize_jump_host("ssh://ops@bastion:2222, jump2").unwrap().as_deref(),
+            Some("ops@bastion:2222,jump2")
+        );
+        assert!(normalize_jump_host("-oProxyCommand=bad").is_err());
+        assert_eq!(
+            chain_jump_hosts(Some("edge"), Some("bastion,bastion")).as_deref(),
+            Some("edge,bastion")
+        );
+
+        let cfg = HostConfig::new_full(
+            "GPU",
+            "ssh://ml@10.0.1.5?jump=ops@bastion",
+            HostBackend::HerdrCore,
+            None,
+        );
+        assert_eq!(cfg.url, "ssh://ml@10.0.1.5");
+        assert_eq!(cfg.jump_host.as_deref(), Some("ops@bastion"));
+        assert_eq!(cfg.transport_url(), "ssh://ml@10.0.1.5?jump=ops@bastion");
+
+        // Separate light & dark themes resolve cleanly across appearance modes
+        let t_light = crate::ui::theme::Theme::resolve("auto", "github-light", "tokyo-night", false);
+        let t_dark = crate::ui::theme::Theme::resolve("auto", "github-light", "tokyo-night", true);
+        assert_eq!(t_light.id, "github-light");
+        assert!(!t_light.dark);
+        assert_eq!(t_dark.id, "tokyo-night");
+        assert!(t_dark.dark);
+        assert_eq!(
+            crate::ui::theme::Theme::resolve("light", "catppuccin-latte", "gruvbox-dark", true).id,
+            "catppuccin-latte"
+        );
     }
 }

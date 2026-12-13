@@ -1,6 +1,8 @@
 use crate::config::{
-    normalize_host_url_for_backend, AppAction, AppConfig, HostBackend, HostConfig, Shortcut,
+    normalize_host_url_for_backend, normalize_jump_host, split_inline_jump, AppAction, AppConfig,
+    HostBackend, HostConfig, Shortcut,
 };
+use crate::discovery::DiscoveredRemote;
 use crate::herdr::client::local_herdr_available;
 use crate::menu;
 use crate::rex::protocol::{status_rank, LayoutNode, SessionSummary, WindowView};
@@ -16,7 +18,7 @@ use crate::ui::theme::{program_badge, stacked_program_badges, Theme};
 use gpui::{
     div, ease_out_quint, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement, Context,
     Entity, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, Render,
-    SharedString, Window,
+    SharedString, Window, WindowAppearance,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -96,11 +98,13 @@ pub struct WorkspaceView {
     zoom_anim_gen: usize,
 
     // Settings modal state (Appearance & Themes + Hosts manager)
+    system_dark: bool,
     settings_open: Option<SettingsTab>,
     add_host_address: String,
     add_host_label: String,
+    add_host_jump: String,
     add_host_backend: HostBackend,
-    add_host_focus_field: usize, // 0 = address, 1 = label
+    add_host_focus_field: usize, // 0 = address, 1 = label, 2 = jump host
     add_host_error: Option<String>,
     modal_focus: FocusHandle,
 
@@ -108,8 +112,36 @@ pub struct WorkspaceView {
 }
 
 impl WorkspaceView {
-    pub fn new(backend: Arc<Backend>, config: AppConfig, cx: &mut Context<Self>) -> Self {
-        let theme = Theme::by_name(&config.theme);
+    pub fn new(
+        backend: Arc<Backend>,
+        config: AppConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let theme = Theme::resolve(
+            &config.appearance,
+            &config.light_theme,
+            &config.dark_theme,
+            system_dark,
+        );
+        backend.set_terminal_theme(theme.terminal_spec());
+
+        cx.observe_window_appearance(window, |this, window, cx| {
+            let dark = matches!(
+                window.appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            );
+            if this.system_dark != dark {
+                this.system_dark = dark;
+                this.apply_resolved_theme(cx);
+            }
+        })
+        .detach();
+
         let snapshots = backend.snapshots();
         let sidebar_open = config.sidebar_open;
         let root_focus = cx.focus_handle();
@@ -162,9 +194,11 @@ impl WorkspaceView {
             move_anim_seq: 0,
             last_zoomed: HashMap::new(),
             zoom_anim_gen: 0,
+            system_dark,
             settings_open: None,
             add_host_address: String::new(),
             add_host_label: String::new(),
+            add_host_jump: String::new(),
             add_host_backend: HostBackend::Rex,
             add_host_focus_field: 0,
             add_host_error: None,
@@ -571,13 +605,34 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn select_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
-        self.theme = theme;
-        self.config.theme = theme.id.to_string();
-        self.backend
-            .set_default_colors(theme.term_fg, theme.term_bg, theme.term_cursor);
-        let _ = self.config.save();
+    fn apply_resolved_theme(&mut self, cx: &mut Context<Self>) {
+        let resolved = Theme::resolve(
+            &self.config.appearance,
+            &self.config.light_theme,
+            &self.config.dark_theme,
+            self.system_dark,
+        );
+        self.theme = resolved;
+        self.backend.set_terminal_theme(resolved.terminal_spec());
         self.refresh_from_backend(cx);
+    }
+
+    fn select_appearance(&mut self, mode: &str, cx: &mut Context<Self>) {
+        self.config.appearance = mode.to_string();
+        let _ = self.config.save();
+        self.apply_resolved_theme(cx);
+    }
+
+    fn select_light_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.config.light_theme = theme.id.to_string();
+        let _ = self.config.save();
+        self.apply_resolved_theme(cx);
+    }
+
+    fn select_dark_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.config.dark_theme = theme.id.to_string();
+        let _ = self.config.save();
+        self.apply_resolved_theme(cx);
     }
 
     fn lang(&self) -> Lang {
@@ -611,6 +666,10 @@ impl WorkspaceView {
         self.add_host_error = None;
         if tab == SettingsTab::Hosts {
             self.add_host_focus_field = 0;
+            if self.backend.discovered_remotes().is_empty() && !self.backend.is_discovering() {
+                self.backend
+                    .send(HostCommand::DiscoverRemotes { from_host_id: None });
+            }
         }
         window.focus(&self.modal_focus, cx);
         cx.notify();
@@ -913,7 +972,7 @@ impl WorkspaceView {
         }
         match ks.key.to_ascii_lowercase().as_str() {
             "tab" => {
-                self.add_host_focus_field = (self.add_host_focus_field + 1) % 2;
+                self.add_host_focus_field = (self.add_host_focus_field + 1) % 3;
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -922,10 +981,10 @@ impl WorkspaceView {
                 cx.stop_propagation();
             }
             "backspace" => {
-                let target = if self.add_host_focus_field == 0 {
-                    &mut self.add_host_address
-                } else {
-                    &mut self.add_host_label
+                let target = match self.add_host_focus_field {
+                    0 => &mut self.add_host_address,
+                    1 => &mut self.add_host_label,
+                    _ => &mut self.add_host_jump,
                 };
                 target.pop();
                 self.add_host_error = None;
@@ -935,10 +994,10 @@ impl WorkspaceView {
             "v" if ks.modifiers.platform || ks.modifiers.control => {
                 if let Some(item) = cx.read_from_clipboard() {
                     if let Some(text) = item.text() {
-                        let target = if self.add_host_focus_field == 0 {
-                            &mut self.add_host_address
-                        } else {
-                            &mut self.add_host_label
+                        let target = match self.add_host_focus_field {
+                            0 => &mut self.add_host_address,
+                            1 => &mut self.add_host_label,
+                            _ => &mut self.add_host_jump,
                         };
                         target.push_str(text.trim());
                         self.add_host_error = None;
@@ -950,10 +1009,10 @@ impl WorkspaceView {
             _ => {
                 if let Some(ch) = ks.key_char.as_deref() {
                     if !ks.modifiers.control && !ks.modifiers.platform && !ch.chars().any(|c| c.is_control()) {
-                        let target = if self.add_host_focus_field == 0 {
-                            &mut self.add_host_address
-                        } else {
-                            &mut self.add_host_label
+                        let target = match self.add_host_focus_field {
+                            0 => &mut self.add_host_address,
+                            1 => &mut self.add_host_label,
+                            _ => &mut self.add_host_jump,
                         };
                         target.push_str(ch);
                         self.add_host_error = None;
@@ -967,12 +1026,27 @@ impl WorkspaceView {
 
     fn submit_add_host(&mut self, cx: &mut Context<Self>) {
         let backend = self.add_host_backend;
-        match normalize_host_url_for_backend(&self.add_host_address, backend) {
+        let (base_addr, inline_jump) = split_inline_jump(&self.add_host_address);
+        let jump_input = if !self.add_host_jump.trim().is_empty() {
+            self.add_host_jump.clone()
+        } else {
+            inline_jump.unwrap_or_default()
+        };
+        let jump_host = match normalize_jump_host(&jump_input) {
+            Ok(j) => j,
+            Err(err) => {
+                self.add_host_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        match normalize_host_url_for_backend(&base_addr, backend) {
             Ok(url) => {
-                let cfg = HostConfig::new_with_backend(self.add_host_label.clone(), url, backend);
+                let cfg = HostConfig::new_full(self.add_host_label.clone(), url, backend, jump_host);
                 self.backend.send(HostCommand::AddHost { config: cfg });
                 self.add_host_address.clear();
                 self.add_host_label.clear();
+                self.add_host_jump.clear();
                 self.add_host_error = None;
                 cx.notify();
             }
@@ -981,6 +1055,23 @@ impl WorkspaceView {
                 cx.notify();
             }
         }
+    }
+
+    fn add_discovered_remote(
+        &mut self,
+        remote: &DiscoveredRemote,
+        override_backend: Option<HostBackend>,
+        cx: &mut Context<Self>,
+    ) {
+        let backend = override_backend.unwrap_or(remote.backend);
+        let cfg = HostConfig::new_full(
+            remote.label.clone(),
+            remote.url.clone(),
+            backend,
+            remote.jump_host.clone(),
+        );
+        self.backend.send(HostCommand::AddHost { config: cfg });
+        cx.notify();
     }
 
     // ---- Level 1: Rex macOS-style Left Sidebar (Hosts & Sessions) ----
@@ -2290,10 +2381,86 @@ impl WorkspaceView {
 
         let content: AnyElement = match tab {
             SettingsTab::Appearance => {
-                let current_id = self.theme.id;
+                let current_appearance = self.config.appearance.clone();
+                let current_light_id = self.config.light_theme.clone();
+                let current_dark_id = self.config.dark_theme.clone();
                 let font_size = self.config.font_size;
                 let current_font = self.config.font_family.clone();
                 let current_lang = self.config.language.clone();
+
+                let render_theme_card =
+                    |th: Theme, active: bool, is_dark_slot: bool, t: Theme, cx: &mut Context<Self>| {
+                        div()
+                            .id(SharedString::from(format!("theme-card-{}", th.id)))
+                            .w(px(142.0))
+                            .p(px(8.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(t.pane_bg))
+                            .border_1()
+                            .border_color(rgb(if active { t.accent } else { t.border }))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_dark_slot {
+                                    this.select_dark_theme(th, cx);
+                                } else {
+                                    this.select_light_theme(th, cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .h(px(44.0))
+                                    .w_full()
+                                    .rounded(px(7.0))
+                                    .bg(rgb(th.sidebar_bg))
+                                    .border_1()
+                                    .border_color(rgb(th.border_subtle))
+                                    .p(px(4.0))
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .w(px(30.0))
+                                            .h_full()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(div().h(px(6.0)).w_full().rounded(px(3.0)).bg(rgb(th.sidebar_active)))
+                                            .child(div().h(px(5.0)).w(px(22.0)).rounded(px(2.0)).bg(rgb(th.sidebar_hover))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h_full()
+                                            .rounded(px(5.0))
+                                            .bg(rgb(th.pane_bg))
+                                            .p(px(4.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(div().h(px(4.0)).w(px(46.0)).rounded(px(2.0)).bg(rgb(th.accent)))
+                                            .child(div().h(px(4.0)).w(px(64.0)).rounded(px(2.0)).bg(rgb(th.text_dim))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                            .text_color(rgb(t.text))
+                                            .child(th.name),
+                                    )
+                                    .when(active, |el| {
+                                        el.child(div().text_size(px(11.0)).text_color(rgb(t.accent)).child("✓"))
+                                    }),
+                            )
+                    };
 
                 div()
                     .id("settings-appearance-scroll")
@@ -2305,6 +2472,137 @@ impl WorkspaceView {
                     .flex()
                     .flex_col()
                     .gap(px(16.0))
+                    // Appearance mode selector (Auto / Light / Dark)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .child(lang.pick("Appearance", "外观模式")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .children(
+                                        [
+                                            ("auto", lang.pick("Auto (System)", "跟随系统")),
+                                            ("light", lang.pick("☀  Light", "☀  浅色")),
+                                            ("dark", lang.pick("☾  Dark", "☾  深色")),
+                                        ]
+                                        .into_iter()
+                                        .map(|(mode, label)| {
+                                            let active = current_appearance == mode;
+                                            div()
+                                                .id(SharedString::from(format!("appear-{mode}")))
+                                                .px(px(11.0))
+                                                .py(px(6.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(if active { t.sidebar_active } else { t.pane_bg }))
+                                                .border_1()
+                                                .border_color(rgb(if active { t.accent } else { t.border_subtle }))
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(if active { t.text } else { t.text_dim }))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_appearance(mode, cx);
+                                                }))
+                                                .child(label)
+                                        }),
+                                    ),
+                            ),
+                    )
+                    // Separate Light Theme picker
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text))
+                                            .child(lang.pick("Light Theme", "浅色主题")),
+                                    )
+                                    .when(!self.theme.dark, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(99.0))
+                                                .bg(rgba(t.accent_soft))
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(t.accent))
+                                                .child(lang.pick("Active", "当前使用")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(10.0))
+                                    .children(Theme::LIGHT_THEMES.iter().copied().map(|th| {
+                                        render_theme_card(th, th.id == current_light_id, false, t, cx)
+                                    })),
+                            ),
+                    )
+                    // Separate Dark Theme picker
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text))
+                                            .child(lang.pick("Dark Theme", "深色主题")),
+                                    )
+                                    .when(self.theme.dark, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(99.0))
+                                                .bg(rgba(t.accent_soft))
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(t.accent))
+                                                .child(lang.pick("Active", "当前使用")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(10.0))
+                                    .children(Theme::DARK_THEMES.iter().copied().map(|th| {
+                                        render_theme_card(th, th.id == current_dark_id, true, t, cx)
+                                    })),
+                            ),
+                    )
                     // Language selector
                     .child(
                         div()
@@ -2350,95 +2648,6 @@ impl WorkspaceView {
                                                 .child(label)
                                         }),
                                     ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text))
-                                    .child(lang.pick("Theme", "主题")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(10.0))
-                                    .children(Theme::ALL.iter().copied().map(|th| {
-                                        let active = th.id == current_id;
-                                        div()
-                                            .id(SharedString::from(format!("theme-card-{}", th.id)))
-                                            .w(px(142.0))
-                                            .p(px(8.0))
-                                            .rounded(px(10.0))
-                                            .bg(rgb(t.pane_bg))
-                                            .border_1()
-                                            .border_color(rgb(if active { t.accent } else { t.border }))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.0))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.select_theme(th, cx);
-                                            }))
-                                            .child(
-                                                div()
-                                                    .h(px(44.0))
-                                                    .w_full()
-                                                    .rounded(px(7.0))
-                                                    .bg(rgb(th.sidebar_bg))
-                                                    .border_1()
-                                                    .border_color(rgb(th.border_subtle))
-                                                    .p(px(4.0))
-                                                    .flex()
-                                                    .gap(px(4.0))
-                                                    .child(
-                                                        div()
-                                                            .w(px(30.0))
-                                                            .h_full()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap(px(3.0))
-                                                            .child(div().h(px(6.0)).w_full().rounded(px(3.0)).bg(rgb(th.sidebar_active)))
-                                                            .child(div().h(px(5.0)).w(px(22.0)).rounded(px(2.0)).bg(rgb(th.sidebar_hover))),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .h_full()
-                                                            .rounded(px(5.0))
-                                                            .bg(rgb(th.pane_bg))
-                                                            .p(px(4.0))
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap(px(3.0))
-                                                            .child(div().h(px(4.0)).w(px(46.0)).rounded(px(2.0)).bg(rgb(th.accent)))
-                                                            .child(div().h(px(4.0)).w(px(64.0)).rounded(px(2.0)).bg(rgb(th.text_dim))),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.5))
-                                                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                                            .text_color(rgb(t.text))
-                                                            .child(th.name),
-                                                    )
-                                                    .when(active, |el| {
-                                                        el.child(div().text_size(px(11.0)).text_color(rgb(t.accent)).child("✓"))
-                                                    }),
-                                            )
-                                    })),
                             ),
                     )
                     // Font size stepper
@@ -2551,8 +2760,11 @@ impl WorkspaceView {
             SettingsTab::Hosts => {
                 let addr_active = self.add_host_focus_field == 0;
                 let lbl_active = self.add_host_focus_field == 1;
+                let jump_active = self.add_host_focus_field == 2;
                 let add_backend = self.add_host_backend;
                 let snaps = self.snapshots.clone();
+                let discovered = self.backend.discovered_remotes();
+                let discovering = self.backend.is_discovering();
 
                 div()
                     .id("settings-hosts-scroll")
@@ -2587,6 +2799,28 @@ impl WorkspaceView {
                                     .flex_wrap()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("settings-discover-all")
+                                            .flex_shrink_0()
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(7.0))
+                                            .bg(rgb(t.sidebar_hover))
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(t.accent))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.backend.send(HostCommand::DiscoverRemotes {
+                                                    from_host_id: None,
+                                                });
+                                            }))
+                                            .child(if discovering {
+                                                lang.pick("Scanning…", "发现中…")
+                                            } else {
+                                                lang.pick("⌕ Discover remotes", "⌕ 发现远端")
+                                            }),
+                                    )
                                     .when(show_add_local_herdr, |el| {
                                         el.child(
                                             div()
@@ -2641,10 +2875,12 @@ impl WorkspaceView {
                             .border_color(rgb(t.border_subtle))
                             .flex()
                             .flex_col()
-                            .children(snaps.into_iter().enumerate().map(|(i, h)| {
+                            .children(snaps.iter().cloned().enumerate().map(|(i, h)| {
+                                let hid_disc = h.config.id.clone();
                                 let hid_re = h.config.id.clone();
                                 let hid_rm = h.config.id.clone();
                                 let is_hc = h.config.backend == HostBackend::HerdrCore;
+                                let is_online = h.status == ConnStatus::Online;
                                 let dot_color = match h.status {
                                     ConnStatus::Online => t.online,
                                     ConnStatus::Connecting => t.text_faint,
@@ -2692,7 +2928,22 @@ impl WorkspaceView {
                                                             .text_size(px(9.5))
                                                             .text_color(rgb(if is_hc { t.accent } else { t.text_faint }))
                                                             .child(if is_hc { "herdr-core" } else { "rex" }),
-                                                    ),
+                                                    )
+                                                    .when_some(h.config.jump_host.clone(), |el, j| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .max_w(px(150.0))
+                                                                .px(px(5.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(rgba(t.accent_soft))
+                                                                .text_size(px(9.5))
+                                                                .text_color(rgb(t.accent))
+                                                                .truncate()
+                                                                .child(format!("via {j}")),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -2716,6 +2967,30 @@ impl WorkspaceView {
                                                 },
                                             ),
                                     )
+                                    // Per-host remote discovery button (discover peers/machines from this remote!)
+                                    .when(is_online, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!("host-disc-{hid_disc}")))
+                                                .w(px(24.0))
+                                                .h(px(24.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(6.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(t.text_dim))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)).text_color(rgb(t.accent)))
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    this.backend.send(HostCommand::DiscoverRemotes {
+                                                        from_host_id: Some(hid_disc.clone()),
+                                                    });
+                                                }))
+                                                .child("⌕"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("host-recon-{hid_re}")))
@@ -2760,7 +3035,7 @@ impl WorkspaceView {
                                     )
                             })),
                     )
-                    // Add host form (strictly constrained to container width!)
+                    // Add host form (with SSH Jump / ProxyJump field!)
                     .child(
                         div()
                             .w_full()
@@ -2829,13 +3104,13 @@ impl WorkspaceView {
                                     .text_color(rgb(t.text_dim))
                                     .child(if add_backend == HostBackend::HerdrCore {
                                         lang.pick(
-                                            "Connect to herdr-core via SSH (ssh://user@host or alias), local://, or unix://",
-                                            "通过 SSH（ssh://user@host 或别名）、local:// 或 unix:// 连接 herdr-core",
+                                            "Connect to herdr-core via SSH (ssh://user@host or alias), optional Jump Host (-J), or local://",
+                                            "通过 SSH（ssh://user@host 或别名）、可选跳板机 (-J) 或 local:// 连接 herdr-core",
                                         )
                                     } else {
                                         lang.pick(
-                                            "Tailscale (host.ts.net), SSH (ssh://user@host or alias), HTTP, or local://",
-                                            "支持 Tailscale (host.ts.net)、SSH (ssh://user@host 或别名)、HTTP 或 local://",
+                                            "Tailscale (host.ts.net), SSH (ssh://user@host + optional Jump Host -J), HTTP, or local://",
+                                            "支持 Tailscale (host.ts.net)、SSH（支持跳板机 -J）、HTTP 或 local://",
                                         )
                                     }),
                             )
@@ -2877,6 +3152,44 @@ impl WorkspaceView {
                                             }),
                                     ),
                             )
+                            // Optional SSH Jump Host (-J / ProxyJump) field
+                            .child(
+                                div()
+                                    .id("field-jump")
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .h(px(32.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.sidebar_bg))
+                                    .border_1()
+                                    .border_color(rgb(if jump_active { t.accent } else { t.border }))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(if self.add_host_jump.is_empty() { t.text_faint } else { t.text }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.add_host_focus_field = 2;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .child(if self.add_host_jump.is_empty() {
+                                                let ph = lang.pick(
+                                                    "SSH Jump host (optional, e.g. user@bastion or hop1,hop2)",
+                                                    "SSH 跳板机（可选，如 user@bastion 或 hop1,hop2）",
+                                                );
+                                                if jump_active { format!("▎{ph}") } else { ph.to_string() }
+                                            } else if jump_active {
+                                                format!("{}▎", self.add_host_jump)
+                                            } else {
+                                                self.add_host_jump.clone()
+                                            }),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .w_full()
@@ -2909,7 +3222,8 @@ impl WorkspaceView {
                                                     .w_full()
                                                     .truncate()
                                                     .child(if self.add_host_label.is_empty() {
-                                                        lang.pick("Name (optional)", "名称（可选）").to_string()
+                                                        let ph = lang.pick("Name (optional)", "名称（可选）");
+                                                        if lbl_active { format!("▎{ph}") } else { ph.to_string() }
                                                     } else if lbl_active {
                                                         format!("{}▎", self.add_host_label)
                                                     } else {
@@ -2940,6 +3254,201 @@ impl WorkspaceView {
                                 el.child(div().w_full().text_size(px(11.0)).text_color(rgb(t.error)).child(err))
                             }),
                     )
+                    // Discovered Remotes card (from connected Rex hosts, remote herdr-core machines & ~/.ssh/config)
+                    .when(!discovered.is_empty() || discovering, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(t.text))
+                                                .child(format!(
+                                                    "{} ({})",
+                                                    lang.pick("Discovered Remotes", "发现的远端主机"),
+                                                    discovered.len()
+                                                )),
+                                        )
+                                        .when(discovering, |e| {
+                                            e.child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(t.accent))
+                                                    .child(lang.pick("Scanning…", "正在扫描…")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .rounded(px(10.0))
+                                        .bg(rgb(t.pane_bg))
+                                        .border_1()
+                                        .border_color(rgb(t.border_subtle))
+                                        .flex()
+                                        .flex_col()
+                                        .children(discovered.into_iter().enumerate().map(|(idx, rem)| {
+                                            let already_rex = snaps.iter().any(|h| {
+                                                h.config.backend == HostBackend::Rex
+                                                    && h.config.url.eq_ignore_ascii_case(&rem.url)
+                                                    && h.config.jump_host == rem.jump_host
+                                            });
+                                            let already_hc = snaps.iter().any(|h| {
+                                                h.config.backend == HostBackend::HerdrCore
+                                                    && h.config.url.eq_ignore_ascii_case(&rem.url)
+                                                    && h.config.jump_host == rem.jump_host
+                                            });
+                                            let already_default = if rem.backend == HostBackend::HerdrCore {
+                                                already_hc
+                                            } else {
+                                                already_rex
+                                            };
+                                            let rem_rex = rem.clone();
+                                            let rem_hc = rem.clone();
+                                            let rem_single = rem.clone();
+                                            let id_base = rem.id.clone();
+
+                                            div()
+                                                .w_full()
+                                                .min_w(px(0.0))
+                                                .px(px(12.0))
+                                                .py(px(8.0))
+                                                .when(idx > 0, |e| e.border_t_1().border_color(rgb(t.border_subtle)))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .overflow_hidden()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(1.5))
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .min_w(px(0.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(6.0))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(12.0))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(rgb(t.text))
+                                                                        .truncate()
+                                                                        .child(rem.label.clone()),
+                                                                )
+                                                                .when_some(rem.jump_host.clone(), |e, j| {
+                                                                    e.child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .max_w(px(130.0))
+                                                                            .px(px(5.0))
+                                                                            .py(px(0.5))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(rgba(t.accent_soft))
+                                                                            .text_size(px(9.5))
+                                                                            .text_color(rgb(t.accent))
+                                                                            .truncate()
+                                                                            .child(format!("via {j}")),
+                                                                    )
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .text_size(px(10.5))
+                                                                .text_color(rgb(t.text_dim))
+                                                                .truncate()
+                                                                .child(format!("{} · {}", rem.url, rem.source_label)),
+                                                        ),
+                                                )
+                                                .child(if rem.supports_both_backends {
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!("disc-rex-{id_base}")))
+                                                                .px(px(7.0))
+                                                                .py(px(3.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(rgb(t.sidebar_hover))
+                                                                .text_size(px(10.5))
+                                                                .text_color(rgb(if already_rex { t.text_faint } else { t.text }))
+                                                                .when(!already_rex, |e| {
+                                                                    e.cursor_pointer()
+                                                                        .hover(move |s| s.bg(rgb(t.accent)).text_color(rgb(0xFFFFFF)))
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            this.add_discovered_remote(&rem_rex, Some(HostBackend::Rex), cx);
+                                                                        }))
+                                                                })
+                                                                .child(if already_rex { "Rex ✓" } else { "+ Rex" }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!("disc-hc-{id_base}")))
+                                                                .px(px(7.0))
+                                                                .py(px(3.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(rgb(t.sidebar_hover))
+                                                                .text_size(px(10.5))
+                                                                .text_color(rgb(if already_hc { t.text_faint } else { t.accent }))
+                                                                .when(!already_hc, |e| {
+                                                                    e.cursor_pointer()
+                                                                        .hover(move |s| s.bg(rgb(t.accent)).text_color(rgb(0xFFFFFF)))
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            this.add_discovered_remote(&rem_hc, Some(HostBackend::HerdrCore), cx);
+                                                                        }))
+                                                                })
+                                                                .child(if already_hc { "hc ✓" } else { "+ hc" }),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .id(SharedString::from(format!("disc-add-{id_base}")))
+                                                        .flex_shrink_0()
+                                                        .px(px(9.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgb(t.sidebar_hover))
+                                                        .text_size(px(11.0))
+                                                        .text_color(rgb(if already_default { t.text_faint } else { t.accent }))
+                                                        .when(!already_default, |e| {
+                                                            e.cursor_pointer()
+                                                                .hover(move |s| s.bg(rgb(t.accent)).text_color(rgb(0xFFFFFF)))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.add_discovered_remote(&rem_single, None, cx);
+                                                                }))
+                                                        })
+                                                        .child(if already_default {
+                                                            lang.pick("Added ✓", "已添加 ✓")
+                                                        } else {
+                                                            lang.pick("+ Add", "+ 添加")
+                                                        })
+                                                        .into_any_element()
+                                                })
+                                        })),
+                                ),
+                        )
+                    })
                     .into_any_element()
             }
         };
@@ -3013,6 +3522,13 @@ impl WorkspaceView {
                                 t,
                                 cx.listener(|this, _, _, cx| {
                                     this.settings_open = Some(SettingsTab::Hosts);
+                                    if this.backend.discovered_remotes().is_empty()
+                                        && !this.backend.is_discovering()
+                                    {
+                                        this.backend.send(HostCommand::DiscoverRemotes {
+                                            from_host_id: None,
+                                        });
+                                    }
                                     cx.notify();
                                 }),
                             ))

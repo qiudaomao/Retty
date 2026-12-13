@@ -74,6 +74,14 @@ impl Frame {
             payload: Vec::new(),
         }
     }
+
+    pub fn facts(channel: u32, json_payload: Vec<u8>) -> Self {
+        Self {
+            channel,
+            kind: FRAME_FACTS,
+            payload: json_payload,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -247,6 +255,39 @@ pub struct HcAttachResult {
     #[serde(default)]
     pub automatic_input: bool,
     pub terminal: HcTerminal,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct HcMachineView {
+    pub name: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub via: bool,
+    #[serde(default)]
+    pub temporary: bool,
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct HcMachineListResult {
+    #[serde(default)]
+    pub machines: Vec<HcMachineView>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct HcFileReadResult {
+    #[serde(default)]
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]

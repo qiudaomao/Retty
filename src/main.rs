@@ -1,4 +1,5 @@
 mod config;
+mod discovery;
 mod herdr;
 mod menu;
 mod rex;
@@ -18,9 +19,9 @@ use gpui::{
 fn main() {
     vt::init_kitty_graphics();
     let config = AppConfig::load();
-    let theme = Theme::by_name(&config.theme);
+    let initial_theme = Theme::resolve(&config.appearance, &config.light_theme, &config.dark_theme, true);
     let lang = Lang::resolve(&config.language);
-    let backend = Backend::start(config.clone(), (theme.term_fg, theme.term_bg, theme.term_cursor));
+    let backend = Backend::start(config.clone(), initial_theme.terminal_spec());
 
     gpui_platform::application()
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
@@ -40,8 +41,8 @@ fn main() {
             };
             let backend = backend.clone();
             let config = config.clone();
-            let opening = cx.open_window(options, move |_window, cx| {
-                cx.new(|cx| WorkspaceView::new(backend, config, cx))
+            let opening = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| WorkspaceView::new(backend, config, window, cx))
             });
             cx.spawn(async move |_cx| {
                 if let Err(err) = opening.await {

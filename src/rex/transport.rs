@@ -220,9 +220,10 @@ const REMOTE_DIAL_STDIO_CMD: &str = concat!(
 );
 
 /// Connect to a remote Rex server over SSH using the platform's OpenSSH client (`ssh` on macOS/Linux,
-/// `ssh.exe` on Windows), which automatically honors `~/.ssh/config`, `ssh-agent`, ProxyJump, and
+/// `ssh.exe` on Windows), which automatically honors `~/.ssh/config`, `ssh-agent`, ProxyJump (`-J`), and
 /// Tailscale SSH. On Unix, uses `ControlMaster=auto` so every tab/pane shares a single SSH connection.
-async fn connect_ssh_ws(ssh_authority: &str, path: &str, subprotocol: &str) -> Result<RexWebSocket> {
+async fn connect_ssh_ws(ssh_authority_raw: &str, path: &str, subprotocol: &str) -> Result<RexWebSocket> {
+    let (ssh_authority, jump_host) = crate::config::split_ssh_authority_and_jump(ssh_authority_raw);
     let target = format!("ssh://{ssh_authority}");
     let mut cmd = Command::new("ssh");
     cmd.args([
@@ -240,9 +241,16 @@ async fn connect_ssh_ws(ssh_authority: &str, path: &str, subprotocol: &str) -> R
         "-o",
         "ConnectTimeout=10",
     ]);
+    if let Some(jump) = jump_host {
+        let norm_jump = crate::config::normalize_jump_host(jump)
+            .map_err(|e| anyhow!(e))?;
+        if let Some(j) = norm_jump {
+            cmd.arg("-J").arg(j);
+        }
+    }
     #[cfg(unix)]
     {
-        if let Some(ctl) = ssh_control_path(ssh_authority) {
+        if let Some(ctl) = ssh_control_path(ssh_authority_raw) {
             cmd.args([
                 "-o",
                 "ControlMaster=auto",

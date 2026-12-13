@@ -1,10 +1,14 @@
 #![allow(dead_code)]
-use crate::config::{urls_to_try, AppConfig, HostBackend, HostConfig};
+use crate::config::{chain_jump_hosts, urls_to_try, AppConfig, HostBackend, HostConfig};
+use crate::discovery::{
+    discover_local_ssh_config, discovered_from_remote_ssh_config, DiscoveredRemote,
+};
 use crate::herdr::client::HerdrClient;
 use crate::herdr::layout::HerdrHostLayout;
 use crate::herdr::protocol::{ChannelPacket, HcEventMsg, HcForeground, HcStatus, HcTerminal};
 use crate::rex::control::ControlClient;
 use crate::rex::data::{run_block_stream, LiveTerminalState, StreamStatus};
+use crate::ui::theme::TerminalThemeSpec;
 use crate::rex::protocol::{
     status_rank, AttachResult, BootstrapResult, ProcessResult, ProgramStatus, ProgramStatusList,
     PwdResult, RemoteHostList, SessionList, SessionSummary, SessionView, TicketResult, TitleResult,
@@ -69,7 +73,7 @@ pub struct HostSnapshot {
 
 impl HostSnapshot {
     pub fn new(config: HostConfig) -> Self {
-        let active_url = config.url.clone();
+        let active_url = config.transport_url();
         Self {
             config,
             status: ConnStatus::Connecting,
@@ -87,6 +91,10 @@ pub enum HostCommand {
     AddHost { config: HostConfig },
     RemoveHost { host_id: String },
     ImportHosts { from_host_id: String },
+    /// Discover remote hosts from one specific online host (Rex or herdr-core), or from all online hosts + local ~/.ssh/config when `None`.
+    DiscoverRemotes { from_host_id: Option<String> },
+    /// Push the active terminal theme & dark/light scheme to all running terminal processes (Rex `set_theme` & herdr-core `FACTS`).
+    ApplyTerminalTheme { theme: TerminalThemeSpec },
     NewSession { host_id: String, label: Option<String> },
     NewWindow { host_id: String, session_id: String },
     SplitBlock { host_id: String, session_id: String, anchor_block_id: String, direction: String },
@@ -128,8 +136,8 @@ struct RunningTerminal {
     cancel: watch::Sender<bool>,
 }
 
-/// Central Rex client backend running on a dedicated Tokio runtime, sharing read-only snapshots
-/// with the GPUI UI thread and notifying it whenever state or any terminal changes.
+/// Central Rex & herdr-core client backend running on a dedicated Tokio runtime, sharing read-only
+/// snapshots with the GPUI UI thread and notifying it whenever state or any terminal changes.
 pub struct Backend {
     pub rt: tokio::runtime::Runtime,
     snapshots: Arc<RwLock<Vec<HostSnapshot>>>,
@@ -138,11 +146,13 @@ pub struct Backend {
     cmd_tx: mpsc::UnboundedSender<HostCommand>,
     pub ui_notify_rx: async_channel::Receiver<()>,
     ui_notify_tx: async_channel::Sender<()>,
-    default_colors: Arc<RwLock<(u32, u32, u32)>>,
+    default_theme: Arc<RwLock<TerminalThemeSpec>>,
+    discovered: Arc<RwLock<Vec<DiscoveredRemote>>>,
+    discovering: Arc<RwLock<bool>>,
 }
 
 impl Backend {
-    pub fn start(initial_config: AppConfig, default_colors: (u32, u32, u32)) -> Arc<Self> {
+    pub fn start(initial_config: AppConfig, default_theme: TerminalThemeSpec) -> Arc<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(4)
@@ -168,7 +178,9 @@ impl Backend {
             cmd_tx,
             ui_notify_rx,
             ui_notify_tx,
-            default_colors: Arc::new(RwLock::new(default_colors)),
+            default_theme: Arc::new(RwLock::new(default_theme)),
+            discovered: Arc::new(RwLock::new(Vec::new())),
+            discovering: Arc::new(RwLock::new(false)),
         });
 
         // Start host connection loops
@@ -211,22 +223,40 @@ impl Backend {
         self.snapshots.read().map(|s| s.clone()).unwrap_or_default()
     }
 
+    pub fn discovered_remotes(&self) -> Vec<DiscoveredRemote> {
+        self.discovered.read().map(|d| d.clone()).unwrap_or_default()
+    }
+
+    pub fn is_discovering(&self) -> bool {
+        self.discovering.read().map(|b| *b).unwrap_or(false)
+    }
+
+    pub fn current_theme_spec(&self) -> TerminalThemeSpec {
+        self.default_theme
+            .read()
+            .map(|t| *t)
+            .unwrap_or_else(|_| crate::ui::theme::Theme::REX_DARK.terminal_spec())
+    }
+
     pub fn send(&self, cmd: HostCommand) {
         let _ = self.cmd_tx.send(cmd);
     }
 
-    pub fn set_default_colors(&self, fg: u32, bg: u32, cursor: u32) {
-        if let Ok(mut c) = self.default_colors.write() {
-            *c = (fg, bg, cursor);
+    /// Apply a new terminal theme locally (`libghostty-vt`) AND notify all running terminal
+    /// processes on Rex (`com.superlogical.terminal.set_theme`) and `herdr-core` (`FRAME_FACTS`).
+    pub fn set_terminal_theme(&self, spec: TerminalThemeSpec) {
+        if let Ok(mut c) = self.default_theme.write() {
+            *c = spec;
         }
         if let Ok(terms) = self.terminals.lock() {
             for rt in terms.values() {
                 if let Ok(mut vt) = rt.state.vt.lock() {
-                    vt.set_default_colors(fg, bg, cursor);
+                    vt.set_default_colors(spec.fg, spec.bg, spec.cursor);
                 }
                 rt.state.rerender();
             }
         }
+        self.send(HostCommand::ApplyTerminalTheme { theme: spec });
         self.notify_ui();
     }
 
@@ -239,7 +269,8 @@ impl Backend {
             }
         }
 
-        let colors = self.default_colors.read().map(|c| *c).unwrap_or((0xE6E8EC, 0x17181B, 0x5B9BF8));
+        let spec = self.current_theme_spec();
+        let colors = (spec.fg, spec.bg, spec.cursor);
         let state = LiveTerminalState::new(100, 32, colors.0, colors.1, colors.2);
         let (cancel_tx, cancel_rx) = watch::channel(false);
 
@@ -283,11 +314,19 @@ impl Backend {
             .unwrap_or_else(|| "local://".to_string());
         let running_hosts = self.running_hosts.clone();
         let st_clone = state.clone();
+        let theme_slot = self.default_theme.clone();
 
         if backend_kind == HostBackend::HerdrCore {
             self.rt.spawn(async move {
-                run_herdr_terminal_stream(running_hosts, host_id_s, bid_s, st_clone, cancel_rx)
-                    .await;
+                run_herdr_terminal_stream(
+                    running_hosts,
+                    host_id_s,
+                    bid_s,
+                    st_clone,
+                    theme_slot,
+                    cancel_rx,
+                )
+                .await;
             });
             return state;
         }
@@ -384,7 +423,7 @@ impl Backend {
                 },
             );
 
-            let candidates = urls_to_try(&config.url);
+            let candidates = urls_to_try(&config.transport_url());
             let mut url_idx = 0usize;
             let mut answered = false;
             let mut reconnect_token: Option<String> = None;
@@ -758,7 +797,7 @@ impl Backend {
     fn spawn_herdr_host_loop(self: &Arc<Self>, config: HostConfig) {
         let b = self.clone();
         let host_id = config.id.clone();
-        let url = config.url.clone();
+        let url = config.transport_url();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (reconnect_tx, mut reconnect_rx) = mpsc::unbounded_channel();
 
@@ -1042,6 +1081,7 @@ impl Backend {
                     if !snaps.iter().any(|h| {
                         h.config.backend == config.backend
                             && h.config.url.eq_ignore_ascii_case(&config.url)
+                            && h.config.jump_host == config.jump_host
                     }) {
                         snaps.push(HostSnapshot::new(config.clone()));
                         added = true;
@@ -1064,7 +1104,200 @@ impl Backend {
                 self.persist_hosts();
                 self.notify_ui();
             }
+            HostCommand::DiscoverRemotes { from_host_id } => {
+                if let Ok(mut d) = self.discovering.write() {
+                    *d = true;
+                }
+                self.notify_ui();
+
+                let mut found: Vec<DiscoveredRemote> = Vec::new();
+                let snaps = self.snapshots();
+                let target_hosts: Vec<HostSnapshot> = snaps
+                    .into_iter()
+                    .filter(|h| {
+                        h.status == ConnStatus::Online
+                            && from_host_id.as_deref().is_none_or(|id| h.config.id == id)
+                    })
+                    .collect();
+
+                for h in target_hosts {
+                    // If this source host itself was reached via ssh://, peers discovered on it can jump through it!
+                    let source_hop = h
+                        .config
+                        .url
+                        .strip_prefix("ssh://")
+                        .and_then(|auth| chain_jump_hosts(h.config.jump_host.as_deref(), Some(auth)));
+
+                    match h.config.backend {
+                        HostBackend::Rex => {
+                            if let Some(c) = self.client_for(&h.config.id).await {
+                                if let Ok(list) = c.call_as::<RemoteHostList>("hosts.list", None).await {
+                                    for remote in list.hosts {
+                                        if remote.endpoints.is_empty() {
+                                            continue;
+                                        }
+                                        let normalized: Vec<String> = remote
+                                            .endpoints
+                                            .iter()
+                                            .filter_map(|e| crate::config::normalize_host_url(e).ok())
+                                            .collect();
+                                        let picked = normalized
+                                            .iter()
+                                            .find(|u| u.starts_with("https://") || u.starts_with("http://"))
+                                            .or_else(|| normalized.first())
+                                            .cloned();
+                                        if let Some(url) = picked {
+                                            let jump = if url.starts_with("ssh://") {
+                                                source_hop.clone()
+                                            } else {
+                                                None
+                                            };
+                                            found.push(DiscoveredRemote {
+                                                id: format!("rex-{}-{}", h.config.id, remote.id),
+                                                label: remote.label,
+                                                url,
+                                                backend: HostBackend::Rex,
+                                                jump_host: jump,
+                                                source_label: format!("{} (rex)", h.config.label),
+                                                detail: "rex peer".to_string(),
+                                                supports_both_backends: false,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HostBackend::HerdrCore => {
+                            if let Some(rt) = self.herdr_for(&h.config.id).await {
+                                let client = rt.client.lock().await.clone();
+                                if let Some(c) = client {
+                                    // 1. Discover machines registered on this herdr-core daemon (`machine.list`)
+                                    if let Ok(machines) = c.list_machines().await {
+                                        for m in machines {
+                                            if m.via || m.target.trim().is_empty() {
+                                                continue;
+                                            }
+                                            if let Ok(url) = crate::config::normalize_host_url_for_backend(
+                                                &m.target,
+                                                HostBackend::HerdrCore,
+                                            ) {
+                                                let label = if !m.name.trim().is_empty() {
+                                                    m.name.clone()
+                                                } else if !m.host.trim().is_empty() {
+                                                    m.host.clone()
+                                                } else {
+                                                    crate::config::host_label_from(&url)
+                                                };
+                                                found.push(DiscoveredRemote {
+                                                    id: format!("hc-{}-{}", h.config.id, m.id),
+                                                    label,
+                                                    url,
+                                                    backend: HostBackend::HerdrCore,
+                                                    jump_host: source_hop.clone(),
+                                                    source_label: format!("{} (herdr-core)", h.config.label),
+                                                    detail: format!("machine · {}", m.state),
+                                                    supports_both_backends: false,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    // 2. For remote herdr-core hosts, also inspect remote ~/.ssh/config to discover internal hosts reachable via jump!
+                                    if !h.config.url.starts_with("local://") {
+                                        let ssh_cfg = match c.read_file(".ssh/config").await {
+                                            Ok(t) => Some(t),
+                                            Err(_) => c.read_file("~/.ssh/config").await.ok(),
+                                        };
+                                        if let Some(text) = ssh_cfg {
+                                            found.extend(discovered_from_remote_ssh_config(
+                                                &text,
+                                                &h.config.id,
+                                                &h.config.label,
+                                                source_hop.as_deref(),
+                                                HostBackend::HerdrCore,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // When discovering globally, also include local ~/.ssh/config hosts
+                if from_host_id.is_none() {
+                    found.extend(discover_local_ssh_config());
+                }
+
+                // Deduplicate by (backend, url, jump_host) preserving order
+                let mut seen: HashSet<(u8, String, Option<String>)> = HashSet::new();
+                found.retain(|item| {
+                    let bk = if item.backend == HostBackend::HerdrCore { 1 } else { 0 };
+                    seen.insert((bk, item.url.to_ascii_lowercase(), item.jump_host.clone()))
+                });
+
+                if let Ok(mut dst) = self.discovered.write() {
+                    *dst = found;
+                }
+                if let Ok(mut d) = self.discovering.write() {
+                    *d = false;
+                }
+                self.notify_ui();
+            }
+            HostCommand::ApplyTerminalTheme { theme } => {
+                let snaps = self.snapshots();
+                for h in snaps {
+                    if h.status != ConnStatus::Online {
+                        continue;
+                    }
+                    match h.config.backend {
+                        HostBackend::HerdrCore => {
+                            if let Some(rt) = self.herdr_for(&h.config.id).await {
+                                let client = rt.client.lock().await.clone();
+                                if let Some(c) = client {
+                                    let chans: Vec<u32> =
+                                        rt.attached_channels.lock().await.values().copied().collect();
+                                    for ch in chans {
+                                        c.send_facts(ch, theme);
+                                    }
+                                }
+                            }
+                        }
+                        HostBackend::Rex => {
+                            if let Some(c) = self.client_for(&h.config.id).await {
+                                let args = json!({
+                                    "foreground": theme.fg_hex(),
+                                    "background": theme.bg_hex(),
+                                    "cursor": theme.cursor_hex(),
+                                    "scheme": theme.scheme(),
+                                });
+                                for (sid, view) in &h.views {
+                                    for win in &view.windows {
+                                        for blk in win.terminal_blocks() {
+                                            let _ = c
+                                                .call(
+                                                    &format!("{TERMINAL_CREATOR}.set_theme"),
+                                                    Some(json!({
+                                                        "session_id": sid,
+                                                        "block_id": blk.block_id,
+                                                        "args": args,
+                                                    })),
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             HostCommand::ImportHosts { from_host_id } => {
+                let source_hop = self.snapshots().into_iter().find(|h| h.config.id == from_host_id).and_then(|h| {
+                    h.config
+                        .url
+                        .strip_prefix("ssh://")
+                        .and_then(|auth| chain_jump_hosts(h.config.jump_host.as_deref(), Some(auth)))
+                });
                 if let Some(c) = self.client_for(&from_host_id).await {
                     if let Ok(list) = c.call_as::<RemoteHostList>("hosts.list", None).await {
                         for remote in list.hosts {
@@ -1083,11 +1316,17 @@ impl Backend {
                                 .or_else(|| normalized.first())
                                 .cloned();
                             if let Some(url) = picked {
+                                let jump_host = if url.starts_with("ssh://") {
+                                    source_hop.clone()
+                                } else {
+                                    None
+                                };
                                 let cfg = HostConfig {
                                     id: uuid::Uuid::new_v4().to_string(),
                                     label: remote.label,
                                     url,
                                     backend: HostBackend::Rex,
+                                    jump_host,
                                     icon: remote.icon,
                                 };
                                 self.send(HostCommand::AddHost { config: cfg });
@@ -1100,7 +1339,8 @@ impl Backend {
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
-                        if let Ok(term) = c.run_shell(None, 100, 32).await {
+                        let theme = self.current_theme_spec();
+                        if let Ok(term) = c.run_shell(None, 100, 32, Some(theme)).await {
                             let addr = term.address.clone();
                             rt.terminals.lock().await.insert(addr.clone(), term);
                             rt.layout.lock().await.add_session(label, addr);
@@ -1123,7 +1363,8 @@ impl Backend {
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
-                        if let Ok(term) = c.run_shell(None, 100, 32).await {
+                        let theme = self.current_theme_spec();
+                        if let Ok(term) = c.run_shell(None, 100, 32, Some(theme)).await {
                             let addr = term.address.clone();
                             rt.terminals.lock().await.insert(addr.clone(), term);
                             let mut layout = rt.layout.lock().await;
@@ -1163,7 +1404,8 @@ impl Backend {
                                     .or_else(|| (!t.cwd.is_empty()).then(|| t.cwd.clone()))
                             })
                         };
-                        if let Ok(term) = c.run_shell(cwd.as_deref(), 100, 32).await {
+                        let theme = self.current_theme_spec();
+                        if let Ok(term) = c.run_shell(cwd.as_deref(), 100, 32, Some(theme)).await {
                             let addr = term.address.clone();
                             rt.terminals.lock().await.insert(addr.clone(), term);
                             rt.layout
@@ -1256,6 +1498,22 @@ impl Backend {
                         .call(
                             "session.own_block",
                             Some(json!({ "session_id": session_id, "block_ids": [block_id], "mode": "take" })),
+                        )
+                        .await;
+                    let theme = self.current_theme_spec();
+                    let _ = c
+                        .call(
+                            &format!("{TERMINAL_CREATOR}.set_theme"),
+                            Some(json!({
+                                "session_id": session_id,
+                                "block_id": block_id,
+                                "args": {
+                                    "foreground": theme.fg_hex(),
+                                    "background": theme.bg_hex(),
+                                    "cursor": theme.cursor_hex(),
+                                    "scheme": theme.scheme(),
+                                }
+                            })),
                         )
                         .await;
                 }
@@ -1662,6 +1920,7 @@ async fn run_herdr_terminal_stream(
     host_id: String,
     block_id: String,
     state: Arc<LiveTerminalState>,
+    default_theme: Arc<RwLock<TerminalThemeSpec>>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut attempts = 0u32;
@@ -1693,8 +1952,9 @@ async fn run_herdr_terminal_stream(
             state.remote_cols.lock().map(|c| *c).unwrap_or(100),
             state.remote_rows.lock().map(|r| *r).unwrap_or(32),
         );
+        let display = default_theme.read().ok().map(|t| *t);
 
-        match client.attach_terminal(&block_id, cols, rows, 2000).await {
+        match client.attach_terminal(&block_id, cols, rows, 2000, display).await {
             Ok(mut attached) => {
                 attempts = 0;
                 let ch = attached.channel;
@@ -1797,12 +2057,13 @@ mod tests {
                 label: "Local HC Test".into(),
                 url: "local://".into(),
                 backend: HostBackend::HerdrCore,
+                jump_host: None,
                 icon: None,
             }],
             ..AppConfig::default()
         };
 
-        let backend = Backend::start(cfg, (0xE6E8EC, 0x17181B, 0x5B9BF8));
+        let backend = Backend::start(cfg, crate::ui::theme::Theme::REX_DARK.terminal_spec());
 
         // 1. Wait for host to come online and populate existing local herdr-core terminals
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
