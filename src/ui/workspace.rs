@@ -17,14 +17,15 @@ use crate::ui::i18n::Lang;
 use crate::ui::icons::{
     hover_tooltip, icon_alert, icon_arrow_down, icon_arrow_up, icon_close, icon_command,
     icon_edit, icon_eye, icon_globe, icon_laptop, icon_plus, icon_refresh, icon_search,
-    icon_settings, icon_sidebar, icon_split_down, icon_split_right, icon_zoom,
+    icon_settings, icon_sidebar, icon_split_down, icon_split_right, icon_win_close,
+    icon_win_maximize, icon_win_minimize, icon_zoom,
 };
 use crate::ui::terminal_view::TerminalView;
 use crate::ui::theme::{program_badge, stacked_program_badges, Theme};
 use gpui::{
     div, ease_out_quint, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement, Context,
     Entity, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, Render,
-    SharedString, Window, WindowAppearance,
+    SharedString, Window, WindowAppearance, WindowControlArea,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1223,6 +1224,7 @@ impl WorkspaceView {
                     .h(px(42.0))
                     .pl(px(if cfg!(target_os = "macos") { 78.0 } else { 12.0 }))
                     .pr(px(10.0))
+                    .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1835,6 +1837,7 @@ impl WorkspaceView {
         host: &HostSnapshot,
         session: &SessionSummary,
         windows: &[WindowView],
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
@@ -1847,13 +1850,16 @@ impl WorkspaceView {
         let sel_wid = self.selected_window_id.clone();
         let ordered_wids: Vec<String> = windows.iter().map(|w| w.window_id.clone()).collect();
         let need_left_traffic_pad = !self.sidebar_open && cfg!(target_os = "macos");
+        let is_windows = cfg!(target_os = "windows");
+        let is_maximized = window.is_maximized();
 
         div()
             .h(px(42.0))
             .w_full()
             .bg(rgb(t.tabbar_bg))
             .pl(px(if need_left_traffic_pad { 78.0 } else { 4.0 }))
-            .pr(px(10.0))
+            .pr(px(if is_windows { 0.0 } else { 10.0 }))
+            .window_control_area(WindowControlArea::Drag)
             .flex()
             .items_center()
             .gap(px(4.0))
@@ -2180,6 +2186,9 @@ impl WorkspaceView {
                             .child(icon_plus(t.text_dim, 14.5))
                     }),
             )
+            .when(is_windows, |el| {
+                el.child(render_windows_caption_controls(is_maximized, t, lang))
+            })
     }
 
     // ---- Level 3: Modern Floating Rounded Split Pane Cards (matching Rex.app!) ----
@@ -4695,6 +4704,70 @@ fn pane_icon_btn(
         .child(icon)
 }
 
+/// Native Windows 11 Minimize / Maximize-Restore / Close caption controls wired to `WindowControlArea`
+/// (enabling Windows 11 Snap Layouts on Maximize hover and native caption hit-testing).
+fn render_windows_caption_controls(is_maximized: bool, t: Theme, lang: Lang) -> impl IntoElement {
+    div()
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .id("win-ctrl-min")
+                .w(px(44.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .window_control_area(WindowControlArea::Min)
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.tab_hover_bg)))
+                .tooltip(hover_tooltip(lang.pick("Minimize", "最小化"), None, t))
+                .on_click(|_, window, _| window.minimize_window())
+                .child(icon_win_minimize(t.text_dim)),
+        )
+        .child(
+            div()
+                .id("win-ctrl-max")
+                .w(px(44.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .window_control_area(WindowControlArea::Max)
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.tab_hover_bg)))
+                .tooltip(hover_tooltip(
+                    if is_maximized {
+                        lang.pick("Restore", "还原")
+                    } else {
+                        lang.pick("Maximize", "最大化")
+                    },
+                    None,
+                    t,
+                ))
+                .on_click(|_, window, _| window.zoom_window())
+                .child(icon_win_maximize(is_maximized, t.text_dim)),
+        )
+        .child(
+            div()
+                .id("win-ctrl-close")
+                .w(px(46.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(t.text_dim))
+                .window_control_area(WindowControlArea::Close)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0xE81123)).text_color(rgb(0xFFFFFF)))
+                .tooltip(hover_tooltip(lang.pick("Close", "关闭"), None, t))
+                .on_click(|_, window, _| window.remove_window())
+                .child(icon_win_close()),
+        )
+}
+
 impl Focusable for WorkspaceView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.root_focus.clone()
@@ -4702,8 +4775,11 @@ impl Focusable for WorkspaceView {
 }
 
 impl Render for WorkspaceView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
+        let lang = self.lang();
+        let is_windows = cfg!(target_os = "windows");
+        let is_maximized = window.is_maximized();
         let active_host = self
             .selected_host_id
             .as_deref()
@@ -4726,7 +4802,7 @@ impl Render for WorkspaceView {
                 .or_else(|| windows.first())
                 .cloned();
 
-            let tab_bar = self.render_tab_bar(&host, &session, &windows, cx);
+            let tab_bar = self.render_tab_bar(&host, &session, &windows, window, cx);
             let body: AnyElement = if let Some(win) = active_win {
                 let pane_count = win.terminal_blocks().len();
                 if let Some(zoomed) = win.zoomed_block_id.as_deref() {
@@ -4804,31 +4880,54 @@ impl Render for WorkspaceView {
                 .flex_1()
                 .h_full()
                 .bg(rgb(t.workspace_bg))
-                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .when(is_windows, |el| {
+                    el.child(
+                        div()
+                            .h(px(42.0))
+                            .w_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .child(render_windows_caption_controls(is_maximized, t, lang)),
+                    )
+                })
                 .child(
                     div()
-                        .size_full()
-                        .rounded(px(12.0))
-                        .bg(rgb(t.pane_bg))
-                        .border_1()
-                        .border_color(rgb(t.border_subtle))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(10.0))
+                        .flex_1()
+                        .w_full()
+                        .p(px(10.0))
+                        .when(is_windows, |el| el.pt(px(2.0)))
                         .child(
                             div()
-                                .text_size(px(16.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(t.text))
-                                .child("Retty"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(rgb(t.text_dim))
-                                .child("Connecting to Rex… or open Settings (⚙ / ⌘,) to add Tailscale or SSH hosts."),
+                                .size_full()
+                                .rounded(px(12.0))
+                                .bg(rgb(t.pane_bg))
+                                .border_1()
+                                .border_color(rgb(t.border_subtle))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.text))
+                                        .child("Retty"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(rgb(t.text_dim))
+                                        .child(lang.pick(
+                                            "Connecting… or open Settings (⌘,) to add Rex or herdr-core hosts.",
+                                            "正在连接… 或打开设置添加 Rex / herdr-core 主机。",
+                                        )),
+                                ),
                         ),
                 )
                 .into_any_element()

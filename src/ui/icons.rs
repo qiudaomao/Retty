@@ -44,6 +44,12 @@ const SVG_ARROW_UP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1
 
 const SVG_ARROW_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 6.2 8 9.8 11.5 6.2"/></svg>"#;
 
+const SVG_WIN_MINIMIZE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round"><line x1="3.5" y1="8.5" x2="12.5" y2="8.5"/></svg>"#;
+
+const SVG_WIN_MAXIMIZE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.3" stroke-linejoin="round"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg>"#;
+
+const SVG_WIN_RESTORE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="8" height="8" rx="1"/><path d="M5.5 5V3.8A.8.8 0 0 1 6.3 3h6a.8.8 0 0 1 .8.8v6a.8.8 0 0 1-.8.8H11"/></svg>"#;
+
 fn svg_icon(data: &'static [u8], size_px: f32, color: u32) -> impl IntoElement {
     svg()
         .data(data)
@@ -119,6 +125,29 @@ pub fn icon_arrow_up(color: u32, size_px: f32) -> impl IntoElement {
 
 pub fn icon_arrow_down(color: u32, size_px: f32) -> impl IntoElement {
     svg_icon(SVG_ARROW_DOWN, size_px, color)
+}
+
+#[allow(dead_code)]
+pub fn icon_win_close() -> impl IntoElement {
+    svg().data(SVG_CLOSE).w(px(12.0)).h(px(12.0)).flex_shrink_0()
+}
+
+#[allow(dead_code)]
+pub fn icon_win_minimize(color: u32) -> impl IntoElement {
+    svg_icon(SVG_WIN_MINIMIZE, 12.0, color)
+}
+
+#[allow(dead_code)]
+pub fn icon_win_maximize(maximized: bool, color: u32) -> impl IntoElement {
+    svg_icon(
+        if maximized {
+            SVG_WIN_RESTORE
+        } else {
+            SVG_WIN_MAXIMIZE
+        },
+        12.0,
+        color,
+    )
 }
 
 /// Sleek native-styled hover tooltip showing a label and optional shortcut badge.
