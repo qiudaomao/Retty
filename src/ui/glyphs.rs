@@ -267,9 +267,9 @@ pub fn rex_program_icon(
 }
 
 /// Render stacked Rex icons for a tab (or session) containing multiple panes.
-/// Shows up to 3 overlapping rounded-square brand cards separated by a crisp ring.
-/// When `fill_duplicates` is true (e.g. for multi-pane tabs), 2 or 3 panes running the same
-/// program still render 2 or 3 stacked cards so the stack visibly reflects pane count.
+/// Shows up to 4 overlapping rounded-square brand cards separated by a crisp ring.
+/// When `fill_duplicates` is true (e.g. for multi-pane tabs), 2–4 panes running the same
+/// program still render 2–4 stacked cards so the stack visibly reflects pane count.
 pub fn rex_stacked_icons(
     programs: &[String],
     size_px: f32,
@@ -278,7 +278,8 @@ pub fn rex_stacked_icons(
     plain_tile_fg: u32,
     fill_duplicates: bool,
 ) -> impl IntoElement {
-    // Preserve order of panes (primary/focused first); prefer distinct icons up to 3
+    const MAX_STACK: usize = 4;
+    // Preserve order of panes (primary/focused first); prefer distinct icons up to 4
     let mut picked: Vec<String> = Vec::new();
     let mut seen_keys: Vec<Option<&'static str>> = Vec::new();
     let mut leftovers: Vec<String> = Vec::new();
@@ -287,7 +288,7 @@ pub fn rex_stacked_icons(
         if !seen_keys.contains(&key) {
             seen_keys.push(key);
             picked.push(p.clone());
-            if picked.len() == 3 {
+            if picked.len() == MAX_STACK {
                 break;
             }
         } else {
@@ -296,7 +297,7 @@ pub fn rex_stacked_icons(
     }
     if fill_duplicates {
         for p in leftovers {
-            if picked.len() >= 3 {
+            if picked.len() >= MAX_STACK {
                 break;
             }
             picked.push(p);
@@ -312,7 +313,7 @@ pub fn rex_stacked_icons(
             .child(rex_program_icon(&picked[0], size_px, plain_tile_bg, plain_tile_fg));
     }
 
-    let step = (size_px * 0.56).round();
+    let step = (size_px * 0.44).round();
     let ring = 1.5f32;
     let outer = size_px + ring * 2.0;
     let total_w = outer + step * (picked.len() - 1) as f32;

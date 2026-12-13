@@ -2089,7 +2089,7 @@ impl WorkspaceView {
                                     .truncate()
                                     .child(title),
                             )
-                            .when(pane_count > 3, |el| {
+                            .when(pane_count > 4, |el| {
                                 el.child(
                                     div()
                                         .px(px(5.0))
@@ -2098,7 +2098,7 @@ impl WorkspaceView {
                                         .bg(rgb(t.sidebar_active))
                                         .text_size(px(9.5))
                                         .text_color(rgb(t.accent))
-                                        .child(format!("+{}", pane_count - 3)),
+                                        .child(format!("+{}", pane_count - 4)),
                                 )
                             })
                             .when_some(top_state.as_deref(), |el, st| match st {
