@@ -5580,9 +5580,10 @@ impl WorkspaceView {
                             .flex()
                             .flex_col()
                             .gap(px(14.0))
-                            // Windows shortcut preset selector (Rex Windows default vs Mac-like Alt)
-                            .child({
-                                let cur_preset = self.config.windows_shortcut_preset;
+                            // Windows/Linux shortcut preset selector (Rex default vs Mac-like Alt) — hidden on macOS
+                            .when(!cfg!(target_os = "macos"), |el| {
+                                el.child({
+                                    let cur_preset = self.config.windows_shortcut_preset;
                                 div()
                                     .w_full()
                                     .px(px(12.0))
@@ -5693,6 +5694,7 @@ impl WorkspaceView {
                                                 }),
                                             ),
                                     )
+                                })
                             })
                             .children(categories.into_iter().map(|cat| {
                                 let cat_label = match cat {
