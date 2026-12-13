@@ -2542,23 +2542,10 @@ impl WorkspaceView {
         let sc_settings = self.shortcut_hint(AppAction::OpenSettings);
         let sc_hosts = self.shortcut_hint(AppAction::ManageHosts);
 
-        let sidebar_glass_bg = if t.dark {
-            rgba((t.sidebar_bg << 8) | 0xB4)
-        } else {
-            rgba((t.sidebar_bg << 8) | 0xA8)
-        };
-        let sidebar_right_hairline = if t.dark {
-            rgba(0xFFFFFF10)
-        } else {
-            rgba(0x00000010)
-        };
         let inner = div()
             .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .bg(sidebar_glass_bg)
-            .border_r_1()
-            .border_color(sidebar_right_hairline)
             .flex()
             .flex_col()
             // Top bar matching Rex.app button placement:
@@ -9425,15 +9412,9 @@ impl Render for WorkspaceView {
                 body
             };
 
-            let workspace_glass_bg = if t.dark {
-                rgba((t.workspace_bg << 8) | 0xC2)
-            } else {
-                rgba((t.workspace_bg << 8) | 0xB8)
-            };
             div()
                 .flex_1()
                 .h_full()
-                .bg(workspace_glass_bg)
                 .flex()
                 .flex_col()
                 .overflow_hidden()
@@ -9449,15 +9430,9 @@ impl Render for WorkspaceView {
                 )
                 .into_any_element()
         } else {
-            let workspace_glass_bg = if t.dark {
-                rgba((t.workspace_bg << 8) | 0xC2)
-            } else {
-                rgba((t.workspace_bg << 8) | 0xB8)
-            };
             div()
                 .flex_1()
                 .h_full()
-                .bg(workspace_glass_bg)
                 .flex()
                 .flex_col()
                 .when(is_windows, |el| {
@@ -9542,10 +9517,16 @@ impl Render for WorkspaceView {
         let active_drag_mode = self.floating_drag.as_ref().map(|d| d.mode);
         let active_split_horiz = self.split_drag.as_ref().map(|d| d.is_horizontal);
 
+        let root_glass_bg = if t.dark {
+            rgba((t.workspace_bg << 8) | 0xB8)
+        } else {
+            rgba((t.workspace_bg << 8) | 0xAE)
+        };
         div()
             .id("retty-root")
             .relative()
             .size_full()
+            .bg(root_glass_bg)
             .track_focus(&self.root_focus)
             .capture_key_down(cx.listener(Self::handle_global_key))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
