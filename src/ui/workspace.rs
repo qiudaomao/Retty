@@ -2881,9 +2881,9 @@ impl WorkspaceView {
                                 el.child(
                                     div()
                                         .id(SharedString::from(format!("sess-end-{hid}")))
-                                        .h(px(6.0))
+                                        .h(px(3.0))
                                         .w_full()
-                                        .rounded(px(3.0))
+                                        .rounded(px(2.0))
                                         .drag_over::<DragSession>(move |style, drag, _, _| {
                                             if drag.host_id == hid_end_chk {
                                                 style.border_t_2().border_color(rgb(t.accent))
@@ -2936,12 +2936,12 @@ impl WorkspaceView {
                         div()
                             .flex()
                             .flex_col()
-                            .when(idx > 0, |el| el.mt(px(12.0)))
+                            .when(idx > 0, |el| el.mt(px(5.0)))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("host-row-{hid}")))
                                     .group(host_group.clone())
-                                    .h(px(28.0))
+                                    .h(px(26.0))
                                     .pl(px(11.0))
                                     .pr(px(8.0))
                                     .rounded(px(8.0))
