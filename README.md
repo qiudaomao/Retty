@@ -12,6 +12,9 @@
   <img src="docs/screen-shots/screenshot.png" alt="Retty on macOS" width="900" />
 </p>
 
+> [!NOTE]
+> **Project Scope**: Retty is primarily a **personal project** tailored to my own workflow and visual preferences. Its main goal is clean cross-platform compatibility with multiple `rex` and `herdr-core` servers (macOS, Windows, and Linux). There are **no plans to support Rex's Lua extension system**, and UI/UX details are tuned according to personal taste rather than strict 1:1 parity with the official Rex client.
+
 ---
 
 ## What Makes Retty Different
