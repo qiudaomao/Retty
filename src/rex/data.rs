@@ -30,6 +30,8 @@ pub struct LiveTerminalState {
     pub remote_rows: Mutex<u16>,
     /// Most recent viewport size computed by the UI so initial attaches/reconnects use real dimensions.
     pub desired_size: Mutex<Option<(u16, u16)>>,
+    /// Most recent physical device-pixel cell dimensions (`logical_cell * scale_factor`) for HiDPI Kitty Graphics.
+    pub desired_cell_px: Mutex<(u32, u32)>,
     /// Incremented whenever a fresh snapshot is restored, a stream reconnects, or a remote resize arrives.
     pub stream_gen: AtomicU64,
     /// Optional transient upload/paste progress or error banner shown inside the terminal view.
@@ -50,6 +52,7 @@ impl LiveTerminalState {
             remote_cols: Mutex::new(cols),
             remote_rows: Mutex::new(rows),
             desired_size: Mutex::new(None),
+            desired_cell_px: Mutex::new((8, 16)),
             stream_gen: AtomicU64::new(0),
             upload_status: Mutex::new(None),
         })
@@ -71,6 +74,21 @@ impl LiveTerminalState {
 
     pub fn desired_size(&self) -> Option<(u16, u16)> {
         self.desired_size.lock().ok().and_then(|d| *d)
+    }
+
+    pub fn set_desired_cell_px(&self, cell_w: u32, cell_h: u32) {
+        if cell_w > 0 && cell_h > 0 {
+            if let Ok(mut d) = self.desired_cell_px.lock() {
+                *d = (cell_w, cell_h);
+            }
+        }
+    }
+
+    pub fn desired_cell_px(&self) -> (u32, u32) {
+        self.desired_cell_px
+            .lock()
+            .map(|d| *d)
+            .unwrap_or((8, 16))
     }
 
     pub fn set_upload_status(&self, msg: Option<String>) {
@@ -402,6 +420,8 @@ fn apply_snapshot(state: &LiveTerminalState, bytes: &[u8], default_colors: (u32,
         restored.set_default_colors(default_colors.0, default_colors.1, default_colors.2);
         let (cols, rows) = restored.size();
         if cols > 0 && rows > 0 {
+            let (cw, ch) = state.desired_cell_px();
+            restored.resize(cols, rows, cw, ch);
             if let Ok(mut rc) = state.remote_cols.lock() {
                 *rc = cols;
             }
@@ -425,16 +445,21 @@ pub(crate) fn handle_stream_message(state: &LiveTerminalState, msg: &Value) {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u16;
         let rows = msg.get("rows").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+        let (fallback_cw, fallback_ch) = state.desired_cell_px();
         let cw = msg
             .get("cell_width_px")
             .or_else(|| msg.get("cell_w"))
             .and_then(|v| v.as_u64())
-            .unwrap_or(8) as u32;
+            .map(|v| v as u32)
+            .filter(|&v| v > 0)
+            .unwrap_or(fallback_cw);
         let ch = msg
             .get("cell_height_px")
             .or_else(|| msg.get("cell_h"))
             .and_then(|v| v.as_u64())
-            .unwrap_or(16) as u32;
+            .map(|v| v as u32)
+            .filter(|&v| v > 0)
+            .unwrap_or(fallback_ch);
         if cols > 0 && rows > 0 {
             if let Ok(mut rc) = state.remote_cols.lock() {
                 *rc = cols;

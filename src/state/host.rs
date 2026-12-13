@@ -2113,6 +2113,7 @@ impl Backend {
             } => {
                 if let Some(state) = self.terminal_state(&host_id, &block_id) {
                     state.set_desired_size(cols, rows);
+                    state.set_desired_cell_px(cell_w, cell_h);
                 }
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     let client = rt.client.lock().await.clone();
@@ -2177,6 +2178,7 @@ impl Backend {
             HostCommand::ResizeBlock { host_id, session_id, block_id, cols, rows, cell_w, cell_h } => {
                 if let Some(state) = self.terminal_state(&host_id, &block_id) {
                     state.set_desired_size(cols, rows);
+                    state.set_desired_cell_px(cell_w, cell_h);
                 }
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     let client = rt.client.lock().await.clone();
@@ -3634,7 +3636,8 @@ async fn run_herdr_terminal_stream(
                     *rr = init_rows;
                 }
                 if let Ok(mut vt) = state.vt.lock() {
-                    vt.resize(init_cols, init_rows, 0, 0);
+                    let (cw, ch) = state.desired_cell_px();
+                    vt.resize(init_cols, init_rows, cw, ch);
                 }
                 state.bump_stream_gen();
                 state.set_status(StreamStatus::Live);
@@ -3665,7 +3668,8 @@ async fn run_herdr_terminal_stream(
                                         *rr = r;
                                     }
                                     if let Ok(mut vt) = state.vt.lock() {
-                                        vt.resize(c, r, 0, 0);
+                                        let (cw, ch) = state.desired_cell_px();
+                                        vt.resize(c, r, cw, ch);
                                     }
                                     state.rerender();
                                 }

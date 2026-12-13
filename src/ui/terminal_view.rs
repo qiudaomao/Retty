@@ -80,6 +80,7 @@ struct CanvasMetrics {
     origin_y: f32,
     cell_w: f32,
     cell_h: f32,
+    scale_factor: f32,
     pad_x: f32,
     pad_y: f32,
     fit_cols: u16,
@@ -118,7 +119,7 @@ pub struct TerminalView {
     pub windows_shortcut_preset: WindowsShortcutPreset,
     pub focused_pane: bool,
 
-    last_sent_size: Option<(u16, u16)>,
+    last_sent_size: Option<(u16, u16, u32, u32)>,
     pending_resize: Option<(u16, u16, u32, u32)>,
     resize_task: Option<Task<()>>,
     was_live: bool,
@@ -299,9 +300,10 @@ impl TerminalView {
         if cols < 4 || rows < 2 {
             return;
         }
-        let cell_w = self.metrics.cell_w.round().max(1.0) as u32;
-        let cell_h = self.metrics.cell_h.round().max(1.0) as u32;
-        self.last_sent_size = Some((cols, rows));
+        let scale = self.metrics.scale_factor.max(1.0);
+        let cell_w = (self.metrics.cell_w * scale).round().max(1.0) as u32;
+        let cell_h = (self.metrics.cell_h * scale).round().max(1.0) as u32;
+        self.last_sent_size = Some((cols, rows, cell_w, cell_h));
         self.pending_resize = None;
         self.resize_task = None;
         self.backend.send(HostCommand::TakeOverBlock {
@@ -360,17 +362,18 @@ impl TerminalView {
             return;
         }
         let (x_px, y_px, _, _) = self.metrics.hit_test(pos);
-        let sw = (self.metrics.fit_cols as f32 * self.metrics.cell_w).round().max(1.0) as u32;
-        let sh = (self.metrics.fit_rows as f32 * self.metrics.cell_h).round().max(1.0) as u32;
-        let cw = self.metrics.cell_w.round().max(1.0) as u32;
-        let ch = self.metrics.cell_h.round().max(1.0) as u32;
+        let scale = self.metrics.scale_factor.max(1.0);
+        let sw = (self.metrics.fit_cols as f32 * self.metrics.cell_w * scale).round().max(1.0) as u32;
+        let sh = (self.metrics.fit_rows as f32 * self.metrics.cell_h * scale).round().max(1.0) as u32;
+        let cw = (self.metrics.cell_w * scale).round().max(1.0) as u32;
+        let ch = (self.metrics.cell_h * scale).round().max(1.0) as u32;
         if let Some(bytes) = self.state.encode_mouse(
             action,
             button,
             Self::mods_bits(mods),
             any_pressed,
-            x_px,
-            y_px,
+            x_px * scale,
+            y_px * scale,
             sw,
             sh,
             cw,
@@ -625,6 +628,7 @@ impl TerminalView {
             return;
         }
         self.state.set_desired_size(cols, rows);
+        self.state.set_desired_cell_px(cell_w, cell_h);
 
         let became_live = is_live && !self.was_live;
         let stream_reset = stream_gen != self.last_stream_gen && (frame_cols, frame_rows) != (cols, rows);
@@ -640,7 +644,7 @@ impl TerminalView {
         if !is_live {
             return;
         }
-        if self.last_sent_size == Some((cols, rows)) {
+        if self.last_sent_size == Some((cols, rows, cell_w, cell_h)) {
             self.pending_resize = None;
             self.resize_task = None;
             return;
@@ -648,7 +652,7 @@ impl TerminalView {
 
         // Send immediately on first fit / tab switch / reconnect / activation so there is zero lag.
         if self.last_sent_size.is_none() {
-            self.last_sent_size = Some((cols, rows));
+            self.last_sent_size = Some((cols, rows, cell_w, cell_h));
             self.pending_resize = None;
             self.resize_task = None;
             self.backend.send(HostCommand::ResizeBlock {
@@ -674,8 +678,8 @@ impl TerminalView {
             let _ = this.update(cx, |view, _| {
                 if let Some((c, r, cw, ch)) = view.pending_resize.take() {
                     view.resize_task = None;
-                    if view.last_sent_size != Some((c, r)) {
-                        view.last_sent_size = Some((c, r));
+                    if view.last_sent_size != Some((c, r, cw, ch)) {
+                        view.last_sent_size = Some((c, r, cw, ch));
                         view.backend.send(HostCommand::ResizeBlock {
                             host_id: view.host_id.clone(),
                             session_id: view.session_id.clone(),
@@ -977,11 +981,15 @@ impl Render for TerminalView {
                             0
                         };
 
+                        let scale_factor = window.scale_factor().max(1.0);
+                        let phys_cell_w = (cell_w * scale_factor).round().max(1.0) as u32;
+                        let phys_cell_h = (cell_h * scale_factor).round().max(1.0) as u32;
                         let m = CanvasMetrics {
                             origin_x: f32::from(canvas_bounds.origin.x),
                             origin_y: f32::from(canvas_bounds.origin.y),
                             cell_w,
                             cell_h,
+                            scale_factor,
                             pad_x: eff_pad_x,
                             pad_y,
                             fit_cols,
@@ -993,8 +1001,8 @@ impl Render for TerminalView {
                             view.sync_size_with_rex(
                                 fit_cols,
                                 fit_rows,
-                                cell_w.round() as u32,
-                                cell_h.round() as u32,
+                                phys_cell_w,
+                                phys_cell_h,
                                 is_live,
                                 window_active,
                                 stream_gen,
@@ -1385,23 +1393,27 @@ fn paint_kitty_layer(
     row_start: u16,
     window: &mut Window,
 ) {
+    // `libghostty-vt` reports Kitty Graphics placement pixel dimensions & cell offsets in
+    // physical backing pixels (matching Ghostty's HiDPI `cell_width_px` / `cell_height_px`).
+    // Convert back to GPUI logical points by dividing by `window.scale_factor()` so Retina /
+    // HiDPI images (e.g. `terminal-browser`) render at exact 1:1 native pixel sharpness & scale.
+    let inv_scale = 1.0 / window.scale_factor().max(1.0);
     for (p, img) in items {
         if p.layer != layer {
             continue;
         }
-        let x = ox + p.viewport_col as f32 * cell_w + p.cell_offset_x as f32;
-        let y = oy + (p.viewport_row - row_start as i32) as f32 * cell_h + p.cell_offset_y as f32;
-        let dest = bounds(
-            point(px(x), px(y)),
-            size(px(p.pixel_width as f32), px(p.pixel_height as f32)),
-        );
+        let dest_w = p.pixel_width as f32 * inv_scale;
+        let dest_h = p.pixel_height as f32 * inv_scale;
+        let x = ox + p.viewport_col as f32 * cell_w + p.cell_offset_x as f32 * inv_scale;
+        let y = oy + (p.viewport_row - row_start as i32) as f32 * cell_h + p.cell_offset_y as f32 * inv_scale;
+        let dest = bounds(point(px(x), px(y)), size(px(dest_w), px(dest_h)));
         // Compute full image bounds aligned to source crop if a sub-rect is requested
         let img_sz = img.size(0);
         let full_w = img_sz.width.0.max(1) as f32;
         let full_h = img_sz.height.0.max(1) as f32;
         let image_bounds = if p.src_w > 0 && p.src_h > 0 && (p.src_x > 0 || p.src_y > 0 || p.src_w as f32 != full_w || p.src_h as f32 != full_h) {
-            let sx = p.pixel_width as f32 / p.src_w as f32;
-            let sy = p.pixel_height as f32 / p.src_h as f32;
+            let sx = dest_w / p.src_w as f32;
+            let sy = dest_h / p.src_h as f32;
             bounds(
                 point(px(x - p.src_x as f32 * sx), px(y - p.src_y as f32 * sy)),
                 size(px(full_w * sx), px(full_h * sy)),
