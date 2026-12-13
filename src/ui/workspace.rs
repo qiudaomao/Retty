@@ -44,6 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const SIDEBAR_WIDTH: f32 = 244.0;
+const PANE_CORNER_RADIUS: f32 = if cfg!(target_os = "macos") { 12.0 } else { 15.0 };
 #[cfg(target_os = "macos")]
 const FONT_CHOICES: &[&str] = &["Menlo", "SF Mono", "JetBrains Mono", "Fira Code", "Hack"];
 #[cfg(target_os = "windows")]
@@ -4466,8 +4467,8 @@ impl WorkspaceView {
         let can_zoom = pane_count > 1 || is_zoomed;
         let can_float = pane_count > 1 || is_floating;
 
-        // Each split pane is an opaque, physically elevated Rex-style rounded-[12px] card
-        // floating cleanly over the frosted-glass workspace backdrop with layered soft shadows.
+        // Each split pane is an opaque, subtly lifted Rex-style rounded card
+        // with a tight, refined elevation shadow that doesn't bleed heavily into the sidebar.
         let pane_border = if is_floating {
             if is_focused {
                 rgb(t.accent).into()
@@ -4475,23 +4476,23 @@ impl WorkspaceView {
                 rgb(t.border).into()
             }
         } else if t.dark {
-            rgba(0xFFFFFF18)
+            rgba(0xFFFFFF15)
         } else {
-            rgba(0x00000014)
+            rgba(0x00000012)
         };
         let pane_shadows: Vec<BoxShadow> = if is_floating {
             vec![
                 BoxShadow {
-                    color: rgba(if t.dark { 0x00000080 } else { 0x00000028 }).into(),
-                    offset: point(px(0.0), px(12.0)),
-                    blur_radius: px(28.0),
+                    color: rgba(if t.dark { 0x00000066 } else { 0x00000022 }).into(),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(20.0),
                     spread_radius: px(-2.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: rgba(if t.dark { 0x00000066 } else { 0x00000018 }).into(),
-                    offset: point(px(0.0), px(2.0)),
-                    blur_radius: px(6.0),
+                    color: rgba(if t.dark { 0x00000048 } else { 0x00000014 }).into(),
+                    offset: point(px(0.0), px(1.5)),
+                    blur_radius: px(4.0),
                     spread_radius: px(0.0),
                     inset: false,
                 },
@@ -4499,16 +4500,16 @@ impl WorkspaceView {
         } else if t.dark {
             vec![
                 BoxShadow {
-                    color: rgba(0x00000064).into(),
-                    offset: point(px(0.0), px(5.0)),
-                    blur_radius: px(16.0),
-                    spread_radius: px(-2.0),
+                    color: rgba(0x00000032).into(),
+                    offset: point(px(0.0), px(2.0)),
+                    blur_radius: px(7.0),
+                    spread_radius: px(-1.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: rgba(0x00000050).into(),
+                    color: rgba(0x00000036).into(),
                     offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(3.0),
+                    blur_radius: px(2.0),
                     spread_radius: px(0.0),
                     inset: false,
                 },
@@ -4516,24 +4517,17 @@ impl WorkspaceView {
         } else {
             vec![
                 BoxShadow {
-                    color: rgba(0x0000001A).into(),
-                    offset: point(px(0.0), px(4.0)),
-                    blur_radius: px(14.0),
+                    color: rgba(0x00000012).into(),
+                    offset: point(px(0.0), px(2.5)),
+                    blur_radius: px(8.0),
                     spread_radius: px(-1.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: rgba(0x00000016).into(),
+                    color: rgba(0x00000010).into(),
                     offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(3.0),
+                    blur_radius: px(2.0),
                     spread_radius: px(0.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba(0x0000000D).into(),
-                    offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(1.0),
-                    spread_radius: px(0.5),
                     inset: false,
                 },
             ]
@@ -4543,7 +4537,7 @@ impl WorkspaceView {
             .group(pane_group.clone())
             .relative()
             .size_full()
-            .rounded(px(12.0))
+            .rounded(px(PANE_CORNER_RADIUS))
             .bg(rgb(t.pane_bg))
             .border_1()
             .border_color(pane_border)
@@ -9285,7 +9279,7 @@ impl Render for WorkspaceView {
                         // All panes in this tab are currently floating — keep a clean subtle backdrop.
                         div()
                             .size_full()
-                            .rounded(px(12.0))
+                            .rounded(px(PANE_CORNER_RADIUS))
                             .border_1()
                             .border_color(rgb(t.border_subtle))
                             .into_any_element()
@@ -9295,7 +9289,7 @@ impl Render for WorkspaceView {
                     } else {
                         div()
                             .size_full()
-                            .rounded(px(12.0))
+                            .rounded(px(PANE_CORNER_RADIUS))
                             .bg(rgb(t.pane_bg))
                             .flex()
                             .items_center()
@@ -9386,7 +9380,7 @@ impl Render for WorkspaceView {
             } else {
                 div()
                     .size_full()
-                    .rounded(px(12.0))
+                    .rounded(px(PANE_CORNER_RADIUS))
                     .bg(rgb(t.pane_bg))
                     .flex()
                     .items_center()
@@ -9456,7 +9450,7 @@ impl Render for WorkspaceView {
                         .child(
                             div()
                                 .size_full()
-                                .rounded(px(12.0))
+                                .rounded(px(PANE_CORNER_RADIUS))
                                 .bg(rgb(t.pane_bg))
                                 .border_1()
                                 .border_color(rgb(t.border_subtle))
@@ -9522,11 +9516,21 @@ impl Render for WorkspaceView {
         } else {
             rgba((t.workspace_bg << 8) | 0xAE)
         };
+        let linux_csd_rounded = cfg!(target_os = "linux")
+            && matches!(window.window_decorations(), gpui::Decorations::Client { .. })
+            && !is_maximized
+            && !is_fullscreen;
         div()
             .id("retty-root")
             .relative()
             .size_full()
             .bg(root_glass_bg)
+            .when(linux_csd_rounded, |el| {
+                el.rounded(px(16.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(if t.dark { rgba(0xFFFFFF18) } else { rgba(0x00000018) })
+            })
             .track_focus(&self.root_focus)
             .capture_key_down(cx.listener(Self::handle_global_key))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {

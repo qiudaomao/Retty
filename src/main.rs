@@ -16,7 +16,7 @@ use crate::ui::theme::Theme;
 use crate::ui::workspace::WorkspaceView;
 use gpui::{
     point, px, size, App, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, prelude::*,
+    WindowDecorations, WindowOptions, prelude::*,
 };
 
 #[cfg(target_os = "macos")]
@@ -55,6 +55,11 @@ fn main() {
                     WindowBackgroundAppearance::MicaBackdrop
                 } else {
                     WindowBackgroundAppearance::Blurred
+                },
+                window_decorations: if cfg!(target_os = "linux") {
+                    Some(WindowDecorations::Client)
+                } else {
+                    None
                 },
                 titlebar: Some(TitlebarOptions {
                     title: Some("Retty".into()),
