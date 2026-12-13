@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screen-shots/screenshot.png" alt="Retty Screenshot" width="900" />
+  <img src="docs/screen-shots/screenshot.png" alt="Retty on macOS" width="900" />
 </p>
 
 ---
@@ -19,6 +19,12 @@
 - **Native GPUI + `libghostty-vt`** — Rex client UI rewritten natively in Rust/GPUI on top of Ghostty's VT core for fast GPU rendering, Kitty keyboard/graphics, and CJK IME on **macOS, Windows, and Linux**.
 - **Herdr-Style 3-Level Layout** — Clean hierarchy (`Hosts → Sessions` sidebar, capsule `Tabs`, and tiled/floating `Split Panes`) built for managing many local, remote, and AI-agent terminals at once.
 - **Dual Backend (`Rex` + `herdr-core`)** — Connect to both `rex` and `herdr-core` servers side by side in the same window with unified tabs, splits, theme sync, and live agent status badges.
+
+## Screenshots
+
+| Windows | Linux (Wayland) |
+| :---: | :---: |
+| ![Retty on Windows](docs/screen-shots/snapshot_windows.png) | ![Retty on Linux](docs/screen-shots/snapshot_linux.png) |
 
 ## Key Features
 
@@ -31,7 +37,7 @@
   - Waiting / Activity (`Eye`) popover to jump straight to agents waiting for input across all hosts.
   - Clipboard image & file paste (and drag-and-drop) with automatic local/remote upload so you can send screenshots and files directly to terminal agents.
 - **Customizable & Cross-Platform**:
-  - Built-in Action Menu (`⌘⇧P`) and Settings (`⌘,`) with **General** (language switcher: English / 中文, copy on select), **Appearance** (separate Light & Dark themes synced to terminal palette), **Shortcuts** (inline rebinding with conflict detection), and **Hosts** management.
+  - Built-in Action Menu (`⌘⇧P`) and Settings (`⌘,`) with **General** (language switcher: English / 中文, copy on select, GitHub Releases OTA updates with SHA-256 verification), **Appearance** (separate Light & Dark themes synced to terminal palette), **Shortcuts** (inline rebinding with conflict detection), and **Hosts** management.
   - Right-click context menus to rename sessions, tabs, and panes (with native IME support).
 
 ## Default Shortcuts
