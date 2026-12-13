@@ -37,6 +37,34 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
 
     if target_os == "windows" {
+        // Embed assets/Retty.ico into Retty.exe when MSVC's rc.exe is available.
+        let ico_path = manifest_dir.join("assets").join("Retty.ico");
+        println!("cargo:rerun-if-changed=assets/Retty.ico");
+        if ico_path.exists() {
+            if let Ok(out_dir) = env::var("OUT_DIR") {
+                let target_triple = env::var("TARGET").unwrap_or_default();
+                if let Some(rc_tool) = cc::windows_registry::find_tool(&target_triple, "rc.exe") {
+                    let out_path = PathBuf::from(&out_dir);
+                    let rc_file = out_path.join("retty_icon.rc");
+                    let res_file = out_path.join("retty_icon.res");
+                    let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");
+                    let rc_contents = format!("1 ICON \"{ico_escaped}\"\n");
+                    if fs::write(&rc_file, rc_contents).is_ok() {
+                        let status = rc_tool
+                            .to_command()
+                            .arg("/nologo")
+                            .arg("/fo")
+                            .arg(&res_file)
+                            .arg(&rc_file)
+                            .status();
+                        if matches!(status, Ok(s) if s.success()) {
+                            println!("cargo:rustc-link-arg={}", res_file.display());
+                        }
+                    }
+                }
+            }
+        }
+
         // Zig builds `ghostty-vt.dll` + `ghostty-vt.lib` (or static `ghostty-vt.lib`).
         // Keep the exact PE DLL name so Windows' loader finds it at runtime!
         let lib_name = if lib_dir.join("ghostty-vt.lib").exists() {
