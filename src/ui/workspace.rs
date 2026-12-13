@@ -11113,10 +11113,18 @@ impl Render for WorkspaceView {
         let active_drag_mode = self.floating_drag.as_ref().map(|d| d.mode);
         let active_split_horiz = self.split_drag.as_ref().map(|d| d.is_horizontal);
 
-        let root_glass_bg = if t.dark {
+        let root_glass_bg = if cfg!(target_os = "macos") {
+            if t.dark {
+                rgba((t.workspace_bg << 8) | 0xC6)
+            } else {
+                // Higher frosted milk opacity in macOS Light mode so sidebar/tab text stays crisp
+                // even when dark windows or colorful wallpapers sit behind Retty.
+                rgba((t.workspace_bg << 8) | 0xDE)
+            }
+        } else if t.dark {
             rgba((t.workspace_bg << 8) | 0xB8)
         } else {
-            rgba((t.workspace_bg << 8) | 0xAE)
+            rgba((t.workspace_bg << 8) | 0xCC)
         };
         let linux_csd_rounded = cfg!(target_os = "linux")
             && matches!(window.window_decorations(), gpui::Decorations::Client { .. })
