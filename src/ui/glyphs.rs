@@ -893,12 +893,54 @@ pub fn rex_stacked_icons(
     stack
 }
 
+const RETTY_DINO_PNG: &[u8] = include_bytes!("../../assets/retty_dino.png");
+
+fn cached_retty_dino_image() -> Option<Arc<RenderImage>> {
+    static CACHE: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let decoded =
+                image::load_from_memory_with_format(RETTY_DINO_PNG, image::ImageFormat::Png)
+                    .ok()?
+                    .to_rgba8();
+            let (w, h) = decoded.dimensions();
+            let mut pixels = decoded.into_raw();
+            // Convert RGBA -> BGRA for GPUI RenderImage while keeping full alpha transparency.
+            for px in pixels.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            let buf = image::RgbaImage::from_raw(w, h, pixels)?;
+            Some(Arc::new(RenderImage::new(SmallVec::from_elem(
+                image::Frame::new(buf),
+                1,
+            ))))
+        })
+        .clone()
+}
+
+/// Render Retty's standalone transparent triceratops head mark (no background tile),
+/// displayed to the left of the sidebar toggle button on Windows and Linux.
+pub fn retty_dino_icon(size_px: f32) -> impl IntoElement {
+    let mut wrap = div()
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+    if let Some(ri) = cached_retty_dino_image() {
+        wrap = wrap.child(img(ri).w(px(size_px)).h(px(size_px)));
+    }
+    wrap
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn resolves_and_decodes_major_agent_and_process_glyphs() {
+        assert!(cached_retty_dino_image().is_some());
         assert_eq!(resolve_glyph_name("claude-code"), Some("claude"));
         assert_eq!(resolve_glyph_name("antigravity"), Some("antigravity"));
         assert_eq!(resolve_glyph_name("opencode"), Some("opencode"));

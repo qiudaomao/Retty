@@ -16,7 +16,7 @@ use crate::ui::drag::{
     compute_smart_reorder_before, should_insert_after, DragGhostView, DragHost, DragPane,
     DragSession, DragTab,
 };
-use crate::ui::glyphs::{resolve_icon_status_kind, SessionIconCandidate};
+use crate::ui::glyphs::{resolve_icon_status_kind, retty_dino_icon, SessionIconCandidate};
 use crate::ui::i18n::Lang;
 use crate::ui::icons::{
     hover_tooltip, icon_alert, icon_arrow_down, icon_arrow_up, icon_close, icon_command,
@@ -2550,11 +2550,18 @@ impl WorkspaceView {
             .flex()
             .flex_col()
             // Top bar matching Rex.app button placement:
-            // [traffic lights] [sidebar]        [eye] [⌘] [+]
+            // macOS:         [traffic lights] [sidebar]        [eye] [⌘] [+]
+            // Windows/Linux: [dino] [sidebar]                  [eye] [⌘] [+]
             .child(
                 div()
                     .h(px(42.0))
-                    .pl(px(if cfg!(target_os = "macos") && !is_fullscreen { 78.0 } else { 12.0 }))
+                    .pl(px(if cfg!(target_os = "macos") && !is_fullscreen {
+                        78.0
+                    } else if cfg!(target_os = "macos") {
+                        12.0
+                    } else {
+                        10.0
+                    }))
                     .pr(px(0.0))
                     .window_control_area(WindowControlArea::Drag)
                     .flex()
@@ -2562,22 +2569,31 @@ impl WorkspaceView {
                     .justify_between()
                     .child(
                         div()
-                            .id("sidebar-toggle-in")
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded(px(7.0))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                            .tooltip(hover_tooltip(
-                                lang.pick("Hide Sidebar", "隐藏侧边栏"),
-                                sc_sidebar,
-                                t,
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
-                            .child(icon_sidebar(t.text_dim)),
+                            .gap(px(6.0))
+                            .when(!cfg!(target_os = "macos"), |el| {
+                                el.child(retty_dino_icon(20.0))
+                            })
+                            .child(
+                                div()
+                                    .id("sidebar-toggle-in")
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(7.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .tooltip(hover_tooltip(
+                                        lang.pick("Hide Sidebar", "隐藏侧边栏"),
+                                        sc_sidebar,
+                                        t,
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+                                    .child(icon_sidebar(t.text_dim)),
+                            ),
                     )
                     .child(
                         div()
@@ -3481,23 +3497,32 @@ impl WorkspaceView {
             .when(!self.sidebar_open, |el| {
                 el.child(
                     div()
-                        .id("sidebar-toggle-out")
-                        .w(px(26.0))
-                        .h(px(26.0))
-                        .mr(px(2.0))
-                        .rounded(px(7.0))
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(rgb(t.tab_hover_bg)))
-                        .tooltip(hover_tooltip(
-                            lang.pick("Show Sidebar", "显示侧边栏"),
-                            sc_sidebar,
-                            t,
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
-                        .child(icon_sidebar(t.text_dim)),
+                        .gap(px(6.0))
+                        .mr(px(2.0))
+                        .when(!cfg!(target_os = "macos"), |row| {
+                            row.child(retty_dino_icon(20.0))
+                        })
+                        .child(
+                            div()
+                                .id("sidebar-toggle-out")
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(7.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(t.tab_hover_bg)))
+                                .tooltip(hover_tooltip(
+                                    lang.pick("Show Sidebar", "显示侧边栏"),
+                                    sc_sidebar,
+                                    t,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+                                .child(icon_sidebar(t.text_dim)),
+                        ),
                 )
             })
             .child(
@@ -9434,10 +9459,35 @@ impl Render for WorkspaceView {
                         div()
                             .h(px(42.0))
                             .w_full()
+                            .pl(px(10.0))
                             .window_control_area(WindowControlArea::Drag)
                             .flex()
                             .items_center()
-                            .justify_end()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when(!self.sidebar_open, |row| {
+                                        row.child(retty_dino_icon(20.0)).child(
+                                            div()
+                                                .id("sidebar-toggle-empty")
+                                                .w(px(26.0))
+                                                .h(px(26.0))
+                                                .rounded(px(7.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.tab_hover_bg)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_sidebar(cx)
+                                                }))
+                                                .child(icon_sidebar(t.text_dim)),
+                                        )
+                                    }),
+                            )
                             .child(render_windows_caption_controls(is_maximized, t, lang)),
                     )
                 })
