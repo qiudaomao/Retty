@@ -13,7 +13,11 @@
 </p>
 
 > [!NOTE]
-> **Project Scope**: Retty is primarily a **personal project** tailored to my own workflow and visual preferences. Its main goal is clean cross-platform compatibility with multiple `rex` and `herdr-core` servers (macOS, Windows, and Linux). There are **no plans to support Rex's Lua extension system**, and UI/UX details are tuned according to personal taste rather than strict 1:1 parity with the official Rex client.
+> **Why Retty Exists & Scope**: Retty is primarily a **personal project** built around two practical frustrations:
+> 1. The official Rex client's flat 2-level layout crowds all tabs together, which quickly feels cluttered across many workspaces and agents — hence Retty's 3-level (`Hosts → Sessions → Tabs / Panes`) organization.
+> 2. I also run servers on `herdr-core` and hadn't found a `herdr-core` client that felt comfortable for daily use — so Retty unifies multiple `rex` and `herdr-core` servers in one cross-platform client (macOS, Windows, and Linux).
+>
+> There are **no plans to support Rex's Lua extension system**, and UI/UX details are tuned purely to personal taste rather than strict 1:1 parity with the official Rex client.
 
 ---
 
