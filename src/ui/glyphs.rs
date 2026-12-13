@@ -342,6 +342,23 @@ fn cached_glyph_image(spec: GlyphSpec, tint_rgb: u32) -> Option<Arc<RenderImage>
     Some(ri)
 }
 
+/// Render a standalone monochrome template glyph (e.g. `"github"`) tinted to `tint_rgb`, without a card tile.
+pub fn rex_tinted_glyph(name: &str, size_px: f32, tint_rgb: u32) -> impl IntoElement {
+    let mut wrap = div()
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+    if let Some(spec) = lookup_spec(name) {
+        if let Some(ri) = cached_glyph_image(spec, tint_rgb) {
+            wrap = wrap.child(img(ri).w(px(size_px)).h(px(size_px)));
+        }
+    }
+    wrap
+}
+
 /// Render a single Rex brand program icon card (e.g. Claude orange, Antigravity blue, Neovim green, etc.).
 pub fn rex_program_icon(
     program: &str,

@@ -21,7 +21,8 @@ use crate::ui::drag::{
     DragSession, DragTab,
 };
 use crate::ui::glyphs::{
-    program_accent_color, resolve_icon_status_kind, retty_dino_icon, SessionIconCandidate,
+    program_accent_color, resolve_icon_status_kind, retty_dino_icon, rex_tinted_glyph,
+    SessionIconCandidate,
 };
 use crate::ui::i18n::Lang;
 use crate::ui::icons::{
@@ -10059,9 +10060,26 @@ impl WorkspaceView {
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(t.text_dim))
-                            .opacity(0.78)
+                            .id("about-github-link")
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.accent))
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .tooltip(hover_tooltip(
+                                lang.pick("Open on GitHub", "在 GitHub 中打开"),
+                                None,
+                                t,
+                            ))
+                            .on_click(|_, _, cx| {
+                                cx.open_url("https://github.com/qiudaomao/Retty");
+                            })
+                            .child(rex_tinted_glyph("github", 13.5, t.accent))
                             .child("github.com/qiudaomao/Retty"),
                     )
                     .child(
