@@ -2973,11 +2973,21 @@ pub fn program_name(meta: Option<&BlockMeta>) -> String {
     let proc = clean(m.process.as_deref().unwrap_or(""));
     let argv0 = m.argv0.as_deref().map(clean).unwrap_or_default();
     let shells = ["zsh", "bash", "fish", "sh", "nu", "pwsh", "powershell", "cmd", "login"];
-    if !argv0.is_empty() && argv0 != proc && !shells.contains(&proc.as_str()) {
+    let resolved = if !argv0.is_empty() && argv0 != proc && !shells.contains(&proc.as_str()) {
         argv0
     } else {
         proc
+    };
+    if resolved == "java" {
+        let title_lc = m.title.to_ascii_lowercase();
+        let has_leaf = title_lc
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "leaf" || tok == "leafmc");
+        if has_leaf {
+            return "leaf".into();
+        }
     }
+    resolved
 }
 
 pub fn display_program(meta: Option<&BlockMeta>) -> String {
@@ -2991,6 +3001,7 @@ pub fn display_program(meta: Option<&BlockMeta>) -> String {
         "python" | "python3" => "Python".into(),
         "node" => "Node".into(),
         "cargo" => "Cargo".into(),
+        "leaf" | "leafmc" => "Leaf".into(),
         other => other.to_string(),
     }
 }

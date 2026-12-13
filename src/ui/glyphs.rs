@@ -75,6 +75,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "kakoune" => Some(GlyphSpec { name: "kakoune", png: include_bytes!("../../assets/glyphs/rex_glyph_kakoune.png"), colored: true, card_bg: Some(0x1E1E1E), card_fg: Some(0xFFFFFF) }),
         "kiro" => Some(GlyphSpec { name: "kiro", png: include_bytes!("../../assets/glyphs/rex_glyph_kiro.png"), colored: false, card_bg: Some(0x9040F8), card_fg: Some(0xFFFFFF) }),
         "kube" => Some(GlyphSpec { name: "kube", png: include_bytes!("../../assets/glyphs/rex_glyph_kube.png"), colored: false, card_bg: Some(0x326CE5), card_fg: Some(0xFFFFFF) }),
+        "leaf" => Some(GlyphSpec { name: "leaf", png: include_bytes!("../../assets/glyphs/rex_glyph_leaf.png"), colored: true, card_bg: Some(0x0B1E17), card_fg: Some(0xFFFFFF) }),
         "llama-cpp" => Some(GlyphSpec { name: "llama-cpp", png: include_bytes!("../../assets/glyphs/rex_glyph_llama_cpp.png"), colored: false, card_bg: Some(0x1F1F1F), card_fg: Some(0xFFFFFF) }),
         "log" => Some(GlyphSpec { name: "log", png: include_bytes!("../../assets/glyphs/rex_glyph_log.png"), colored: false, card_bg: Some(0x5B6770), card_fg: Some(0xFFFFFF) }),
         "mastra" => Some(GlyphSpec { name: "mastra", png: include_bytes!("../../assets/glyphs/rex_glyph_mastra.png"), colored: false, card_bg: Some(0x000000), card_fg: Some(0xFFFFFF) }),
@@ -167,6 +168,9 @@ pub fn resolve_glyph_name(program: &str) -> Option<&'static str> {
     }
     if p.starts_with("python") {
         return Some("python");
+    }
+    if p == "leaf" || p.starts_with("leaf-") || p.starts_with("leafmc") {
+        return Some("leaf");
     }
     if p == "cargo" || p.starts_with("cargo-") {
         return lookup_spec("cargo")
@@ -602,9 +606,13 @@ mod tests {
         assert_eq!(resolve_glyph_name("rustc.exe"), Some("rust"));
         assert_eq!(resolve_glyph_name("rustup"), Some("rust"));
         assert_eq!(resolve_glyph_name("rust-analyzer"), Some("rust"));
+        assert_eq!(resolve_glyph_name("leaf"), Some("leaf"));
+        assert_eq!(resolve_glyph_name("leaf.exe"), Some("leaf"));
+        assert_eq!(resolve_glyph_name("leaf-1.21.4"), Some("leaf"));
+        assert_eq!(resolve_glyph_name("leafmc"), Some("leaf"));
         assert_eq!(resolve_glyph_name("zsh"), Some("terminal"));
         assert_eq!(resolve_glyph_name("unknown-tool-xyz"), None);
-        for name in ["claude", "antigravity", "opencode", "codex", "gemini", "neovim", "node", "python", "cargo", "rust", "terminal", "btop", "docker"] {
+        for name in ["claude", "antigravity", "opencode", "codex", "gemini", "neovim", "node", "python", "cargo", "rust", "leaf", "terminal", "btop", "docker"] {
             let spec = lookup_spec(name).expect(name);
             assert!(cached_glyph_image(spec, spec.card_fg.unwrap_or(0xFFFFFF)).is_some(), "failed to decode {name}");
         }
