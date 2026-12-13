@@ -30,6 +30,8 @@ fn main() {
             ("macos", "x86_64") => native_dir.join("macos-x86_64"),
             ("windows", "x86_64") => native_dir.join("windows-x86_64"),
             ("windows", "aarch64") => native_dir.join("windows-arm64"),
+            ("linux", "x86_64") => native_dir.join("linux-x86_64"),
+            ("linux", "aarch64") => native_dir.join("linux-arm64"),
             _ => native_dir.join(format!("{target_os}-{target_arch}")),
         }
     };
@@ -100,6 +102,32 @@ fn main() {
             }
         } else {
             println!("cargo:rustc-link-lib=static={lib_name}");
+        }
+    } else if target_os == "linux" {
+        if lib_dir.join("libghostty_vt.so").exists() {
+            println!("cargo:rustc-link-lib=dylib=ghostty_vt");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
+            if let Ok(out_dir) = env::var("OUT_DIR") {
+                let out_path = PathBuf::from(out_dir);
+                let profile_dir = out_path
+                    .ancestors()
+                    .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("build"))
+                    .and_then(|b| b.parent());
+                if let Some(profile_dir) = profile_dir {
+                    let src = lib_dir.join("libghostty_vt.so");
+                    let _ = fs::copy(&src, profile_dir.join("libghostty_vt.so"));
+                    let deps_dir = profile_dir.join("deps");
+                    if deps_dir.exists() {
+                        let _ = fs::copy(&src, deps_dir.join("libghostty_vt.so"));
+                    }
+                }
+            }
+        } else if lib_dir.join("libghostty-vt.a").exists() {
+            println!("cargo:rustc-link-lib=static=ghostty-vt");
+        } else {
+            println!("cargo:rustc-link-lib=static=ghostty_vt");
         }
     } else {
         println!("cargo:rustc-link-lib=dylib=ghostty_vt");

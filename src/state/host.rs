@@ -3483,6 +3483,18 @@ mod tests {
 
     #[test]
     fn live_local_rex_and_remote_discovery() {
+        let local_rex_exists = crate::rex::transport::discover_local_rex_socket()
+            .map(|p| p.exists())
+            .unwrap_or(false)
+            || std::process::Command::new("rex")
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        if !local_rex_exists {
+            eprintln!("skipping live_local_rex_and_remote_discovery: local rex not installed/running");
+            return;
+        }
         let rex_id = format!("test-rex-{}", uuid::Uuid::new_v4().simple());
         let hc_id = format!("test-hc-disc-{}", uuid::Uuid::new_v4().simple());
         let mut hosts = vec![HostConfig {

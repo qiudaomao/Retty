@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 
 anyhow = "1"
 async-channel = "2"

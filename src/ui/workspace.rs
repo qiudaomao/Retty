@@ -3139,7 +3139,7 @@ impl WorkspaceView {
         let sel_wid = self.selected_window_id.clone();
         let ordered_wids: Vec<String> = windows.iter().map(|w| w.window_id.clone()).collect();
         let need_left_traffic_pad = !self.sidebar_open && cfg!(target_os = "macos") && !window.is_fullscreen();
-        let is_windows = cfg!(target_os = "windows");
+        let is_windows = !cfg!(target_os = "macos");
         let is_maximized = window.is_maximized();
         let hov_wid = self.hovered_tab_id.clone();
 
@@ -5493,8 +5493,8 @@ impl WorkspaceView {
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(t.text))
                                                     .child(lang.pick(
-                                                        "Windows Shortcut Preset",
-                                                        "Windows 快捷键预设",
+                                                        "Windows / Linux Shortcut Preset",
+                                                        "Windows / Linux 快捷键预设",
                                                     )),
                                             )
                                             .child(
@@ -8519,7 +8519,7 @@ impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let lang = self.lang();
-        let is_windows = cfg!(target_os = "windows");
+        let is_windows = !cfg!(target_os = "macos");
         let is_maximized = window.is_maximized();
         let is_fullscreen = window.is_fullscreen();
         let active_host = self
