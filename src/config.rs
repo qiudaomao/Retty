@@ -143,6 +143,16 @@ impl HostConfig {
     }
 }
 
+/// Animated glow style around a pane's icon while its process/agent is `working`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkingIconEffect {
+    #[default]
+    Comet,
+    Breathe,
+    Off,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -171,6 +181,12 @@ pub struct AppConfig {
     /// Automatically copy selected terminal text to clipboard when mouse selection ends.
     #[serde(default = "default_true")]
     pub copy_on_select: bool,
+    /// Curve each pane card's top-left border smoothly around the floating process/agent icon.
+    #[serde(default = "default_true")]
+    pub pane_icon_cutout: bool,
+    /// Animated light effect around a pane's icon while its process/agent is `working`.
+    #[serde(default)]
+    pub working_icon_effect: WorkingIconEffect,
     /// Shortcut preset on Windows/Linux (`"rex"` default or `"alt"` Mac-like).
     #[serde(default)]
     pub windows_shortcut_preset: WindowsShortcutPreset,
@@ -311,6 +327,8 @@ impl Default for AppConfig {
             language: default_language(),
             sidebar_open: true,
             copy_on_select: true,
+            pane_icon_cutout: true,
+            working_icon_effect: WorkingIconEffect::default(),
             windows_shortcut_preset: WindowsShortcutPreset::default(),
             last_host_id: None,
             last_session_id: None,

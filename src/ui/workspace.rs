@@ -1,6 +1,6 @@
 use crate::config::{
     normalize_host_url_for_backend, normalize_jump_host, split_inline_jump, AppAction, AppConfig,
-    HostBackend, HostConfig, Shortcut, WindowsShortcutPreset,
+    HostBackend, HostConfig, Shortcut, WindowsShortcutPreset, WorkingIconEffect,
 };
 use crate::discovery::DiscoveredRemote;
 use crate::herdr::client::local_herdr_available;
@@ -41,11 +41,11 @@ use crate::updater::{
 };
 use gpui::{
     canvas, div, ease_out_quint, point, prelude::*, px, relative, rgb, rgba, Animation,
-    AnimationExt, AnyElement, Bounds, ClipboardItem, Context, DragMoveEvent, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
-    Point, Render, ScrollHandle, SharedString, UTF16Selection, Window, WindowAppearance,
-    WindowControlArea,
+    AnimationExt, AnyElement, Bounds, BoxShadow, ClipboardItem, Context, DragMoveEvent,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, Render, ScrollHandle, SharedString, UTF16Selection, Window,
+    WindowAppearance, WindowControlArea,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -354,7 +354,7 @@ fn paint_working_icon_comet(
     let y0 = f32::from(rect.origin.y) + 1.5;
     let w = (f32::from(rect.size.width) - 3.0).max(2.0);
     let h = (f32::from(rect.size.height) - 3.0).max(2.0);
-    let r = 7.5f32;
+    let r = (w * 0.30).clamp(5.5, 7.6);
 
     // 1. Subtle orbital guide ring around the icon
     {
@@ -451,6 +451,136 @@ fn paint_working_icon_comet(
     paint_dot(hx, hy, 3.2, (color_rgb << 8) | head_glow_a, window);
     let head_core = lerp_rgb_u32(color_rgb, 0xFFFFFF, if is_dark { 0.85 } else { 0.72 });
     paint_dot(hx, hy, 1.45, (head_core << 8) | 0xF5, window);
+}
+
+/// Build a closed rounded-rectangle stroked path for the full-perimeter breathing ring.
+fn build_rounded_ring_path(
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    stroke_w: f32,
+) -> Option<gpui::Path> {
+    const K: f32 = 0.552_284_75;
+    let r = r.min(w * 0.48).min(h * 0.48).max(1.0);
+    let xr = x0 + w;
+    let yb = y0 + h;
+    let mut pb = PathBuilder::stroke(px(stroke_w));
+    pb.move_to(point(px(x0 + r), px(y0)));
+    pb.line_to(point(px(xr - r), px(y0)));
+    pb.cubic_bezier_to(
+        point(px(xr), px(y0 + r)),
+        point(px(xr - r + K * r), px(y0)),
+        point(px(xr), px(y0 + r - K * r)),
+    );
+    pb.line_to(point(px(xr), px(yb - r)));
+    pb.cubic_bezier_to(
+        point(px(xr - r), px(yb)),
+        point(px(xr), px(yb - r + K * r)),
+        point(px(xr - r + K * r), px(yb)),
+    );
+    pb.line_to(point(px(x0 + r), px(yb)));
+    pb.cubic_bezier_to(
+        point(px(x0), px(yb - r)),
+        point(px(x0 + r - K * r), px(yb)),
+        point(px(x0), px(yb - r + K * r)),
+    );
+    pb.line_to(point(px(x0), px(y0 + r)));
+    pb.cubic_bezier_to(
+        point(px(x0 + r), px(y0)),
+        point(px(x0), px(y0 + r - K * r)),
+        point(px(x0 + r - K * r), px(y0)),
+    );
+    pb.close();
+    pb.build().ok()
+}
+
+/// Paint a smooth full-perimeter luminous breathing ring around a rounded-square pane icon.
+fn paint_working_icon_breathe(
+    rect: Bounds<Pixels>,
+    progress: f32,
+    color_rgb: u32,
+    is_dark: bool,
+    window: &mut Window,
+) {
+    let x0 = f32::from(rect.origin.x) + 1.5;
+    let y0 = f32::from(rect.origin.y) + 1.5;
+    let w = (f32::from(rect.size.width) - 3.0).max(2.0);
+    let h = (f32::from(rect.size.height) - 3.0).max(2.0);
+    let r = (w * 0.30).clamp(5.5, 7.6);
+    // Smooth cosine breath: 0.0 -> 1.0 -> 0.0
+    let breath = 0.5 - 0.5 * (progress * std::f32::consts::TAU).cos();
+
+    // 1. Wide ambient aura
+    let aura_w = 3.2 + 2.4 * breath;
+    let aura_a = ((if is_dark { 0.10 + 0.24 * breath } else { 0.08 + 0.18 * breath }) * 255.0) as u32;
+    if let Some(p) = build_rounded_ring_path(x0, y0, w, h, r, aura_w) {
+        window.paint_path(p, rgba((color_rgb << 8) | aura_a.min(255)));
+    }
+    // 2. Mid optical bloom ring
+    let bloom_w = 1.8 + 1.3 * breath;
+    let bloom_a = ((if is_dark { 0.18 + 0.36 * breath } else { 0.14 + 0.28 * breath }) * 255.0) as u32;
+    if let Some(p) = build_rounded_ring_path(x0, y0, w, h, r, bloom_w) {
+        window.paint_path(p, rgba((color_rgb << 8) | bloom_a.min(255)));
+    }
+    // 3. Crisp luminous core rim (warms gently toward white at peak breath)
+    let core_w = 1.0 + 0.65 * breath;
+    let core_a = ((0.34 + 0.62 * breath) * 255.0) as u32;
+    let core_rgb = lerp_rgb_u32(
+        color_rgb,
+        0xFFFFFF,
+        breath * breath * if is_dark { 0.55 } else { 0.42 },
+    );
+    if let Some(p) = build_rounded_ring_path(x0, y0, w, h, r, core_w) {
+        window.paint_path(p, rgba((core_rgb << 8) | core_a.min(255)));
+    }
+}
+
+fn render_working_icon_effect(
+    effect: WorkingIconEffect,
+    anim_id: SharedString,
+    color_rgb: u32,
+    is_dark: bool,
+    left_px: f32,
+    top_px: f32,
+    size_px: f32,
+) -> Option<AnyElement> {
+    let duration_ms = match effect {
+        WorkingIconEffect::Comet => 1450,
+        WorkingIconEffect::Breathe => 1900,
+        WorkingIconEffect::Off => return None,
+    };
+    Some(
+        div()
+            .absolute()
+            .left(px(left_px))
+            .top(px(top_px))
+            .w(px(size_px))
+            .h(px(size_px))
+            .with_animation(
+                anim_id,
+                Animation::new(Duration::from_millis(duration_ms)).repeat(),
+                move |wrap, delta| {
+                    wrap.child(
+                        canvas(
+                            |_, _, _| {},
+                            move |rect, _, window, _| match effect {
+                                WorkingIconEffect::Comet => {
+                                    paint_working_icon_comet(rect, delta, color_rgb, is_dark, window);
+                                }
+                                WorkingIconEffect::Breathe => {
+                                    paint_working_icon_breathe(rect, delta, color_rgb, is_dark, window);
+                                }
+                                WorkingIconEffect::Off => {}
+                            },
+                        )
+                        .size_full(),
+                    )
+                },
+            )
+            .into_any_element(),
+    )
 }
 #[cfg(target_os = "macos")]
 const FONT_CHOICES: &[&str] = &["Menlo", "SF Mono", "JetBrains Mono", "Fira Code", "Hack"];
@@ -5786,11 +5916,16 @@ impl WorkspaceView {
         let pane_is_working = pane_state == Some("working");
         let pane_has_unseen = meta.is_some_and(|m| m.unseen && !is_focused);
         let pane_icon_badge = resolve_icon_status_kind(pane_state, pane_has_unseen);
+        let use_cutout = self.config.pane_icon_cutout;
+        let working_effect = self.config.working_icon_effect;
         let working_comet_rgb = program_accent_color(&prog, t.dark, t.working);
-        let working_comet_id = SharedString::from(format!("pane-comet-{hid}-{bid}"));
+        let working_comet_id = SharedString::from(format!(
+            "pane-glow-{hid}-{bid}-{:?}",
+            working_effect
+        ));
 
-        // Each split pane is an opaque, subtly lifted Rex-style notched card whose top-left
-        // contour wraps cleanly around the floating process/agent icon with conformal shadow & border.
+        // Each split pane is an opaque, subtly lifted Rex-style card — either with the signature
+        // top-left icon cutout contour or a classic rounded rectangle depending on user preference.
         let pane_border: Hsla = if drop_preview_zone.is_some() {
             rgb(t.accent).into()
         } else if is_floating {
@@ -5806,6 +5941,84 @@ impl WorkspaceView {
         };
         let pane_fill_rgb = t.pane_bg;
         let pane_dark = t.dark;
+        let classic_shadows: Vec<BoxShadow> = if is_floating {
+            vec![
+                BoxShadow {
+                    color: rgba(if t.dark { 0x00000066 } else { 0x00000022 }).into(),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(20.0),
+                    spread_radius: px(-2.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(if t.dark { 0x00000048 } else { 0x00000014 }).into(),
+                    offset: point(px(0.0), px(1.5)),
+                    blur_radius: px(4.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
+        } else if t.dark {
+            vec![
+                BoxShadow {
+                    color: rgba(0x00000032).into(),
+                    offset: point(px(0.0), px(2.0)),
+                    blur_radius: px(7.0),
+                    spread_radius: px(-1.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(0x00000036).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(2.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
+        } else {
+            vec![
+                BoxShadow {
+                    color: rgba(0x00000012).into(),
+                    offset: point(px(0.0), px(2.5)),
+                    blur_radius: px(8.0),
+                    spread_radius: px(-1.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(0x00000010).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(2.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
+        };
+        let cutout_working_el = if use_cutout && pane_is_working {
+            render_working_icon_effect(
+                working_effect,
+                working_comet_id.clone(),
+                working_comet_rgb,
+                pane_dark,
+                PANE_CORNER_ICON_INSET - 3.0,
+                PANE_CORNER_ICON_INSET - 3.0,
+                PANE_CORNER_ICON_SIZE + 6.0,
+            )
+        } else {
+            None
+        };
+        let inline_working_el = if !use_cutout && pane_is_working {
+            render_working_icon_effect(
+                working_effect,
+                working_comet_id,
+                working_comet_rgb,
+                pane_dark,
+                -3.0,
+                -3.0,
+                26.0,
+            )
+        } else {
+            None
+        };
         let card = div()
             .id(SharedString::from(format!("pane-{hid}-{bid}")))
             .group(pane_group.clone())
@@ -5813,71 +6026,47 @@ impl WorkspaceView {
             .size_full()
             .flex()
             .flex_col()
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |rect, _, window, _| {
-                        paint_notched_pane_surface(
-                            rect,
-                            pane_fill_rgb,
-                            pane_border,
-                            pane_dark,
-                            is_floating,
-                            window,
-                        );
-                    },
-                )
-                .absolute()
-                .inset_0()
-                .size_full(),
-            )
-            // Floating top-left process/agent icon card sitting inside the notched glass pocket,
-            // complete with its Rex corner status dot badge and orbiting light-tail when `working`.
-            .when(pane_is_working, |el| {
-                let orbit_inset = PANE_CORNER_ICON_INSET - 3.0;
-                let orbit_size = PANE_CORNER_ICON_SIZE + 6.0;
+            .when(use_cutout, |el| {
                 el.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |rect, _, window, _| {
+                            paint_notched_pane_surface(
+                                rect,
+                                pane_fill_rgb,
+                                pane_border,
+                                pane_dark,
+                                is_floating,
+                                window,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+                .when_some(cutout_working_el, |el, glow| el.child(glow))
+                .child(
                     div()
                         .absolute()
-                        .left(px(orbit_inset))
-                        .top(px(orbit_inset))
-                        .w(px(orbit_size))
-                        .h(px(orbit_size))
-                        .with_animation(
-                            working_comet_id,
-                            Animation::new(Duration::from_millis(1450)).repeat(),
-                            move |wrap, delta| {
-                                wrap.child(
-                                    canvas(
-                                        |_, _, _| {},
-                                        move |rect, _, window, _| {
-                                            paint_working_icon_comet(
-                                                rect,
-                                                delta,
-                                                working_comet_rgb,
-                                                pane_dark,
-                                                window,
-                                            );
-                                        },
-                                    )
-                                    .size_full(),
-                                )
-                            },
-                        ),
+                        .left(px(PANE_CORNER_ICON_INSET))
+                        .top(px(PANE_CORNER_ICON_INSET))
+                        .child(pane_corner_badge(
+                            &prog,
+                            PANE_CORNER_ICON_SIZE,
+                            &t,
+                            pane_icon_badge,
+                        )),
                 )
             })
-            .child(
-                div()
-                    .absolute()
-                    .left(px(PANE_CORNER_ICON_INSET))
-                    .top(px(PANE_CORNER_ICON_INSET))
-                    .child(pane_corner_badge(
-                        &prog,
-                        PANE_CORNER_ICON_SIZE,
-                        &t,
-                        pane_icon_badge,
-                    )),
-            )
+            .when(!use_cutout, |el| {
+                el.rounded(px(PANE_CORNER_RADIUS))
+                    .bg(rgb(t.pane_bg))
+                    .border_1()
+                    .border_color(pane_border)
+                    .shadow(classic_shadows)
+                    .overflow_hidden()
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -6019,14 +6208,17 @@ impl WorkspaceView {
                 }
                 this.focus_pane(hid_drop.clone(), sid_drop.clone(), wid_drop.clone(), drag.block_id.clone(), cx);
             }))
-            // Seamless notched pane titlebar: title midline (15px) matches the 22×22 corner icon midline.
+            // Pane titlebar: notched mode aligns midline to the floating 22×22 corner icon;
+            // classic mode renders the 20×20 icon (with badge & working glow) inline inside the header.
             .child(
                 div()
                     .id(SharedString::from(format!("pane-hdr-{bid}")))
-                    .h(px(PANE_HEADER_HEIGHT))
-                    .mb(px((PANE_NOTCH_SIZE - PANE_HEADER_HEIGHT).max(0.0)))
+                    .h(px(if use_cutout { PANE_HEADER_HEIGHT } else { 34.0 }))
+                    .when(use_cutout, |el| {
+                        el.mb(px((PANE_NOTCH_SIZE - PANE_HEADER_HEIGHT).max(0.0)))
+                    })
                     .w_full()
-                    .pl(px(PANE_NOTCH_SIZE + 10.0))
+                    .pl(px(if use_cutout { PANE_NOTCH_SIZE + 10.0 } else { 11.0 }))
                     .pr(px(10.0))
                     .flex()
                     .items_center()
@@ -6101,9 +6293,20 @@ impl WorkspaceView {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .overflow_hidden()
                             .flex()
                             .items_center()
+                            .gap(px(7.5))
+                            .when(!use_cutout, |el| {
+                                el.child(
+                                    div()
+                                        .relative()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .flex_shrink_0()
+                                        .when_some(inline_working_el, |wrap, glow| wrap.child(glow))
+                                        .child(pane_corner_badge(&prog, 20.0, &t, pane_icon_badge)),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -6930,6 +7133,8 @@ impl WorkspaceView {
                 let current_dark_id = self.config.dark_theme.clone();
                 let font_size = self.config.font_size;
                 let current_font = self.config.font_family.clone();
+                let pane_icon_cutout = self.config.pane_icon_cutout;
+                let working_effect = self.config.working_icon_effect;
 
                 let render_theme_card =
                     |th: Theme, active: bool, is_dark_slot: bool, t: Theme, cx: &mut Context<Self>| {
@@ -7144,6 +7349,173 @@ impl WorkspaceView {
                                     .children(Theme::DARK_THEMES.iter().copied().map(|th| {
                                         render_theme_card(th, th.id == current_dark_id, true, t, cx)
                                     })),
+                            ),
+                    )
+                    // Pane corner cutout toggle
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(t.pane_bg))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.text))
+                                            .child(lang.pick(
+                                                "Pane corner icon cutout",
+                                                "窗格左上角图标绕行",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(lang.pick(
+                                                "Curve the pane border smoothly around the top-left icon",
+                                                "窗格边框与阴影绕过左上角图标，关闭则使用常规圆角标题栏",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("toggle-pane-cutout")
+                                    .w(px(38.0))
+                                    .h(px(22.0))
+                                    .p(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgb(if pane_icon_cutout {
+                                        t.accent
+                                    } else {
+                                        t.sidebar_hover
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .when(pane_icon_cutout, |el| el.justify_end())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.pane_icon_cutout =
+                                            !this.config.pane_icon_cutout;
+                                        let _ = this.config.save();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(18.0))
+                                            .h(px(18.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(0xFFFFFF))
+                                            .shadow_xs(),
+                                    ),
+                            ),
+                    )
+                    // Working icon glow style (Orbiting Comet / Breathing Ring / Off)
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(t.pane_bg))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.text))
+                                            .child(lang.pick(
+                                                "Working icon glow",
+                                                "运行态图标光效",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(lang.pick(
+                                                "Animated brand-colored indicator around active pane icons",
+                                                "窗格运行中时图标外圈的品牌色动态光效",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .p(px(2.5))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.sidebar_hover))
+                                    .gap(px(2.0))
+                                    .children(
+                                        [
+                                            (
+                                                WorkingIconEffect::Comet,
+                                                "glow-comet",
+                                                lang.pick("Comet", "旋转光尾"),
+                                            ),
+                                            (
+                                                WorkingIconEffect::Breathe,
+                                                "glow-breathe",
+                                                lang.pick("Breathing", "整圈呼吸灯"),
+                                            ),
+                                            (
+                                                WorkingIconEffect::Off,
+                                                "glow-off",
+                                                lang.pick("Off", "关闭"),
+                                            ),
+                                        ]
+                                        .into_iter()
+                                        .map(|(mode, id, label)| {
+                                            let active = working_effect == mode;
+                                            div()
+                                                .id(id)
+                                                .px(px(9.0))
+                                                .py(px(4.5))
+                                                .rounded(px(6.0))
+                                                .when(active, |el| el.bg(rgb(t.pane_bg)).shadow_xs())
+                                                .text_size(px(11.5))
+                                                .font_weight(if active {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(rgb(if active {
+                                                    t.text
+                                                } else {
+                                                    t.text_dim
+                                                }))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.config.working_icon_effect = mode;
+                                                    let _ = this.config.save();
+                                                    cx.notify();
+                                                }))
+                                                .child(label)
+                                        }),
+                                    ),
                             ),
                     )
                     // Font size stepper
