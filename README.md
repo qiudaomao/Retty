@@ -5,7 +5,11 @@
 <h1 align="center">Retty</h1>
 
 <p align="center">
-  <strong>A native macOS &amp; Windows reactive terminal client built with GPUI and <code>libghostty-vt</code>, featuring a Herdr-style 3-level workspace that talks seamlessly to both Rex and <code>herdr-core</code> servers.</strong>
+  <strong>A native macOS &amp; Windows reactive terminal client built with GPUI and <code>libghostty-vt</code>, with a UI heavily inspired by Rex and a Herdr-style 3-level workspace that talks seamlessly to both Rex and <code>herdr-core</code> servers.</strong>
+</p>
+
+<p align="center">
+  <img src="docs/screen-shots/screenshot.png" alt="Retty Screenshot" width="900" />
 </p>
 
 ---
@@ -14,7 +18,7 @@
 
 Most terminal emulators manage local shells one window at a time; most remote multiplexers lock you into a single protocol or a web wrapper. **Retty** brings together three things in one lightweight native Rust app:
 
-- **Native GPU Rendering (`GPUI` + `libghostty-vt`)** — Reactive GPUI interface paired directly with Ghostty's C/Zig VT core (`libghostty-vt`), giving you smooth 60fps GPU rendering, native `GHOSTSNP` binary snapshot restoration, Kitty keyboard encoding, Kitty Graphics Protocol inline images, and full IME + double-width CJK cursor support on both **macOS** and **Windows**.
+- **UI Heavily Inspired by Rex + Native GPU Rendering (`GPUI` + `libghostty-vt`)** — Crafted with a clean, Rex-inspired macOS/Windows desktop interface on GPUI and paired directly with Ghostty's C/Zig VT core (`libghostty-vt`), giving you smooth 60fps GPU rendering, native `GHOSTSNP` binary snapshot restoration, Kitty keyboard encoding, Kitty Graphics Protocol inline images, and full IME + double-width CJK cursor support on both **macOS** and **Windows**.
 - **Herdr-Style 3-Level Workspace Layout** — Organizes dozens of concurrent local, remote, and AI-agent terminals into a clean spatial hierarchy instead of flat tab soup:
   1. **Level 1 — Sidebar (`Hosts → Sessions`)**: Multi-host collapsible tree with stacked agent/process badges, live OSC 7501 running/waiting/blocked indicators, drag-to-reorder sessions, and automatic restore of your last active session/tab/pane.
   2. **Level 2 — Unified Capsule Tab Bar (`Windows`)**: Equal-width adaptive capsule tabs with dynamic separators, drag-to-reorder, drag-a-pane-onto-tab to move, or drop onto `+` to break a pane out into its own tab.
@@ -37,20 +41,22 @@ Most terminal emulators manage local shells one window at a time; most remote mu
 
 ## Default Shortcuts
 
-| Action | macOS | Windows / Linux |
-| --- | --- | --- |
-| Action Menu | `⌘⇧P` | `Ctrl+Shift+P` |
-| Settings | `⌘,` | `Ctrl+,` |
-| Toggle Sidebar | `⌘B` | `Ctrl+Shift+B` |
-| New Tab | `⌘T` | `Ctrl+Shift+T` |
-| Previous / Next Tab | `⌘⇧[` / `⌘⇧]` | `Ctrl+PageUp` / `Ctrl+PageDown` |
-| Split Pane Right / Down | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Alt+D` |
-| Clear Terminal & Scrollback | `⌘K` | `Ctrl+Shift+K` |
-| Close Pane | `⌘W` | `Ctrl+Shift+W` |
-| Font Size + / - / Reset | `⌘+` / `⌘-` / `⌘0` | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
-| Toggle Full Screen | `⌃⌘F` | `F11` |
+| Action | macOS | Windows (Rex Default) | Windows (Alt Preset) |
+| --- | --- | --- | --- |
+| Action Menu | `⌘⇧P` | `Ctrl+Shift+P` | `Alt+Shift+P` |
+| Settings | `⌘,` | `Ctrl+,` | `Alt+,` |
+| Toggle Sidebar | `⌘B` | `Ctrl+Shift+B` | `Alt+B` |
+| New Tab | `⌘T` | `Ctrl+Shift+T` | `Alt+T` |
+| Switch to Tab 1–8 / Last | `⌘1`–`⌘9` | `Ctrl+1`–`Ctrl+9` | `Alt+1`–`Alt+9` |
+| Previous / Next Tab | `⌘⇧[` / `⌘⇧]` | `Ctrl+Shift+Tab` / `Ctrl+Tab` | `Alt+Shift+[` / `Alt+Shift+]` |
+| Split Pane Right / Down | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Alt+D` | `Alt+D` / `Alt+Shift+D` |
+| Clear Terminal & Scrollback | `⌘K` | `Ctrl+Shift+K` | `Alt+K` |
+| Close Pane / Close Tab | `⌘W` / `⌘⇧W` | `Ctrl+Shift+W` / `Ctrl+Alt+W` | `Alt+W` / `Alt+Shift+W` |
+| Copy / Paste | `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `Alt+C` / `Alt+V` (or `Ctrl+Shift+C/V`) |
+| Font Size + / - / Reset | `⌘+` / `⌘-` / `⌘0` | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | `Alt++` / `Alt+-` / `Alt+0` |
+| Toggle Full Screen | `⌃⌘F` | `F11` | `F11` |
 
-All shortcuts can be customized in **Settings → Shortcuts** or directly inside the Action Menu.
+On Windows, switch between **Rex Default** (`Ctrl+Shift`) and **Alt (Mac-like)** in **Settings → Shortcuts** to avoid `Ctrl` conflicts inside shells, tmux, and editors. All shortcuts can also be customized individually in **Settings → Shortcuts** or directly inside the Action Menu.
 
 ## Building
 

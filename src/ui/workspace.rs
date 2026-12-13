@@ -477,6 +477,7 @@ pub struct WorkspaceView {
 
     // Top-bar Eye popover (all waiting/active agents across hosts)
     waiting_open: bool,
+    waiting_query: String,
 
     // Top-bar ⌘ Action Menu (command palette with multi-shortcut editing & conflict prompt)
     action_menu_open: bool,
@@ -619,6 +620,7 @@ impl WorkspaceView {
             context_menu: None,
             rename_dialog: None,
             waiting_open: false,
+            waiting_query: String::new(),
             action_menu_open: false,
             action_query: String::new(),
             action_selected_idx: 0,
@@ -1492,6 +1494,7 @@ impl WorkspaceView {
     fn toggle_waiting_popover(&mut self, cx: &mut Context<Self>) {
         self.waiting_open = !self.waiting_open;
         if self.waiting_open {
+            self.waiting_query.clear();
             self.action_menu_open = false;
             self.recording_shortcut = None;
             self.shortcut_conflict = None;
@@ -1518,25 +1521,10 @@ impl WorkspaceView {
 
     fn filtered_actions(&self) -> Vec<AppAction> {
         let lang = self.lang();
-        let q = self.action_query.trim().to_ascii_lowercase();
         AppAction::ALL
             .iter()
             .copied()
-            .filter(|&a| {
-                if q.is_empty() {
-                    return true;
-                }
-                let matches_sc = self
-                    .config
-                    .shortcuts_for(a)
-                    .iter()
-                    .any(|s| s.to_spec().contains(&q));
-                a.title().to_ascii_lowercase().contains(&q)
-                    || lang.action_title(a).to_ascii_lowercase().contains(&q)
-                    || a.category().to_ascii_lowercase().contains(&q)
-                    || lang.action_category(a).to_ascii_lowercase().contains(&q)
-                    || matches_sc
-            })
+            .filter(|&a| action_matches_query(a, &self.config, lang, &self.action_query))
             .collect()
     }
 
@@ -1902,11 +1890,7 @@ impl WorkspaceView {
             return;
         }
         if self.waiting_open {
-            if ks.key.eq_ignore_ascii_case("escape") {
-                self.waiting_open = false;
-                cx.notify();
-                cx.stop_propagation();
-            }
+            self.handle_waiting_key(ev, cx);
             return;
         }
         if self.settings_open.is_some() {
@@ -1916,6 +1900,60 @@ impl WorkspaceView {
         if let Some(action) = self.config.match_action(ks) {
             self.run_action(action, window, cx);
             cx.stop_propagation();
+        }
+    }
+
+    fn handle_waiting_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        cx.stop_propagation();
+        if self.config.match_action(ks) == Some(AppAction::ShowWaiting) {
+            self.waiting_open = false;
+            cx.notify();
+            return;
+        }
+        let is_paste = (ks.modifiers.platform || (ks.modifiers.control && !cfg!(target_os = "macos")))
+            && ks.key.eq_ignore_ascii_case("v");
+        if is_paste {
+            if let Some(item) = cx.read_from_clipboard() {
+                if let Some(text) = item.text() {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        self.waiting_query.push_str(&clean);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+        match ks.key.to_ascii_lowercase().as_str() {
+            "escape" => {
+                if !self.waiting_query.is_empty() {
+                    self.waiting_query.clear();
+                } else {
+                    self.waiting_open = false;
+                }
+                cx.notify();
+            }
+            "backspace" => {
+                if ks.modifiers.platform || ks.modifiers.control {
+                    self.waiting_query.clear();
+                } else {
+                    self.waiting_query.pop();
+                }
+                cx.notify();
+            }
+            _ => {
+                if let Some(ch) = ks.key_char.as_deref() {
+                    if !ks.modifiers.platform
+                        && !ks.modifiers.control
+                        && !ks.modifiers.alt
+                        && !ch.chars().any(|c| c.is_control())
+                    {
+                        self.waiting_query.push_str(ch);
+                        cx.notify();
+                    }
+                }
+            }
         }
     }
 
@@ -1989,9 +2027,29 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        let is_paste = (ks.modifiers.platform || (ks.modifiers.control && !cfg!(target_os = "macos")))
+            && ks.key.eq_ignore_ascii_case("v");
+        if is_paste {
+            if let Some(item) = cx.read_from_clipboard() {
+                if let Some(text) = item.text() {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        self.action_query.push_str(&clean);
+                        self.action_selected_idx = 0;
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
         match ks.key.to_ascii_lowercase().as_str() {
             "escape" => {
-                self.action_menu_open = false;
+                if !self.action_query.is_empty() {
+                    self.action_query.clear();
+                    self.action_selected_idx = 0;
+                } else {
+                    self.action_menu_open = false;
+                }
                 cx.notify();
             }
             "down" => {
@@ -2017,7 +2075,11 @@ impl WorkspaceView {
                 }
             }
             "backspace" => {
-                self.action_query.pop();
+                if ks.modifiers.platform || ks.modifiers.control {
+                    self.action_query.clear();
+                } else {
+                    self.action_query.pop();
+                }
                 self.action_selected_idx = 0;
                 cx.notify();
             }
@@ -3408,9 +3470,19 @@ impl WorkspaceView {
                                                     "working" => el.child(
                                                         div()
                                                             .flex_shrink_0()
-                                                            .text_size(px(10.0))
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::BOLD)
                                                             .text_color(rgb(t.working))
-                                                            .child("···"),
+                                                            .child("···")
+                                                            .with_animation(
+                                                                SharedString::from(format!("tab-work-pulse-{wid}")),
+                                                                Animation::new(Duration::from_millis(1200)).repeat(),
+                                                                |el, delta| {
+                                                                    let alpha = 0.35
+                                                                        + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
+                                                                    el.opacity(alpha)
+                                                                },
+                                                            ),
                                                     ),
                                                     "blocked" => el.child(
                                                         div()
@@ -7039,6 +7111,48 @@ impl WorkspaceView {
             }
         }
 
+        let query_tokens: Vec<String> = self
+            .waiting_query
+            .split_whitespace()
+            .map(|tok| tok.to_ascii_lowercase())
+            .filter(|tok| !tok.is_empty())
+            .collect();
+        let has_query = !query_tokens.is_empty();
+
+        let matches_waiting_query = |item: &ActivityItem| -> bool {
+            if query_tokens.is_empty() {
+                return true;
+            }
+            let status_aliases = match item.state.as_str() {
+                "blocked" => "blocked waiting permission 等待",
+                "error" => "error failed 错误 失败",
+                "working" => "working running active 运行中 工作中",
+                "done" => "done finished 已完成 完成",
+                "idle" => "idle 空闲",
+                _ => "terminal shell 终端",
+            };
+            let hay = format!(
+                "{} {} {} {} {} {} {} {}",
+                item.program,
+                item.title,
+                item.detail,
+                item.host_label,
+                item.session_label,
+                item.tab_label,
+                item.state,
+                status_aliases
+            )
+            .to_ascii_lowercase();
+            query_tokens.iter().all(|tok| hay.contains(tok.as_str()))
+        };
+
+        if has_query {
+            tier_waiting.retain(&matches_waiting_query);
+            tier_working.retain(&matches_waiting_query);
+            tier_done.retain(&matches_waiting_query);
+            tier_idle.retain(&matches_waiting_query);
+        }
+
         // Primary sort: status priority descending; Secondary sort: most recent activity descending!
         let sort_items = |list: &mut Vec<ActivityItem>| {
             list.sort_by(|a, b| {
@@ -7217,6 +7331,64 @@ impl WorkspaceView {
                                     }),
                             ),
                     )
+                    // Keyword filter input bar to quickly find agents/sessions/hosts
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(rgb(t.border_subtle))
+                            .child(
+                                div()
+                                    .h(px(30.0))
+                                    .px(px(9.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(if has_query { t.accent } else { t.border_subtle }))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(icon_search(t.text_dim, 12.5))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(if self.waiting_query.is_empty() { t.text_faint } else { t.text }))
+                                            .truncate()
+                                            .child(if self.waiting_query.is_empty() {
+                                                lang.pick(
+                                                    "Filter agents, sessions, hosts, status…",
+                                                    "输入关键字过滤 Agent、会话、主机、状态…",
+                                                )
+                                                .to_string()
+                                            } else {
+                                                format!("{}▎", self.waiting_query)
+                                            }),
+                                    )
+                                    .when(!self.waiting_query.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .id("waiting-query-clear")
+                                                .w(px(18.0))
+                                                .h(px(18.0))
+                                                .rounded(px(999.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.waiting_query.clear();
+                                                    cx.notify();
+                                                }))
+                                                .child(icon_close(t.text_dim, 10.5)),
+                                        )
+                                    }),
+                            ),
+                    )
                     .child(
                         div()
                             .id("waiting-scroll")
@@ -7241,13 +7413,21 @@ impl WorkspaceView {
                                                 .text_size(px(13.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(t.text_dim))
-                                                .child(lang.pick("No active panes", "当前没有活跃窗格")),
+                                                .child(if has_query {
+                                                    lang.pick("No matching agents or panes", "没有匹配的 Agent 或窗格")
+                                                } else {
+                                                    lang.pick("No active panes", "当前没有活跃窗格")
+                                                }),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(11.5))
                                                 .text_color(rgb(t.text_faint))
-                                                .child(lang.pick("All agents and terminals across online hosts appear here.", "所有在线主机的 Agent 与终端窗格都会按状态与最近时间显示在此处")),
+                                                .child(if has_query {
+                                                    lang.pick("Try another keyword or press Esc to clear.", "试试其他关键字，或按 Esc 清空搜索")
+                                                } else {
+                                                    lang.pick("All agents and terminals across online hosts appear here.", "所有在线主机的 Agent 与终端窗格都会按状态与最近时间显示在此处")
+                                                }),
                                         ),
                                 )
                             })
@@ -7329,28 +7509,55 @@ impl WorkspaceView {
                     .flex_col()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // Search header
+                    // Search header (supports bilingual English + current language & shortcut queries like "cmd t" / "alt t")
                     .child(
                         div()
-                            .h(px(44.0))
+                            .h(px(46.0))
                             .px(px(14.0))
                             .border_b_1()
                             .border_color(rgb(t.border_subtle))
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
-                            .child(icon_command(t.text_dim))
+                            .gap(px(9.0))
+                            .child(icon_search(t.text_dim, 14.0))
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(13.5))
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .text_size(px(13.0))
                                     .text_color(rgb(if self.action_query.is_empty() { t.text_faint } else { t.text }))
+                                    .truncate()
                                     .child(if self.action_query.is_empty() {
-                                        lang.pick("Type an action, click a shortcut to edit, or + to add…", "输入操作名称，点击快捷键修改，或点击 + 添加多个快捷键…").to_string()
+                                        lang.pick(
+                                            "Search actions or shortcuts (e.g. new tab, cmd t, alt t)…",
+                                            "搜索操作或快捷键（支持中英文，如 new tab、cmd t、alt t）…",
+                                        )
+                                        .to_string()
                                     } else {
                                         format!("{}▎", self.action_query)
                                     }),
-                            ),
+                            )
+                            .when(!self.action_query.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .id("action-query-clear")
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(999.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.action_query.clear();
+                                            this.action_selected_idx = 0;
+                                            cx.notify();
+                                        }))
+                                        .child(icon_close(t.text_dim, 11.0)),
+                                )
+                            }),
                     )
                     // Inline Conflict Confirmation Banner when a newly recorded shortcut collides with another action!
                     .when_some(conflict, |el, pending| {
@@ -8697,6 +8904,97 @@ impl Render for WorkspaceView {
     }
 }
 
+/// Normalize modifier aliases for shortcut search tokens (e.g. `⌘` / `command` -> `cmd`).
+fn normalize_shortcut_query_token(tok: &str) -> String {
+    match tok {
+        "command" | "super" | "meta" | "win" | "⌘" => "cmd".into(),
+        "control" | "⌃" => "ctrl".into(),
+        "option" | "opt" | "⌥" => "alt".into(),
+        "⇧" => "shift".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Match an `AppAction` against a free-form search query:
+/// - Always searches BOTH English (`Lang::En`) and the current language (`lang` / `Lang::Zh`)
+///   so English terms like `"new tab"` work even when the UI is in Chinese.
+/// - Matches shortcut queries with spaces or `+` (e.g. `"cmd t"`, `"alt t"`, `"ctrl shift d"`, `"cmd+1"`, `"⌘t"`).
+fn action_matches_query(action: AppAction, config: &AppConfig, lang: Lang, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+
+    // 1. Bilingual text match (English + current language + Chinese + action id)
+    let text_tokens: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
+    let haystack = format!(
+        "{} {} {} {} {} {} {}",
+        action.title(),
+        Lang::En.action_title(action),
+        Lang::Zh.action_title(action),
+        lang.action_title(action),
+        action.category(),
+        lang.action_category(action),
+        action.id().replace('_', " "),
+    )
+    .to_ascii_lowercase();
+    if !text_tokens.is_empty() && text_tokens.iter().all(|tok| haystack.contains(tok)) {
+        return true;
+    }
+
+    // 2. Shortcut match (token-aware so "cmd t" matches "cmd+t" without falsely matching "cmd+shift+p")
+    let raw_sc_tokens: Vec<String> = q
+        .split(|c: char| c.is_whitespace() || c == '+')
+        .filter(|t| !t.is_empty())
+        .map(normalize_shortcut_query_token)
+        .collect();
+    let compact_q: String = q.chars().filter(|c| !c.is_whitespace() && *c != '+').collect();
+
+    for sc in config.shortcuts_for(action) {
+        let mut sc_tokens: Vec<&str> = Vec::with_capacity(5);
+        if sc.platform {
+            sc_tokens.push("cmd");
+        }
+        if sc.control {
+            sc_tokens.push("ctrl");
+        }
+        if sc.alt {
+            sc_tokens.push("alt");
+        }
+        if sc.shift {
+            sc_tokens.push("shift");
+        }
+        sc_tokens.push(sc.key.as_str());
+
+        if !raw_sc_tokens.is_empty()
+            && raw_sc_tokens.iter().all(|qt| {
+                sc_tokens.iter().any(|st| {
+                    if qt.len() == 1 {
+                        *st == qt.as_str()
+                    } else {
+                        *st == qt.as_str() || st.starts_with(qt.as_str())
+                    }
+                })
+            })
+        {
+            return true;
+        }
+
+        let spec_compact: String = sc.to_spec().chars().filter(|c| *c != '+').collect();
+        let caps_compact: String = sc
+            .display_caps()
+            .join("")
+            .to_ascii_lowercase();
+        if !compact_q.is_empty()
+            && (spec_compact == compact_q || caps_compact == compact_q || caps_compact.contains(&compact_q))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8710,5 +9008,24 @@ mod tests {
         assert_eq!(compute_pane_drop_zone(point(px(480.0), px(200.0)), b), PaneDropZone::Right);
         assert_eq!(compute_pane_drop_zone(point(px(300.0), px(115.0)), b), PaneDropZone::Top);
         assert_eq!(compute_pane_drop_zone(point(px(300.0), px(285.0)), b), PaneDropZone::Bottom);
+    }
+
+    #[test]
+    fn action_search_supports_bilingual_and_shortcut_queries() {
+        let mut cfg = AppConfig::default();
+        // Bilingual: English query works even when UI language is Chinese!
+        assert!(action_matches_query(AppAction::NewTab, &cfg, Lang::Zh, "new tab"));
+        assert!(action_matches_query(AppAction::NewTab, &cfg, Lang::Zh, "新建"));
+        assert!(action_matches_query(AppAction::ClearTerminal, &cfg, Lang::Zh, "clear"));
+        assert!(action_matches_query(AppAction::ClearTerminal, &cfg, Lang::Zh, "清除"));
+
+        // Shortcut query with space ("cmd t" / "alt t") matches accurately without false positives
+        cfg.keybindings.insert(AppAction::NewTab.id().into(), vec!["cmd+t".into(), "alt+t".into()]);
+        cfg.keybindings.insert(AppAction::ActionMenu.id().into(), vec!["cmd+shift+p".into()]);
+        assert!(action_matches_query(AppAction::NewTab, &cfg, Lang::Zh, "cmd t"));
+        assert!(action_matches_query(AppAction::NewTab, &cfg, Lang::Zh, "cmd+t"));
+        assert!(action_matches_query(AppAction::NewTab, &cfg, Lang::Zh, "alt t"));
+        assert!(!action_matches_query(AppAction::ActionMenu, &cfg, Lang::Zh, "cmd t"));
+        assert!(action_matches_query(AppAction::ActionMenu, &cfg, Lang::Zh, "cmd shift p"));
     }
 }
