@@ -5,7 +5,7 @@
 <h1 align="center">Retty</h1>
 
 <p align="center">
-  <strong>A native macOS &amp; Windows reactive terminal client built with GPUI and <code>libghostty-vt</code>, with a UI heavily inspired by Rex and a Herdr-style 3-level workspace that talks seamlessly to both Rex and <code>herdr-core</code> servers.</strong>
+  <strong>An unofficial cross-platform Rex client with its UI rewritten in GPUI and <code>libghostty-vt</code> (macOS &amp; Windows), featuring a Herdr-style 3-level layout and dual support for <code>rex</code> and <code>herdr-core</code> servers.</strong>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 Most terminal emulators manage local shells one window at a time; most remote multiplexers lock you into a single protocol or a web wrapper. **Retty** brings together three things in one lightweight native Rust app:
 
-- **UI Heavily Inspired by Rex + Native GPU Rendering (`GPUI` + `libghostty-vt`)** — Crafted with a clean, Rex-inspired macOS/Windows desktop interface on GPUI and paired directly with Ghostty's C/Zig VT core (`libghostty-vt`), giving you smooth 60fps GPU rendering, native `GHOSTSNP` binary snapshot restoration, Kitty keyboard encoding, Kitty Graphics Protocol inline images, and full IME + double-width CJK cursor support on both **macOS** and **Windows**.
+- **Rex Client UI Rewritten in `GPUI` + `libghostty-vt`** — Rebuilds the Rex desktop client UI natively in Rust with GPUI (heavily inspired by Rex's macOS design) and pairs it directly with Ghostty's C/Zig VT core (`libghostty-vt`), giving you smooth 60fps GPU rendering, native `GHOSTSNP` binary snapshot restoration, Kitty keyboard encoding, Kitty Graphics Protocol inline images, and full IME + double-width CJK cursor support on both **macOS** and **Windows**.
 - **Herdr-Style 3-Level Workspace Layout** — Organizes dozens of concurrent local, remote, and AI-agent terminals into a clean spatial hierarchy instead of flat tab soup:
   1. **Level 1 — Sidebar (`Hosts → Sessions`)**: Multi-host collapsible tree with stacked agent/process badges, live OSC 7501 running/waiting/blocked indicators, drag-to-reorder sessions, and automatic restore of your last active session/tab/pane.
   2. **Level 2 — Unified Capsule Tab Bar (`Windows`)**: Equal-width adaptive capsule tabs with dynamic separators, drag-to-reorder, drag-a-pane-onto-tab to move, or drop onto `+` to break a pane out into its own tab.
