@@ -3245,6 +3245,110 @@ pub fn custom_window_label(win: &WindowView) -> Option<&str> {
     }
 }
 
+/// Split a pane/tab title into `(primary_title, optional_gray_subtitle)` matching Rex's header style
+/// (e.g. `("Antigravity", Some("~/proj/android_proj/Retty"))` or `("zsh", Some("~/proj"))`).
+pub fn split_block_title_parts(
+    custom_label: Option<&str>,
+    meta: Option<&BlockMeta>,
+) -> (String, Option<String>) {
+    let pwd = pretty_path(meta.and_then(|m| m.pwd.as_deref())).map(trim_trailing_slash);
+    if let Some(l) = custom_block_label(custom_label) {
+        let sub = pwd.filter(|p| !l.contains(p));
+        return (l.to_string(), sub);
+    }
+    let Some(m) = meta else {
+        return ("Terminal".into(), None);
+    };
+    let disp_prog = display_program(Some(m));
+    if let Some(t) = m.task_title() {
+        let (head, tail) = split_inline_path(t, &disp_prog);
+        let sub = tail.or_else(|| pwd.filter(|p| !head.contains(p)));
+        return (head, sub);
+    }
+    let raw_title = m.title.trim();
+    if !raw_title.is_empty() {
+        if looks_like_path(raw_title) {
+            let clean_path = trim_trailing_slash(
+                pretty_path(Some(raw_title)).unwrap_or_else(|| raw_title.to_string()),
+            );
+            if !disp_prog.is_empty() {
+                return (disp_prog, Some(clean_path));
+            }
+            return (clean_path, None);
+        }
+        let (head, tail) = split_inline_path(raw_title, &disp_prog);
+        let sub = tail.or_else(|| pwd.filter(|p| !head.contains(p)));
+        return (head, sub);
+    }
+    if !disp_prog.is_empty() {
+        return (disp_prog, pwd);
+    }
+    ("Terminal".into(), pwd)
+}
+
+/// Split a tab title into `(primary, optional_gray_subtitle)` for Rex-style two-tone tab labels.
+pub fn split_window_title_parts(
+    win: &WindowView,
+    meta: Option<&BlockMeta>,
+) -> (String, Option<String>) {
+    if let Some(l) = custom_window_label(win) {
+        return (l.to_string(), None);
+    }
+    if let Some(t) = meta.and_then(|m| m.task_title()) {
+        let disp = display_program(meta);
+        return split_inline_path(t, &disp);
+    }
+    split_block_title_parts(None, meta)
+}
+
+fn trim_trailing_slash(mut s: String) -> String {
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) && s != "~/" && s != "~\\" {
+        s.pop();
+    }
+    s
+}
+
+fn looks_like_path(s: &str) -> bool {
+    let t = s.trim();
+    t == "~"
+        || t.starts_with("~/")
+        || t.starts_with("~\\")
+        || t.starts_with('/')
+        || (t.len() >= 3
+            && t.as_bytes()[0].is_ascii_alphabetic()
+            && t.as_bytes()[1] == b':'
+            && (t.as_bytes()[2] == b'\\' || t.as_bytes()[2] == b'/'))
+}
+
+fn split_inline_path(raw: &str, display_prog: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    // Look for a whitespace-delimited path token (e.g. `antigravity ~/proj/Retty/`, `zsh /tmp`, `user@host: ~/work`)
+    let bytes = trimmed.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b' ' {
+            let rest = trimmed[i + 1..].trim();
+            if !rest.is_empty() && looks_like_path(rest) {
+                let mut head = trimmed[..i].trim().trim_end_matches(':').trim().to_string();
+                if !display_prog.is_empty() && head.eq_ignore_ascii_case(display_prog) {
+                    head = display_prog.to_string();
+                }
+                if !head.is_empty() {
+                    let clean_path = trim_trailing_slash(
+                        pretty_path(Some(rest)).unwrap_or_else(|| rest.to_string()),
+                    );
+                    return (head, Some(clean_path));
+                }
+            }
+        }
+    }
+    let head = if !display_prog.is_empty() && trimmed.eq_ignore_ascii_case(display_prog) {
+        display_prog.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    (head, None)
+}
+
 pub fn block_title_with_label(custom_label: Option<&str>, meta: Option<&BlockMeta>) -> String {
     if let Some(l) = custom_block_label(custom_label) {
         return l.to_string();
@@ -3875,5 +3979,39 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(program_name(Some(&leaf_java)), "leaf");
+    }
+
+    #[test]
+    fn splits_pane_title_into_bold_primary_and_gray_subtitle() {
+        let agy = BlockMeta {
+            process: Some("antigravity".into()),
+            title: "antigravity ~/proj/android_proj/Retty/".into(),
+            pwd: Some("/Users/zfu/proj/android_proj/Retty".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            split_block_title_parts(None, Some(&agy)),
+            ("Antigravity".into(), Some("~/proj/android_proj/Retty".into()))
+        );
+
+        let shell_empty_title = BlockMeta {
+            process: Some("zsh".into()),
+            pwd: Some("~/proj/android_proj/Retty/".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            split_block_title_parts(None, Some(&shell_empty_title)),
+            ("zsh".into(), Some("~/proj/android_proj/Retty".into()))
+        );
+
+        let oc = BlockMeta {
+            process: Some("opencode".into()),
+            title: "OC | SSH support for rex".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            split_block_title_parts(None, Some(&oc)),
+            ("OC | SSH support for rex".into(), None)
+        );
     }
 }

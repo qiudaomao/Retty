@@ -9,7 +9,8 @@ use crate::rex::protocol::{status_rank, LayoutNode, SessionSummary, WindowView};
 use crate::state::host::{
     block_title, block_title_with_label, custom_block_label, custom_window_label, display_program,
     format_relative_time, now_epoch_ms, pretty_path, program_name, representative_block,
-    window_title, Backend, BlockMeta, ConnStatus, HostCommand, HostSnapshot,
+    split_block_title_parts, split_window_title_parts, window_title, Backend, BlockMeta,
+    ConnStatus, HostCommand, HostSnapshot,
 };
 use crate::ui::drag::{
     compute_smart_reorder_before, should_insert_after, DragGhostView, DragHost, DragPane,
@@ -3555,6 +3556,7 @@ impl WorkspaceView {
                                             let meta = rep_bid.as_deref().and_then(|id| host.blocks.get(id));
                                             let prog = program_name(meta);
                                             let title = window_title(w, meta);
+                                            let (tab_primary, tab_subtitle) = split_window_title_parts(w, meta);
                                             let term_blocks = w.terminal_blocks();
                                             let pane_count = term_blocks.len();
                                             let mut pane_programs: Vec<String> = Vec::with_capacity(pane_count);
@@ -3767,11 +3769,35 @@ impl WorkspaceView {
                                                         .flex_1()
                                                         .min_w(px(0.0))
                                                         .overflow_hidden()
-                                                        .text_size(px(12.0))
-                                                        .font_weight(if is_sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                                                        .text_color(rgb(if is_sel { t.text } else { t.text_dim }))
-                                                        .truncate()
-                                                        .child(title),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.5))
+                                                        .child(
+                                                            div()
+                                                                .when(tab_subtitle.is_some(), |el| el.flex_shrink_0())
+                                                                .when(tab_subtitle.is_none(), |el| el.min_w(px(0.0)).truncate())
+                                                                .text_size(px(12.0))
+                                                                .font_weight(if is_sel {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::MEDIUM
+                                                                })
+                                                                .text_color(rgb(if is_sel { t.text } else { t.text_dim }))
+                                                                .child(tab_primary),
+                                                        )
+                                                        .when_some(tab_subtitle, |el, sub| {
+                                                            el.child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w(px(0.0))
+                                                                    .overflow_hidden()
+                                                                    .truncate()
+                                                                    .text_size(px(12.0))
+                                                                    .font_weight(FontWeight::NORMAL)
+                                                                    .text_color(rgb(t.text_faint))
+                                                                    .child(sub),
+                                                            )
+                                                        }),
                                                 )
                                                 .when(pane_count > 4, |el| {
                                                     el.child(
@@ -4360,8 +4386,7 @@ impl WorkspaceView {
             .to_string();
         let prog = program_name(meta);
         let title = block_title_with_label(raw_block_label.as_deref(), meta);
-        let pwd = pretty_path(meta.and_then(|m| m.pwd.as_deref()));
-        let subtitle_path = pwd.filter(|p| !title.contains(p) && !p.is_empty());
+        let (pane_primary, subtitle_path) = split_block_title_parts(raw_block_label.as_deref(), meta);
 
         let terminal_entity = self.get_or_create_terminal(&hid, &sid, &bid, cx);
         let drag_pane = DragPane {
@@ -4763,6 +4788,7 @@ impl WorkspaceView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.0))
                             .overflow_hidden()
                             .flex()
                             .items_center()
@@ -4770,21 +4796,36 @@ impl WorkspaceView {
                             .child(program_badge(&prog, &t))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if is_focused { t.text } else { t.text_dim }))
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .when_some(subtitle_path, |el, p| {
-                                el.child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(rgb(t.text_dim))
-                                        .truncate()
-                                        .child(p),
-                                )
-                            }),
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.5))
+                                    .child(
+                                        div()
+                                            .when(subtitle_path.is_some(), |el| el.flex_shrink_0())
+                                            .when(subtitle_path.is_none(), |el| el.min_w(px(0.0)).truncate())
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(if is_focused { t.text } else { t.text_dim }))
+                                            .child(pane_primary),
+                                    )
+                                    .when_some(subtitle_path, |el, p| {
+                                        el.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_color(rgb(t.text_dim))
+                                                .opacity(0.78)
+                                                .truncate()
+                                                .child(p),
+                                        )
+                                    }),
+                            ),
                     )
                     // Rex macOS top-right crisp geometric buttons: hidden when unfocused & not hovered
                     .child(
