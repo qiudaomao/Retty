@@ -2640,36 +2640,46 @@ impl WorkspaceView {
                                             .truncate()
                                             .child(label),
                                     )
-                                    .when_some(top_state.as_deref(), |el, st| match st {
-                                        "working" => el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(t.working))
-                                                .child("···")
-                                                .with_animation(
-                                                    SharedString::from(format!("work-pulse-{hid}-{sid}")),
-                                                    Animation::new(Duration::from_millis(1200)).repeat(),
-                                                    |el, delta| {
-                                                        let alpha = 0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
-                                                        el.opacity(alpha)
-                                                    },
-                                                ),
-                                        ),
-                                        "blocked" => el.child(div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(t.blocked))),
-                                        "error" => el.child(div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(t.error))),
-                                        "done" => el.child(div().flex_shrink_0().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(rgb(t.online))),
-                                        _ => el,
+                                    .when_some(top_state.as_deref(), |el, st| {
+                                        let slot = div()
+                                            .flex_shrink_0()
+                                            .w(px(16.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center();
+                                        match st {
+                                            "working" => el.child(
+                                                slot.text_size(px(11.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(t.working))
+                                                    .child("···")
+                                                    .with_animation(
+                                                        SharedString::from(format!("work-pulse-{hid}-{sid}")),
+                                                        Animation::new(Duration::from_millis(1200)).repeat(),
+                                                        |el, delta| {
+                                                            let alpha = 0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
+                                                            el.opacity(alpha)
+                                                        },
+                                                    ),
+                                            ),
+                                            "blocked" => el.child(slot.child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(t.blocked)))),
+                                            "error" => el.child(slot.child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(t.error)))),
+                                            "done" => el.child(slot.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(rgb(t.online)))),
+                                            _ => el,
+                                        }
                                     })
                                     .when(win_count > 0, |el| {
                                         el.child(
                                             div()
                                                 .flex_shrink_0()
-                                                .px(px(6.0))
-                                                .py(px(1.0))
+                                                .min_w(px(24.0))
+                                                .h(px(18.0))
+                                                .px(px(5.0))
                                                 .rounded(px(99.0))
                                                 .bg(rgb(if is_sel { t.sidebar_bg } else { t.sidebar_hover }))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .text_size(px(10.0))
                                                 .text_color(rgb(t.text_faint))
                                                 .child(format!("{win_count}")),
