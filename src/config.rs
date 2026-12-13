@@ -223,13 +223,38 @@ fn default_font_size() -> f32 {
     13.0
 }
 
-fn default_font_family() -> String {
+pub fn default_font_family() -> String {
     if cfg!(target_os = "macos") {
         "Menlo".to_string()
     } else if cfg!(target_os = "windows") {
         "Consolas".to_string()
     } else {
-        "monospace".to_string()
+        #[cfg(target_os = "linux")]
+        {
+            static DETECTED_MONO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            DETECTED_MONO
+                .get_or_init(|| {
+                    if let Ok(out) = std::process::Command::new("fc-match")
+                        .args(["-f", "%{family}", "monospace"])
+                        .output()
+                    {
+                        if out.status.success() {
+                            let raw = String::from_utf8_lossy(&out.stdout);
+                            if let Some(first) = raw.split(',').next().map(str::trim) {
+                                if !first.is_empty() && !first.eq_ignore_ascii_case("monospace") {
+                                    return first.to_string();
+                                }
+                            }
+                        }
+                    }
+                    "Noto Sans Mono".to_string()
+                })
+                .clone()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            "Noto Sans Mono".to_string()
+        }
     }
 }
 
@@ -902,6 +927,11 @@ impl AppConfig {
             if let Ok(mut cfg) = serde_json::from_str::<Self>(&text) {
                 if cfg.hosts.is_empty() {
                     cfg.hosts.push(HostConfig::local_default());
+                }
+                if cfg.font_family.trim().is_empty()
+                    || cfg.font_family.eq_ignore_ascii_case("monospace")
+                {
+                    cfg.font_family = default_font_family();
                 }
                 // Migrate legacy single `theme` field into separate light_theme / dark_theme
                 if let Some(legacy) = cfg.theme.take() {

@@ -38,7 +38,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const SIDEBAR_WIDTH: f32 = 244.0;
-const FONT_CHOICES: &[&str] = &["Menlo", "SF Mono", "JetBrains Mono", "Cascadia Mono", "Consolas"];
+#[cfg(target_os = "macos")]
+const FONT_CHOICES: &[&str] = &["Menlo", "SF Mono", "JetBrains Mono", "Fira Code", "Hack"];
+#[cfg(target_os = "windows")]
+const FONT_CHOICES: &[&str] = &["Cascadia Mono", "Consolas", "JetBrains Mono", "Fira Code", "Hack"];
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const FONT_CHOICES: &[&str] = &[
+    "Noto Sans Mono",
+    "Fira Code",
+    "Hack",
+    "JetBrains Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Adwaita Mono",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {

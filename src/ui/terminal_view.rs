@@ -18,11 +18,61 @@ use gpui::{
     StrikethroughStyle, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use smallvec::SmallVec;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+fn installed_font_set(window: &Window) -> &'static HashSet<String> {
+    static FONTS: OnceLock<HashSet<String>> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        window
+            .text_system()
+            .all_font_names()
+            .into_iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect()
+    })
+}
+
+/// Resolve `preferred` to a guaranteed-installed monospace font on the current OS so a missing
+/// configured font (e.g. `"JetBrains Mono"` or `"monospace"` on Linux) never falls back to a
+/// proportional system/CJK sans font!
+fn resolve_effective_mono_font(preferred: &str, window: &Window) -> SharedString {
+    let installed = installed_font_set(window);
+    let trimmed = preferred.trim();
+    if !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("monospace")
+        && installed.contains(&trimmed.to_ascii_lowercase())
+    {
+        return SharedString::from(trimmed.to_string());
+    }
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &["Menlo", "SF Mono", "JetBrains Mono", "Fira Code", "Hack", "Monaco", "Courier New"]
+    } else if cfg!(target_os = "windows") {
+        &["Cascadia Mono", "Consolas", "JetBrains Mono", "Fira Code", "Hack", "Courier New"]
+    } else {
+        &[
+            "Noto Sans Mono",
+            "Fira Code",
+            "Hack",
+            "JetBrains Mono",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Adwaita Mono",
+            "Ubuntu Mono",
+            "Source Code Pro",
+            "IBM Plex Mono",
+        ]
+    };
+    for &cand in candidates {
+        if installed.contains(&cand.to_ascii_lowercase()) {
+            return SharedString::from(cand);
+        }
+    }
+    SharedString::from(crate::config::default_font_family())
+}
 
 #[derive(Clone, Copy, Default)]
 struct CanvasMetrics {
@@ -801,22 +851,40 @@ impl Render for TerminalView {
 
         let cjk_fallbacks = if cfg!(target_os = "macos") {
             FontFallbacks::from_fonts(vec![
+                "Menlo".into(),
+                "SF Mono".into(),
                 "PingFang SC".into(),
                 "Hiragino Sans GB".into(),
                 "Apple Color Emoji".into(),
             ])
         } else if cfg!(target_os = "windows") {
             FontFallbacks::from_fonts(vec![
+                "Cascadia Mono".into(),
+                "Consolas".into(),
                 "Microsoft YaHei UI".into(),
                 "SimSun".into(),
                 "Segoe UI Emoji".into(),
             ])
         } else {
-            FontFallbacks::from_fonts(vec!["Noto Sans CJK SC".into(), "Noto Color Emoji".into()])
+            // Put real Linux monospace fonts FIRST before CJK/Emoji so Latin/ASCII/box-drawing
+            // glyphs NEVER fall back to a proportional CJK sans font!
+            FontFallbacks::from_fonts(vec![
+                "Noto Sans Mono".into(),
+                "Fira Code".into(),
+                "Hack".into(),
+                "DejaVu Sans Mono".into(),
+                "Liberation Mono".into(),
+                "Adwaita Mono".into(),
+                "Symbols Nerd Font Mono".into(),
+                "Noto Sans Mono CJK SC".into(),
+                "Noto Sans CJK SC".into(),
+                "Noto Color Emoji".into(),
+            ])
         };
 
+        let effective_family = resolve_effective_mono_font(&self.font_family, window);
         let base_font = Font {
-            family: self.font_family.clone(),
+            family: effective_family,
             features: gpui::FontFeatures::default(),
             fallbacks: Some(cjk_fallbacks),
             weight: FontWeight::NORMAL,
