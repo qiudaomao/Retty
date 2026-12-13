@@ -7,8 +7,8 @@ use crate::herdr::client::local_herdr_available;
 use crate::menu;
 use crate::rex::protocol::{status_rank, LayoutNode, SessionSummary, WindowView};
 use crate::state::host::{
-    block_title, display_program, pretty_path, program_name, representative_block, window_title,
-    Backend, BlockMeta, ConnStatus, HostCommand, HostSnapshot,
+    block_title, display_program, format_relative_time, now_epoch_ms, pretty_path, program_name,
+    representative_block, window_title, Backend, BlockMeta, ConnStatus, HostCommand, HostSnapshot,
 };
 use crate::ui::drag::{
     compute_reorder_before, DragGhostView, DragHost, DragPane, DragSession, DragTab,
@@ -61,6 +61,14 @@ struct ExitingTab {
     program: String,
 }
 
+#[derive(Clone, Debug)]
+struct PendingShortcutConflict {
+    target_action: AppAction,
+    replace_idx: Option<usize>,
+    shortcut: Shortcut,
+    conflicts: Vec<AppAction>,
+}
+
 /// Root 3-level Rex macOS-styled workspace:
 ///   Level 1 (Left Sidebar): Hosts & Sessions (pill rows, drag to reorder, animated collapse)
 ///   Level 2 (Top Right):    Modern rounded Horizontal Tabs (drag to reorder, drop panes onto tabs or "+")
@@ -82,11 +90,12 @@ pub struct WorkspaceView {
     // Top-bar Eye popover (all waiting/active agents across hosts)
     waiting_open: bool,
 
-    // Top-bar ⌘ Action Menu (command palette with inline shortcut editing)
+    // Top-bar ⌘ Action Menu (command palette with multi-shortcut editing & conflict prompt)
     action_menu_open: bool,
     action_query: String,
     action_selected_idx: usize,
-    recording_action: Option<AppAction>,
+    recording_shortcut: Option<(AppAction, Option<usize>)>,
+    shortcut_conflict: Option<PendingShortcutConflict>,
 
     // Cached TerminalView entities per (host_id, block_id)
     terminals: HashMap<(String, String), Entity<TerminalView>>,
@@ -193,7 +202,8 @@ impl WorkspaceView {
             action_menu_open: false,
             action_query: String::new(),
             action_selected_idx: 0,
-            recording_action: None,
+            recording_shortcut: None,
+            shortcut_conflict: None,
             terminals: HashMap::new(),
             seeded_hosts: HashSet::new(),
             known_sessions: HashSet::new(),
@@ -684,7 +694,8 @@ impl WorkspaceView {
     fn open_settings(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
         self.waiting_open = false;
         self.action_menu_open = false;
-        self.recording_action = None;
+        self.recording_shortcut = None;
+        self.shortcut_conflict = None;
         self.settings_open = Some(tab);
         self.add_host_popup = None;
         self.editing_host_id = None;
@@ -727,7 +738,8 @@ impl WorkspaceView {
         self.waiting_open = !self.waiting_open;
         if self.waiting_open {
             self.action_menu_open = false;
-            self.recording_action = None;
+            self.recording_shortcut = None;
+            self.shortcut_conflict = None;
             self.settings_open = None;
         }
         cx.notify();
@@ -740,9 +752,11 @@ impl WorkspaceView {
             self.settings_open = None;
             self.action_query.clear();
             self.action_selected_idx = 0;
-            self.recording_action = None;
+            self.recording_shortcut = None;
+            self.shortcut_conflict = None;
         } else {
-            self.recording_action = None;
+            self.recording_shortcut = None;
+            self.shortcut_conflict = None;
         }
         cx.notify();
     }
@@ -757,16 +771,16 @@ impl WorkspaceView {
                 if q.is_empty() {
                     return true;
                 }
-                let sc = self
+                let matches_sc = self
                     .config
-                    .shortcut_for(a)
-                    .map(|s| s.to_spec())
-                    .unwrap_or_default();
+                    .shortcuts_for(a)
+                    .iter()
+                    .any(|s| s.to_spec().contains(&q));
                 a.title().to_ascii_lowercase().contains(&q)
                     || lang.action_title(a).to_ascii_lowercase().contains(&q)
                     || a.category().to_ascii_lowercase().contains(&q)
                     || lang.action_category(a).to_ascii_lowercase().contains(&q)
-                    || sc.contains(&q)
+                    || matches_sc
             })
             .collect()
     }
@@ -937,25 +951,63 @@ impl WorkspaceView {
 
     fn handle_action_menu_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        // Inline shortcut recording mode!
-        if let Some(target_action) = self.recording_action {
+        // Conflict confirmation prompt active: Enter confirms deleting conflicts, Esc cancels!
+        if let Some(pending) = self.shortcut_conflict.clone() {
             cx.stop_propagation();
             if ks.key.eq_ignore_ascii_case("escape") {
-                self.recording_action = None;
+                self.shortcut_conflict = None;
+                cx.notify();
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("enter") || ks.key.eq_ignore_ascii_case("return") {
+                self.config.assign_shortcut(
+                    pending.target_action,
+                    pending.replace_idx,
+                    pending.shortcut,
+                    true,
+                );
+                let _ = self.config.save();
+                self.shortcut_conflict = None;
+                cx.notify();
+                return;
+            }
+            return;
+        }
+
+        // Inline shortcut recording mode! `(action, Some(idx))` replaces idx, `(action, None)` adds a new shortcut.
+        if let Some((target_action, replace_idx)) = self.recording_shortcut {
+            cx.stop_propagation();
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.recording_shortcut = None;
                 cx.notify();
                 return;
             }
             if ks.key.eq_ignore_ascii_case("backspace") && !ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
-                self.config.set_shortcut(target_action, None);
+                if let Some(idx) = replace_idx {
+                    self.config.remove_shortcut_at(target_action, idx);
+                } else {
+                    self.config.clear_shortcuts(target_action);
+                }
                 let _ = self.config.save();
-                self.recording_action = None;
+                self.recording_shortcut = None;
                 cx.notify();
                 return;
             }
             if let Some(shortcut) = Shortcut::from_keystroke(ks) {
-                self.config.set_shortcut(target_action, Some(shortcut));
-                let _ = self.config.save();
-                self.recording_action = None;
+                let conflicts = self.config.find_conflicts(target_action, &shortcut);
+                self.recording_shortcut = None;
+                if conflicts.is_empty() {
+                    self.config
+                        .assign_shortcut(target_action, replace_idx, shortcut, false);
+                    let _ = self.config.save();
+                } else {
+                    self.shortcut_conflict = Some(PendingShortcutConflict {
+                        target_action,
+                        replace_idx,
+                        shortcut,
+                        conflicts,
+                    });
+                }
                 cx.notify();
             }
             return;
@@ -4133,12 +4185,15 @@ impl WorkspaceView {
             )
     }
 
-    // ---- Top-Left Eye Popover: All Waiting / Needs-Attention Agents ----
+    // ---- Top-Left Eye Popover: Complete Pane & Agent Activity (Status-First, Recency-Second) ----
 
     fn render_waiting_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let lang = self.lang();
-        struct WaitingItem {
+        let zh = lang == Lang::Zh;
+        let now_ms = now_epoch_ms();
+
+        struct ActivityItem {
             host_id: String,
             session_id: String,
             window_id: String,
@@ -4150,10 +4205,16 @@ impl WorkspaceView {
             detail: String,
             program: String,
             state: String,
+            /// Primary status priority: 5=blocked, 4=error, 3=working, 2=done, 1=idle-agent, 0=terminal
+            status_priority: u8,
+            /// Secondary sort key: most recent activity timestamp (ms since epoch)
+            last_activity_ms: u64,
         }
 
-        let mut waiting: Vec<WaitingItem> = Vec::new();
-        let mut active: Vec<WaitingItem> = Vec::new();
+        let mut tier_waiting: Vec<ActivityItem> = Vec::new();
+        let mut tier_working: Vec<ActivityItem> = Vec::new();
+        let mut tier_done: Vec<ActivityItem> = Vec::new();
+        let mut tier_idle: Vec<ActivityItem> = Vec::new();
 
         for h in &self.snapshots {
             if h.status != ConnStatus::Online {
@@ -4170,24 +4231,36 @@ impl WorkspaceView {
                     let rep_meta = representative_block(w, &h.blocks).and_then(|id| h.blocks.get(&id));
                     let tab_label = window_title(w, rep_meta);
                     for b in w.terminal_blocks() {
-                        let Some(m) = h.blocks.get(&b.block_id) else { continue };
-                        let Some(st) = m.top_status() else { continue };
-                        let reason = match (st.state.as_str(), st.kind.as_deref()) {
-                            ("blocked", Some("permission")) => lang.pick("Waiting for permission", "等待授权"),
-                            ("blocked", Some("question")) => lang.pick("Waiting for answer", "等待回答"),
-                            ("blocked", Some("auth")) => lang.pick("Waiting for auth", "等待认证"),
-                            ("blocked", _) => lang.pick("Waiting for you", "等待处理"),
-                            ("error", _) => lang.pick("Failed", "失败"),
-                            ("working", _) => lang.pick("Working", "运行中"),
-                            ("done", _) => lang.pick("Done", "已完成"),
-                            _ => "",
+                        let m = h.blocks.get(&b.block_id);
+                        let top_st = m.and_then(|meta| meta.top_status());
+                        let any_st = top_st.or_else(|| m.and_then(|meta| meta.statuses.first()));
+                        let state_str = any_st
+                            .map(|st| st.state.as_str())
+                            .unwrap_or("terminal");
+
+                        let (priority, reason) = match (state_str, any_st.and_then(|s| s.kind.as_deref())) {
+                            ("blocked", Some("permission")) => (5u8, lang.pick("Waiting for permission", "等待授权")),
+                            ("blocked", Some("question")) => (5u8, lang.pick("Waiting for answer", "等待回答")),
+                            ("blocked", Some("auth")) => (5u8, lang.pick("Waiting for auth", "等待认证")),
+                            ("blocked", _) => (5u8, lang.pick("Waiting for you", "等待处理")),
+                            ("error", _) => (4u8, lang.pick("Failed", "失败")),
+                            ("working", _) => (3u8, lang.pick("Working", "运行中")),
+                            ("done", _) => (2u8, lang.pick("Done", "已完成")),
+                            ("idle", _) => (1u8, lang.pick("Idle", "空闲")),
+                            _ => (0u8, ""),
                         };
-                        let detail = match st.msg.as_deref().filter(|msg| !msg.trim().is_empty()) {
+
+                        let detail = match any_st
+                            .and_then(|st| st.msg.as_deref())
+                            .filter(|msg| !msg.trim().is_empty())
+                        {
                             Some(msg) if !reason.is_empty() => format!("{reason} · {msg}"),
                             Some(msg) => msg.to_string(),
                             None => reason.to_string(),
                         };
-                        let item = WaitingItem {
+
+                        let last_activity_ms = m.map(|meta| meta.last_activity_ms).unwrap_or(0);
+                        let item = ActivityItem {
                             host_id: h.config.id.clone(),
                             session_id: s.session_id.clone(),
                             window_id: w.window_id.clone(),
@@ -4195,24 +4268,44 @@ impl WorkspaceView {
                             host_label: h.config.label.clone(),
                             session_label: s_label.clone(),
                             tab_label: tab_label.clone(),
-                            title: block_title(Some(m)),
+                            title: block_title(m),
                             detail,
-                            program: program_name(Some(m)),
-                            state: st.state.clone(),
+                            program: program_name(m),
+                            state: state_str.to_string(),
+                            status_priority: priority,
+                            last_activity_ms,
                         };
-                        if st.state == "blocked" || st.state == "error" {
-                            waiting.push(item);
-                        } else {
-                            active.push(item);
+
+                        match priority {
+                            4..=5 => tier_waiting.push(item),
+                            3 => tier_working.push(item),
+                            2 => tier_done.push(item),
+                            _ => tier_idle.push(item),
                         }
                     }
                 }
             }
         }
-        waiting.sort_by(|a, b| status_rank(&b.state).cmp(&status_rank(&a.state)));
-        active.sort_by(|a, b| status_rank(&b.state).cmp(&status_rank(&a.state)));
 
-        let render_row = |item: WaitingItem, t: Theme, cx: &mut Context<Self>| {
+        // Primary sort: status priority descending; Secondary sort: most recent activity descending!
+        let sort_items = |list: &mut Vec<ActivityItem>| {
+            list.sort_by(|a, b| {
+                b.status_priority
+                    .cmp(&a.status_priority)
+                    .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
+                    .then_with(|| a.host_label.cmp(&b.host_label))
+                    .then_with(|| a.title.cmp(&b.title))
+            });
+        };
+        sort_items(&mut tier_waiting);
+        sort_items(&mut tier_working);
+        sort_items(&mut tier_done);
+        sort_items(&mut tier_idle);
+
+        let waiting_count = tier_waiting.len();
+        let total_count = waiting_count + tier_working.len() + tier_done.len() + tier_idle.len();
+
+        let render_row = |item: ActivityItem, t: Theme, cx: &mut Context<Self>| {
             let hid = item.host_id;
             let sid = item.session_id;
             let wid = item.window_id;
@@ -4222,13 +4315,17 @@ impl WorkspaceView {
                 "error" => t.error,
                 "working" => t.working,
                 "done" => t.online,
+                "idle" => t.text_dim,
                 _ => t.text_faint,
             };
+            let rel_time = format_relative_time(item.last_activity_ms, now_ms, zh);
             let breadcrumb = format!("{} · {} · {}", item.host_label, item.session_label, item.tab_label);
             div()
                 .id(SharedString::from(format!("wait-item-{hid}-{bid}")))
+                .w_full()
+                .min_w(px(0.0))
                 .px(px(10.0))
-                .py(px(8.0))
+                .py(px(7.5))
                 .rounded(px(9.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(rgb(t.sidebar_hover)))
@@ -4243,6 +4340,7 @@ impl WorkspaceView {
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.0))
                         .overflow_hidden()
                         .flex()
                         .flex_col()
@@ -4272,11 +4370,34 @@ impl WorkspaceView {
                                 .child(breadcrumb),
                         ),
                 )
-                .child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(dot_color)))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(!rel_time.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(t.text_faint))
+                                    .child(rel_time),
+                            )
+                        })
+                        .child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(dot_color))),
+                )
         };
 
-        let waiting_count = waiting.len();
-        let active_count = active.len();
+        // Non-empty status sections separated by crisp 1px horizontal dividers
+        let sections: Vec<(&'static str, u32, Vec<ActivityItem>)> = [
+            (lang.pick("WAITING FOR YOU", "等待处理"), t.blocked, tier_waiting),
+            (lang.pick("WORKING", "运行中"), t.working, tier_working),
+            (lang.pick("DONE", "已完成"), t.online, tier_done),
+            (lang.pick("IDLE & TERMINALS", "空闲与终端"), t.text_faint, tier_idle),
+        ]
+        .into_iter()
+        .filter(|(_, _, items)| !items.is_empty())
+        .collect();
 
         div()
             .id("waiting-backdrop")
@@ -4294,8 +4415,8 @@ impl WorkspaceView {
                     .absolute()
                     .top(px(44.0))
                     .left(px(14.0))
-                    .w(px(360.0))
-                    .max_h(px(460.0))
+                    .w(px(390.0))
+                    .max_h(px(520.0))
                     .rounded(px(12.0))
                     .bg(rgb(t.sidebar_bg))
                     .border_1()
@@ -4319,20 +4440,26 @@ impl WorkspaceView {
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(t.text))
-                                    .child(lang.pick("Waiting & Activity", "等待与运行状态")),
+                                    .child(lang.pick("Activity Overview", "全部状态与活动")),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(rgb(if waiting_count > 0 { t.blocked } else { t.text_faint }))
                                     .child(if waiting_count > 0 {
-                                        if lang == Lang::Zh {
-                                            format!("{waiting_count} 项等待")
+                                        if zh {
+                                            format!("{waiting_count} 项等待 · 共 {total_count} 窗格")
                                         } else {
-                                            format!("{waiting_count} waiting")
+                                            format!("{waiting_count} waiting · {total_count} total")
+                                        }
+                                    } else if total_count > 0 {
+                                        if zh {
+                                            format!("共 {total_count} 个活跃窗格")
+                                        } else {
+                                            format!("{total_count} active panes")
                                         }
                                     } else {
-                                        lang.pick("All clear", "全部空闲").to_string()
+                                        lang.pick("No active panes", "暂无活跃窗格").to_string()
                                     }),
                             ),
                     )
@@ -4340,12 +4467,14 @@ impl WorkspaceView {
                         div()
                             .id("waiting-scroll")
                             .flex_1()
+                            .min_w(px(0.0))
                             .overflow_y_scroll()
+                            .overflow_x_hidden()
                             .p(px(8.0))
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .when(waiting_count == 0 && active_count == 0, |el| {
+                            .when(sections.is_empty(), |el| {
                                 el.child(
                                     div()
                                         .py(px(28.0))
@@ -4358,41 +4487,42 @@ impl WorkspaceView {
                                                 .text_size(px(13.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(t.text_dim))
-                                                .child(lang.pick("No agents waiting", "当前没有等待中的任务")),
+                                                .child(lang.pick("No active panes", "当前没有活跃窗格")),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(11.5))
                                                 .text_color(rgb(t.text_faint))
-                                                .child(lang.pick("Blocked, failed, and active agents appear here.", "阻塞、失败或运行中的任务会显示在此处")),
+                                                .child(lang.pick("All agents and terminals across online hosts appear here.", "所有在线主机的 Agent 与终端窗格都会按状态与最近时间显示在此处")),
                                         ),
                                 )
                             })
-                            .when(waiting_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(t.blocked))
-                                        .child(format!("{} ({waiting_count})", lang.pick("WAITING FOR YOU", "等待处理"))),
-                                )
-                                .children(waiting.into_iter().map(|it| render_row(it, t, cx)))
-                            })
-                            .when(active_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(8.0))
-                                        .pt(px(if waiting_count > 0 { 10.0 } else { 4.0 }))
-                                        .pb(px(4.0))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(t.text_faint))
-                                        .child(format!("{} ({active_count})", lang.pick("WORKING & DONE", "运行中与已完成"))),
-                                )
-                                .children(active.into_iter().map(|it| render_row(it, t, cx)))
-                            }),
+                            .children(sections.into_iter().enumerate().map(|(sec_idx, (title, color, items))| {
+                                let count = items.len();
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    // Crisp horizontal divider between status tiers
+                                    .when(sec_idx > 0, |el| {
+                                        el.mt(px(6.0))
+                                            .pt(px(8.0))
+                                            .border_t_1()
+                                            .border_color(rgb(t.border_subtle))
+                                    })
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(color))
+                                            .child(format!("{title} ({count})")),
+                                    )
+                                    .children(items.into_iter().map(|it| render_row(it, t, cx)))
+                            })),
                     )
                     .with_animation(
                         "waiting-pop-in",
@@ -4402,14 +4532,15 @@ impl WorkspaceView {
             )
     }
 
-    // ---- Top-Left ⌘ Action Menu (Command Palette + Direct Inline Shortcut Editing) ----
+    // ---- Top-Left ⌘ Action Menu (Multi-Shortcut Editing + Conflict Confirmation) ----
 
     fn render_action_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let lang = self.lang();
         let items = self.filtered_actions();
         let selected_idx = self.action_selected_idx.min(items.len().saturating_sub(1));
-        let recording = self.recording_action;
+        let recording = self.recording_shortcut;
+        let conflict = self.shortcut_conflict.clone();
 
         div()
             .id("action-menu-backdrop")
@@ -4424,14 +4555,15 @@ impl WorkspaceView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.action_menu_open = false;
-                    this.recording_action = None;
+                    this.recording_shortcut = None;
+                    this.shortcut_conflict = None;
                     cx.notify();
                 }),
             )
             .child(
                 div()
-                    .w(px(540.0))
-                    .max_h(px(500.0))
+                    .w(px(580.0))
+                    .max_h(px(520.0))
                     .rounded(px(14.0))
                     .bg(rgb(t.sidebar_bg))
                     .border_1()
@@ -4451,25 +4583,116 @@ impl WorkspaceView {
                             .flex()
                             .items_center()
                             .gap(px(10.0))
-                            .child(div().text_size(px(14.0)).text_color(rgb(t.text_dim)).child("⌘"))
+                            .child(icon_command(t.text_dim))
                             .child(
                                 div()
                                     .flex_1()
                                     .text_size(px(13.5))
                                     .text_color(rgb(if self.action_query.is_empty() { t.text_faint } else { t.text }))
                                     .child(if self.action_query.is_empty() {
-                                        lang.pick("Type an action or click a shortcut to rebind…", "输入操作名称，或点击快捷键直接修改…").to_string()
+                                        lang.pick("Type an action, click a shortcut to edit, or + to add…", "输入操作名称，点击快捷键修改，或点击 + 添加多个快捷键…").to_string()
                                     } else {
                                         format!("{}▎", self.action_query)
                                     }),
                             ),
                     )
-                    // Scrollable action rows with inline clickable keycaps
+                    // Inline Conflict Confirmation Banner when a newly recorded shortcut collides with another action!
+                    .when_some(conflict, |el, pending| {
+                        let sc_str = pending.shortcut.display_caps().join("");
+                        let conflict_names: Vec<&str> = pending
+                            .conflicts
+                            .iter()
+                            .map(|&a| lang.action_title(a))
+                            .collect();
+                        let conflict_list = conflict_names.join(", ");
+                        let target_name = lang.action_title(pending.target_action);
+                        let msg = if lang == Lang::Zh {
+                            format!("快捷键 {sc_str} 已被「{conflict_list}」占用，是否删除冲突快捷键并绑定到「{target_name}」？")
+                        } else {
+                            format!("{sc_str} is already bound to {conflict_list}. Remove the conflicting shortcut and bind to {target_name}?")
+                        };
+                        let pending_confirm = pending.clone();
+                        el.child(
+                            div()
+                                .w_full()
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .bg(rgba((t.blocked << 8) | 0x22))
+                                .border_b_1()
+                                .border_color(rgba((t.blocked << 8) | 0x66))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.text))
+                                        .child(msg),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id("conflict-cancel")
+                                                .h(px(26.0))
+                                                .px(px(10.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(t.sidebar_hover))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(t.text_dim))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.shortcut_conflict = None;
+                                                    cx.notify();
+                                                }))
+                                                .child(lang.pick("Cancel (Esc)", "取消 (Esc)")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("conflict-confirm")
+                                                .h(px(26.0))
+                                                .px(px(12.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(t.accent))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.config.assign_shortcut(
+                                                        pending_confirm.target_action,
+                                                        pending_confirm.replace_idx,
+                                                        pending_confirm.shortcut.clone(),
+                                                        true,
+                                                    );
+                                                    let _ = this.config.save();
+                                                    this.shortcut_conflict = None;
+                                                    cx.notify();
+                                                }))
+                                                .child(lang.pick("Remove Conflict & Bind (↵)", "删除冲突并绑定 (↵)")),
+                                        ),
+                                ),
+                        )
+                    })
+                    // Scrollable action rows supporting multiple shortcuts per action + individual unbind + add
                     .child(
                         div()
                             .id("action-menu-scroll")
                             .flex_1()
+                            .min_w(px(0.0))
                             .overflow_y_scroll()
+                            .overflow_x_hidden()
                             .p(px(8.0))
                             .flex()
                             .flex_col()
@@ -4487,8 +4710,8 @@ impl WorkspaceView {
                             })
                             .children(items.into_iter().enumerate().map(|(idx, action)| {
                                 let is_sel = idx == selected_idx;
-                                let is_rec = recording == Some(action);
-                                let shortcut = self.config.shortcut_for(action);
+                                let rec_this = recording.and_then(|(a, slot)| (a == action).then_some(slot));
+                                let shortcuts = self.config.shortcuts_for(action);
                                 let row_group = SharedString::from(format!("act-row-{}", action.id()));
 
                                 div()
@@ -4497,21 +4720,22 @@ impl WorkspaceView {
                                     .px(px(10.0))
                                     .py(px(7.0))
                                     .rounded(px(9.0))
-                                    .when(is_rec, |el| {
+                                    .when(rec_this.is_some(), |el| {
                                         el.bg(rgba(t.accent_soft))
                                             .border_1()
                                             .border_color(rgb(t.accent))
                                     })
-                                    .when(!is_rec && is_sel, |el| el.bg(rgb(t.sidebar_active)))
-                                    .when(!is_rec && !is_sel, |el| el.hover(move |s| s.bg(rgb(t.sidebar_hover))))
+                                    .when(rec_this.is_none() && is_sel, |el| el.bg(rgb(t.sidebar_active)))
+                                    .when(rec_this.is_none() && !is_sel, |el| el.hover(move |s| s.bg(rgb(t.sidebar_hover))))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(10.0))
+                                    .gap(px(8.0))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        if this.recording_action.is_some() {
-                                            this.recording_action = None;
+                                        if this.recording_shortcut.is_some() || this.shortcut_conflict.is_some() {
+                                            this.recording_shortcut = None;
+                                            this.shortcut_conflict = None;
                                             cx.notify();
                                             return;
                                         }
@@ -4530,7 +4754,7 @@ impl WorkspaceView {
                                             .child(
                                                 div()
                                                     .text_size(px(12.5))
-                                                    .font_weight(if is_sel || is_rec { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                                    .font_weight(if is_sel || rec_this.is_some() { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                                                     .text_color(rgb(t.text))
                                                     .truncate()
                                                     .child(lang.action_title(action)),
@@ -4542,68 +4766,159 @@ impl WorkspaceView {
                                                     .child(lang.action_category(action)),
                                             ),
                                     )
-                                    // Clickable keycap pill: click directly to record/edit shortcut inline!
+                                    // Multi-shortcut keycap pills + individual × remove + "+" add shortcut button
                                     .child(
                                         div()
-                                            .id(SharedString::from(format!("bind-{}", action.id())))
                                             .flex_shrink_0()
-                                            .px(px(7.0))
-                                            .py(px(3.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .when(is_rec, |el| {
-                                                el.bg(rgb(t.accent))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .children(shortcuts.iter().enumerate().map(|(sc_idx, sc)| {
+                                                let is_rec_slot = rec_this == Some(Some(sc_idx));
+                                                if is_rec_slot {
+                                                    div()
+                                                        .id(SharedString::from(format!("bind-{}-{sc_idx}", action.id())))
+                                                        .px(px(7.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgb(t.accent))
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(0xFFFFFF))
+                                                        .child(lang.pick("Press keys… (⌫ remove)", "请按快捷键… (⌫ 删除)"))
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .id(SharedString::from(format!("bind-{}-{sc_idx}", action.id())))
+                                                        .pl(px(4.0))
+                                                        .pr(px(3.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgb(t.pane_bg))
+                                                        .border_1()
+                                                        .border_color(rgb(t.border_subtle))
+                                                        .hover(move |s| s.border_color(rgb(t.accent)))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .tooltip(hover_tooltip(
+                                                            lang.pick("Click to rebind shortcut", "点击修改此快捷键"),
+                                                            None,
+                                                            t,
+                                                        ))
+                                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.shortcut_conflict = None;
+                                                            this.recording_shortcut = Some((action, Some(sc_idx)));
+                                                            this.action_selected_idx = idx;
+                                                            cx.notify();
+                                                        }))
+                                                        .children(sc.display_caps().into_iter().map(|cap| {
+                                                            div()
+                                                                .min_w(px(16.0))
+                                                                .px(px(3.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(10.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(t.text_dim))
+                                                                .child(cap)
+                                                        }))
+                                                        // Direct × cancel/unbind button for this shortcut
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!("unbind-{}-{sc_idx}", action.id())))
+                                                                .w(px(15.0))
+                                                                .h(px(15.0))
+                                                                .rounded(px(4.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                                .tooltip(hover_tooltip(
+                                                                    lang.pick("Remove shortcut", "取消此快捷键"),
+                                                                    None,
+                                                                    t,
+                                                                ))
+                                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.recording_shortcut = None;
+                                                                    this.shortcut_conflict = None;
+                                                                    this.config.remove_shortcut_at(action, sc_idx);
+                                                                    let _ = this.config.save();
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(icon_close(t.text_faint, 9.5)),
+                                                        )
+                                                        .into_any_element()
+                                                }
+                                            }))
+                                            // "+ Add shortcut" button (supports multiple shortcuts per action!)
+                                            .child(if rec_this == Some(None) {
+                                                div()
+                                                    .id(SharedString::from(format!("add-bind-{}", action.id())))
+                                                    .px(px(7.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgb(t.accent))
                                                     .text_size(px(11.0))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(0xFFFFFF))
-                                                    .child(lang.pick("Press keys… (⌫ clear)", "请按快捷键… (⌫ 清除)"))
-                                            })
-                                            .when(!is_rec, |el| {
-                                                el.hover(move |s| s.bg(rgb(t.pane_bg)).border_1().border_color(rgb(t.accent)))
+                                                    .child(lang.pick("Press new keys…", "请按新快捷键…"))
+                                                    .into_any_element()
+                                            } else {
+                                                let has_any = !shortcuts.is_empty();
+                                                div()
+                                                    .id(SharedString::from(format!("add-bind-{}", action.id())))
+                                                    .h(px(22.0))
+                                                    .px(px(if has_any { 5.0 } else { 7.0 }))
+                                                    .rounded(px(6.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap(px(3.0))
+                                                    .cursor_pointer()
+                                                    .when(has_any, |el| {
+                                                        el.opacity(0.0)
+                                                            .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                                                    })
+                                                    .when(!has_any, |el| {
+                                                        el.opacity(0.65)
+                                                            .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                                                    })
+                                                    .hover(move |s| s.bg(rgb(t.pane_bg)).border_1().border_color(rgb(t.accent)))
+                                                    .tooltip(hover_tooltip(
+                                                        lang.pick("Add shortcut", "添加快捷键"),
+                                                        None,
+                                                        t,
+                                                    ))
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.recording_action = Some(action);
+                                                        this.shortcut_conflict = None;
+                                                        this.recording_shortcut = Some((action, None));
                                                         this.action_selected_idx = idx;
                                                         cx.notify();
                                                     }))
-                                                    .child(if let Some(sc) = shortcut {
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(3.0))
-                                                            .children(sc.display_caps().into_iter().map(|cap| {
-                                                                div()
-                                                                    .min_w(px(20.0))
-                                                                    .px(px(5.0))
-                                                                    .py(px(1.5))
-                                                                    .rounded(px(5.0))
-                                                                    .bg(rgb(t.pane_bg))
-                                                                    .border_1()
-                                                                    .border_color(rgb(t.border_subtle))
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .justify_center()
-                                                                    .text_size(px(10.5))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(rgb(t.text_dim))
-                                                                    .child(cap)
-                                                            }))
-                                                            .into_any_element()
-                                                    } else {
-                                                        div()
-                                                            .text_size(px(10.5))
-                                                            .text_color(rgb(t.text_faint))
-                                                            .opacity(0.0)
-                                                            .group_hover(row_group, |s| s.opacity(1.0))
-                                                            .child(lang.pick("Set shortcut", "设置快捷键"))
-                                                            .into_any_element()
+                                                    .child(icon_plus(t.text_dim, 11.0))
+                                                    .when(!has_any, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(rgb(t.text_faint))
+                                                                .child(lang.pick("Add", "添加")),
+                                                        )
                                                     })
+                                                    .into_any_element()
                                             }),
                                     )
                             })),
                     )
-                    // Footer with shortcut-editing hint + Reset defaults
+                    // Footer with multi-shortcut editing hint + Reset defaults
                     .child(
                         div()
                             .h(px(36.0))
@@ -4618,9 +4933,9 @@ impl WorkspaceView {
                                     .text_size(px(11.0))
                                     .text_color(rgb(t.text_faint))
                                     .child(if recording.is_some() {
-                                        lang.pick("Press new key combo · ⌫ Clear · Esc Cancel", "按下新组合键 · ⌫ 清除 · Esc 取消")
+                                        lang.pick("Press key combo · ⌫ Remove · Esc Cancel", "按下组合键 · ⌫ 删除 · Esc 取消")
                                     } else {
-                                        lang.pick("Click any shortcut to rebind · ↵ Run · Esc Close", "点击快捷键修改 · ↵ 执行 · Esc 关闭")
+                                        lang.pick("Click keycap to edit · × Remove · + Add multiple · ↵ Run", "点击修改 · × 取消 · + 添加多个快捷键 · ↵ 执行")
                                     }),
                             )
                             .child(
@@ -4635,7 +4950,8 @@ impl WorkspaceView {
                                     .hover(move |s| s.bg(rgb(t.sidebar_hover)).text_color(rgb(t.text)))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.config.keybindings.clear();
-                                        this.recording_action = None;
+                                        this.recording_shortcut = None;
+                                        this.shortcut_conflict = None;
                                         let _ = this.config.save();
                                         cx.notify();
                                     }))

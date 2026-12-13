@@ -172,6 +172,10 @@ pub struct HcTerminal {
     #[serde(default)]
     pub status: Option<HcStatus>,
     #[serde(default)]
+    pub status_ms: Option<u64>,
+    #[serde(default)]
+    pub created_ms: u64,
+    #[serde(default)]
     pub records: HashMap<String, HcStatus>,
     #[serde(default)]
     pub labels: HashMap<String, String>,
@@ -233,6 +237,7 @@ impl HcTerminal {
             statuses,
             exited: !self.is_live(),
             unseen: false,
+            last_activity_ms: self.status_ms.unwrap_or(self.created_ms),
         }
     }
 }

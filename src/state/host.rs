@@ -37,6 +37,8 @@ pub struct BlockMeta {
     pub statuses: Vec<ProgramStatus>,
     pub exited: bool,
     pub unseen: bool,
+    /// Epoch milliseconds of the most recent status/title/process activity (for secondary recency sorting).
+    pub last_activity_ms: u64,
 }
 
 impl BlockMeta {
@@ -389,6 +391,7 @@ impl Backend {
         if let Ok(mut snaps) = self.snapshots.write() {
             if let Some(h) = snaps.iter_mut().find(|h| h.config.id == host_id) {
                 if let Some(b) = h.blocks.get_mut(block_id) {
+                    b.last_activity_ms = b.last_activity_ms.max(now_epoch_ms());
                     if b.unseen {
                         b.unseen = false;
                         changed = true;
@@ -681,6 +684,7 @@ impl Backend {
         }
         let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let data = p.get("payload").cloned().unwrap_or_else(|| json!({}));
+        let now = now_epoch_ms();
         self.update_host(host_id, |h| {
             let meta = h.blocks.entry(bid.to_string()).or_insert_with(|| BlockMeta {
                 session_id: sid.to_string(),
@@ -689,24 +693,30 @@ impl Backend {
             match name {
                 "title_changed" => {
                     meta.title = data.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    meta.last_activity_ms = meta.last_activity_ms.max(now);
                 }
                 "pwd_changed" => {
                     meta.pwd = data.get("pwd").and_then(|v| v.as_str()).map(String::from);
+                    meta.last_activity_ms = meta.last_activity_ms.max(now);
                 }
                 "process_changed" => {
                     let fg = data.get("foreground");
                     meta.process = fg.and_then(|o| o.get("name")).and_then(|v| v.as_str()).map(String::from);
                     meta.argv0 = fg.and_then(|o| o.get("argv0")).and_then(|v| v.as_str()).map(String::from);
                     meta.exited = false;
+                    meta.last_activity_ms = meta.last_activity_ms.max(now);
                 }
                 "child_exited" => {
                     meta.exited = true;
+                    meta.last_activity_ms = meta.last_activity_ms.max(now);
                 }
                 "program_status_changed" => {
                     if let Some(rec_v) = data.get("record") {
                         if let Ok(rec) = serde_json::from_value::<ProgramStatus>(rec_v.clone()) {
                             let id = rec.id.clone();
                             let urgent = matches!(rec.state.as_str(), "blocked" | "error" | "done");
+                            let ts = parse_rfc3339_ms(&rec.updated_at).unwrap_or(now);
+                            meta.last_activity_ms = meta.last_activity_ms.max(ts);
                             meta.statuses.retain(|r| r.id != id);
                             meta.statuses.push(rec);
                             meta.statuses.sort_by(|a, b| a.id.cmp(&b.id));
@@ -724,10 +734,12 @@ impl Backend {
                             let key = r.id.as_deref().unwrap_or("");
                             !gone.contains(key)
                         });
+                        meta.last_activity_ms = meta.last_activity_ms.max(now);
                     }
                 }
                 "bell" | "desktop_notification" => {
                     meta.unseen = true;
+                    meta.last_activity_ms = meta.last_activity_ms.max(now);
                 }
                 _ => {}
             }
@@ -789,6 +801,15 @@ impl Backend {
                         meta.argv0 = pr.foreground.and_then(|f| f.argv0);
                     }
                     if let Ok(st) = st_r {
+                        let newest = st
+                            .records
+                            .iter()
+                            .filter_map(|r| parse_rfc3339_ms(&r.updated_at))
+                            .max()
+                            .unwrap_or(0);
+                        if newest > meta.last_activity_ms {
+                            meta.last_activity_ms = newest;
+                        }
                         meta.statuses = st.records;
                     }
                 });
@@ -938,6 +959,7 @@ impl Backend {
                             if let Some(t) = map.get_mut(&addr) {
                                 if let Some(title) = data.get("title").and_then(|v| v.as_str()) {
                                     t.title = title.to_string();
+                                    t.status_ms = Some(now_epoch_ms());
                                     dirty = true;
                                 }
                             }
@@ -951,6 +973,7 @@ impl Backend {
                                 } else if let Ok(fg) = serde_json::from_value::<HcForeground>(data) {
                                     t.foreground = Some(fg);
                                 }
+                                t.status_ms = Some(now_epoch_ms());
                                 dirty = true;
                             }
                         }
@@ -973,6 +996,7 @@ impl Backend {
                                         t.status = Some(st);
                                     }
                                 }
+                                t.status_ms = Some(now_epoch_ms());
                                 dirty = true;
                             }
                         }
@@ -1963,6 +1987,93 @@ pub fn window_title(win: &WindowView, meta: Option<&BlockMeta>) -> String {
         from_block
     } else {
         label.unwrap_or("Terminal").to_string()
+    }
+}
+
+pub fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Parse an RFC3339 UTC/offset timestamp (e.g. `"2026-12-13T10:30:12.456Z"`) into epoch milliseconds.
+pub fn parse_rfc3339_ms(s: &str) -> Option<u64> {
+    let b = s.trim().as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') {
+        return None;
+    }
+    let parse_u = |range: std::ops::Range<usize>| std::str::from_utf8(&b[range]).ok()?.parse::<i64>().ok();
+    let year = parse_u(0..4)?;
+    let month = parse_u(5..7)?;
+    let day = parse_u(8..10)?;
+    let hour = parse_u(11..13)?;
+    let min = parse_u(14..16)?;
+    let sec = parse_u(17..19)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days algorithm (UTC days since 1970-01-01)
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    let mut idx = 19;
+    let mut frac_ms: i64 = 0;
+    if idx < b.len() && b[idx] == b'.' {
+        idx += 1;
+        let start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let digits = std::str::from_utf8(&b[start..idx]).ok()?;
+        let mut padded = digits.chars().take(3).collect::<String>();
+        while padded.len() < 3 {
+            padded.push('0');
+        }
+        frac_ms = padded.parse::<i64>().unwrap_or(0);
+    }
+
+    let mut tz_offset_sec: i64 = 0;
+    if idx < b.len() && (b[idx] == b'+' || b[idx] == b'-') {
+        let sign = if b[idx] == b'+' { 1 } else { -1 };
+        let rest = std::str::from_utf8(&b[idx + 1..]).ok()?;
+        let (th, tm) = rest.split_once(':').unwrap_or((rest, "0"));
+        if let (Ok(h), Ok(m)) = (th.parse::<i64>(), tm.parse::<i64>()) {
+            tz_offset_sec = sign * (h * 3600 + m * 60);
+        }
+    }
+
+    let total_secs = days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_sec;
+    if total_secs < 0 {
+        None
+    } else {
+        Some((total_secs as u64) * 1000 + frac_ms.max(0) as u64)
+    }
+}
+
+pub fn format_relative_time(ts_ms: u64, now_ms: u64, zh: bool) -> String {
+    if ts_ms == 0 {
+        return String::new();
+    }
+    let diff_s = now_ms.saturating_sub(ts_ms) / 1000;
+    if diff_s < 15 {
+        if zh { "刚刚".into() } else { "now".into() }
+    } else if diff_s < 60 {
+        if zh { format!("{diff_s}秒前") } else { format!("{diff_s}s") }
+    } else if diff_s < 3600 {
+        let m = diff_s / 60;
+        if zh { format!("{m}分钟前") } else { format!("{m}m") }
+    } else if diff_s < 86_400 {
+        let h = diff_s / 3600;
+        if zh { format!("{h}小时前") } else { format!("{h}h") }
+    } else {
+        let d = diff_s / 86_400;
+        if zh { format!("{d}天前") } else { format!("{d}d") }
     }
 }
 

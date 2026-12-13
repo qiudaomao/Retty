@@ -141,10 +141,43 @@ pub struct AppConfig {
     pub language: String,
     #[serde(default = "default_true")]
     pub sidebar_open: bool,
-    /// User-customized shortcuts keyed by `AppAction::id()` (e.g. `"new_tab" -> "cmd+t"`).
-    /// An empty string explicitly unbinds a default shortcut.
-    #[serde(default)]
-    pub keybindings: HashMap<String, String>,
+    /// User-customized shortcuts keyed by `AppAction::id()` (e.g. `"new_tab" -> ["cmd+t", "ctrl+t"]`).
+    /// An empty list `[]` explicitly unbinds a default shortcut.
+    /// Backward-compatible with legacy single-string values (`"new_tab": "cmd+t"`).
+    #[serde(default, deserialize_with = "deserialize_keybindings")]
+    pub keybindings: HashMap<String, Vec<String>>,
+}
+
+fn deserialize_keybindings<'de, D>(deserializer: D) -> Result<HashMap<String, Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    let raw = HashMap::<String, OneOrMany>::deserialize(deserializer)?;
+    let mut out = HashMap::with_capacity(raw.len());
+    for (k, v) in raw {
+        let list = match v {
+            OneOrMany::One(s) => {
+                if s.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![s]
+                }
+            }
+            OneOrMany::Many(vec) => vec
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
+        out.insert(k, list);
+    }
+    Ok(out)
 }
 
 fn default_appearance() -> String {
@@ -505,42 +538,96 @@ impl Shortcut {
 }
 
 impl AppConfig {
-    pub fn shortcut_for(&self, action: AppAction) -> Option<Shortcut> {
-        let spec = self
-            .keybindings
-            .get(action.id())
-            .map(String::as_str)
-            .unwrap_or_else(|| action.default_shortcut());
-        Shortcut::parse(spec)
+    /// Return ALL bound shortcuts for `action` (supports multiple shortcuts per action;
+    /// returns empty `Vec` when explicitly unbound).
+    pub fn shortcuts_for(&self, action: AppAction) -> Vec<Shortcut> {
+        if let Some(specs) = self.keybindings.get(action.id()) {
+            specs.iter().filter_map(|s| Shortcut::parse(s)).collect()
+        } else {
+            Shortcut::parse(action.default_shortcut()).into_iter().collect()
+        }
     }
 
-    pub fn set_shortcut(&mut self, action: AppAction, shortcut: Option<Shortcut>) {
-        match shortcut {
-            Some(sc) => {
-                let spec = sc.to_spec();
-                // Avoid conflicts: clear any other action currently bound to the same shortcut
-                for &other in AppAction::ALL {
-                    if other != action {
-                        if let Some(existing) = self.shortcut_for(other) {
-                            if existing == sc {
-                                self.keybindings.insert(other.id().to_string(), String::new());
-                            }
-                        }
-                    }
-                }
-                self.keybindings.insert(action.id().to_string(), spec);
-            }
-            None => {
-                self.keybindings.insert(action.id().to_string(), String::new());
+    /// Return the primary (first) shortcut for `action`, used for compact hover tooltips.
+    pub fn shortcut_for(&self, action: AppAction) -> Option<Shortcut> {
+        self.shortcuts_for(action).into_iter().next()
+    }
+
+    /// Find all OTHER actions currently bound to `sc`.
+    pub fn find_conflicts(&self, action: AppAction, sc: &Shortcut) -> Vec<AppAction> {
+        AppAction::ALL
+            .iter()
+            .copied()
+            .filter(|&other| other != action && self.shortcuts_for(other).iter().any(|s| s == sc))
+            .collect()
+    }
+
+    fn remove_shortcut_value(&mut self, action: AppAction, sc: &Shortcut) {
+        let mut current = self.shortcuts_for(action);
+        let before_len = current.len();
+        current.retain(|s| s != sc);
+        if current.len() != before_len {
+            let specs: Vec<String> = current.iter().map(Shortcut::to_spec).collect();
+            self.keybindings.insert(action.id().to_string(), specs);
+        }
+    }
+
+    /// Add a shortcut to `action` (or replace the shortcut at `replace_idx`), optionally removing
+    /// conflicting bindings from other actions.
+    pub fn assign_shortcut(
+        &mut self,
+        action: AppAction,
+        replace_idx: Option<usize>,
+        sc: Shortcut,
+        remove_conflicts: bool,
+    ) {
+        if remove_conflicts {
+            for other in self.find_conflicts(action, &sc) {
+                self.remove_shortcut_value(other, &sc);
             }
         }
+        let mut current = self.shortcuts_for(action);
+        if let Some(idx) = replace_idx {
+            if idx < current.len() {
+                current[idx] = sc;
+            } else {
+                current.push(sc);
+            }
+        } else if !current.contains(&sc) {
+            current.push(sc);
+        }
+        // Deduplicate while preserving order
+        let mut dedup: Vec<Shortcut> = Vec::with_capacity(current.len());
+        for item in current {
+            if !dedup.contains(&item) {
+                dedup.push(item);
+            }
+        }
+        let specs: Vec<String> = dedup.iter().map(Shortcut::to_spec).collect();
+        self.keybindings.insert(action.id().to_string(), specs);
+    }
+
+    /// Remove a single shortcut at `idx` from `action`.
+    pub fn remove_shortcut_at(&mut self, action: AppAction, idx: usize) {
+        let mut current = self.shortcuts_for(action);
+        if idx < current.len() {
+            current.remove(idx);
+            let specs: Vec<String> = current.iter().map(Shortcut::to_spec).collect();
+            self.keybindings.insert(action.id().to_string(), specs);
+        }
+    }
+
+    /// Explicitly clear (unbind) all shortcuts for `action`.
+    #[allow(dead_code)]
+    pub fn clear_shortcuts(&mut self, action: AppAction) {
+        self.keybindings.insert(action.id().to_string(), Vec::new());
     }
 
     pub fn match_action(&self, ks: &gpui::Keystroke) -> Option<AppAction> {
         AppAction::ALL.iter().copied().find(|&action| {
-            self.shortcut_for(action)
-                .map(|sc| sc.matches_keystroke(ks))
-                .unwrap_or(false)
+            self.shortcuts_for(action)
+                .iter()
+                .any(|sc| sc.matches_keystroke(ks))
         })
     }
 }
@@ -800,19 +887,30 @@ mod tests {
             Shortcut::parse(AppAction::NewTab.default_shortcut())
         );
 
-        let custom = Shortcut::parse("cmd+shift+k").unwrap();
-        assert_eq!(custom.to_spec(), "cmd+shift+k");
-        cfg.set_shortcut(AppAction::NewTab, Some(custom.clone()));
-        assert_eq!(cfg.shortcut_for(AppAction::NewTab), Some(custom.clone()));
+        // Multiple shortcuts per action!
+        let sc1 = Shortcut::parse("cmd+shift+k").unwrap();
+        let sc2 = Shortcut::parse("alt+t").unwrap();
+        assert_eq!(sc1.to_spec(), "cmd+shift+k");
+        cfg.assign_shortcut(AppAction::NewTab, Some(0), sc1.clone(), true);
+        cfg.assign_shortcut(AppAction::NewTab, None, sc2.clone(), true);
+        assert_eq!(cfg.shortcuts_for(AppAction::NewTab), vec![sc1.clone(), sc2.clone()]);
 
-        // Rebinding another action to the same shortcut clears the previous owner
-        cfg.set_shortcut(AppAction::SplitRight, Some(custom.clone()));
-        assert_eq!(cfg.shortcut_for(AppAction::SplitRight), Some(custom));
-        assert_eq!(cfg.shortcut_for(AppAction::NewTab), None);
+        // Conflict detection finds NewTab when binding sc1 to SplitRight
+        assert_eq!(cfg.find_conflicts(AppAction::SplitRight, &sc1), vec![AppAction::NewTab]);
+        // Removing conflict removes ONLY sc1 from NewTab, keeping sc2 intact!
+        cfg.assign_shortcut(AppAction::SplitRight, Some(0), sc1.clone(), true);
+        assert_eq!(cfg.shortcuts_for(AppAction::SplitRight), vec![sc1]);
+        assert_eq!(cfg.shortcuts_for(AppAction::NewTab), vec![sc2]);
 
-        // Clearing an action explicitly unbinds it even if it had a default
-        cfg.set_shortcut(AppAction::ClosePane, None);
-        assert_eq!(cfg.shortcut_for(AppAction::ClosePane), None);
+        // Removing the remaining shortcut leaves an action unbound
+        cfg.remove_shortcut_at(AppAction::NewTab, 0);
+        assert!(cfg.shortcuts_for(AppAction::NewTab).is_empty());
+
+        // Legacy single-string JSON keybindings deserialize cleanly
+        let legacy_json = r#"{"keybindings":{"new_tab":"cmd+k","close_pane":""}}"#;
+        let parsed: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.shortcuts_for(AppAction::NewTab), vec![Shortcut::parse("cmd+k").unwrap()]);
+        assert!(parsed.shortcuts_for(AppAction::ClosePane).is_empty());
     }
 
     #[test]
