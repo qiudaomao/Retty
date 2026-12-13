@@ -36,6 +36,10 @@ pub struct HostConfig {
     /// Optional OpenSSH ProxyJump (`-J`) spec, e.g. `user@bastion` or `hop1,hop2`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_host: Option<String>,
+    /// Optional SSH password (for `ssh://` hosts using password / keyboard-interactive auth).
+    /// When `None`, OpenSSH uses key / `ssh-agent` / `~/.ssh/config` in `BatchMode=yes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_password: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
 }
@@ -84,6 +88,7 @@ impl HostConfig {
             url: normalized,
             backend,
             jump_host: resolved_jump,
+            ssh_password: None,
             icon: None,
         }
     }
@@ -101,6 +106,7 @@ impl HostConfig {
             url: "local://".to_string(),
             backend: HostBackend::Rex,
             jump_host: None,
+            ssh_password: None,
             icon: Some("laptop".to_string()),
         }
     }
@@ -118,6 +124,7 @@ impl HostConfig {
             url: "local://".to_string(),
             backend: HostBackend::HerdrCore,
             jump_host: None,
+            ssh_password: None,
             icon: Some("laptop".to_string()),
         }
     }
@@ -1003,7 +1010,12 @@ impl AppConfig {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
+        fs::write(&path, json)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 }

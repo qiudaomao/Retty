@@ -547,8 +547,10 @@ pub struct WorkspaceView {
     add_host_address: String,
     add_host_label: String,
     add_host_jump: String,
+    add_host_password: String,
+    add_host_password_visible: bool,
     add_host_backend: HostBackend,
-    add_host_focus_field: usize, // 0 = address, 1 = label, 2 = jump host
+    add_host_focus_field: usize, // 0 = address, 1 = label, 2 = jump host, 3 = ssh password
     add_host_error: Option<String>,
     modal_focus: FocusHandle,
 
@@ -674,6 +676,8 @@ impl WorkspaceView {
             add_host_address: String::new(),
             add_host_label: String::new(),
             add_host_jump: String::new(),
+            add_host_password: String::new(),
+            add_host_password_visible: false,
             add_host_backend: HostBackend::Rex,
             add_host_focus_field: 0,
             add_host_error: None,
@@ -1519,6 +1523,8 @@ impl WorkspaceView {
             self.add_host_address.clear();
             self.add_host_label.clear();
             self.add_host_jump.clear();
+            self.add_host_password.clear();
+            self.add_host_password_visible = false;
             self.add_host_focus_field = 0;
         } else {
             self.backend.send(HostCommand::DiscoverRemotes { from_host_id });
@@ -1533,6 +1539,8 @@ impl WorkspaceView {
         self.add_host_address = cfg.url.clone();
         self.add_host_label = cfg.label.clone();
         self.add_host_jump = cfg.jump_host.clone().unwrap_or_default();
+        self.add_host_password = cfg.ssh_password.clone().unwrap_or_default();
+        self.add_host_password_visible = false;
         self.add_host_backend = cfg.backend;
         self.add_host_focus_field = 1; // focus label first for fast rename!
         self.add_host_error = None;
@@ -2234,7 +2242,11 @@ impl WorkspaceView {
         }
         match ks.key.to_ascii_lowercase().as_str() {
             "tab" => {
-                self.add_host_focus_field = (self.add_host_focus_field + 1) % 3;
+                self.add_host_focus_field = if ks.modifiers.shift {
+                    (self.add_host_focus_field + 3) % 4
+                } else {
+                    (self.add_host_focus_field + 1) % 4
+                };
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -2246,7 +2258,8 @@ impl WorkspaceView {
                 let target = match self.add_host_focus_field {
                     0 => &mut self.add_host_address,
                     1 => &mut self.add_host_label,
-                    _ => &mut self.add_host_jump,
+                    2 => &mut self.add_host_jump,
+                    _ => &mut self.add_host_password,
                 };
                 target.pop();
                 self.add_host_error = None;
@@ -2256,12 +2269,12 @@ impl WorkspaceView {
             "v" if ks.modifiers.platform || ks.modifiers.control => {
                 if let Some(item) = cx.read_from_clipboard() {
                     if let Some(text) = item.text() {
-                        let target = match self.add_host_focus_field {
-                            0 => &mut self.add_host_address,
-                            1 => &mut self.add_host_label,
-                            _ => &mut self.add_host_jump,
-                        };
-                        target.push_str(text.trim());
+                        match self.add_host_focus_field {
+                            0 => self.add_host_address.push_str(text.trim()),
+                            1 => self.add_host_label.push_str(text.trim()),
+                            2 => self.add_host_jump.push_str(text.trim()),
+                            _ => self.add_host_password.push_str(text.trim_end_matches(['\r', '\n'])),
+                        }
                         self.add_host_error = None;
                         cx.notify();
                     }
@@ -2274,7 +2287,8 @@ impl WorkspaceView {
                         let target = match self.add_host_focus_field {
                             0 => &mut self.add_host_address,
                             1 => &mut self.add_host_label,
-                            _ => &mut self.add_host_jump,
+                            2 => &mut self.add_host_jump,
+                            _ => &mut self.add_host_password,
                         };
                         target.push_str(ch);
                         self.add_host_error = None;
@@ -2304,6 +2318,11 @@ impl WorkspaceView {
         };
         match normalize_host_url_for_backend(&base_addr, backend) {
             Ok(url) => {
+                let ssh_password = if !self.add_host_password.is_empty() && url.starts_with("ssh://") {
+                    Some(self.add_host_password.clone())
+                } else {
+                    None
+                };
                 if let Some(edit_id) = self.editing_host_id.take() {
                     let existing_icon = self
                         .snapshots
@@ -2314,16 +2333,20 @@ impl WorkspaceView {
                         HostConfig::new_full(self.add_host_label.clone(), url, backend, jump_host);
                     cfg.id = edit_id;
                     cfg.icon = existing_icon;
+                    cfg.ssh_password = ssh_password;
                     self.backend.send(HostCommand::UpdateHost { config: cfg });
                 } else {
-                    let cfg =
+                    let mut cfg =
                         HostConfig::new_full(self.add_host_label.clone(), url, backend, jump_host);
+                    cfg.ssh_password = ssh_password;
                     self.backend.send(HostCommand::AddHost { config: cfg });
                     self.add_host_popup = None;
                 }
                 self.add_host_address.clear();
                 self.add_host_label.clear();
                 self.add_host_jump.clear();
+                self.add_host_password.clear();
+                self.add_host_password_visible = false;
                 self.add_host_error = None;
                 cx.notify();
             }
@@ -6079,7 +6102,26 @@ impl WorkspaceView {
                                                                         .truncate()
                                                                         .child(format!("via {j}")),
                                                                 )
-                                                            }),
+                                                            })
+                                                            .when(
+                                                                h.config
+                                                                    .ssh_password
+                                                                    .as_deref()
+                                                                    .is_some_and(|p| !p.is_empty()),
+                                                                |el| {
+                                                                    el.child(
+                                                                        div()
+                                                                            .flex_shrink_0()
+                                                                            .px(px(5.0))
+                                                                            .py(px(1.0))
+                                                                            .rounded(px(4.0))
+                                                                            .bg(rgb(t.sidebar_hover))
+                                                                            .text_size(px(9.5))
+                                                                            .text_color(rgb(t.text_dim))
+                                                                            .child(lang.pick("password", "密码")),
+                                                                    )
+                                                                },
+                                                            ),
                                                     )
                                                     .child(
                                                         div()
@@ -6456,6 +6498,8 @@ impl WorkspaceView {
         let addr_active = self.add_host_focus_field == 0;
         let lbl_active = self.add_host_focus_field == 1;
         let jump_active = self.add_host_focus_field == 2;
+        let pw_active = self.add_host_focus_field == 3;
+        let pw_visible = self.add_host_password_visible;
         let add_backend = self.add_host_backend;
 
         div()
@@ -6628,6 +6672,74 @@ impl WorkspaceView {
                                 self.add_host_jump.clone()
                             }),
                     ),
+            )
+            // Optional SSH Password field (masked with Show/Hide toggle)
+            .child(
+                div()
+                    .id(SharedString::from(format!("field-password-{is_edit}")))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .h(px(30.0))
+                    .pl(px(10.0))
+                    .pr(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(rgb(t.pane_bg))
+                    .border_1()
+                    .border_color(rgb(if pw_active { t.accent } else { t.border }))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(if self.add_host_password.is_empty() { t.text_faint } else { t.text }))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.add_host_focus_field = 3;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .child(if self.add_host_password.is_empty() {
+                                let ph = lang.pick(
+                                    "SSH Password (optional, leave blank for key / agent)",
+                                    "SSH 密码（可选，留空则使用密钥 / agent）",
+                                );
+                                if pw_active { format!("▎{ph}") } else { ph.to_string() }
+                            } else {
+                                let shown = if pw_visible {
+                                    self.add_host_password.clone()
+                                } else {
+                                    "•".repeat(self.add_host_password.chars().count())
+                                };
+                                if pw_active { format!("{shown}▎") } else { shown }
+                            }),
+                    )
+                    .when(!self.add_host_password.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("toggle-pw-vis-{is_edit}")))
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .text_size(px(10.5))
+                                .text_color(rgb(t.text_dim))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)).text_color(rgb(t.text)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.add_host_password_visible = !this.add_host_password_visible;
+                                    cx.notify();
+                                }))
+                                .child(if pw_visible {
+                                    lang.pick("Hide", "隐藏")
+                                } else {
+                                    lang.pick("Show", "显示")
+                                }),
+                        )
+                    }),
             )
             .when_some(self.add_host_error.clone(), |el, err| {
                 el.child(div().w_full().text_size(px(11.0)).text_color(rgb(t.error)).child(err))

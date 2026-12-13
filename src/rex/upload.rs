@@ -190,13 +190,8 @@ pub async fn upload_via_ssh_fallback(
         );
 
         let mut cmd = Command::new("ssh");
-        cmd.args([
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-        ]);
+        cmd.args(["-T", "-o", "ConnectTimeout=10"]);
+        crate::ssh::configure_ssh_auth(&mut cmd, ssh_authority_raw);
         if let Some(ref j) = norm_jump {
             cmd.arg("-J").arg(j);
         }

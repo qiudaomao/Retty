@@ -244,8 +244,6 @@ async fn connect_ssh_ws(ssh_authority_raw: &str, path: &str, subprotocol: &str) 
     cmd.args([
         "-T",
         "-o",
-        "BatchMode=yes",
-        "-o",
         "ClearAllForwardings=yes",
         "-o",
         "ForwardAgent=no",
@@ -256,6 +254,7 @@ async fn connect_ssh_ws(ssh_authority_raw: &str, path: &str, subprotocol: &str) 
         "-o",
         "ConnectTimeout=10",
     ]);
+    crate::ssh::configure_ssh_auth(&mut cmd, ssh_authority_raw);
     if let Some(jump) = jump_host {
         let norm_jump = crate::config::normalize_jump_host(jump)
             .map_err(|e| anyhow!(e))?;

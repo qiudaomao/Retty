@@ -16,20 +16,15 @@
 
 ## What Makes Retty Different
 
-Most terminal emulators manage local shells one window at a time; most remote multiplexers lock you into a single protocol or a web wrapper. **Retty** brings together three things in one lightweight native Rust app:
-
-- **Rex Client UI Rewritten in `GPUI` + `libghostty-vt`** — Rebuilds the Rex desktop client UI natively in Rust with GPUI (heavily inspired by Rex's macOS design) and pairs it directly with Ghostty's C/Zig VT core (`libghostty-vt`), giving you smooth 60fps GPU rendering, native `GHOSTSNP` binary snapshot restoration, Kitty keyboard encoding, Kitty Graphics Protocol inline images, and full IME + double-width CJK cursor support on **macOS**, **Windows**, and **Linux (Wayland & X11)**.
-- **Herdr-Style 3-Level Workspace Layout** — Organizes dozens of concurrent local, remote, and AI-agent terminals into a clean spatial hierarchy instead of flat tab soup:
-  1. **Level 1 — Sidebar (`Hosts → Sessions`)**: Multi-host collapsible tree with stacked agent/process badges, live OSC 7501 running/waiting/blocked indicators, drag-to-reorder sessions, and automatic restore of your last active session/tab/pane.
-  2. **Level 2 — Unified Capsule Tab Bar (`Windows`)**: Equal-width adaptive capsule tabs with dynamic separators, drag-to-reorder, drag-a-pane-onto-tab to move, or drop onto `+` to break a pane out into its own tab.
-  3. **Level 3 — Tiled & Floating Split Panes**: Real split-layout trees with interactive divider resizing, 5-zone drag-to-split/swap (Left / Right / Top / Bottom / Swap), movable & resizable floating panes, pane zoom, and instant multi-client size takeover.
-- **Dual-Backend Protocol Support (`Rex` & `herdr-core`)** — Connect side-by-side to **Rex** daemons and **`herdr-core`** servers inside the exact same window and sidebar, with unified tabs, splits, floating layers, theme sync, and live activity tracking across both backends.
+- **Native GPUI + `libghostty-vt`** — Rex client UI rewritten natively in Rust/GPUI on top of Ghostty's VT core for fast GPU rendering, Kitty keyboard/graphics, and CJK IME on **macOS, Windows, and Linux**.
+- **Herdr-Style 3-Level Layout** — Clean hierarchy (`Hosts → Sessions` sidebar, capsule `Tabs`, and tiled/floating `Split Panes`) built for managing many local, remote, and AI-agent terminals at once.
+- **Dual Backend (`Rex` + `herdr-core`)** — Connect to both `rex` and `herdr-core` servers side by side in the same window with unified tabs, splits, theme sync, and live agent status badges.
 
 ## Key Features
 
 - **Flexible Host Connections**:
   - **Local (`local://`)**: Auto-connects to the local Rex Unix socket (`~/Library/Application Support/rex/server.sock`) or `rex __internal dial-stdio` on Windows, and local `herdr-core` daemons.
-  - **SSH (`ssh://user@host[:port]` or `~/.ssh/config` alias)**: Tunnels cleanly over OpenSSH (inheriting `~/.ssh/config`, `ssh-agent`, `ProxyJump`, Tailscale SSH, and `ControlMaster=auto` on macOS/Linux).
+  - **SSH (`ssh://user@host[:port]` or `~/.ssh/config` alias)**: Tunnels cleanly over OpenSSH with key / `ssh-agent` or optional password authentication, `ProxyJump`, Tailscale SSH, and `ControlMaster=auto` on macOS/Linux.
   - **HTTP / HTTPS / Tailscale**: Direct connection to `https://…` (with automatic `:7297` fallback) or `http://host:port`, plus one-click host sync from `rex hosts`.
 - **Agent-First Ergonomics**:
   - Dedicated agent & toolchain icons (Claude, Codex, Gemini, Antigravity, OpenCode, Cargo/Rust, Python, Node, etc.) stacked cleanly on sessions and tabs.

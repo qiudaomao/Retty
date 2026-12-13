@@ -3,6 +3,7 @@ mod discovery;
 mod herdr;
 mod menu;
 mod rex;
+mod ssh;
 mod state;
 mod ui;
 mod vt;
@@ -25,6 +26,9 @@ extern "C" {
 }
 
 fn main() {
+    if ssh::maybe_run_askpass_helper() {
+        return;
+    }
     vt::init_kitty_graphics();
     let config = AppConfig::load_with_local_discovery();
     let initial_theme = Theme::resolve(&config.appearance, &config.light_theme, &config.dark_theme, true);

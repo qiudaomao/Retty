@@ -714,13 +714,12 @@ async fn open_ssh_herdr(ssh_target_raw: &str) -> Result<BoxedHerdrIo> {
     let mut cmd = Command::new("ssh");
     cmd.arg("-T")
         .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
         .arg("ConnectTimeout=10")
         .arg("-o")
         .arg("ServerAliveInterval=15")
         .arg("-o")
         .arg("ServerAliveCountMax=3");
+    crate::ssh::configure_ssh_auth(&mut cmd, ssh_target_raw);
 
     if let Some(jump) = jump_host {
         let norm_jump = crate::config::normalize_jump_host(jump)

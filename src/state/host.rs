@@ -264,8 +264,9 @@ impl Backend {
             discovering: Arc::new(RwLock::new(false)),
         });
 
-        // Start host connection loops
+        // Register SSH passwords in memory and start host connection loops
         for cfg in initial_config.hosts {
+            crate::ssh::set_host_password(&cfg.transport_url(), cfg.ssh_password.as_deref());
             backend.spawn_host_loop(cfg);
         }
 
@@ -1342,6 +1343,7 @@ impl Backend {
                     }
                 }
                 if added {
+                    crate::ssh::set_host_password(&config.transport_url(), config.ssh_password.as_deref());
                     self.persist_hosts_with_dismissed(if is_local_hc { Some(false) } else { None });
                     self.spawn_host_loop(config);
                     self.notify_ui();
@@ -1350,13 +1352,16 @@ impl Backend {
             HostCommand::UpdateHost { config } => {
                 let mut needs_reconnect = false;
                 let mut found = false;
+                let mut prev_transport_url: Option<String> = None;
                 if let Ok(mut snaps) = self.snapshots.write() {
                     if let Some(h) = snaps.iter_mut().find(|h| h.config.id == config.id) {
                         found = true;
                         let conn_changed = h.config.url != config.url
                             || h.config.backend != config.backend
-                            || h.config.jump_host != config.jump_host;
+                            || h.config.jump_host != config.jump_host
+                            || h.config.ssh_password != config.ssh_password;
                         if conn_changed {
+                            prev_transport_url = Some(h.config.transport_url());
                             needs_reconnect = true;
                             *h = HostSnapshot::new(config.clone());
                         } else {
@@ -1365,7 +1370,13 @@ impl Backend {
                     }
                 }
                 if found {
+                    if let Some(old_url) = prev_transport_url {
+                        crate::ssh::set_host_password(&old_url, None);
+                        crate::ssh::clear_ssh_control_sockets(&old_url);
+                    }
+                    crate::ssh::set_host_password(&config.transport_url(), config.ssh_password.as_deref());
                     if needs_reconnect {
+                        crate::ssh::clear_ssh_control_sockets(&config.transport_url());
                         if let Some(rh) = self.running_hosts.lock().await.remove(&config.id) {
                             let _ = rh.cancel.send(true);
                         }
@@ -1409,11 +1420,17 @@ impl Backend {
                     let _ = rh.cancel.send(true);
                 }
                 let mut removed_local_hc = false;
+                let mut removed_transport_url: Option<String> = None;
                 if let Ok(mut snaps) = self.snapshots.write() {
                     if let Some(h) = snaps.iter().find(|h| h.config.id == host_id) {
                         removed_local_hc = h.config.is_local_herdr_core();
+                        removed_transport_url = Some(h.config.transport_url());
                     }
                     snaps.retain(|h| h.config.id != host_id);
+                }
+                if let Some(url) = removed_transport_url {
+                    crate::ssh::set_host_password(&url, None);
+                    crate::ssh::clear_ssh_control_sockets(&url);
                 }
                 HerdrHostLayout::remove_host(&host_id);
                 self.persist_hosts_with_dismissed(if removed_local_hc { Some(true) } else { None });
@@ -1642,6 +1659,7 @@ impl Backend {
                                     url,
                                     backend: HostBackend::Rex,
                                     jump_host,
+                                    ssh_password: None,
                                     icon: remote.icon,
                                 };
                                 self.send(HostCommand::AddHost { config: cfg });
@@ -3509,6 +3527,7 @@ mod tests {
                 url: "local://".into(),
                 backend: HostBackend::HerdrCore,
                 jump_host: None,
+                ssh_password: None,
                 icon: None,
             }],
             ..AppConfig::default()
@@ -3706,6 +3725,7 @@ mod tests {
             url: "local://".into(),
             backend: HostBackend::Rex,
             jump_host: None,
+            ssh_password: None,
             icon: None,
         }];
         if local_herdr_available() {
@@ -3715,6 +3735,7 @@ mod tests {
                 url: "local://".into(),
                 backend: HostBackend::HerdrCore,
                 jump_host: None,
+                ssh_password: None,
                 icon: None,
             });
         }
