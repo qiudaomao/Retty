@@ -30,11 +30,11 @@ use crate::updater::{
     UpdateInstallStage, UpdateStatus, CURRENT_VERSION,
 };
 use gpui::{
-    canvas, div, ease_out_quint, prelude::*, px, relative, rgb, rgba, Animation, AnimationExt,
-    AnyElement, Bounds, Context, DragMoveEvent, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString,
-    UTF16Selection, Window, WindowAppearance, WindowControlArea,
+    canvas, div, ease_out_quint, point, prelude::*, px, relative, rgb, rgba, Animation,
+    AnimationExt, AnyElement, Bounds, BoxShadow, Context, DragMoveEvent, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
+    ScrollHandle, SharedString, UTF16Selection, Window, WindowAppearance, WindowControlArea,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -2541,11 +2541,23 @@ impl WorkspaceView {
         let sc_settings = self.shortcut_hint(AppAction::OpenSettings);
         let sc_hosts = self.shortcut_hint(AppAction::ManageHosts);
 
+        let sidebar_glass_bg = if t.dark {
+            rgba((t.sidebar_bg << 8) | 0xB4)
+        } else {
+            rgba((t.sidebar_bg << 8) | 0xA8)
+        };
+        let sidebar_right_hairline = if t.dark {
+            rgba(0xFFFFFF10)
+        } else {
+            rgba(0x00000010)
+        };
         let inner = div()
             .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .bg(rgb(t.sidebar_bg))
+            .bg(sidebar_glass_bg)
+            .border_r_1()
+            .border_color(sidebar_right_hairline)
             .flex()
             .flex_col()
             // Top bar matching Rex.app button placement:
@@ -3416,14 +3428,19 @@ impl WorkspaceView {
         let is_maximized = window.is_maximized();
         let hov_wid = self.hovered_tab_id.clone();
 
-        // Rex-style unified capsule tab bar colors:
-        // Light themes: soft recessed gray trough (#E9EAEF) with crisp white raised active pill (#FFFFFF).
-        // Dark themes: recessed darker trough (pane_bg) with raised lighter active pill (sidebar_active).
-        let track_bg = if t.dark { t.pane_bg } else { t.sidebar_hover };
-        let track_border = if t.dark {
-            rgba(0xFFFFFF12)
+        // Rex-style unified capsule tab bar colors over frosted glass backdrop:
+        // Light themes: translucent frosted trough with crisp white raised active pill (#FFFFFF).
+        // Dark themes: dark translucent trough with raised lighter active pill (sidebar_active).
+        let track_bg_rgb = if t.dark { t.pane_bg } else { t.sidebar_hover };
+        let track_bg = if t.dark {
+            rgba((track_bg_rgb << 8) | 0xA8)
         } else {
-            rgba((t.border << 8) | 0x80)
+            rgba((track_bg_rgb << 8) | 0xB0)
+        };
+        let track_border = if t.dark {
+            rgba(0xFFFFFF16)
+        } else {
+            rgba((t.border << 8) | 0x70)
         };
         let active_pill_bg = if t.dark { t.sidebar_active } else { t.tab_active_bg };
         let active_pill_border = if t.dark {
@@ -3466,7 +3483,6 @@ impl WorkspaceView {
         div()
             .h(px(42.0))
             .w_full()
-            .bg(rgb(t.tabbar_bg))
             .pl(px(if need_left_traffic_pad { 78.0 } else { 10.0 }))
             .pr(px(if is_windows { 0.0 } else { 10.0 }))
             .window_control_area(WindowControlArea::Drag)
@@ -3512,7 +3528,7 @@ impl WorkspaceView {
                                 .flex_shrink(1.0)
                                 .p(px(TRACK_PAD))
                                 .rounded(px(999.0))
-                                .bg(rgb(track_bg))
+                                .bg(track_bg)
                                 .border_1()
                                 .border_color(track_border)
                                 .overflow_hidden()
@@ -3550,7 +3566,7 @@ impl WorkspaceView {
                                                     pane_programs.push(program_name(host.blocks.get(&b.block_id)));
                                                 }
                                             }
-                                            let tab_ring = if is_sel { active_pill_bg } else { track_bg };
+                                            let tab_ring = if is_sel { active_pill_bg } else { track_bg_rgb };
                                             let mut tab_top_state: Option<String> = None;
                                             let mut tab_top_rank = 0u8;
                                             let mut tab_any_working = false;
@@ -3618,7 +3634,7 @@ impl WorkspaceView {
                                             let prog_close = prog.clone();
                                             let is_entering_tab = self.entering_windows.contains(&wid);
                                             let tab_group = SharedString::from(format!("tab-grp-{wid}"));
-                                            let close_chip_bg = if is_sel { active_pill_bg } else { track_bg };
+                                            let close_chip_bg = if is_sel { active_pill_bg } else { track_bg_rgb };
 
                                             let mut items: Vec<AnyElement> = Vec::with_capacity(2);
                                             if idx > 0 {
@@ -4288,7 +4304,6 @@ impl WorkspaceView {
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .size_full()
-                        .overflow_hidden()
                         .child(before_el),
                 )
                 .child(divider)
@@ -4299,7 +4314,6 @@ impl WorkspaceView {
                         .min_w(px(0.0))
                         .min_h(px(0.0))
                         .size_full()
-                        .overflow_hidden()
                         .child(after_el),
                 )
                 .into_any_element();
@@ -4440,7 +4454,78 @@ impl WorkspaceView {
         let can_zoom = pane_count > 1 || is_zoomed;
         let can_float = pane_count > 1 || is_floating;
 
-        // Each split pane is its own modern floating rounded-[12px] card with unified background!
+        // Each split pane is an opaque, physically elevated Rex-style rounded-[12px] card
+        // floating cleanly over the frosted-glass workspace backdrop with layered soft shadows.
+        let pane_border = if is_floating {
+            if is_focused {
+                rgb(t.accent).into()
+            } else {
+                rgb(t.border).into()
+            }
+        } else if t.dark {
+            rgba(0xFFFFFF18)
+        } else {
+            rgba(0x00000014)
+        };
+        let pane_shadows: Vec<BoxShadow> = if is_floating {
+            vec![
+                BoxShadow {
+                    color: rgba(if t.dark { 0x00000080 } else { 0x00000028 }).into(),
+                    offset: point(px(0.0), px(12.0)),
+                    blur_radius: px(28.0),
+                    spread_radius: px(-2.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(if t.dark { 0x00000066 } else { 0x00000018 }).into(),
+                    offset: point(px(0.0), px(2.0)),
+                    blur_radius: px(6.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
+        } else if t.dark {
+            vec![
+                BoxShadow {
+                    color: rgba(0x00000064).into(),
+                    offset: point(px(0.0), px(5.0)),
+                    blur_radius: px(16.0),
+                    spread_radius: px(-2.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(0x00000050).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(3.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+            ]
+        } else {
+            vec![
+                BoxShadow {
+                    color: rgba(0x0000001A).into(),
+                    offset: point(px(0.0), px(4.0)),
+                    blur_radius: px(14.0),
+                    spread_radius: px(-1.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(0x00000016).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(3.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: rgba(0x0000000D).into(),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(1.0),
+                    spread_radius: px(0.5),
+                    inset: false,
+                },
+            ]
+        };
         let card = div()
             .id(SharedString::from(format!("pane-{hid}-{bid}")))
             .group(pane_group.clone())
@@ -4449,13 +4534,8 @@ impl WorkspaceView {
             .rounded(px(12.0))
             .bg(rgb(t.pane_bg))
             .border_1()
-            .border_color(rgb(if is_floating {
-                if is_focused { t.accent } else { t.border }
-            } else {
-                t.border_subtle
-            }))
-            .when(is_floating, |el| el.shadow_lg())
-            .when(!is_floating, |el| el.shadow_xs())
+            .border_color(pane_border)
+            .shadow(pane_shadows)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -9304,10 +9384,15 @@ impl Render for WorkspaceView {
                 body
             };
 
+            let workspace_glass_bg = if t.dark {
+                rgba((t.workspace_bg << 8) | 0xC2)
+            } else {
+                rgba((t.workspace_bg << 8) | 0xB8)
+            };
             div()
                 .flex_1()
                 .h_full()
-                .bg(rgb(t.workspace_bg))
+                .bg(workspace_glass_bg)
                 .flex()
                 .flex_col()
                 .overflow_hidden()
@@ -9318,16 +9403,20 @@ impl Render for WorkspaceView {
                         .w_full()
                         .px(px(10.0))
                         .pb(px(10.0))
-                        .pt(px(4.0))
-                        .overflow_hidden()
+                        .pt(px(6.0))
                         .child(animated_body),
                 )
                 .into_any_element()
         } else {
+            let workspace_glass_bg = if t.dark {
+                rgba((t.workspace_bg << 8) | 0xC2)
+            } else {
+                rgba((t.workspace_bg << 8) | 0xB8)
+            };
             div()
                 .flex_1()
                 .h_full()
-                .bg(rgb(t.workspace_bg))
+                .bg(workspace_glass_bg)
                 .flex()
                 .flex_col()
                 .when(is_windows, |el| {
@@ -9416,7 +9505,6 @@ impl Render for WorkspaceView {
             .id("retty-root")
             .relative()
             .size_full()
-            .bg(rgb(t.workspace_bg))
             .track_focus(&self.root_focus)
             .capture_key_down(cx.listener(Self::handle_global_key))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {

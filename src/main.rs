@@ -15,7 +15,8 @@ use crate::ui::i18n::Lang;
 use crate::ui::theme::Theme;
 use crate::ui::workspace::WorkspaceView;
 use gpui::{
-    point, px, size, App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*,
+    point, px, size, App, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, prelude::*,
 };
 
 #[cfg(target_os = "macos")]
@@ -50,6 +51,11 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_background: if cfg!(target_os = "windows") {
+                    WindowBackgroundAppearance::MicaBackdrop
+                } else {
+                    WindowBackgroundAppearance::Blurred
+                },
                 titlebar: Some(TitlebarOptions {
                     title: Some("Retty".into()),
                     appears_transparent: true,
