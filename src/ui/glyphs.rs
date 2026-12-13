@@ -510,21 +510,48 @@ pub fn select_session_stack_programs(programs: &[String], max_count: usize) -> V
     picked
 }
 
+/// Status dot badge overlaid at the top-right corner of a Rex session or tab icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconStatusKind {
+    Blocked,
+    Error,
+    Unseen,
+    Done,
+}
+
+/// Resolve the Rex-style icon-corner status badge from aggregated pane status & unseen state.
+/// Priority: `blocked` (amber) > `error` (red) > `unseen` (blue) > `done` (green).
+/// Actively `working` panes without higher-priority/unseen alerts leave the icon corner clean
+/// while displaying the pulsing `···` indicator on the right.
+pub fn resolve_icon_status_kind(top_state: Option<&str>, has_unseen: bool) -> Option<IconStatusKind> {
+    match top_state {
+        Some("blocked") => Some(IconStatusKind::Blocked),
+        Some("error") => Some(IconStatusKind::Error),
+        _ if has_unseen => Some(IconStatusKind::Unseen),
+        Some("working") => None,
+        Some("done") => Some(IconStatusKind::Done),
+        _ => None,
+    }
+}
+
 /// Render Rex-style compact vertical perspective card-deck stack (up to 3, most-active in front)
 /// using flat landscape rounded-rectangle cards (width > height) with Rex's signature outer
-/// bezel frame, hairline border, and soft drop shadow inside a fixed-width slot.
+/// bezel frame, hairline border, soft drop shadow, and optional top-right status badge dot.
 pub fn rex_vertical_stacked_icons(
     candidates: &[SessionIconCandidate],
     slot_w: f32,
     dark: bool,
     plain_tile_bg: u32,
     plain_tile_fg: u32,
+    status_badge_rgb: Option<u32>,
 ) -> impl IntoElement {
     const MAX_VERTICAL_STACK: usize = 3;
     let picked = select_session_stack_by_activity(candidates, MAX_VERTICAL_STACK);
     // Rex card bezel: crisp white frame + soft hairline border on light theme, subtle elevated rim on dark.
     let bezel_bg = if dark { 0x353840 } else { 0xFFFFFF };
     let bezel_border = if dark { 0xFFFFFF24 } else { 0x00000022 };
+    let badge_outer = 10.0f32;
+    let badge_inner = 6.8f32;
 
     if picked.len() == 1 {
         let card_w = (slot_w - 3.5).clamp(19.0, 24.5);
@@ -534,7 +561,9 @@ pub fn rex_vertical_stacked_icons(
         let outer_w = card_w + (pad + border) * 2.0;
         let outer_h = card_h + (pad + border) * 2.0;
         let outer_r = (card_h * 0.34 + pad + border).max(4.8);
-        return div()
+        let front_left = ((slot_w - outer_w) * 0.5).max(0.0);
+        let mut wrap = div()
+            .relative()
             .w(px(slot_w))
             .h(px(outer_h))
             .flex_shrink_0()
@@ -561,6 +590,30 @@ pub fn rex_vertical_stacked_icons(
                         plain_tile_fg,
                     )),
             );
+        if let Some(dot_rgb) = status_badge_rgb {
+            wrap = wrap.child(
+                div()
+                    .absolute()
+                    .top(px(-2.5))
+                    .left(px(front_left + outer_w - 7.5))
+                    .w(px(badge_outer))
+                    .h(px(badge_outer))
+                    .rounded(px(999.0))
+                    .bg(rgb(bezel_bg))
+                    .shadow_xs()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(badge_inner))
+                            .h(px(badge_inner))
+                            .rounded(px(999.0))
+                            .bg(rgb(dot_rgb)),
+                    ),
+            );
+        }
+        return wrap;
     }
 
     let count = picked.len();
@@ -571,8 +624,11 @@ pub fn rex_vertical_stacked_icons(
     let front_h = if count == 2 { 17.0f32 } else { 16.0f32 };
     let taper_w = 2.6f32; // 1.3px inset per side for each card tucked behind
     let taper_h = 1.4f32;
+    let front_outer_w = front_w + (pad + border) * 2.0;
     let front_outer_h = front_h + (pad + border) * 2.0;
-    let total_h = (front_outer_h + step_y * (count - 1) as f32).ceil();
+    let front_top = (count - 1) as f32 * step_y;
+    let front_left = ((slot_w - front_outer_w) * 0.5).max(0.0);
+    let total_h = (front_outer_h + front_top).ceil();
 
     // Draw back-to-front: idx = count-1 (topmost back card) down to idx = 0 (bottom front agent card).
     let mut stack = div()
@@ -612,11 +668,35 @@ pub fn rex_vertical_stacked_icons(
                 )),
         );
     }
+    if let Some(dot_rgb) = status_badge_rgb {
+        stack = stack.child(
+            div()
+                .absolute()
+                .top(px((front_top - 3.5).max(0.0)))
+                .left(px(front_left + front_outer_w - 7.5))
+                .w(px(badge_outer))
+                .h(px(badge_outer))
+                .rounded(px(999.0))
+                .bg(rgb(bezel_bg))
+                .shadow_xs()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(badge_inner))
+                        .h(px(badge_inner))
+                        .rounded(px(999.0))
+                        .bg(rgb(dot_rgb)),
+                ),
+        );
+    }
     stack
 }
 
 /// Render stacked Rex icons for a tab (or session) containing multiple panes.
-/// Shows up to 4 overlapping rounded-square brand cards separated by a crisp ring.
+/// Shows up to 4 overlapping rounded-square brand cards separated by a crisp ring,
+/// with an optional Rex-style top-right status badge dot on the frontmost card.
 /// When `fill_duplicates` is true (e.g. for multi-pane tabs), 2–4 panes running the same
 /// program still render 2–4 stacked cards so the stack visibly reflects pane count.
 pub fn rex_stacked_icons(
@@ -626,6 +706,7 @@ pub fn rex_stacked_icons(
     plain_tile_bg: u32,
     plain_tile_fg: u32,
     fill_duplicates: bool,
+    status_badge_rgb: Option<u32>,
 ) -> impl IntoElement {
     const MAX_STACK: usize = 4;
     // Preserve order of panes (primary/focused first); prefer distinct icons up to 4
@@ -656,10 +737,40 @@ pub fn rex_stacked_icons(
         picked.push(String::new());
     }
 
+    let badge_outer = 8.5f32;
+    let badge_inner = 5.5f32;
+
     if picked.len() == 1 {
-        return div()
+        let mut single = div()
+            .relative()
+            .w(px(size_px))
+            .h(px(size_px))
             .flex_shrink_0()
             .child(rex_program_icon(&picked[0], size_px, plain_tile_bg, plain_tile_fg));
+        if let Some(dot_rgb) = status_badge_rgb {
+            single = single.child(
+                div()
+                    .absolute()
+                    .top(px(-2.5))
+                    .right(px(-2.5))
+                    .w(px(badge_outer))
+                    .h(px(badge_outer))
+                    .rounded(px(999.0))
+                    .bg(rgb(ring_bg))
+                    .shadow_xs()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(badge_inner))
+                            .h(px(badge_inner))
+                            .rounded(px(999.0))
+                            .bg(rgb(dot_rgb)),
+                    ),
+            );
+        }
+        return single;
     }
 
     let step = (size_px * 0.34).round().max(5.0);
@@ -689,6 +800,29 @@ pub fn rex_stacked_icons(
                 .items_center()
                 .justify_center()
                 .child(rex_program_icon(&picked[idx], size_px, plain_tile_bg, plain_tile_fg)),
+        );
+    }
+    if let Some(dot_rgb) = status_badge_rgb {
+        stack = stack.child(
+            div()
+                .absolute()
+                .top(px(-2.0))
+                .left(px(outer - 6.0))
+                .w(px(badge_outer))
+                .h(px(badge_outer))
+                .rounded(px(999.0))
+                .bg(rgb(ring_bg))
+                .shadow_xs()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(badge_inner))
+                        .h(px(badge_inner))
+                        .rounded(px(999.0))
+                        .bg(rgb(dot_rgb)),
+                ),
         );
     }
     stack
@@ -816,5 +950,18 @@ mod tests {
             select_session_stack_by_activity(&plain, 3),
             vec!["hermes", "leaf", "claude"]
         );
+    }
+
+    #[test]
+    fn resolves_rex_icon_corner_status_badge_priority() {
+        assert_eq!(resolve_icon_status_kind(Some("blocked"), false), Some(IconStatusKind::Blocked));
+        assert_eq!(resolve_icon_status_kind(Some("blocked"), true), Some(IconStatusKind::Blocked));
+        assert_eq!(resolve_icon_status_kind(Some("error"), true), Some(IconStatusKind::Error));
+        assert_eq!(resolve_icon_status_kind(Some("done"), true), Some(IconStatusKind::Unseen));
+        assert_eq!(resolve_icon_status_kind(Some("working"), true), Some(IconStatusKind::Unseen));
+        assert_eq!(resolve_icon_status_kind(None, true), Some(IconStatusKind::Unseen));
+        assert_eq!(resolve_icon_status_kind(Some("working"), false), None);
+        assert_eq!(resolve_icon_status_kind(Some("done"), false), Some(IconStatusKind::Done));
+        assert_eq!(resolve_icon_status_kind(None, false), None);
     }
 }

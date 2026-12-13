@@ -558,6 +558,49 @@ pub fn local_herdr_available() -> bool {
     find_local_hc_binary().is_some()
 }
 
+/// Detect whether a local `herdr-core` daemon is actively running on this machine right now
+/// (without spawning any subprocess or auto-starting a daemon).
+pub fn local_herdr_running() -> bool {
+    #[cfg(unix)]
+    {
+        if let Some(sock) = default_local_socket_path() {
+            if sock.exists() && std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        if std::path::Path::new(r"\\.\pipe\herdr-core-default").exists() {
+            return true;
+        }
+        if let Some(local_app) = dirs::data_local_dir() {
+            if local_app
+                .join("herdr-core")
+                .join("default")
+                .join("default.sock")
+                .exists()
+            {
+                return true;
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            if home
+                .join(".local")
+                .join("state")
+                .join("herdr-core")
+                .join("default")
+                .join("default.sock")
+                .exists()
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[cfg(unix)]
 fn default_local_socket_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")

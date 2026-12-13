@@ -109,17 +109,25 @@ impl HostConfig {
         Self {
             id: "local-herdr-core".to_string(),
             label: if cfg!(target_os = "macos") {
-                "This Mac (herdr-core)".to_string()
+                "This Mac".to_string()
             } else if cfg!(target_os = "windows") {
-                "This PC (herdr-core)".to_string()
+                "This PC".to_string()
             } else {
-                "Local (herdr-core)".to_string()
+                "Local".to_string()
             },
             url: "local://".to_string(),
             backend: HostBackend::HerdrCore,
             jump_host: None,
             icon: Some("laptop".to_string()),
         }
+    }
+
+    pub fn is_local_rex(&self) -> bool {
+        self.backend == HostBackend::Rex && self.url.starts_with("local://")
+    }
+
+    pub fn is_local_herdr_core(&self) -> bool {
+        self.backend == HostBackend::HerdrCore && self.url.starts_with("local://")
     }
 
     /// Returns the transport URL, embedding `?jump=...` for `ssh://` endpoints when `jump_host` is set.
@@ -173,6 +181,10 @@ pub struct AppConfig {
     /// Backward-compatible with legacy single-string values (`"new_tab": "cmd+t"`).
     #[serde(default, deserialize_with = "deserialize_keybindings")]
     pub keybindings: HashMap<String, Vec<String>>,
+    /// Set when the user explicitly removes the auto-detected local `herdr-core` host in Settings,
+    /// so Retty respects that choice across restarts unless the user adds it back manually.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dismissed_local_herdr_core: bool,
 }
 
 fn deserialize_keybindings<'de, D>(deserializer: D) -> Result<HashMap<String, Vec<String>>, D::Error>
@@ -285,6 +297,7 @@ impl Default for AppConfig {
             last_window_id: None,
             last_block_id: None,
             keybindings: HashMap::new(),
+            dismissed_local_herdr_core: false,
         }
     }
 }
@@ -954,6 +967,36 @@ impl AppConfig {
         cfg
     }
 
+    /// If a local `herdr-core` daemon is running and the user hasn't explicitly removed it,
+    /// ensure a local `herdr-core` host is listed right below `This Mac` (`This PC` / `Local`).
+    /// Returns `true` if `self.hosts` was modified.
+    pub fn ensure_local_herdr_core_if_running(&mut self, herdr_running: bool) -> bool {
+        if !herdr_running
+            || self.dismissed_local_herdr_core
+            || self.hosts.iter().any(HostConfig::is_local_herdr_core)
+        {
+            return false;
+        }
+        let insert_idx = self
+            .hosts
+            .iter()
+            .position(HostConfig::is_local_rex)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        self.hosts.insert(insert_idx, HostConfig::local_herdr_core());
+        true
+    }
+
+    /// Load config and auto-discover a running local `herdr-core` daemon on startup (persisting
+    /// it once unless the user has explicitly removed it from Hosts).
+    pub fn load_with_local_discovery() -> Self {
+        let mut cfg = Self::load();
+        if cfg.ensure_local_herdr_core_if_running(crate::herdr::client::local_herdr_running()) {
+            let _ = cfg.save();
+        }
+        cfg
+    }
+
     pub fn save(&self) -> anyhow::Result<()> {
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
@@ -1392,5 +1435,35 @@ mod tests {
             key_char: None,
         };
         assert!(Shortcut::parse("alt+t").unwrap().matches_keystroke(&ks_alt_t));
+    }
+
+    #[test]
+    fn auto_adds_running_local_herdr_core_below_local_rex_unless_dismissed() {
+        let mut cfg = AppConfig::default();
+        cfg.hosts.push(HostConfig::new("zfu-PC", "http://192.168.23.4:7770"));
+
+        // When herdr-core is not running, hosts remain unchanged
+        assert!(!cfg.ensure_local_herdr_core_if_running(false));
+        assert_eq!(cfg.hosts.len(), 2);
+
+        // When herdr-core is running, insert right below local Rex ("This Mac")
+        assert!(cfg.ensure_local_herdr_core_if_running(true));
+        assert_eq!(cfg.hosts.len(), 3);
+        assert!(cfg.hosts[0].is_local_rex());
+        assert!(cfg.hosts[1].is_local_herdr_core());
+        assert_eq!(cfg.hosts[2].label, "zfu-PC");
+
+        // Idempotent when already present
+        assert!(!cfg.ensure_local_herdr_core_if_running(true));
+        assert_eq!(cfg.hosts.len(), 3);
+
+        // Removing local herdr-core sets dismissed flag, preventing re-add on restart
+        cfg.hosts.retain(|h| !h.is_local_herdr_core());
+        cfg.dismissed_local_herdr_core = true;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let mut reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(reloaded.dismissed_local_herdr_core);
+        assert!(!reloaded.ensure_local_herdr_core_if_running(true));
+        assert_eq!(reloaded.hosts.len(), 2);
     }
 }

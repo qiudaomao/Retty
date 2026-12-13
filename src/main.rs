@@ -26,7 +26,7 @@ extern "C" {
 
 fn main() {
     vt::init_kitty_graphics();
-    let config = AppConfig::load();
+    let config = AppConfig::load_with_local_discovery();
     let initial_theme = Theme::resolve(&config.appearance, &config.light_theme, &config.dark_theme, true);
     let lang = Lang::resolve(&config.language);
     let backend = Backend::start(config.clone(), initial_theme.terminal_spec());

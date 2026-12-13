@@ -15,7 +15,7 @@ use crate::ui::drag::{
     compute_smart_reorder_before, should_insert_after, DragGhostView, DragHost, DragPane,
     DragSession, DragTab,
 };
-use crate::ui::glyphs::SessionIconCandidate;
+use crate::ui::glyphs::{resolve_icon_status_kind, SessionIconCandidate};
 use crate::ui::i18n::Lang;
 use crate::ui::icons::{
     hover_tooltip, icon_alert, icon_arrow_down, icon_arrow_up, icon_close, icon_command,
@@ -687,6 +687,7 @@ impl WorkspaceView {
 
     fn refresh_from_backend(&mut self, cx: &mut Context<Self>) {
         let prev = std::mem::replace(&mut self.snapshots, self.backend.snapshots());
+        self.config.hosts = self.snapshots.iter().map(|h| h.config.clone()).collect();
         self.track_transitions(&prev, cx);
         self.try_restore_last_selection(cx);
         self.ensure_valid_selection();
@@ -2652,6 +2653,8 @@ impl WorkspaceView {
                                     view.and_then(|v| v.active_window_id.as_deref())
                                 };
                                 let mut session_icon_candidates: Vec<SessionIconCandidate> = Vec::new();
+                                let mut session_any_working = false;
+                                let mut session_has_unseen = false;
                                 if let Some(v) = view {
                                     for w in &v.windows {
                                         let win_is_active = active_wid_for_session
@@ -2668,6 +2671,17 @@ impl WorkspaceView {
                                         let single = blocks.len() == 1;
                                         for b in blocks {
                                             let meta = host.blocks.get(&b.block_id);
+                                            if let Some(m) = meta {
+                                                if m.top_status().map(|s| s.state.as_str()) == Some("working") {
+                                                    session_any_working = true;
+                                                }
+                                                let viewing_this = is_sel
+                                                    && win_is_active
+                                                    && self.focused_block_id.as_deref() == Some(b.block_id.as_str());
+                                                if m.unseen && !viewing_this {
+                                                    session_has_unseen = true;
+                                                }
+                                            }
                                             let st = meta.and_then(|m| m.primary_status());
                                             let status_priority = match st.map(|s| s.state.as_str()) {
                                                 Some("blocked") => 5,
@@ -2690,6 +2704,8 @@ impl WorkspaceView {
                                         }
                                     }
                                 }
+                                let session_icon_badge =
+                                    resolve_icon_status_kind(top_state.as_deref(), session_has_unseen);
                                 let sel_pill_bg = if t.dark { t.sidebar_active } else { t.tab_active_bg };
                                 let label = if session.label.trim().is_empty() {
                                     "Default".to_string()
@@ -2804,7 +2820,11 @@ impl WorkspaceView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_session(hid_click.clone(), sid_click.clone(), cx);
                                     }))
-                                    .child(vertical_session_badges(&session_icon_candidates, &t))
+                                    .child(vertical_session_badges(
+                                        &session_icon_candidates,
+                                        &t,
+                                        session_icon_badge,
+                                    ))
                                     .child(
                                         div()
                                             .flex_1()
@@ -2816,33 +2836,27 @@ impl WorkspaceView {
                                             .truncate()
                                             .child(label),
                                     )
-                                    .when_some(top_state.as_deref(), |el, st| {
-                                        let slot = div()
-                                            .flex_shrink_0()
-                                            .w(px(16.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center();
-                                        match st {
-                                            "working" => el.child(
-                                                slot.text_size(px(11.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb(t.working))
-                                                    .child("···")
-                                                    .with_animation(
-                                                        SharedString::from(format!("work-pulse-{hid}-{sid}")),
-                                                        Animation::new(Duration::from_millis(1200)).repeat(),
-                                                        |el, delta| {
-                                                            let alpha = 0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
-                                                            el.opacity(alpha)
-                                                        },
-                                                    ),
-                                            ),
-                                            "blocked" => el.child(slot.child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(t.blocked)))),
-                                            "error" => el.child(slot.child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(t.error)))),
-                                            "done" => el.child(slot.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(rgb(t.online)))),
-                                            _ => el,
-                                        }
+                                    .when(session_any_working, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(16.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(t.working))
+                                                .child("···")
+                                                .with_animation(
+                                                    SharedString::from(format!("work-pulse-{hid}-{sid}")),
+                                                    Animation::new(Duration::from_millis(1200)).repeat(),
+                                                    |el, delta| {
+                                                        let alpha = 0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
+                                                        el.opacity(alpha)
+                                                    },
+                                                ),
+                                        )
                                     })
                                     .when(win_count > 0, |el| {
                                         el.child(
@@ -3362,7 +3376,31 @@ impl WorkspaceView {
                                                 }
                                             }
                                             let tab_ring = if is_sel { active_pill_bg } else { track_bg };
-                                            let top_state = meta.and_then(|m| m.top_status()).map(|s| s.state.clone());
+                                            let mut tab_top_state: Option<String> = None;
+                                            let mut tab_top_rank = 0u8;
+                                            let mut tab_any_working = false;
+                                            let mut tab_has_unseen = false;
+                                            for b in &term_blocks {
+                                                if let Some(m) = host.blocks.get(&b.block_id) {
+                                                    if let Some(st) = m.top_status() {
+                                                        if st.state == "working" {
+                                                            tab_any_working = true;
+                                                        }
+                                                        let r = status_rank(&st.state);
+                                                        if r > tab_top_rank {
+                                                            tab_top_rank = r;
+                                                            tab_top_state = Some(st.state.clone());
+                                                        }
+                                                    }
+                                                    let viewing_this = is_sel
+                                                        && self.focused_block_id.as_deref() == Some(b.block_id.as_str());
+                                                    if m.unseen && !viewing_this {
+                                                        tab_has_unseen = true;
+                                                    }
+                                                }
+                                            }
+                                            let tab_icon_badge =
+                                                resolve_icon_status_kind(tab_top_state.as_deref(), tab_has_unseen);
 
                                             let drag_tab = DragTab {
                                                 host_id: hid.clone(),
@@ -3525,7 +3563,14 @@ impl WorkspaceView {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.select_window(wid_sel.clone(), cx);
                                                 }))
-                                                .child(stacked_program_badges(&pane_programs, 17.5, tab_ring, &t, true))
+                                                .child(stacked_program_badges(
+                                                    &pane_programs,
+                                                    17.5,
+                                                    tab_ring,
+                                                    &t,
+                                                    true,
+                                                    tab_icon_badge,
+                                                ))
                                                 .child(
                                                     div()
                                                         .flex_1()
@@ -3550,8 +3595,8 @@ impl WorkspaceView {
                                                             .child(format!("+{}", pane_count - 4)),
                                                     )
                                                 })
-                                                .when_some(top_state.as_deref(), |el, st| match st {
-                                                    "working" => el.child(
+                                                .when(tab_any_working, |el| {
+                                                    el.child(
                                                         div()
                                                             .flex_shrink_0()
                                                             .text_size(px(10.5))
@@ -3567,24 +3612,7 @@ impl WorkspaceView {
                                                                     el.opacity(alpha)
                                                                 },
                                                             ),
-                                                    ),
-                                                    "blocked" => el.child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .w(px(6.0))
-                                                            .h(px(6.0))
-                                                            .rounded(px(99.0))
-                                                            .bg(rgb(t.blocked)),
-                                                    ),
-                                                    "error" => el.child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .w(px(6.0))
-                                                            .h(px(6.0))
-                                                            .rounded(px(99.0))
-                                                            .bg(rgb(t.error)),
-                                                    ),
-                                                    _ => el,
+                                                    )
                                                 })
                                                 .child(
                                                     div()
@@ -6227,6 +6255,11 @@ impl WorkspaceView {
                                                                 if this.editing_host_id.as_deref() == Some(hid_rm.as_str()) {
                                                                     this.editing_host_id = None;
                                                                 }
+                                                                if this.snapshots.iter().any(|h| {
+                                                                    h.config.id == hid_rm && h.config.is_local_herdr_core()
+                                                                }) {
+                                                                    this.config.dismissed_local_herdr_core = true;
+                                                                }
                                                                 this.backend.send(HostCommand::RemoveHost {
                                                                     host_id: hid_rm.clone(),
                                                                 });
@@ -6826,6 +6859,7 @@ impl WorkspaceView {
                                                     .cursor_pointer()
                                                     .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                                                     .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.config.dismissed_local_herdr_core = false;
                                                         this.backend.send(HostCommand::AddHost {
                                                             config: HostConfig::local_herdr_core(),
                                                         });

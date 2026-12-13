@@ -1027,6 +1027,7 @@ impl Backend {
     async fn apply_herdr_event(&self, host_id: &str, runtime: &HerdrHostRuntime, msg: HcEventMsg) {
         let mut dirty = false;
         let mut layout_changed = false;
+        let mut newly_unseen: Option<String> = None;
         match msg {
             HcEventMsg::Heartbeat => return,
             HcEventMsg::Missed { terminals, .. } => {
@@ -1091,6 +1092,9 @@ impl Backend {
                                         t.status = None;
                                     }
                                 } else if let Ok(st) = serde_json::from_value::<HcStatus>(status_val) {
+                                    if matches!(st.state.as_str(), "blocked" | "error" | "done") {
+                                        newly_unseen = Some(addr.clone());
+                                    }
                                     if let Some(rid) = record_id {
                                         t.records.insert(rid, st);
                                     } else {
@@ -1138,6 +1142,13 @@ impl Backend {
         }
         if dirty {
             self.sync_herdr_snapshot(host_id, runtime, layout_changed).await;
+            if let Some(addr) = newly_unseen {
+                self.update_host(host_id, |h| {
+                    if let Some(meta) = h.blocks.get_mut(&addr) {
+                        meta.unseen = true;
+                    }
+                });
+            }
         }
     }
 
@@ -1168,11 +1179,17 @@ impl Backend {
         };
 
         self.update_host(host_id, |h| {
+            let mut merged_blocks = blocks;
+            for (bid, meta) in &mut merged_blocks {
+                if let Some(prev) = h.blocks.get(bid) {
+                    meta.unseen = prev.unseen;
+                }
+            }
             h.status = ConnStatus::Online;
             h.error = None;
             h.sessions = sessions;
             h.views = views;
-            h.blocks = blocks;
+            h.blocks = merged_blocks;
         });
     }
 
@@ -1303,6 +1320,7 @@ impl Backend {
                 }
             }
             HostCommand::AddHost { config } => {
+                let is_local_hc = config.is_local_herdr_core();
                 let mut added = false;
                 if let Ok(mut snaps) = self.snapshots.write() {
                     if !snaps.iter().any(|h| {
@@ -1310,12 +1328,21 @@ impl Backend {
                             && h.config.url.eq_ignore_ascii_case(&config.url)
                             && h.config.jump_host == config.jump_host
                     }) {
-                        snaps.push(HostSnapshot::new(config.clone()));
+                        if is_local_hc {
+                            let idx = snaps
+                                .iter()
+                                .position(|h| h.config.is_local_rex())
+                                .map(|i| i + 1)
+                                .unwrap_or(0);
+                            snaps.insert(idx, HostSnapshot::new(config.clone()));
+                        } else {
+                            snaps.push(HostSnapshot::new(config.clone()));
+                        }
                         added = true;
                     }
                 }
                 if added {
-                    self.persist_hosts();
+                    self.persist_hosts_with_dismissed(if is_local_hc { Some(false) } else { None });
                     self.spawn_host_loop(config);
                     self.notify_ui();
                 }
@@ -1381,11 +1408,15 @@ impl Backend {
                 if let Some(rh) = self.running_hosts.lock().await.remove(&host_id) {
                     let _ = rh.cancel.send(true);
                 }
+                let mut removed_local_hc = false;
                 if let Ok(mut snaps) = self.snapshots.write() {
+                    if let Some(h) = snaps.iter().find(|h| h.config.id == host_id) {
+                        removed_local_hc = h.config.is_local_herdr_core();
+                    }
                     snaps.retain(|h| h.config.id != host_id);
                 }
                 HerdrHostLayout::remove_host(&host_id);
-                self.persist_hosts();
+                self.persist_hosts_with_dismissed(if removed_local_hc { Some(true) } else { None });
                 self.notify_ui();
             }
             HostCommand::DiscoverRemotes { from_host_id } => {
@@ -2810,8 +2841,15 @@ impl Backend {
     }
 
     fn persist_hosts(&self) {
+        self.persist_hosts_with_dismissed(None);
+    }
+
+    fn persist_hosts_with_dismissed(&self, dismissed_local_hc: Option<bool>) {
         let mut cfg = AppConfig::load();
         cfg.hosts = self.snapshots().into_iter().map(|h| h.config).collect();
+        if let Some(v) = dismissed_local_hc {
+            cfg.dismissed_local_herdr_core = v;
+        }
         let _ = cfg.save();
     }
 }
