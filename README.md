@@ -2,37 +2,81 @@
   <img src="assets/icon.png" width="128" height="128" alt="Retty App Icon" />
 </p>
 
-# Retty
+<h1 align="center">Retty</h1>
 
-A native macOS & Windows GPUI + `libghostty-vt` client for [Rex](https://www.superlogical.com), styled after Rex (macOS) with a 3-level workspace hierarchy:
+<p align="center">
+  <strong>A native macOS &amp; Windows reactive terminal client built with GPUI and <code>libghostty-vt</code>, featuring a Herdr-style 3-level workspace that talks seamlessly to both Rex and <code>herdr-core</code> servers.</strong>
+</p>
 
-1. **Level 1 — Sidebar**: **Hosts & Sessions** (animated collapsible sidebar, live OSC 7501 agent status indicators, Needs You quick-jumps, drag-to-reorder sessions via `session.move`, `Sync hosts` from `rex hosts`).
-2. **Level 2 — Horizontal Tab Bar**: **Tabs (Windows)** of the active session (drag-to-reorder tabs via `session.move_window`, drop a dragged pane onto any tab to `session.move_block`, or onto `+` to break it out into a new tab).
-3. **Level 3 — Split Panes**: Real tiled split layout tree rendered from Rex's `LayoutNode` with Rex-style 32px pane chrome (`Split Right`, `Split Down`, `Zoom`, `Close`), drag-to-swap / drag-to-move panes, and GPU-rendered `libghostty-vt` terminals with native `GHOSTSNP` snapshot restore and Kitty keyboard encoding.
+---
 
-## Connection Methods
-- **Local Rex server (`local://`)**: connects automatically to Rex's Unix socket on macOS/Linux (`~/Library/Application Support/rex/server.sock`) or `rex __internal dial-stdio` on Windows.
-- **Tailscale / HTTPS / HTTP**: `https://mac-rex.tail1234.ts.net` (with automatic `:7297` fallback) or `http://192.168.x.x:7770`.
-- **SSH (`ssh://user@host[:port]` or `~/.ssh/config` alias)**: tunnels WebSockets over `ssh` + `rex __internal dial-stdio` (inheriting `~/.ssh/config`, `ssh-agent`, ProxyJump, and Tailscale SSH; uses `ControlMaster=auto` on macOS/Linux).
+## What Makes Retty Different
 
-## Shortcuts
-- `⌘B` (`Ctrl+Shift+B` on Windows): Toggle sidebar
-- `⌘T`: New tab in active session
-- `⌘D` / `⌘⇧D`: Split pane right / down
-- `⌘W`: Close focused pane
-- `⌘+` / `⌘-`: Zoom terminal font size
-- `⌘C` / `⌘V`: Copy / paste
+Most terminal emulators manage local shells one window at a time; most remote multiplexers lock you into a single protocol or a web wrapper. **Retty** brings together three things in one lightweight native Rust app:
+
+- **Native GPU Rendering (`GPUI` + `libghostty-vt`)** — Reactive GPUI interface paired directly with Ghostty's C/Zig VT core (`libghostty-vt`), giving you smooth 60fps GPU rendering, native `GHOSTSNP` binary snapshot restoration, Kitty keyboard encoding, Kitty Graphics Protocol inline images, and full IME + double-width CJK cursor support on both **macOS** and **Windows**.
+- **Herdr-Style 3-Level Workspace Layout** — Organizes dozens of concurrent local, remote, and AI-agent terminals into a clean spatial hierarchy instead of flat tab soup:
+  1. **Level 1 — Sidebar (`Hosts → Sessions`)**: Multi-host collapsible tree with stacked agent/process badges, live OSC 7501 running/waiting/blocked indicators, drag-to-reorder sessions, and automatic restore of your last active session/tab/pane.
+  2. **Level 2 — Unified Capsule Tab Bar (`Windows`)**: Equal-width adaptive capsule tabs with dynamic separators, drag-to-reorder, drag-a-pane-onto-tab to move, or drop onto `+` to break a pane out into its own tab.
+  3. **Level 3 — Tiled & Floating Split Panes**: Real split-layout trees with interactive divider resizing, 5-zone drag-to-split/swap (Left / Right / Top / Bottom / Swap), movable & resizable floating panes, pane zoom, and instant multi-client size takeover.
+- **Dual-Backend Protocol Support (`Rex` & `herdr-core`)** — Connect side-by-side to **Rex** daemons and **`herdr-core`** servers inside the exact same window and sidebar, with unified tabs, splits, floating layers, theme sync, and live activity tracking across both backends.
+
+## Key Features
+
+- **Flexible Host Connections**:
+  - **Local (`local://`)**: Auto-connects to the local Rex Unix socket (`~/Library/Application Support/rex/server.sock`) or `rex __internal dial-stdio` on Windows, and local `herdr-core` daemons.
+  - **SSH (`ssh://user@host[:port]` or `~/.ssh/config` alias)**: Tunnels cleanly over OpenSSH (inheriting `~/.ssh/config`, `ssh-agent`, `ProxyJump`, Tailscale SSH, and `ControlMaster=auto` on macOS/Linux).
+  - **HTTP / HTTPS / Tailscale**: Direct connection to `https://…` (with automatic `:7297` fallback) or `http://host:port`, plus one-click host sync from `rex hosts`.
+- **Agent-First Ergonomics**:
+  - Dedicated agent & toolchain icons (Claude, Codex, Gemini, Antigravity, OpenCode, Cargo/Rust, Python, Node, etc.) stacked cleanly on sessions and tabs.
+  - Waiting / Activity (`Eye`) popover to jump straight to agents waiting for input across all hosts.
+  - Clipboard image & file paste (and drag-and-drop) with automatic local/remote upload so you can send screenshots and files directly to terminal agents.
+- **Customizable & Cross-Platform**:
+  - Built-in Action Menu (`⌘⇧P`) and Settings (`⌘,`) with **General** (language switcher: English / 中文, copy on select), **Appearance** (separate Light & Dark themes synced to terminal palette), **Shortcuts** (inline rebinding with conflict detection), and **Hosts** management.
+  - Right-click context menus to rename sessions, tabs, and panes (with native IME support).
+
+## Default Shortcuts
+
+| Action | macOS | Windows / Linux |
+| --- | --- | --- |
+| Action Menu | `⌘⇧P` | `Ctrl+Shift+P` |
+| Settings | `⌘,` | `Ctrl+,` |
+| Toggle Sidebar | `⌘B` | `Ctrl+Shift+B` |
+| New Tab | `⌘T` | `Ctrl+Shift+T` |
+| Previous / Next Tab | `⌘⇧[` / `⌘⇧]` | `Ctrl+PageUp` / `Ctrl+PageDown` |
+| Split Pane Right / Down | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Alt+D` |
+| Clear Terminal & Scrollback | `⌘K` | `Ctrl+Shift+K` |
+| Close Pane | `⌘W` | `Ctrl+Shift+W` |
+| Font Size + / - / Reset | `⌘+` / `⌘-` / `⌘0` | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
+| Toggle Full Screen | `⌃⌘F` | `F11` |
+
+All shortcuts can be customized in **Settings → Shortcuts** or directly inside the Action Menu.
 
 ## Building
 
 ### macOS (Apple Silicon)
-`native/macos-arm64/libghostty_vt.dylib` is checked in at the pinned Rex Ghostty commit (`native/GHOSTTY_COMMIT`), so no Zig installation is needed:
+
+`native/macos-arm64/libghostty_vt.dylib` is checked in at the pinned Ghostty commit (`native/GHOSTTY_COMMIT`), so no Zig installation is required:
+
 ```sh
 cargo run
 ```
 
+To package a standalone `Retty.app` bundle with `Retty.icns` and `libghostty_vt.dylib`:
+
+```sh
+./scripts/bundle-macos.sh
+```
+
 ### Windows
-Build `ghostty_vt.dll` / `ghostty_vt.lib` with Zig via `scripts/build-libghostty.ps1`, then run:
+
+Build `ghostty-vt.dll` / `ghostty-vt.lib` with Zig via `scripts/build-libghostty.ps1`, then build and run:
+
 ```powershell
+.\scripts\build-libghostty.ps1
 cargo run --release
 ```
+
+## License
+
+Apache-2.0
