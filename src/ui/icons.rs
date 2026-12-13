@@ -128,8 +128,14 @@ pub fn icon_arrow_down(color: u32, size_px: f32) -> impl IntoElement {
 }
 
 #[allow(dead_code)]
-pub fn icon_win_close() -> impl IntoElement {
-    svg().data(SVG_CLOSE).w(px(12.0)).h(px(12.0)).flex_shrink_0()
+pub fn icon_win_close(color: u32, group_name: &'static str) -> impl IntoElement {
+    svg()
+        .data(SVG_CLOSE)
+        .w(px(12.0))
+        .h(px(12.0))
+        .flex_shrink_0()
+        .text_color(rgb(color))
+        .group_hover(group_name, |s| s.text_color(rgb(0xFFFFFF)))
 }
 
 #[allow(dead_code)]

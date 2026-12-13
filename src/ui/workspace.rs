@@ -4753,18 +4753,18 @@ fn render_windows_caption_controls(is_maximized: bool, t: Theme, lang: Lang) -> 
         .child(
             div()
                 .id("win-ctrl-close")
+                .group("win-close")
                 .w(px(46.0))
                 .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(t.text_dim))
                 .window_control_area(WindowControlArea::Close)
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(0xE81123)).text_color(rgb(0xFFFFFF)))
+                .hover(|s| s.bg(rgb(0xE81123)))
                 .tooltip(hover_tooltip(lang.pick("Close", "关闭"), None, t))
                 .on_click(|_, window, _| window.remove_window())
-                .child(icon_win_close()),
+                .child(icon_win_close(t.text_dim, "win-close")),
         )
 }
 
