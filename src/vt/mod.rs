@@ -212,6 +212,27 @@ impl VtTerminal {
         unsafe { ffi::retty_term_mouse_tracking(self.ptr) }
     }
 
+    pub fn bracketed_paste(&self) -> bool {
+        unsafe { ffi::retty_term_bracketed_paste(self.ptr) }
+    }
+
+    pub fn pwd(&self) -> Option<String> {
+        let mut buf = [0u8; 2048];
+        let n = unsafe { ffi::retty_term_pwd(self.ptr, buf.as_mut_ptr(), buf.len()) };
+        if n == 0 {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        let mut cols = 0u16;
+        let mut rows = 0u16;
+        unsafe { ffi::retty_term_size(self.ptr, &mut cols, &mut rows) };
+        (cols, rows)
+    }
+
     pub fn copy_kitty_rgba(&self, image_id: u32) -> Option<(u32, u32, Vec<u8>)> {
         let mut w = 0u32;
         let mut h = 0u32;
@@ -366,5 +387,83 @@ mod tests {
         let (w, h, rgba) = term.copy_kitty_rgba(42).expect("fetch kitty rgba pixels");
         assert_eq!((w, h, rgba.len()), (2, 2, 16));
         assert_eq!(&rgba[0..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn tracks_bracketed_paste_osc7_pwd_and_size() {
+        let mut term = VtTerminal::new(80, 24).expect("create libghostty terminal");
+        assert_eq!(term.size(), (80, 24));
+        assert!(!term.bracketed_paste());
+
+        term.write(b"\x1b[?2004h");
+        assert!(term.bracketed_paste());
+        term.write(b"\x1b[?2004l");
+        assert!(!term.bracketed_paste());
+
+        term.write(b"\x1b]7;file://my-mac/Users/zfu/proj/Retty\x07");
+        assert_eq!(term.pwd().as_deref(), Some("file://my-mac/Users/zfu/proj/Retty"));
+
+        term.resize(120, 36, 8, 16);
+        assert_eq!(term.size(), (120, 36));
+    }
+
+    #[test]
+    fn encodes_shift_enter_and_shift_tab_in_kitty_and_modify_other_keys_modes() {
+        let mut term = VtTerminal::new(80, 24).expect("create libghostty terminal");
+        let enter_key = ghostty_key_from_name("enter");
+        let tab_key = ghostty_key_from_name("tab");
+        assert_ne!(enter_key, 0);
+        assert_ne!(tab_key, 0);
+
+        // Enable Kitty keyboard protocol (disambiguate = 1, as used by Claude Code / OpenCode / Codex / Antigravity)
+        term.write(b"\x1b[>1u");
+        let shift_enter = term
+            .encode_key(enter_key, 1 << 0, 0, "", 13)
+            .expect("encode shift+enter");
+        assert_eq!(shift_enter, b"\x1b[13;2u");
+
+        let shift_tab = term
+            .encode_key(tab_key, 1 << 0, 0, "", 9)
+            .expect("encode shift+tab");
+        assert_eq!(shift_tab, b"\x1b[9;2u");
+
+        // Pop Kitty mode and enable xterm modifyOtherKeys=2
+        term.write(b"\x1b[<u\x1b[>4;2m");
+        let mok_shift_enter = term
+            .encode_key(enter_key, 1 << 0, 0, "", 13)
+            .expect("encode modifyOtherKeys shift+enter");
+        assert_eq!(mok_shift_enter, b"\x1b[27;2;13~");
+    }
+
+    #[test]
+    fn marks_wide_cjk_cell_under_cursor_for_double_width_cursor() {
+        let mut term = VtTerminal::new(40, 10).expect("create libghostty terminal");
+        // Write "Rex悬浮" and move cursor back onto '悬' (col 3)
+        term.write("Rex悬浮".as_bytes());
+        term.write(b"\x1b[1;4H"); // 1-based row 1, col 4 -> 0-based (3, 0)
+        let frame = term.render().expect("render frame");
+        assert_eq!((frame.cursor_x, frame.cursor_y), (3, 0));
+        let cell = frame.cell(frame.cursor_x, frame.cursor_y).expect("cursor cell");
+        assert_ne!(
+            cell.flags & ffi::RETTY_FLAG_WIDE,
+            0,
+            "wide CJK character under cursor should carry RETTY_FLAG_WIDE"
+        );
+        assert_eq!(frame.cell_str(cell), "悬");
+    }
+
+    #[test]
+    fn clears_scrollback_history_and_screen_with_ed3_ed2() {
+        let mut term = VtTerminal::new(40, 5).expect("create libghostty terminal");
+        for i in 0..20 {
+            term.write(format!("line {i}\r\n").as_bytes());
+        }
+        let before = term.render().expect("render before clear");
+        assert!(before.scrollback_rows > 0, "expected scrollback history before clear");
+
+        term.write(b"\x1b[3J\x1b[2J\x1b[H");
+        let after = term.render().expect("render after clear");
+        assert_eq!(after.scrollback_rows, 0, "scrollback history should be cleared");
+        assert!(after.plain_text().trim().is_empty(), "active screen should be cleared");
     }
 }

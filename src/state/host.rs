@@ -8,6 +8,9 @@ use crate::herdr::layout::HerdrHostLayout;
 use crate::herdr::protocol::{ChannelPacket, HcEventMsg, HcForeground, HcStatus, HcTerminal};
 use crate::rex::control::ControlClient;
 use crate::rex::data::{run_block_stream, LiveTerminalState, StreamStatus};
+use crate::rex::upload::{
+    sanitize_upload_filename, upload_to_rex_terminal, upload_via_ssh_fallback, UploadFile,
+};
 use crate::ui::theme::TerminalThemeSpec;
 use crate::rex::protocol::{
     status_rank, AttachResult, BootstrapResult, ProcessResult, ProgramStatus, ProgramStatusList,
@@ -49,6 +52,35 @@ impl BlockMeta {
             .filter(|s| status_rank(&s.state) > 0)
     }
 
+    /// Most relevant status record, including `idle` records (ordered by priority then `updated_at`).
+    pub fn primary_status(&self) -> Option<&ProgramStatus> {
+        self.statuses.iter().max_by_key(|s| {
+            let ts = parse_rfc3339_ms(&s.updated_at).unwrap_or(0);
+            (status_rank(&s.state), ts)
+        })
+    }
+
+    /// Authoritative status update timestamp in epoch ms (matching Rex's `record.updated_at`,
+    /// falling back to `last_activity_ms` for `herdr-core` or non-status blocks).
+    pub fn status_updated_ms(&self) -> u64 {
+        if let Some(st) = self.primary_status() {
+            if let Some(ts) = parse_rfc3339_ms(&st.updated_at) {
+                return ts;
+            }
+        }
+        let newest = self
+            .statuses
+            .iter()
+            .filter_map(|r| parse_rfc3339_ms(&r.updated_at))
+            .max()
+            .unwrap_or(0);
+        if newest > 0 {
+            newest
+        } else {
+            self.last_activity_ms
+        }
+    }
+
     pub fn task_title(&self) -> Option<&str> {
         self.statuses
             .iter()
@@ -88,6 +120,14 @@ impl HostSnapshot {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum FileAttachment {
+    /// An existing file or folder on the local machine.
+    LocalPath(std::path::PathBuf),
+    /// In-memory file bytes (e.g. an image copied to the clipboard).
+    Bytes { name: String, bytes: Vec<u8> },
+}
+
 pub enum HostCommand {
     Reconnect { host_id: String },
     AddHost { config: HostConfig },
@@ -100,18 +140,53 @@ pub enum HostCommand {
     /// Push the active terminal theme & dark/light scheme to all running terminal processes (Rex `set_theme` & herdr-core `FACTS`).
     ApplyTerminalTheme { theme: TerminalThemeSpec },
     NewSession { host_id: String, label: Option<String> },
-    NewWindow { host_id: String, session_id: String },
+    NewWindow { host_id: String, session_id: String, anchor_block_id: Option<String> },
+    NewFloatingPane {
+        host_id: String,
+        session_id: String,
+        window_id: Option<String>,
+        anchor_block_id: Option<String>,
+    },
+    FloatBlock {
+        host_id: String,
+        session_id: String,
+        window_id: Option<String>,
+        block_id: String,
+    },
+    UnfloatBlock {
+        host_id: String,
+        session_id: String,
+        block_id: String,
+        anchor_tiled_block_id: Option<String>,
+    },
+    RaiseLayer { host_id: String, session_id: String, layer_id: String },
+    ResizeLayer { host_id: String, session_id: String, layer_id: String, bounds: [f64; 4] },
     SplitBlock { host_id: String, session_id: String, anchor_block_id: String, direction: String },
     CloseBlock { host_id: String, session_id: String, block_id: String },
     CloseWindow { host_id: String, session_id: String, window_id: String },
     ZoomBlock { host_id: String, session_id: String, block_id: String },
     OwnBlock { host_id: String, session_id: String, block_id: String },
+    TakeOverBlock { host_id: String, session_id: String, block_id: String, cols: u16, rows: u16, cell_w: u32, cell_h: u32 },
     ResizeBlock { host_id: String, session_id: String, block_id: String, cols: u16, rows: u16, cell_w: u32, cell_h: u32 },
+    RenameSession { host_id: String, session_id: String, label: String },
+    RenameWindow { host_id: String, session_id: String, window_id: String, label: String },
+    RenameBlock { host_id: String, session_id: String, block_id: String, label: String },
     WriteBlock { host_id: String, session_id: String, block_id: String, text: String },
     PasteBlock { host_id: String, session_id: String, block_id: String, text: String },
+    ClearBlock { host_id: String, session_id: String, block_id: String },
+    /// Paste/drop local files or clipboard images into a terminal (pasting local paths directly on local hosts, or uploading to remote Rex / herdr-core hosts).
+    AttachFiles { host_id: String, session_id: String, block_id: String, items: Vec<FileAttachment> },
     WheelBlock { host_id: String, session_id: String, block_id: String, x: u16, y: u16, delta_y: i32 },
     MoveBlock { host_id: String, session_id: String, block_id: String, anchor_block_id: String, direction: String, side: String },
     SwapBlocks { host_id: String, session_id: String, block_id: String, other_block_id: String },
+    ResizePane {
+        host_id: String,
+        session_id: String,
+        direction: String,
+        before_block_id: String,
+        after_block_id: String,
+        ratio: f64,
+    },
     BreakPaneToNewWindow { host_id: String, session_id: String, block_id: String },
     MoveWindow { host_id: String, session_id: String, window_id: String, before_window_id: Option<String> },
     MoveSession { host_id: String, session_id: String, before_session_id: Option<String> },
@@ -201,8 +276,10 @@ impl Backend {
                     cmd,
                     HostCommand::WriteBlock { .. }
                         | HostCommand::PasteBlock { .. }
+                        | HostCommand::ClearBlock { .. }
                         | HostCommand::WheelBlock { .. }
                         | HostCommand::OwnBlock { .. }
+                        | HostCommand::TakeOverBlock { .. }
                         | HostCommand::ResizeBlock { .. }
                 );
                 if ordered {
@@ -391,7 +468,6 @@ impl Backend {
         if let Ok(mut snaps) = self.snapshots.write() {
             if let Some(h) = snaps.iter_mut().find(|h| h.config.id == host_id) {
                 if let Some(b) = h.blocks.get_mut(block_id) {
-                    b.last_activity_ms = b.last_activity_ms.max(now_epoch_ms());
                     if b.unseen {
                         b.unseen = false;
                         changed = true;
@@ -486,6 +562,7 @@ impl Backend {
                                     h.sessions = sessions;
                                     h.views = views;
                                 });
+                                b.bump_host_terminals_gen(&host_id);
                                 for v in view_list {
                                     b.spawn_refresh_meta(host_id.clone(), client.clone(), v, true);
                                 }
@@ -693,22 +770,18 @@ impl Backend {
             match name {
                 "title_changed" => {
                     meta.title = data.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    meta.last_activity_ms = meta.last_activity_ms.max(now);
                 }
                 "pwd_changed" => {
                     meta.pwd = data.get("pwd").and_then(|v| v.as_str()).map(String::from);
-                    meta.last_activity_ms = meta.last_activity_ms.max(now);
                 }
                 "process_changed" => {
                     let fg = data.get("foreground");
                     meta.process = fg.and_then(|o| o.get("name")).and_then(|v| v.as_str()).map(String::from);
                     meta.argv0 = fg.and_then(|o| o.get("argv0")).and_then(|v| v.as_str()).map(String::from);
                     meta.exited = false;
-                    meta.last_activity_ms = meta.last_activity_ms.max(now);
                 }
                 "child_exited" => {
                     meta.exited = true;
-                    meta.last_activity_ms = meta.last_activity_ms.max(now);
                 }
                 "program_status_changed" => {
                     if let Some(rec_v) = data.get("record") {
@@ -716,7 +789,7 @@ impl Backend {
                             let id = rec.id.clone();
                             let urgent = matches!(rec.state.as_str(), "blocked" | "error" | "done");
                             let ts = parse_rfc3339_ms(&rec.updated_at).unwrap_or(now);
-                            meta.last_activity_ms = meta.last_activity_ms.max(ts);
+                            meta.last_activity_ms = ts;
                             meta.statuses.retain(|r| r.id != id);
                             meta.statuses.push(rec);
                             meta.statuses.sort_by(|a, b| a.id.cmp(&b.id));
@@ -734,12 +807,13 @@ impl Backend {
                             let key = r.id.as_deref().unwrap_or("");
                             !gone.contains(key)
                         });
-                        meta.last_activity_ms = meta.last_activity_ms.max(now);
                     }
                 }
                 "bell" | "desktop_notification" => {
                     meta.unseen = true;
-                    meta.last_activity_ms = meta.last_activity_ms.max(now);
+                    if meta.statuses.is_empty() {
+                        meta.last_activity_ms = now;
+                    }
                 }
                 _ => {}
             }
@@ -807,7 +881,7 @@ impl Backend {
                             .filter_map(|r| parse_rfc3339_ms(&r.updated_at))
                             .max()
                             .unwrap_or(0);
-                        if newest > meta.last_activity_ms {
+                        if newest > 0 {
                             meta.last_activity_ms = newest;
                         }
                         meta.statuses = st.records;
@@ -959,7 +1033,6 @@ impl Backend {
                             if let Some(t) = map.get_mut(&addr) {
                                 if let Some(title) = data.get("title").and_then(|v| v.as_str()) {
                                     t.title = title.to_string();
-                                    t.status_ms = Some(now_epoch_ms());
                                     dirty = true;
                                 }
                             }
@@ -973,7 +1046,6 @@ impl Backend {
                                 } else if let Ok(fg) = serde_json::from_value::<HcForeground>(data) {
                                     t.foreground = Some(fg);
                                 }
-                                t.status_ms = Some(now_epoch_ms());
                                 dirty = true;
                             }
                         }
@@ -1073,6 +1145,106 @@ impl Backend {
             h.views = views;
             h.blocks = blocks;
         });
+    }
+
+    fn bump_host_terminals_gen(&self, host_id: &str) {
+        if let Ok(map) = self.terminals.lock() {
+            for ((hid, _), rt) in map.iter() {
+                if hid == host_id {
+                    rt.state.bump_stream_gen();
+                }
+            }
+        }
+    }
+
+    fn terminal_state(&self, host_id: &str, block_id: &str) -> Option<Arc<LiveTerminalState>> {
+        self.terminals
+            .lock()
+            .ok()?
+            .get(&(host_id.to_string(), block_id.to_string()))
+            .map(|rt| rt.state.clone())
+    }
+
+    /// Resolve the best-known working directory for a block (used so new tabs & split panes inherit cwd).
+    async fn resolve_block_cwd(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        block_id: Option<&str>,
+    ) -> Option<String> {
+        let bid = block_id.map(String::from).or_else(|| {
+            self.snapshots().into_iter().find(|h| h.config.id == host_id).and_then(|h| {
+                let v = h.views.get(session_id)?;
+                let w = v
+                    .active_window_id
+                    .as_deref()
+                    .and_then(|aid| v.windows.iter().find(|w| w.window_id == aid))
+                    .or_else(|| v.windows.first())?;
+                representative_block(w, &h.blocks)
+            })
+        })?;
+
+        // 1. Live herdr-core terminal metadata (foreground process cwd > initial cwd)
+        if let Some(rt) = self.herdr_for(host_id).await {
+            let terms = rt.terminals.lock().await;
+            if let Some(t) = terms.get(&bid) {
+                let raw = t
+                    .foreground
+                    .as_ref()
+                    .map(|f| f.cwd.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| (!t.cwd.trim().is_empty()).then_some(t.cwd.as_str()));
+                if let Some(p) = raw.and_then(normalize_pwd_path) {
+                    return Some(p);
+                }
+            }
+        }
+
+        // 2. Cached BlockMeta pwd from Rex/herdr events
+        if let Some(p) = self
+            .snapshots()
+            .into_iter()
+            .find(|h| h.config.id == host_id)
+            .and_then(|h| h.blocks.get(&bid).and_then(|m| m.pwd.clone()))
+            .and_then(|raw| normalize_pwd_path(&raw))
+        {
+            return Some(p);
+        }
+
+        // 3. Live OSC 7 pwd tracked directly by libghostty-vt
+        if let Some(state) = self.terminal_state(host_id, &bid) {
+            if let Some(p) = state.pwd().and_then(|raw| normalize_pwd_path(&raw)) {
+                return Some(p);
+            }
+        }
+
+        // 4. Last-resort live query on Rex control API (`pwd` then `process.foreground.cwd`)
+        if let Some(c) = self.client_for(host_id).await {
+            let payload = json!({ "session_id": session_id, "block_id": bid });
+            if let Ok(res) = c
+                .call_as::<PwdResult>(&format!("{TERMINAL_CREATOR}.pwd"), Some(payload.clone()))
+                .await
+            {
+                if let Some(p) = res.pwd.as_deref().and_then(normalize_pwd_path) {
+                    return Some(p);
+                }
+            }
+            if let Ok(pr) = c
+                .call_as::<ProcessResult>(&format!("{TERMINAL_CREATOR}.process"), Some(payload))
+                .await
+            {
+                if let Some(p) = pr
+                    .foreground
+                    .as_ref()
+                    .and_then(|f| f.cwd.as_deref())
+                    .and_then(normalize_pwd_path)
+                {
+                    return Some(p);
+                }
+            }
+        }
+
+        None
     }
 
     async fn client_for(&self, host_id: &str) -> Option<ControlClient> {
@@ -1442,12 +1614,20 @@ impl Backend {
                     let _ = c.call("session.create", Some(p)).await;
                 }
             }
-            HostCommand::NewWindow { host_id, session_id } => {
+            HostCommand::NewWindow { host_id, session_id, anchor_block_id } => {
+                let cwd = self
+                    .resolve_block_cwd(&host_id, &session_id, anchor_block_id.as_deref())
+                    .await;
+                let (init_cols, init_rows) = anchor_block_id
+                    .as_deref()
+                    .and_then(|bid| self.terminal_state(&host_id, bid))
+                    .and_then(|st| st.desired_size())
+                    .unwrap_or((100, 32));
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         let theme = self.current_theme_spec();
-                        if let Ok(term) = c.run_shell(None, 100, 32, Some(theme)).await {
+                        if let Ok(term) = c.run_shell(cwd.as_deref(), init_cols, init_rows, Some(theme)).await {
                             let addr = term.address.clone();
                             rt.terminals.lock().await.insert(addr.clone(), term);
                             let mut layout = rt.layout.lock().await;
@@ -1461,7 +1641,157 @@ impl Backend {
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
+                    let mut block_obj = json!({ "flavor": SHELL_FLAVOR });
+                    if let Some(dir) = cwd.as_deref().filter(|s| !s.is_empty()) {
+                        block_obj["options"] = json!({ "cwd": dir });
+                    }
                     let _ = c
+                        .call(
+                            "session.new_window",
+                            Some(json!({
+                                "session_id": session_id,
+                                "focus": true,
+                                "layout": { "block": block_obj }
+                            })),
+                        )
+                        .await;
+                }
+            }
+            HostCommand::NewFloatingPane {
+                host_id,
+                session_id,
+                window_id,
+                anchor_block_id,
+            } => {
+                let cwd = self
+                    .resolve_block_cwd(&host_id, &session_id, anchor_block_id.as_deref())
+                    .await;
+                let bounds = self.next_floating_bounds(&host_id, &session_id, window_id.as_deref());
+                let (init_cols, init_rows) = anchor_block_id
+                    .as_deref()
+                    .and_then(|bid| self.terminal_state(&host_id, bid))
+                    .and_then(|st| st.desired_size())
+                    .map(|(c, r)| (((c as f64 * bounds[2]) as u16).max(40), ((r as f64 * bounds[3]) as u16).max(12)))
+                    .unwrap_or((80, 24));
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    let client = rt.client.lock().await.clone();
+                    if let Some(c) = client {
+                        let theme = self.current_theme_spec();
+                        if let Ok(term) = c.run_shell(cwd.as_deref(), init_cols, init_rows, Some(theme)).await {
+                            let addr = term.address.clone();
+                            rt.terminals.lock().await.insert(addr.clone(), term);
+                            let mut layout = rt.layout.lock().await;
+                            if layout
+                                .add_floating_layer(&session_id, window_id.as_deref(), addr.clone(), bounds)
+                                .is_none()
+                            {
+                                layout.add_session(None, addr);
+                            }
+                            drop(layout);
+                            self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                        }
+                    }
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let target_wid = window_id.or_else(|| {
+                        self.snapshots.read().ok().and_then(|snaps| {
+                            snaps
+                                .iter()
+                                .find(|h| h.config.id == host_id)
+                                .and_then(|h| h.views.get(&session_id))
+                                .and_then(|v| v.windows.first())
+                                .map(|w| w.window_id.clone())
+                        })
+                    });
+                    let mut block_obj = json!({ "flavor": SHELL_FLAVOR });
+                    if let Some(dir) = cwd.as_deref().filter(|s| !s.is_empty()) {
+                        block_obj["options"] = json!({ "cwd": dir });
+                    }
+                    if let Some(wid) = target_wid {
+                        let _ = c
+                            .call(
+                                "session.new_layer",
+                                Some(json!({
+                                    "session_id": session_id,
+                                    "window_id": wid,
+                                    "bounds": bounds,
+                                    "focus": true,
+                                    "layout": { "block": block_obj }
+                                })),
+                            )
+                            .await;
+                    } else {
+                        let _ = c
+                            .call(
+                                "session.new_window",
+                                Some(json!({
+                                    "session_id": session_id,
+                                    "focus": true,
+                                    "layout": { "block": block_obj }
+                                })),
+                            )
+                            .await;
+                    }
+                }
+            }
+            HostCommand::FloatBlock {
+                host_id,
+                session_id,
+                window_id,
+                block_id,
+            } => {
+                let bounds = self.next_floating_bounds(&host_id, &session_id, window_id.as_deref());
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    rt.layout
+                        .lock()
+                        .await
+                        .float_block(&session_id, &block_id, bounds);
+                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let _ = c
+                        .call(
+                            "session.float_block",
+                            Some(json!({
+                                "session_id": session_id,
+                                "block_id": block_id,
+                                "bounds": bounds,
+                            })),
+                        )
+                        .await;
+                }
+            }
+            HostCommand::UnfloatBlock {
+                host_id,
+                session_id,
+                block_id,
+                anchor_tiled_block_id,
+            } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    rt.layout
+                        .lock()
+                        .await
+                        .unfloat_block(&session_id, &block_id);
+                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    if let Some(anchor) = anchor_tiled_block_id {
+                        let _ = c
+                            .call(
+                                "session.move_block",
+                                Some(json!({
+                                    "session_id": session_id,
+                                    "block_id": block_id,
+                                    "anchor_block_id": anchor,
+                                    "direction": "horizontal",
+                                    "side": "after",
+                                })),
+                            )
+                            .await;
+                    } else if let Ok(created) = c
                         .call(
                             "session.new_window",
                             Some(json!({
@@ -1470,25 +1800,114 @@ impl Backend {
                                 "layout": { "block": { "flavor": SHELL_FLAVOR } }
                             })),
                         )
+                        .await
+                    {
+                        if let Some(placeholder) = created
+                            .get("block_ids")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|v| v.as_str())
+                        {
+                            let _ = c
+                                .call(
+                                    "session.move_block",
+                                    Some(json!({
+                                        "session_id": session_id,
+                                        "block_id": block_id,
+                                        "anchor_block_id": placeholder,
+                                        "direction": "horizontal",
+                                        "side": "after",
+                                    })),
+                                )
+                                .await;
+                            let _ = c
+                                .call(
+                                    "block.close",
+                                    Some(json!({ "session_id": session_id, "block_id": placeholder })),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+            HostCommand::RaiseLayer {
+                host_id,
+                session_id,
+                layer_id,
+            } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    if rt.layout.lock().await.raise_layer(&session_id, &layer_id) {
+                        self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    }
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let _ = c
+                        .call(
+                            "session.raise_layer",
+                            Some(json!({
+                                "session_id": session_id,
+                                "layer_id": layer_id,
+                            })),
+                        )
+                        .await;
+                }
+            }
+            HostCommand::ResizeLayer {
+                host_id,
+                session_id,
+                layer_id,
+                bounds,
+            } => {
+                let w = bounds[2].clamp(0.18, 1.0);
+                let h = bounds[3].clamp(0.16, 1.0);
+                let x = bounds[0].clamp(0.0, (1.0 - w).max(0.0));
+                let y = bounds[1].clamp(0.0, (1.0 - h).max(0.0));
+                let clamped = [x, y, w, h];
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    if rt
+                        .layout
+                        .lock()
+                        .await
+                        .resize_layer(&session_id, &layer_id, clamped)
+                    {
+                        self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    }
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let _ = c
+                        .call(
+                            "session.resize_layer",
+                            Some(json!({
+                                "session_id": session_id,
+                                "layer_id": layer_id,
+                                "bounds": clamped,
+                            })),
+                        )
                         .await;
                 }
             }
             HostCommand::SplitBlock { host_id, session_id, anchor_block_id, direction } => {
+                let cwd = self
+                    .resolve_block_cwd(&host_id, &session_id, Some(&anchor_block_id))
+                    .await;
+                let (init_cols, init_rows) = self
+                    .terminal_state(&host_id, &anchor_block_id)
+                    .and_then(|st| st.desired_size())
+                    .map(|(c, r)| {
+                        if direction == "horizontal" {
+                            ((c / 2).max(20), r)
+                        } else {
+                            (c, (r / 2).max(6))
+                        }
+                    })
+                    .unwrap_or((100, 32));
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
-                        let cwd = {
-                            let terms = rt.terminals.lock().await;
-                            terms.get(&anchor_block_id).and_then(|t| {
-                                t.foreground
-                                    .as_ref()
-                                    .map(|f| f.cwd.clone())
-                                    .filter(|s| !s.is_empty())
-                                    .or_else(|| (!t.cwd.is_empty()).then(|| t.cwd.clone()))
-                            })
-                        };
                         let theme = self.current_theme_spec();
-                        if let Ok(term) = c.run_shell(cwd.as_deref(), 100, 32, Some(theme)).await {
+                        if let Ok(term) = c.run_shell(cwd.as_deref(), init_cols, init_rows, Some(theme)).await {
                             let addr = term.address.clone();
                             rt.terminals.lock().await.insert(addr.clone(), term);
                             rt.layout
@@ -1501,6 +1920,10 @@ impl Backend {
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
+                    let mut block_obj = json!({ "flavor": SHELL_FLAVOR });
+                    if let Some(dir) = cwd.as_deref().filter(|s| !s.is_empty()) {
+                        block_obj["options"] = json!({ "cwd": dir });
+                    }
                     let _ = c
                         .call(
                             "session.new_split",
@@ -1509,7 +1932,7 @@ impl Backend {
                                 "anchor_id": anchor_block_id,
                                 "direction": direction,
                                 "side": "after",
-                                "layout": { "block": { "flavor": SHELL_FLAVOR } }
+                                "layout": { "block": block_obj }
                             })),
                         )
                         .await;
@@ -1601,27 +2024,35 @@ impl Backend {
                         .await;
                 }
             }
-            HostCommand::ResizeBlock { host_id, session_id, block_id, cols, rows, cell_w, cell_h } => {
+            HostCommand::TakeOverBlock {
+                host_id,
+                session_id,
+                block_id,
+                cols,
+                rows,
+                cell_w,
+                cell_h,
+            } => {
+                if let Some(state) = self.terminal_state(&host_id, &block_id) {
+                    state.set_desired_size(cols, rows);
+                }
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     let client = rt.client.lock().await.clone();
                     let ch = rt.attached_channels.lock().await.get(&block_id).copied();
                     if let (Some(c), Some(ch)) = (client, ch) {
                         c.send_resize(ch, cols, rows);
                     }
-                    // Resize local libghostty-vt immediately so rendering matches without lag
-                    if let Ok(map) = self.terminals.lock() {
-                        if let Some(term) = map.get(&(host_id.clone(), block_id.clone())) {
-                            if let Ok(mut rc) = term.state.remote_cols.lock() {
-                                *rc = cols;
-                            }
-                            if let Ok(mut rr) = term.state.remote_rows.lock() {
-                                *rr = rows;
-                            }
-                            if let Ok(mut vt) = term.state.vt.lock() {
-                                vt.resize(cols, rows, cell_w, cell_h);
-                            }
-                            term.state.rerender();
+                    if let Some(state) = self.terminal_state(&host_id, &block_id) {
+                        if let Ok(mut rc) = state.remote_cols.lock() {
+                            *rc = cols;
                         }
+                        if let Ok(mut rr) = state.remote_rows.lock() {
+                            *rr = rows;
+                        }
+                        if let Ok(mut vt) = state.vt.lock() {
+                            vt.resize(cols, rows, cell_w, cell_h);
+                        }
+                        state.rerender();
                     }
                     return;
                 }
@@ -1644,6 +2075,126 @@ impl Backend {
                                     "cell_width_px": cell_w,
                                     "cell_height_px": cell_h,
                                 }
+                            })),
+                        )
+                        .await;
+                    let theme = self.current_theme_spec();
+                    let _ = c
+                        .call(
+                            &format!("{TERMINAL_CREATOR}.set_theme"),
+                            Some(json!({
+                                "session_id": session_id,
+                                "block_id": block_id,
+                                "args": {
+                                    "foreground": theme.fg_hex(),
+                                    "background": theme.bg_hex(),
+                                    "cursor": theme.cursor_hex(),
+                                    "scheme": theme.scheme(),
+                                }
+                            })),
+                        )
+                        .await;
+                }
+            }
+            HostCommand::ResizeBlock { host_id, session_id, block_id, cols, rows, cell_w, cell_h } => {
+                if let Some(state) = self.terminal_state(&host_id, &block_id) {
+                    state.set_desired_size(cols, rows);
+                }
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    let client = rt.client.lock().await.clone();
+                    let ch = rt.attached_channels.lock().await.get(&block_id).copied();
+                    if let (Some(c), Some(ch)) = (client, ch) {
+                        c.send_resize(ch, cols, rows);
+                    }
+                    // Resize local libghostty-vt immediately so rendering matches without lag
+                    if let Some(state) = self.terminal_state(&host_id, &block_id) {
+                        if let Ok(mut rc) = state.remote_cols.lock() {
+                            *rc = cols;
+                        }
+                        if let Ok(mut rr) = state.remote_rows.lock() {
+                            *rr = rows;
+                        }
+                        if let Ok(mut vt) = state.vt.lock() {
+                            vt.resize(cols, rows, cell_w, cell_h);
+                        }
+                        state.rerender();
+                    }
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let _ = c
+                        .call(
+                            &format!("{TERMINAL_CREATOR}.resize"),
+                            Some(json!({
+                                "session_id": session_id,
+                                "block_id": block_id,
+                                "args": {
+                                    "columns": cols,
+                                    "rows": rows,
+                                    "cell_width_px": cell_w,
+                                    "cell_height_px": cell_h,
+                                }
+                            })),
+                        )
+                        .await;
+                }
+            }
+            HostCommand::RenameSession { host_id, session_id, label } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    if rt.layout.lock().await.rename_session(&session_id, &label) {
+                        self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    }
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let _ = c
+                        .call(
+                            "session.set_label",
+                            Some(json!({ "session_id": session_id, "label": label.trim() })),
+                        )
+                        .await;
+                }
+            }
+            HostCommand::RenameWindow { host_id, session_id, window_id, label } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    if rt
+                        .layout
+                        .lock()
+                        .await
+                        .rename_window(&session_id, &window_id, &label)
+                    {
+                        self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    }
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let _ = c
+                        .call(
+                            "session.set_window_label",
+                            Some(json!({
+                                "session_id": session_id,
+                                "window_id": window_id,
+                                "label": label.trim(),
+                            })),
+                        )
+                        .await;
+                }
+            }
+            HostCommand::RenameBlock { host_id, session_id, block_id, label } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    if rt.layout.lock().await.rename_block(&block_id, &label) {
+                        self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    }
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let _ = c
+                        .call(
+                            "session.set_block_label",
+                            Some(json!({
+                                "session_id": session_id,
+                                "block_id": block_id,
+                                "label": label.trim(),
                             })),
                         )
                         .await;
@@ -1676,7 +2227,12 @@ impl Backend {
                     let client = rt.client.lock().await.clone();
                     let ch = rt.attached_channels.lock().await.get(&block_id).copied();
                     if let (Some(c), Some(ch)) = (client, ch) {
-                        c.send_data(ch, text.as_bytes());
+                        let bracketed = self
+                            .terminal_state(&host_id, &block_id)
+                            .map(|st| st.bracketed_paste())
+                            .unwrap_or(false);
+                        let encoded = encode_bracketed_paste(&text, bracketed);
+                        c.send_data(ch, &encoded);
                     }
                     return;
                 }
@@ -1692,6 +2248,47 @@ impl Backend {
                         )
                         .await;
                 }
+            }
+            HostCommand::ClearBlock { host_id, session_id, block_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    let is_alt = self
+                        .terminal_state(&host_id, &block_id)
+                        .map(|st| st.is_alt_screen())
+                        .unwrap_or(false);
+                    if !is_alt {
+                        if let Some(st) = self.terminal_state(&host_id, &block_id) {
+                            st.clear_local(true);
+                        }
+                        let client = rt.client.lock().await.clone();
+                        let ch = rt.attached_channels.lock().await.get(&block_id).copied();
+                        if let (Some(c), Some(ch)) = (client, ch) {
+                            // Ask shell to redraw prompt cleanly at the top row (Ctrl+L)
+                            c.send_data(ch, b"\x0c");
+                        }
+                    }
+                    return;
+                }
+                if let Some(st) = self.terminal_state(&host_id, &block_id) {
+                    st.clear_local(false);
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let _ = c
+                        .call(
+                            &format!("{TERMINAL_CREATOR}.clear"),
+                            Some(json!({
+                                "session_id": session_id,
+                                "block_id": block_id,
+                                "args": {}
+                            })),
+                        )
+                        .await;
+                }
+            }
+            HostCommand::AttachFiles { host_id, session_id, block_id, items } => {
+                if items.is_empty() {
+                    return;
+                }
+                self.handle_attach_files(host_id, session_id, block_id, items).await;
             }
             HostCommand::WheelBlock { host_id, session_id, block_id, x, y, delta_y } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
@@ -1771,6 +2368,42 @@ impl Backend {
                                 "session_id": session_id,
                                 "block_id": block_id,
                                 "other_block_id": other_block_id,
+                            })),
+                        )
+                        .await;
+                }
+            }
+            HostCommand::ResizePane {
+                host_id,
+                session_id,
+                direction,
+                before_block_id,
+                after_block_id,
+                ratio,
+            } => {
+                let clamped = ratio.clamp(0.1, 0.9);
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    if rt.layout.lock().await.resize_pane(
+                        &session_id,
+                        &direction,
+                        &before_block_id,
+                        &after_block_id,
+                        clamped,
+                    ) {
+                        self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    }
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let _ = c
+                        .call(
+                            "session.resize_pane",
+                            Some(json!({
+                                "session_id": session_id,
+                                "direction": direction,
+                                "before_block_id": before_block_id,
+                                "after_block_id": after_block_id,
+                                "ratio": clamped,
                             })),
                         )
                         .await;
@@ -1861,11 +2494,426 @@ impl Backend {
         }
     }
 
+    async fn handle_attach_files(
+        self: &Arc<Self>,
+        host_id: String,
+        session_id: String,
+        block_id: String,
+        items: Vec<FileAttachment>,
+    ) {
+        let Some(host_snap) = self.snapshots().into_iter().find(|h| h.config.id == host_id) else {
+            return;
+        };
+        let term_state = self.terminal_state(&host_id, &block_id);
+        let is_local = host_snap.active_url.starts_with("local://")
+            || host_snap.active_url.starts_with("unix://");
+
+        let set_status = |msg: Option<String>| {
+            if let Some(ref st) = term_state {
+                st.set_upload_status(msg);
+            }
+        };
+        let show_temp_error = |msg: String| {
+            if let Some(st) = term_state.clone() {
+                st.set_upload_status(Some(msg.clone()));
+                tokio::spawn(async move {
+                    sleep(Duration::from_secs(4)).await;
+                    if st.upload_status().as_deref() == Some(msg.as_str()) {
+                        st.set_upload_status(None);
+                    }
+                });
+            }
+        };
+
+        // 1. Local hosts (local:// or unix://): existing local paths can be pasted directly,
+        //    and in-memory clipboard images are persisted locally (or via herdr-core terminal.put).
+        if is_local {
+            let mut local_paths: Vec<String> = Vec::with_capacity(items.len());
+            let herdr_client = if host_snap.config.backend == HostBackend::HerdrCore {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    rt.client.lock().await.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            for item in items {
+                match item {
+                    FileAttachment::LocalPath(path) => {
+                        let s = path.to_string_lossy().into_owned();
+                        if !s.is_empty() {
+                            local_paths.push(s);
+                        }
+                    }
+                    FileAttachment::Bytes { name, bytes } => {
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        let mut saved = None;
+                        if let Some(ref c) = herdr_client {
+                            if bytes.len() <= 8 * 1024 * 1024 {
+                                if let Ok(p) = c.put_terminal(&block_id, &name, &bytes).await {
+                                    saved = Some(p);
+                                }
+                            }
+                        }
+                        if saved.is_none() {
+                            match save_local_upload(&name, &bytes) {
+                                Ok(p) => saved = Some(p.to_string_lossy().into_owned()),
+                                Err(e) => {
+                                    show_temp_error(format!("Paste failed: {e}"));
+                                    return;
+                                }
+                            }
+                        }
+                        if let Some(p) = saved {
+                            local_paths.push(p);
+                        }
+                    }
+                }
+            }
+
+            if !local_paths.is_empty() {
+                let text = format_paths_for_terminal(&local_paths, cfg!(windows));
+                self.send(HostCommand::PasteBlock {
+                    host_id,
+                    session_id,
+                    block_id,
+                    text,
+                });
+            }
+            return;
+        }
+
+        // 2. Remote hosts (ssh://, http://, https://): read local files into memory and upload!
+        const MAX_REMOTE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_HERDR_PUT_BYTES: usize = 8 * 1024 * 1024;
+        let mut upload_files: Vec<UploadFile> = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                FileAttachment::Bytes { name, bytes } => {
+                    if !bytes.is_empty() {
+                        upload_files.push(UploadFile { name, bytes });
+                    }
+                }
+                FileAttachment::LocalPath(path) => {
+                    let path_for_read = path.clone();
+                    let read_res = tokio::task::spawn_blocking(move || -> std::result::Result<Vec<u8>, String> {
+                        let meta = std::fs::metadata(&path_for_read)
+                            .map_err(|e| format!("Read failed: {e}"))?;
+                        if meta.is_dir() {
+                            return Err("Remote upload supports files only".into());
+                        }
+                        if meta.len() > MAX_REMOTE_FILE_BYTES {
+                            return Err("File too large to upload (>64 MB)".into());
+                        }
+                        std::fs::read(&path_for_read).map_err(|e| format!("Read failed: {e}"))
+                    })
+                    .await;
+                    let bytes = match read_res {
+                        Ok(Ok(b)) => b,
+                        Ok(Err(msg)) => {
+                            show_temp_error(msg);
+                            return;
+                        }
+                        Err(e) => {
+                            show_temp_error(format!("Read failed: {e}"));
+                            return;
+                        }
+                    };
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| "file".to_string());
+                    upload_files.push(UploadFile { name, bytes });
+                }
+            }
+        }
+        if upload_files.is_empty() {
+            return;
+        }
+
+        let total = upload_files.len();
+        set_status(Some(if total == 1 {
+            format!("Uploading {}…", upload_files[0].name)
+        } else {
+            format!("Uploading {total} files…")
+        }));
+
+        match host_snap.config.backend {
+            HostBackend::Rex => {
+                let st_prog = term_state.clone();
+                let res = upload_to_rex_terminal(
+                    &host_snap.active_url,
+                    &session_id,
+                    &block_id,
+                    &upload_files,
+                    move |done, count| {
+                        if let Some(ref st) = st_prog {
+                            if done < count {
+                                st.set_upload_status(Some(format!("Uploading {done}/{count}…")));
+                            }
+                        }
+                    },
+                )
+                .await;
+
+                match res {
+                    Ok(()) => {
+                        // Rex automatically pastes the uploaded path(s) into the terminal block.
+                        set_status(None);
+                    }
+                    Err(rex_err) => {
+                        // Fallback for older ssh:// Rex servers without API rev 11 upload_begin.
+                        if let Some(ssh_auth) = host_snap.active_url.strip_prefix("ssh://") {
+                            match upload_via_ssh_fallback(ssh_auth, &upload_files).await {
+                                Ok(paths) => {
+                                    set_status(None);
+                                    let win = paths.first().is_some_and(|p| looks_like_windows_path(p));
+                                    let text = format_paths_for_terminal(&paths, win);
+                                    self.send(HostCommand::PasteBlock {
+                                        host_id,
+                                        session_id,
+                                        block_id,
+                                        text,
+                                    });
+                                }
+                                Err(ssh_err) => {
+                                    show_temp_error(format!("Upload failed: {rex_err} / {ssh_err}"));
+                                }
+                            }
+                        } else {
+                            show_temp_error(format!("Upload failed: {rex_err}"));
+                        }
+                    }
+                }
+            }
+            HostBackend::HerdrCore => {
+                let client = if let Some(rt) = self.herdr_for(&host_id).await {
+                    rt.client.lock().await.clone()
+                } else {
+                    None
+                };
+                let Some(c) = client else {
+                    show_temp_error("Upload failed: host offline".into());
+                    return;
+                };
+                let mut remote_paths = Vec::with_capacity(upload_files.len());
+                for (idx, file) in upload_files.iter().enumerate() {
+                    if file.bytes.len() > MAX_HERDR_PUT_BYTES {
+                        show_temp_error(format!("{} exceeds 8 MB herdr-core limit", file.name));
+                        return;
+                    }
+                    match c.put_terminal(&block_id, &file.name, &file.bytes).await {
+                        Ok(p) => {
+                            remote_paths.push(p);
+                            if idx + 1 < total {
+                                set_status(Some(format!("Uploading {}/{total}…", idx + 1)));
+                            }
+                        }
+                        Err(e) => {
+                            show_temp_error(format!("Upload failed: {e}"));
+                            return;
+                        }
+                    }
+                }
+                set_status(None);
+                if !remote_paths.is_empty() {
+                    let win = remote_paths.first().is_some_and(|p| looks_like_windows_path(p));
+                    let text = format_paths_for_terminal(&remote_paths, win);
+                    self.send(HostCommand::PasteBlock {
+                        host_id,
+                        session_id,
+                        block_id,
+                        text,
+                    });
+                }
+            }
+        }
+    }
+
+    fn next_floating_bounds(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        window_id: Option<&str>,
+    ) -> [f64; 4] {
+        let existing = self
+            .snapshots
+            .read()
+            .ok()
+            .and_then(|snaps| {
+                snaps.iter().find(|h| h.config.id == host_id).and_then(|h| {
+                    h.views.get(session_id).map(|view| {
+                        let win = window_id
+                            .and_then(|wid| view.windows.iter().find(|w| w.window_id == wid))
+                            .or_else(|| view.windows.first());
+                        win.map(|w| w.floating_layers().len()).unwrap_or(0)
+                    })
+                })
+            })
+            .unwrap_or(0);
+        let step = (existing % 6) as f64 * 0.03;
+        let w = 0.68_f64;
+        let h = 0.72_f64;
+        let x = (0.14 + step).min(1.0 - w - 0.02);
+        let y = (0.10 + step).min(1.0 - h - 0.02);
+        [x, y, w, h]
+    }
+
     fn persist_hosts(&self) {
         let mut cfg = AppConfig::load();
         cfg.hosts = self.snapshots().into_iter().map(|h| h.config).collect();
         let _ = cfg.save();
     }
+}
+
+fn save_local_upload(name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    let dir = local_uploads_dir();
+    std::fs::create_dir_all(&dir)?;
+    let safe = sanitize_upload_filename(name);
+    let unique = format!(
+        "{}-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8],
+        safe
+    );
+    let path = dir.join(unique);
+    std::fs::write(&path, bytes)?;
+    Ok(path)
+}
+
+fn local_uploads_dir() -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        // Prefer ~/.cache/retty/uploads (short, inside $HOME, and zero spaces on macOS/Linux).
+        if let Some(home) = dirs::home_dir() {
+            return home.join(".cache").join("retty").join("uploads");
+        }
+    }
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("retty")
+        .join("uploads")
+}
+
+/// Normalize a terminal working directory string (handling `file://host/path` OSC 7 URIs and `%XX` escapes).
+pub fn normalize_pwd_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if let Some(rest) = trimmed.strip_prefix("file://") {
+        let after_host = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
+        let decoded = percent_decode_str(after_host);
+        // Handle Windows file:///C:/Users/... URIs
+        if decoded.len() >= 2 && decoded.as_bytes()[0].is_ascii_alphabetic() && decoded.as_bytes()[1] == b':' {
+            decoded
+        } else {
+            format!("/{decoded}")
+        }
+    } else {
+        trimmed.to_string()
+    };
+    if path.is_empty() { None } else { Some(path) }
+}
+
+fn percent_decode_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn looks_like_windows_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || path.starts_with(r"\\")
+}
+
+/// Escape a single file path for pasting into a shell or coding agent prompt.
+pub fn escape_path_for_shell(path: &str, windows_shell: bool) -> String {
+    if windows_shell {
+        if path.chars().any(|c| c.is_whitespace() || matches!(c, '&' | '|' | '<' | '>' | '^' | '(' | ')' | ';' | '\'')) {
+            format!("\"{}\"", path.replace('"', "\\\""))
+        } else {
+            path.to_string()
+        }
+    } else {
+        let mut out = String::with_capacity(path.len() + 4);
+        for ch in path.chars() {
+            if matches!(
+                ch,
+                ' ' | '\t'
+                    | '\\'
+                    | '"'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '&'
+                    | '|'
+                    | ';'
+                    | '<'
+                    | '>'
+                    | '$'
+                    | '`'
+                    | '!'
+                    | '*'
+                    | '?'
+                    | '#'
+                    | '~'
+            ) {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out
+    }
+}
+
+pub fn format_paths_for_terminal(paths: &[String], windows_shell: bool) -> String {
+    paths
+        .iter()
+        .map(|p| escape_path_for_shell(p, windows_shell))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Encode pasted text for raw PTY delivery, honoring DEC mode 2004 bracketed paste and stripping
+/// any embedded `\x1b[201~` terminator to prevent bracketed-paste breakout.
+pub fn encode_bracketed_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.as_bytes().to_vec();
+    }
+    let clean = text.replace("\x1b[201~", "");
+    let mut out = Vec::with_capacity(clean.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(clean.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
 }
 
 /// Helper: pick the representative block for a window (most urgent agent, else focused, else first).
@@ -1891,15 +2939,7 @@ pub fn representative_block(win: &WindowView, blocks: &HashMap<String, BlockMeta
 }
 
 pub fn pretty_path(pwd: Option<&str>) -> Option<String> {
-    let raw = pwd?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let mut path = if let Some(rest) = raw.strip_prefix("file://") {
-        format!("/{}", rest.split_once('/').map(|(_, p)| p).unwrap_or(""))
-    } else {
-        raw.to_string()
-    };
+    let mut path = normalize_pwd_path(pwd?)?;
     if let Some(rest) = path.strip_prefix("/Users/") {
         if let Some((_, sub)) = rest.split_once('/') {
             path = format!("~/{sub}");
@@ -1921,14 +2961,18 @@ pub fn program_name(meta: Option<&BlockMeta>) -> String {
     if let Some(app) = m.app().filter(|a| !a.is_empty()) {
         return app.to_ascii_lowercase();
     }
-    let proc = m.process.as_deref().unwrap_or("").to_ascii_lowercase();
-    let argv0 = m
-        .argv0
-        .as_deref()
-        .and_then(|a| a.rsplit('/').next())
-        .map(|a| a.trim_start_matches('-').to_ascii_lowercase())
-        .unwrap_or_default();
-    let shells = ["zsh", "bash", "fish", "sh", "nu", "pwsh", "cmd", "login"];
+    let clean = |raw: &str| -> String {
+        let base = raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('-')
+            .to_ascii_lowercase();
+        base.strip_suffix(".exe").unwrap_or(&base).to_string()
+    };
+    let proc = clean(m.process.as_deref().unwrap_or(""));
+    let argv0 = m.argv0.as_deref().map(clean).unwrap_or_default();
+    let shells = ["zsh", "bash", "fish", "sh", "nu", "pwsh", "powershell", "cmd", "login"];
     if !argv0.is_empty() && argv0 != proc && !shells.contains(&proc.as_str()) {
         argv0
     } else {
@@ -1946,8 +2990,38 @@ pub fn display_program(meta: Option<&BlockMeta>) -> String {
         "vim" => "Vim".into(),
         "python" | "python3" => "Python".into(),
         "node" => "Node".into(),
+        "cargo" => "Cargo".into(),
         other => other.to_string(),
     }
+}
+
+pub fn custom_block_label(label: Option<&str>) -> Option<&str> {
+    let trimmed = label?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("shell")
+        || trimmed.eq_ignore_ascii_case("terminal")
+        || trimmed.starts_with("Block ")
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub fn custom_window_label(win: &WindowView) -> Option<&str> {
+    let trimmed = win.label.as_deref()?.trim();
+    if trimmed.is_empty() || trimmed.starts_with("Window ") {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub fn block_title_with_label(custom_label: Option<&str>, meta: Option<&BlockMeta>) -> String {
+    if let Some(l) = custom_block_label(custom_label) {
+        return l.to_string();
+    }
+    block_title(meta)
 }
 
 pub fn block_title(meta: Option<&BlockMeta>) -> String {
@@ -1970,23 +3044,17 @@ pub fn block_title(meta: Option<&BlockMeta>) -> String {
 }
 
 pub fn window_title(win: &WindowView, meta: Option<&BlockMeta>) -> String {
-    let label = win
-        .label
-        .as_deref()
-        .filter(|l| !l.trim().is_empty() && !l.starts_with("Window "));
+    if let Some(l) = custom_window_label(win) {
+        return l.to_string();
+    }
     if let Some(t) = meta.and_then(|m| m.task_title()) {
         return t.to_string();
     }
     let from_block = block_title(meta);
-    if let Some(l) = label {
-        if from_block == "Terminal" || from_block.eq_ignore_ascii_case(&display_program(meta)) {
-            return l.to_string();
-        }
-    }
     if from_block != "Terminal" {
         from_block
     } else {
-        label.unwrap_or("Terminal").to_string()
+        "Terminal".to_string()
     }
 }
 
@@ -2118,10 +3186,12 @@ async fn run_herdr_terminal_stream(
             }
         };
 
-        let (cols, rows) = (
-            state.remote_cols.lock().map(|c| *c).unwrap_or(100),
-            state.remote_rows.lock().map(|r| *r).unwrap_or(32),
-        );
+        let (cols, rows) = state.desired_size().unwrap_or_else(|| {
+            (
+                state.remote_cols.lock().map(|c| *c).unwrap_or(100),
+                state.remote_rows.lock().map(|r| *r).unwrap_or(32),
+            )
+        });
         let display = default_theme.read().ok().map(|t| *t);
 
         match client.attach_terminal(&block_id, cols, rows, 2000, display).await {
@@ -2140,6 +3210,7 @@ async fn run_herdr_terminal_stream(
                 if let Ok(mut vt) = state.vt.lock() {
                     vt.resize(init_cols, init_rows, 0, 0);
                 }
+                state.bump_stream_gen();
                 state.set_status(StreamStatus::Live);
 
                 let mut ended_cleanly = false;
@@ -2469,6 +3540,47 @@ mod tests {
         assert!(
             !discovered.is_empty(),
             "expected DiscoverRemotes to discover remotes from Rex / herdr-core / ~/.ssh/config"
+        );
+    }
+
+    #[test]
+    fn normalizes_pwd_escapes_paths_and_encodes_bracketed_paste() {
+        assert_eq!(
+            normalize_pwd_path("file://my-mac/Users/zfu/My%20Proj/Retty").as_deref(),
+            Some("/Users/zfu/My Proj/Retty")
+        );
+        assert_eq!(
+            normalize_pwd_path("file:///C:/Users/zfu/My%20App").as_deref(),
+            Some("C:/Users/zfu/My App")
+        );
+        assert_eq!(normalize_pwd_path("  /tmp/work  ").as_deref(), Some("/tmp/work"));
+        assert_eq!(normalize_pwd_path("   "), None);
+
+        assert_eq!(
+            format_paths_for_terminal(
+                &[
+                    "/Users/zfu/Desktop/shot 1.png".to_string(),
+                    "/tmp/a(b).jpg".to_string(),
+                ],
+                false
+            ),
+            r"/Users/zfu/Desktop/shot\ 1.png /tmp/a\(b\).jpg"
+        );
+        assert_eq!(
+            format_paths_for_terminal(
+                &[
+                    r"C:\Users\zfu\Desktop\my shot.png".to_string(),
+                    r"C:\tmp\plain.png".to_string(),
+                ],
+                true
+            ),
+            r#""C:\Users\zfu\Desktop\my shot.png" C:\tmp\plain.png"#
+        );
+
+        assert_eq!(encode_bracketed_paste("hello", false), b"hello");
+        assert_eq!(
+            encode_bracketed_paste("a\x1b[201~b", true),
+            b"\x1b[200~ab\x1b[201~"
         );
     }
 }

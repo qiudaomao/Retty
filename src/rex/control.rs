@@ -28,13 +28,21 @@ impl ControlClient {
         base_url: &str,
         reconnect_token: Option<&str>,
     ) -> Result<(Self, mpsc::UnboundedReceiver<ControlEvent>, oneshot::Receiver<String>)> {
+        Self::connect_with_revision(base_url, reconnect_token, API_REVISION).await
+    }
+
+    pub async fn connect_with_revision(
+        base_url: &str,
+        reconnect_token: Option<&str>,
+        api_revision: u32,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<ControlEvent>, oneshot::Receiver<String>)> {
         let ws = connect_ws(base_url, "/api/control", CONTROL_PROTOCOL).await?;
         let (mut sink, mut stream) = ws.split();
 
         let mut hello = json!({
             "type": "hello",
-            "api_revision": API_REVISION,
-            "api_min_revision": API_REVISION,
+            "api_revision": api_revision,
+            "api_min_revision": api_revision,
             "client": {
                 "kind": "app",
                 "platform": if cfg!(target_os = "macos") { "macos" } else if cfg!(target_os = "windows") { "windows" } else { "linux" },

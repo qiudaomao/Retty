@@ -54,7 +54,7 @@ fn main() {
         if let Some(dll) = dll_name {
             println!("cargo:rustc-link-lib=dylib={lib_name}");
             // Copy DLL next to compiled binaries (`target/<profile>/` and `target/<profile>/deps/`)
-            // so `cargo run` and `retty.exe` work out of the box on Windows (both stable & nightly Cargo).
+            // so `cargo run` and `Retty.exe` work out of the box on Windows (both stable & nightly Cargo).
             if let Ok(out_dir) = env::var("OUT_DIR") {
                 let out_path = PathBuf::from(out_dir);
                 let profile_dir = out_path
@@ -78,6 +78,13 @@ fn main() {
     }
 
     if target_os == "macos" {
+        println!("cargo:rerun-if-changed=native/macos_app.m");
+        cc::Build::new()
+            .file(native_dir.join("macos_app.m"))
+            .flag("-fobjc-arc")
+            .compile("retty_macos_app");
+        println!("cargo:rustc-link-lib=framework=Cocoa");
+
         // Embed rpaths so both `cargo run` and a packaged `.app` bundle find libghostty_vt.dylib.
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
         println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");

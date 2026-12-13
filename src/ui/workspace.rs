@@ -7,27 +7,33 @@ use crate::herdr::client::local_herdr_available;
 use crate::menu;
 use crate::rex::protocol::{status_rank, LayoutNode, SessionSummary, WindowView};
 use crate::state::host::{
-    block_title, display_program, format_relative_time, now_epoch_ms, pretty_path, program_name,
-    representative_block, window_title, Backend, BlockMeta, ConnStatus, HostCommand, HostSnapshot,
+    block_title, block_title_with_label, custom_block_label, custom_window_label, display_program,
+    format_relative_time, now_epoch_ms, pretty_path, program_name, representative_block,
+    window_title, Backend, BlockMeta, ConnStatus, HostCommand, HostSnapshot,
 };
 use crate::ui::drag::{
-    compute_reorder_before, DragGhostView, DragHost, DragPane, DragSession, DragTab,
+    compute_smart_reorder_before, should_insert_after, DragGhostView, DragHost, DragPane,
+    DragSession, DragTab,
 };
 use crate::ui::i18n::Lang;
 use crate::ui::icons::{
     hover_tooltip, icon_alert, icon_arrow_down, icon_arrow_up, icon_close, icon_command,
-    icon_edit, icon_eye, icon_globe, icon_laptop, icon_plus, icon_refresh, icon_search,
-    icon_settings, icon_sidebar, icon_split_down, icon_split_right, icon_win_close,
-    icon_win_maximize, icon_win_minimize, icon_zoom,
+    icon_edit, icon_eye, icon_float, icon_globe, icon_laptop, icon_new_float, icon_plus,
+    icon_refresh, icon_search, icon_settings, icon_sidebar, icon_split_down, icon_split_right,
+    icon_sun, icon_win_close, icon_win_maximize, icon_win_minimize, icon_zoom,
 };
 use crate::ui::terminal_view::TerminalView;
-use crate::ui::theme::{program_badge, stacked_program_badges, Theme};
+use crate::ui::theme::{program_badge, stacked_program_badges, vertical_session_badges, Theme};
 use gpui::{
-    div, ease_out_quint, prelude::*, px, rgb, rgba, Animation, AnimationExt, AnyElement, Context,
-    Entity, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, Render,
-    SharedString, Window, WindowAppearance, WindowControlArea,
+    canvas, div, ease_out_quint, prelude::*, px, relative, rgb, rgba, Animation, AnimationExt,
+    AnyElement, Bounds, Context, DragMoveEvent, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString,
+    UTF16Selection, Window, WindowAppearance, WindowControlArea,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,7 +42,9 @@ const FONT_CHOICES: &[&str] = &["Menlo", "SF Mono", "JetBrains Mono", "Cascadia 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
+    General,
     Appearance,
+    Shortcuts,
     Hosts,
 }
 
@@ -69,6 +77,378 @@ struct PendingShortcutConflict {
     conflicts: Vec<AppAction>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FloatingDragMode {
+    Move,
+    ResizeE,
+    ResizeW,
+    ResizeS,
+    ResizeSE,
+    ResizeSW,
+}
+
+#[derive(Clone)]
+struct FloatingDragState {
+    host_id: String,
+    session_id: String,
+    window_id: String,
+    layer_id: String,
+    mode: FloatingDragMode,
+    start_mouse: Point<Pixels>,
+    start_bounds: [f64; 4],
+    live_bounds: [f64; 4],
+    dirty: bool,
+}
+
+#[derive(Clone)]
+struct SplitDragState {
+    host_id: String,
+    session_id: String,
+    window_id: String,
+    split_key: String,
+    direction: String,
+    before_block_id: String,
+    after_block_id: String,
+    is_horizontal: bool,
+    container_bounds: Bounds<Pixels>,
+    live_ratio: f64,
+    dirty: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneDropZone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Center,
+}
+
+fn compute_pane_drop_zone(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> PaneDropZone {
+    let w = f32::from(bounds.size.width).max(1.0);
+    let h = f32::from(bounds.size.height).max(1.0);
+    let rx = ((f32::from(pos.x) - f32::from(bounds.origin.x)) / w).clamp(0.0, 1.0);
+    let ry = ((f32::from(pos.y) - f32::from(bounds.origin.y)) / h).clamp(0.0, 1.0);
+    if (0.26..=0.74).contains(&rx) && (0.26..=0.74).contains(&ry) {
+        return PaneDropZone::Center;
+    }
+    let dl = rx;
+    let dr = 1.0 - rx;
+    let dt = ry;
+    let db = 1.0 - ry;
+    let min_d = dl.min(dr).min(dt).min(db);
+    if (min_d - dl).abs() < f32::EPSILON {
+        PaneDropZone::Left
+    } else if (min_d - dr).abs() < f32::EPSILON {
+        PaneDropZone::Right
+    } else if (min_d - dt).abs() < f32::EPSILON {
+        PaneDropZone::Top
+    } else {
+        PaneDropZone::Bottom
+    }
+}
+
+fn first_leaf_block_id(node: &LayoutNode) -> Option<String> {
+    if let Some(ref bid) = node.block_id {
+        return Some(bid.clone());
+    }
+    if let Some(ref split) = node.split {
+        return first_leaf_block_id(&split.before).or_else(|| first_leaf_block_id(&split.after));
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+enum RenameTarget {
+    Session { host_id: String, session_id: String },
+    Window { host_id: String, session_id: String, window_id: String },
+    Block { host_id: String, session_id: String, block_id: String },
+}
+
+#[derive(Clone, Debug)]
+enum ContextMenuKind {
+    Session {
+        host_id: String,
+        session_id: String,
+        current_label: String,
+    },
+    Tab {
+        host_id: String,
+        session_id: String,
+        window_id: String,
+        current_label: String,
+        title: String,
+        program: String,
+    },
+    Pane {
+        host_id: String,
+        session_id: String,
+        window_id: String,
+        block_id: String,
+        current_label: String,
+        is_floating: bool,
+        can_float: bool,
+        anchor_tiled_block_id: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ContextMenuState {
+    position: Point<Pixels>,
+    kind: ContextMenuKind,
+}
+
+struct RenameDialogState {
+    target: RenameTarget,
+    input: Entity<RenameInputView>,
+}
+
+/// Lightweight IME-capable single-line text input (supports Chinese Pinyin IME, Cmd/Ctrl+V paste,
+/// Backspace, Enter to submit, and Esc to cancel).
+struct RenameInputView {
+    text: String,
+    marked_text: Option<String>,
+    placeholder: SharedString,
+    theme: Theme,
+    focus_handle: FocusHandle,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    on_submit: Box<dyn Fn(String, &mut Window, &mut gpui::App)>,
+    on_cancel: Box<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
+impl Focusable for RenameInputView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for RenameInputView {
+    fn text_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        _adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        Some(self.text.clone())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len16 = self.text.encode_utf16().count();
+        Some(UTF16Selection {
+            range: len16..len16,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        self.marked_text.as_ref().map(|m| {
+            let base = self.text.encode_utf16().count();
+            base..base + m.encode_utf16().count()
+        })
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_text.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = None;
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !clean.is_empty() {
+            self.text.push_str(&clean);
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked_text = if new_text.is_empty() {
+            None
+        } else {
+            Some(new_text.to_string())
+        };
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.text.encode_utf16().count())
+    }
+}
+
+impl Render for RenameInputView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let focus = self.focus_handle.clone();
+        let entity = cx.entity().clone();
+        let bounds_cell = self.bounds.clone();
+        let display_text = self.text.clone();
+        let preedit = self.marked_text.clone();
+        let placeholder = self.placeholder.clone();
+        let is_empty = display_text.is_empty() && preedit.is_none();
+
+        div()
+            .id("rename-input-box")
+            .relative()
+            .w_full()
+            .h(px(34.0))
+            .px(px(10.0))
+            .rounded(px(8.0))
+            .bg(rgb(t.pane_bg))
+            .border_1()
+            .border_color(rgb(t.accent))
+            .track_focus(&self.focus_handle)
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let ks = &ev.keystroke;
+                // While an OS IME composition (e.g. Chinese Pinyin) is active, let the IME handle plain keys.
+                if this.marked_text.is_some()
+                    && !ks.modifiers.platform
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                {
+                    return;
+                }
+                match ks.key.to_ascii_lowercase().as_str() {
+                    "escape" => {
+                        cx.stop_propagation();
+                        this.marked_text = None;
+                        (this.on_cancel)(window, cx);
+                    }
+                    "enter" | "return" => {
+                        cx.stop_propagation();
+                        if let Some(m) = this.marked_text.take() {
+                            this.text.push_str(&m);
+                        }
+                        let val = this.text.clone();
+                        (this.on_submit)(val, window, cx);
+                    }
+                    "backspace" => {
+                        cx.stop_propagation();
+                        if this.marked_text.is_some() {
+                            this.marked_text = None;
+                        } else if ks.modifiers.platform || ks.modifiers.control {
+                            this.text.clear();
+                        } else {
+                            this.text.pop();
+                        }
+                        cx.notify();
+                    }
+                    "v" if ks.modifiers.platform || ks.modifiers.control => {
+                        cx.stop_propagation();
+                        if let Some(item) = cx.read_from_clipboard() {
+                            if let Some(pasted) = item.text() {
+                                let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
+                                this.text.push_str(&clean);
+                                cx.notify();
+                            }
+                        }
+                    }
+                    "u" if ks.modifiers.control => {
+                        cx.stop_propagation();
+                        this.text.clear();
+                        this.marked_text = None;
+                        cx.notify();
+                    }
+                    // Plain printable keys flow through GPUI's `window.handle_input` ->
+                    // `EntityInputHandler::replace_text_in_range` / `replace_and_mark_text_in_range`
+                    // so both English and Chinese IME input work natively!
+                    _ => {}
+                }
+            }))
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        bounds_cell.set(b);
+                    },
+                    move |b, _, window, cx| {
+                        window.handle_input(&focus, ElementInputHandler::new(b, entity.clone()), cx);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .text_size(px(13.0))
+                    .text_color(rgb(if is_empty { t.text_faint } else { t.text }))
+                    .when(is_empty, |el| el.child(placeholder))
+                    .when(!is_empty, |el| {
+                        el.child(display_text)
+                            .when_some(preedit, |el, m| {
+                                el.child(
+                                    div()
+                                        .bg(rgba(t.accent_soft))
+                                        .text_color(rgb(t.text))
+                                        .child(m),
+                                )
+                            })
+                            .child(div().w(px(1.5)).h(px(15.0)).ml(px(1.0)).bg(rgb(t.accent)))
+                    })
+                    .when(is_empty && self.focus_handle.is_focused(window), |el| {
+                        el.child(div().w(px(1.5)).h(px(15.0)).ml(px(1.0)).bg(rgb(t.accent)))
+                    }),
+            )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SavedSelection {
+    host_id: String,
+    session_id: String,
+    window_id: Option<String>,
+    block_id: Option<String>,
+}
+
 /// Root 3-level Rex macOS-styled workspace:
 ///   Level 1 (Left Sidebar): Hosts & Sessions (pill rows, drag to reorder, animated collapse)
 ///   Level 2 (Top Right):    Modern rounded Horizontal Tabs (drag to reorder, drop panes onto tabs or "+")
@@ -82,10 +462,18 @@ pub struct WorkspaceView {
     selected_host_id: Option<String>,
     selected_session_id: Option<String>,
     selected_window_id: Option<String>,
+    hovered_tab_id: Option<String>,
     focused_block_id: Option<String>,
 
     sidebar_open: bool,
     sidebar_anim_gen: usize,
+    collapsed_hosts: HashSet<String>,
+    collapsing_hosts: HashSet<String>,
+    host_expand_gen: HashMap<String, usize>,
+
+    // Right-click context menu & Rename modal (Session / Tab / Pane)
+    context_menu: Option<ContextMenuState>,
+    rename_dialog: Option<RenameDialogState>,
 
     // Top-bar Eye popover (all waiting/active agents across hosts)
     waiting_open: bool,
@@ -99,6 +487,16 @@ pub struct WorkspaceView {
 
     // Cached TerminalView entities per (host_id, block_id)
     terminals: HashMap<(String, String), Entity<TerminalView>>,
+    tab_scroll_handle: ScrollHandle,
+    /// When true, the next render focuses the active TerminalView's focus_handle (unless an overlay is open).
+    pending_terminal_focus: bool,
+    was_overlay_open: bool,
+    /// Pending auto-selection targets when the user creates a new session, tab, or split pane.
+    pending_focus_new_session: Option<String>,
+    pending_focus_new_window: Option<(String, String)>,
+    pending_focus_new_block: Option<(String, String)>,
+    /// Last active `(host, session, window, block)` loaded from config, restored once its host comes online.
+    pending_restore: Option<SavedSelection>,
 
     // Transition tracking for session/tab/pane add, remove, zoom, and move animations
     seeded_hosts: HashSet<String>,
@@ -119,9 +517,16 @@ pub struct WorkspaceView {
     last_zoomed: HashMap<String, Option<String>>, // window_id -> zoomed_block_id
     zoom_anim_gen: usize,
 
-    // Settings modal state (Appearance & Themes + Hosts manager)
+    // Interactive floating pane drag (move / bottom-right resize) + split divider drag + 5-zone pane drop
+    floating_drag: Option<FloatingDragState>,
+    split_drag: Option<SplitDragState>,
+    pane_drop_preview: Option<(String, PaneDropZone)>,
+    workspace_body_bounds: Rc<Cell<Bounds<Pixels>>>,
+
+    // Settings modal state (General / Appearance / Shortcuts / Hosts)
     system_dark: bool,
     settings_open: Option<SettingsTab>,
+    language_dropdown_open: bool,
     add_host_popup: Option<AddHostPopupTab>,
     editing_host_id: Option<String>,
     add_host_address: String,
@@ -168,6 +573,15 @@ impl WorkspaceView {
 
         let snapshots = backend.snapshots();
         let sidebar_open = config.sidebar_open;
+        let pending_restore = match (config.last_host_id.clone(), config.last_session_id.clone()) {
+            (Some(host_id), Some(session_id)) => Some(SavedSelection {
+                host_id,
+                session_id,
+                window_id: config.last_window_id.clone(),
+                block_id: config.last_block_id.clone(),
+            }),
+            _ => None,
+        };
         let root_focus = cx.focus_handle();
         let modal_focus = cx.focus_handle();
 
@@ -195,9 +609,15 @@ impl WorkspaceView {
             selected_host_id: None,
             selected_session_id: None,
             selected_window_id: None,
+            hovered_tab_id: None,
             focused_block_id: None,
             sidebar_open,
             sidebar_anim_gen: 0,
+            collapsed_hosts: HashSet::new(),
+            collapsing_hosts: HashSet::new(),
+            host_expand_gen: HashMap::new(),
+            context_menu: None,
+            rename_dialog: None,
             waiting_open: false,
             action_menu_open: false,
             action_query: String::new(),
@@ -205,6 +625,13 @@ impl WorkspaceView {
             recording_shortcut: None,
             shortcut_conflict: None,
             terminals: HashMap::new(),
+            tab_scroll_handle: ScrollHandle::new(),
+            pending_terminal_focus: true,
+            was_overlay_open: false,
+            pending_focus_new_session: None,
+            pending_focus_new_window: None,
+            pending_focus_new_block: None,
+            pending_restore,
             seeded_hosts: HashSet::new(),
             known_sessions: HashSet::new(),
             entering_sessions: HashSet::new(),
@@ -219,8 +646,13 @@ impl WorkspaceView {
             move_anim_seq: 0,
             last_zoomed: HashMap::new(),
             zoom_anim_gen: 0,
+            floating_drag: None,
+            split_drag: None,
+            pane_drop_preview: None,
+            workspace_body_bounds: Rc::new(Cell::new(Bounds::default())),
             system_dark,
             settings_open: None,
+            language_dropdown_open: false,
             add_host_popup: None,
             editing_host_id: None,
             add_host_address: String::new(),
@@ -232,6 +664,7 @@ impl WorkspaceView {
             modal_focus,
             root_focus,
         };
+        view.try_restore_last_selection(cx);
         view.ensure_valid_selection();
         view
     }
@@ -239,16 +672,19 @@ impl WorkspaceView {
     fn refresh_from_backend(&mut self, cx: &mut Context<Self>) {
         let prev = std::mem::replace(&mut self.snapshots, self.backend.snapshots());
         self.track_transitions(&prev, cx);
+        self.try_restore_last_selection(cx);
         self.ensure_valid_selection();
 
         let font_size = self.config.font_size;
         let font_family = self.config.font_family.clone();
         let theme = self.theme;
+        let lang = self.lang();
+        let copy_on_select = self.config.copy_on_select;
         let focused = self.focused_block_id.clone();
         for ((_, bid), entity) in &self.terminals {
             let is_focused = focused.as_deref() == Some(bid.as_str());
             entity.update(cx, |tv, cx| {
-                tv.sync_appearance(font_size, &font_family, theme, is_focused);
+                tv.sync_appearance(font_size, &font_family, theme, lang, copy_on_select, is_focused);
                 cx.notify();
             });
         }
@@ -259,9 +695,9 @@ impl WorkspaceView {
     fn track_transitions(&mut self, prev: &[HostSnapshot], cx: &mut Context<Self>) {
         let mut added_sessions = Vec::new();
         let mut removed_sessions = Vec::new();
-        let mut added_windows = Vec::new();
+        let mut added_windows: Vec<(String, String, String)> = Vec::new();
         let mut removed_tabs = Vec::new();
-        let mut added_blocks = Vec::new();
+        let mut added_blocks: Vec<(String, String, String, String)> = Vec::new();
         let mut moved_block_ids = Vec::new();
         let mut zoom_changed = false;
 
@@ -311,7 +747,7 @@ impl WorkspaceView {
                     if !self.known_windows.contains(&w.window_id) {
                         self.known_windows.insert(w.window_id.clone());
                         if !first_load {
-                            added_windows.push(w.window_id.clone());
+                            added_windows.push((hid.clone(), sid.clone(), w.window_id.clone()));
                         }
                     }
                     // Detect zoom / unzoom changes
@@ -329,7 +765,12 @@ impl WorkspaceView {
                             None => {
                                 self.known_blocks.insert(b.block_id.clone(), w.window_id.clone());
                                 if !first_load {
-                                    added_blocks.push(b.block_id.clone());
+                                    added_blocks.push((
+                                        hid.clone(),
+                                        sid.clone(),
+                                        w.window_id.clone(),
+                                        b.block_id.clone(),
+                                    ));
                                 }
                             }
                             Some(old_wid) if old_wid != &w.window_id => {
@@ -373,7 +814,8 @@ impl WorkspaceView {
         for bid in moved_block_ids {
             self.mark_block_moved(bid);
         }
-        for key in added_sessions {
+        for key in &added_sessions {
+            let key = key.clone();
             self.entering_sessions.insert(key.clone());
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(240)).await;
@@ -397,7 +839,42 @@ impl WorkspaceView {
             })
             .detach();
         }
-        for wid in added_windows {
+        if let Some(target_hid) = self.pending_focus_new_session.clone() {
+            if let Some((hid, sid)) = added_sessions.iter().find(|(h, _)| h == &target_hid).cloned() {
+                self.pending_focus_new_session = None;
+                self.select_session(hid, sid, cx);
+            }
+        }
+        if let Some((target_hid, target_sid)) = self.pending_focus_new_window.clone() {
+            if let Some((_, _, new_wid)) = added_windows
+                .iter()
+                .find(|(h, s, _)| h == &target_hid && s == &target_sid)
+                .cloned()
+            {
+                self.pending_focus_new_window = None;
+                if self.selected_host_id.as_deref() == Some(target_hid.as_str())
+                    && self.selected_session_id.as_deref() == Some(target_sid.as_str())
+                {
+                    self.select_window(new_wid, cx);
+                }
+            }
+        }
+        if let Some((target_hid, target_sid)) = self.pending_focus_new_block.clone() {
+            if let Some((h, s, w, b)) = added_blocks
+                .iter()
+                .find(|(h, s, _, _)| h == &target_hid && s == &target_sid)
+                .cloned()
+            {
+                self.pending_focus_new_block = None;
+                if self.selected_host_id.as_deref() == Some(h.as_str())
+                    && self.selected_session_id.as_deref() == Some(s.as_str())
+                {
+                    self.focus_pane(h, s, w, b, cx);
+                }
+            }
+        }
+
+        for (_, _, wid) in added_windows {
             self.entering_windows.insert(wid.clone());
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(220)).await;
@@ -420,7 +897,7 @@ impl WorkspaceView {
             })
             .detach();
         }
-        for bid in added_blocks {
+        for (_, _, _, bid) in added_blocks {
             self.entering_blocks.insert(bid.clone());
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(240)).await;
@@ -494,6 +971,99 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn persist_last_selection(&mut self) {
+        if self.config.last_host_id == self.selected_host_id
+            && self.config.last_session_id == self.selected_session_id
+            && self.config.last_window_id == self.selected_window_id
+            && self.config.last_block_id == self.focused_block_id
+        {
+            return;
+        }
+        self.config.last_host_id = self.selected_host_id.clone();
+        self.config.last_session_id = self.selected_session_id.clone();
+        self.config.last_window_id = self.selected_window_id.clone();
+        self.config.last_block_id = self.focused_block_id.clone();
+        // Reload latest disk config before writing so host edits from Backend::persist_hosts aren't clobbered.
+        let mut disk = AppConfig::load();
+        disk.last_host_id = self.config.last_host_id.clone();
+        disk.last_session_id = self.config.last_session_id.clone();
+        disk.last_window_id = self.config.last_window_id.clone();
+        disk.last_block_id = self.config.last_block_id.clone();
+        let _ = disk.save();
+    }
+
+    fn try_restore_last_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.pending_restore.clone() else {
+            return;
+        };
+        let Some(host) = self.snapshots.iter().find(|h| h.config.id == target.host_id) else {
+            // Host no longer exists in config
+            self.pending_restore = None;
+            return;
+        };
+        if host.status != ConnStatus::Online {
+            // Still connecting (or temporarily offline): wait for it to come online without clobbering config.
+            return;
+        }
+        if !host.sessions.iter().any(|s| s.session_id == target.session_id) {
+            // Saved session was closed while Retty wasn't running
+            self.pending_restore = None;
+            return;
+        }
+        let Some(view) = host.views.get(&target.session_id) else {
+            // Session list arrived, wait for its SessionView snapshot to arrive right after
+            return;
+        };
+
+        let chosen_win = target
+            .window_id
+            .as_deref()
+            .and_then(|wid| {
+                view.windows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, w)| w.window_id == wid)
+            })
+            .or_else(|| {
+                view.active_window_id.as_deref().and_then(|aid| {
+                    view.windows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, w)| w.window_id == aid)
+                })
+            })
+            .or_else(|| view.windows.first().map(|w| (0, w)));
+
+        let (win_idx, wid, bid) = if let Some((idx, w)) = chosen_win {
+            let block = target
+                .block_id
+                .as_deref()
+                .filter(|b| w.terminal_blocks().iter().any(|tb| tb.block_id == *b))
+                .map(String::from)
+                .or_else(|| representative_block(w, &host.blocks));
+            (Some(idx), Some(w.window_id.clone()), block)
+        } else {
+            (None, None, None)
+        };
+
+        self.selected_host_id = Some(target.host_id.clone());
+        self.selected_session_id = Some(target.session_id.clone());
+        self.selected_window_id = wid.clone();
+        self.focused_block_id = bid;
+        self.pending_terminal_focus = true;
+        self.pending_restore = None;
+        if let Some(idx) = win_idx {
+            self.tab_scroll_handle.scroll_to_item(idx);
+        }
+        self.invalidate_window_terminal_sizes(
+            &target.host_id,
+            &target.session_id,
+            wid.as_deref(),
+            cx,
+        );
+        self.persist_last_selection();
+    }
+
     fn ensure_valid_selection(&mut self) {
         let valid = self.selected_host_id.as_deref().and_then(|hid| {
             let h = self.snapshots.iter().find(|h| h.config.id == hid)?;
@@ -520,6 +1090,7 @@ impl WorkspaceView {
                         .or_else(|| v.windows.first());
                     self.selected_window_id = active_win.map(|w| w.window_id.clone());
                     self.focused_block_id = active_win.and_then(|w| representative_block(w, &host.blocks));
+                    self.pending_terminal_focus = true;
                 } else if let Some(wid) = self.selected_window_id.as_deref() {
                     if let Some(w) = v.windows.iter().find(|w| w.window_id == wid) {
                         let block_valid = self
@@ -529,6 +1100,7 @@ impl WorkspaceView {
                             .unwrap_or(false);
                         if !block_valid {
                             self.focused_block_id = representative_block(w, &host.blocks);
+                            self.pending_terminal_focus = true;
                         }
                     }
                 }
@@ -549,25 +1121,55 @@ impl WorkspaceView {
                 });
                 let wid = active_win.map(|w| w.window_id.clone());
                 let bid = active_win.and_then(|w| representative_block(w, &h.blocks));
-                self.selected_host_id = Some(hid.clone());
-                self.selected_session_id = Some(sid.clone());
+                self.selected_host_id = Some(hid);
+                self.selected_session_id = Some(sid);
                 self.selected_window_id = wid;
-                self.focused_block_id = bid.clone();
-                if let Some(b) = bid {
-                    self.backend.send(HostCommand::OwnBlock {
-                        host_id: hid,
-                        session_id: sid,
-                        block_id: b,
-                    });
-                }
+                self.focused_block_id = bid;
+                self.pending_terminal_focus = true;
                 return;
             }
         }
     }
 
+    fn invalidate_window_terminal_sizes(
+        &mut self,
+        host_id: &str,
+        session_id: &str,
+        window_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let block_ids: Vec<String> = self
+            .snapshots
+            .iter()
+            .find(|h| h.config.id == host_id)
+            .and_then(|h| h.views.get(session_id))
+            .and_then(|v| {
+                window_id
+                    .and_then(|wid| v.windows.iter().find(|w| w.window_id == wid))
+                    .or_else(|| v.windows.first())
+            })
+            .map(|w| {
+                w.terminal_blocks()
+                    .into_iter()
+                    .map(|b| b.block_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for bid in block_ids {
+            if let Some(term) = self.terminals.get(&(host_id.to_string(), bid)) {
+                term.update(cx, |tv, cx| {
+                    tv.invalidate_size();
+                    cx.notify();
+                });
+            }
+        }
+    }
+
     fn select_session(&mut self, host_id: String, session_id: String, cx: &mut Context<Self>) {
+        self.pending_restore = None;
         self.selected_host_id = Some(host_id.clone());
         self.selected_session_id = Some(session_id.clone());
+        let mut target_wid = None;
         if let Some(h) = self.snapshots.iter().find(|h| h.config.id == host_id) {
             let active_win = h.views.get(&session_id).and_then(|v| {
                 v.active_window_id
@@ -575,52 +1177,79 @@ impl WorkspaceView {
                     .and_then(|aid| v.windows.iter().find(|w| w.window_id == aid))
                     .or_else(|| v.windows.first())
             });
-            self.selected_window_id = active_win.map(|w| w.window_id.clone());
+            target_wid = active_win.map(|w| w.window_id.clone());
+            self.selected_window_id = target_wid.clone();
             self.focused_block_id = active_win.and_then(|w| representative_block(w, &h.blocks));
-            if let Some(bid) = self.focused_block_id.clone() {
-                self.backend.mark_seen(&host_id, &bid);
-                self.backend.send(HostCommand::OwnBlock {
-                    host_id,
-                    session_id,
-                    block_id: bid,
-                });
+            if let Some(win) = active_win {
+                for blk in win.terminal_blocks() {
+                    self.backend.mark_seen(&host_id, &blk.block_id);
+                    self.backend.send(HostCommand::OwnBlock {
+                        host_id: host_id.clone(),
+                        session_id: session_id.clone(),
+                        block_id: blk.block_id.clone(),
+                    });
+                }
             }
         }
+        self.pending_terminal_focus = true;
+        self.persist_last_selection();
+        self.invalidate_window_terminal_sizes(&host_id, &session_id, target_wid.as_deref(), cx);
         cx.notify();
     }
 
     fn select_window(&mut self, window_id: String, cx: &mut Context<Self>) {
+        self.pending_restore = None;
         self.selected_window_id = Some(window_id.clone());
+        self.pending_terminal_focus = true;
         if let (Some(hid), Some(sid)) = (self.selected_host_id.clone(), self.selected_session_id.clone()) {
             if let Some(h) = self.snapshots.iter().find(|h| h.config.id == hid) {
-                if let Some(win) = h.views.get(&sid).and_then(|v| v.windows.iter().find(|w| w.window_id == window_id)) {
-                    let bid = representative_block(win, &h.blocks);
-                    self.focused_block_id = bid.clone();
-                    if let Some(b) = bid {
-                        self.backend.mark_seen(&hid, &b);
-                        self.backend.send(HostCommand::OwnBlock {
-                            host_id: hid,
-                            session_id: sid,
-                            block_id: b,
-                        });
+                if let Some(v) = h.views.get(&sid) {
+                    if let Some((idx, win)) = v
+                        .windows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, w)| w.window_id == window_id)
+                    {
+                        self.tab_scroll_handle.scroll_to_item(idx);
+                        let bid = representative_block(win, &h.blocks);
+                        self.focused_block_id = bid;
+                        for blk in win.terminal_blocks() {
+                            self.backend.mark_seen(&hid, &blk.block_id);
+                            self.backend.send(HostCommand::OwnBlock {
+                                host_id: hid.clone(),
+                                session_id: sid.clone(),
+                                block_id: blk.block_id.clone(),
+                            });
+                        }
                     }
                 }
             }
+            self.persist_last_selection();
+            self.invalidate_window_terminal_sizes(&hid, &sid, Some(&window_id), cx);
         }
         cx.notify();
     }
 
     fn focus_pane(&mut self, host_id: String, session_id: String, window_id: String, block_id: String, cx: &mut Context<Self>) {
+        self.pending_restore = None;
         self.selected_host_id = Some(host_id.clone());
         self.selected_session_id = Some(session_id.clone());
         self.selected_window_id = Some(window_id);
         self.focused_block_id = Some(block_id.clone());
+        self.pending_terminal_focus = true;
+        self.persist_last_selection();
         self.backend.mark_seen(&host_id, &block_id);
         self.backend.send(HostCommand::OwnBlock {
-            host_id,
+            host_id: host_id.clone(),
             session_id,
-            block_id,
+            block_id: block_id.clone(),
         });
+        if let Some(term) = self.terminals.get(&(host_id, block_id)) {
+            term.update(cx, |tv, cx| {
+                tv.invalidate_size();
+                cx.notify();
+            });
+        }
         cx.notify();
     }
 
@@ -676,6 +1305,124 @@ impl WorkspaceView {
         self.config.language = lang_code.to_string();
         let _ = self.config.save();
         menu::apply_menus(self.lang(), cx);
+        self.refresh_from_backend(cx);
+    }
+
+    fn expand_host(&mut self, host_id: String, cx: &mut Context<Self>) {
+        let was_hidden = self.collapsed_hosts.remove(&host_id) | self.collapsing_hosts.remove(&host_id);
+        if was_hidden {
+            let gen = self.host_expand_gen.entry(host_id).or_insert(0);
+            *gen = gen.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    fn toggle_host_collapsed(&mut self, host_id: String, cx: &mut Context<Self>) {
+        if self.collapsed_hosts.contains(&host_id) || self.collapsing_hosts.contains(&host_id) {
+            self.expand_host(host_id, cx);
+        } else {
+            self.collapsing_hosts.insert(host_id.clone());
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(190)).await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.collapsing_hosts.remove(&host_id) {
+                        v.collapsed_hosts.insert(host_id);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn open_context_menu(&mut self, position: Point<Pixels>, kind: ContextMenuKind, cx: &mut Context<Self>) {
+        self.waiting_open = false;
+        self.action_menu_open = false;
+        self.context_menu = Some(ContextMenuState { position, kind });
+        cx.notify();
+    }
+
+    fn open_rename_dialog(
+        &mut self,
+        target: RenameTarget,
+        initial: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.waiting_open = false;
+        self.action_menu_open = false;
+        let lang = self.lang();
+        let placeholder: SharedString = match target {
+            RenameTarget::Session { .. } => lang.pick("Session name (empty = default)", "会话名称（留空恢复默认）").into(),
+            RenameTarget::Window { .. } => lang.pick("Tab name (empty = auto)", "标签页名称（留空恢复自动）").into(),
+            RenameTarget::Block { .. } => lang.pick("Pane name (empty = auto)", "窗格名称（留空恢复自动）").into(),
+        };
+        let theme = self.theme;
+        let workspace = cx.entity().downgrade();
+        let ws_cancel = workspace.clone();
+        let target_submit = target.clone();
+        let input_entity = cx.new(|cx| RenameInputView {
+            text: initial,
+            marked_text: None,
+            placeholder,
+            theme,
+            focus_handle: cx.focus_handle(),
+            bounds: Rc::new(Cell::new(Bounds::default())),
+            on_submit: Box::new(move |val, _w, cx| {
+                if let Some(ws) = workspace.upgrade() {
+                    let tgt = target_submit.clone();
+                    ws.update(cx, |this, cx| {
+                        this.commit_rename(tgt, val, cx);
+                    });
+                }
+            }),
+            on_cancel: Box::new(move |_w, cx| {
+                if let Some(ws) = ws_cancel.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.rename_dialog = None;
+                        cx.notify();
+                    });
+                }
+            }),
+        });
+        let focus = input_entity.read(cx).focus_handle.clone();
+        self.rename_dialog = Some(RenameDialogState {
+            target,
+            input: input_entity,
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, target: RenameTarget, label: String, cx: &mut Context<Self>) {
+        self.rename_dialog = None;
+        match target {
+            RenameTarget::Session { host_id, session_id } => {
+                self.backend.send(HostCommand::RenameSession {
+                    host_id,
+                    session_id,
+                    label,
+                });
+            }
+            RenameTarget::Window { host_id, session_id, window_id } => {
+                self.backend.send(HostCommand::RenameWindow {
+                    host_id,
+                    session_id,
+                    window_id,
+                    label,
+                });
+            }
+            RenameTarget::Block { host_id, session_id, block_id } => {
+                self.backend.send(HostCommand::RenameBlock {
+                    host_id,
+                    session_id,
+                    block_id,
+                    label,
+                });
+            }
+        }
         cx.notify();
     }
 
@@ -688,6 +1435,14 @@ impl WorkspaceView {
     fn step_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.config.font_size = (self.config.font_size + delta).clamp(10.0, 24.0);
         let _ = self.config.save();
+        self.refresh_from_backend(cx);
+    }
+
+    fn toggle_copy_on_select(&mut self, cx: &mut Context<Self>) {
+        self.config.copy_on_select = !self.config.copy_on_select;
+        let mut disk = AppConfig::load();
+        disk.copy_on_select = self.config.copy_on_select;
+        let _ = disk.save();
         self.refresh_from_backend(cx);
     }
 
@@ -792,7 +1547,59 @@ impl WorkspaceView {
             AppAction::ToggleSidebar => self.toggle_sidebar(cx),
             AppAction::NewTab => {
                 if let (Some(hid), Some(sid)) = (self.selected_host_id.clone(), self.selected_session_id.clone()) {
-                    self.backend.send(HostCommand::NewWindow { host_id: hid, session_id: sid });
+                    self.pending_focus_new_window = Some((hid.clone(), sid.clone()));
+                    self.backend.send(HostCommand::NewWindow {
+                        host_id: hid,
+                        session_id: sid,
+                        anchor_block_id: self.focused_block_id.clone(),
+                    });
+                }
+            }
+            AppAction::NewFloatingPane => {
+                if let (Some(hid), Some(sid)) = (self.selected_host_id.clone(), self.selected_session_id.clone()) {
+                    self.pending_focus_new_block = Some((hid.clone(), sid.clone()));
+                    self.backend.send(HostCommand::NewFloatingPane {
+                        host_id: hid,
+                        session_id: sid,
+                        window_id: self.selected_window_id.clone(),
+                        anchor_block_id: self.focused_block_id.clone(),
+                    });
+                }
+            }
+            AppAction::ToggleFloatPane => {
+                if let (Some(hid), Some(sid), Some(bid)) = (
+                    self.selected_host_id.clone(),
+                    self.selected_session_id.clone(),
+                    self.focused_block_id.clone(),
+                ) {
+                    let active_win = self
+                        .snapshots
+                        .iter()
+                        .find(|h| h.config.id == hid)
+                        .and_then(|h| h.views.get(&sid))
+                        .and_then(|v| {
+                            self.selected_window_id
+                                .as_deref()
+                                .and_then(|wid| v.windows.iter().find(|w| w.window_id == wid))
+                                .or_else(|| v.windows.first())
+                        });
+                    if let Some(win) = active_win {
+                        if win.is_block_floating(&bid) {
+                            self.backend.send(HostCommand::UnfloatBlock {
+                                host_id: hid,
+                                session_id: sid,
+                                block_id: bid,
+                                anchor_tiled_block_id: win.first_tiled_block_id().map(String::from),
+                            });
+                        } else if win.terminal_blocks().len() > 1 {
+                            self.backend.send(HostCommand::FloatBlock {
+                                host_id: hid,
+                                session_id: sid,
+                                window_id: Some(win.window_id.clone()),
+                                block_id: bid,
+                            });
+                        }
+                    }
                 }
             }
             AppAction::SplitRight | AppAction::SplitDown => {
@@ -802,6 +1609,7 @@ impl WorkspaceView {
                     self.focused_block_id.clone(),
                 ) {
                     let dir = if action == AppAction::SplitDown { "vertical" } else { "horizontal" };
+                    self.pending_focus_new_block = Some((hid.clone(), sid.clone()));
                     self.backend.send(HostCommand::SplitBlock {
                         host_id: hid,
                         session_id: sid,
@@ -818,6 +1626,20 @@ impl WorkspaceView {
                 ) {
                     self.zoom_anim_gen = self.zoom_anim_gen.wrapping_add(1);
                     self.backend.send(HostCommand::ZoomBlock {
+                        host_id: hid,
+                        session_id: sid,
+                        block_id: bid,
+                    });
+                    cx.notify();
+                }
+            }
+            AppAction::ClearTerminal => {
+                if let (Some(hid), Some(sid), Some(bid)) = (
+                    self.selected_host_id.clone(),
+                    self.selected_session_id.clone(),
+                    self.focused_block_id.clone(),
+                ) {
+                    self.backend.send(HostCommand::ClearBlock {
                         host_id: hid,
                         session_id: sid,
                         block_id: bid,
@@ -873,10 +1695,85 @@ impl WorkspaceView {
                         .map(|h| h.config.id.clone())
                 });
                 if let Some(hid) = target_host {
+                    self.pending_focus_new_session = Some(hid.clone());
                     self.backend.send(HostCommand::NewSession {
                         host_id: hid,
                         label: None,
                     });
+                }
+            }
+            AppAction::RenameSession => {
+                if let (Some(hid), Some(sid)) = (self.selected_host_id.clone(), self.selected_session_id.clone()) {
+                    let current = self
+                        .snapshots
+                        .iter()
+                        .find(|h| h.config.id == hid)
+                        .and_then(|h| h.sessions.iter().find(|s| s.session_id == sid))
+                        .map(|s| s.label.clone())
+                        .unwrap_or_default();
+                    self.open_rename_dialog(
+                        RenameTarget::Session { host_id: hid, session_id: sid },
+                        current,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            AppAction::RenameTab => {
+                if let (Some(hid), Some(sid), Some(wid)) = (
+                    self.selected_host_id.clone(),
+                    self.selected_session_id.clone(),
+                    self.selected_window_id.clone(),
+                ) {
+                    let current = self
+                        .snapshots
+                        .iter()
+                        .find(|h| h.config.id == hid)
+                        .and_then(|h| h.views.get(&sid))
+                        .and_then(|v| v.windows.iter().find(|w| w.window_id == wid))
+                        .and_then(|w| custom_window_label(w).map(String::from))
+                        .unwrap_or_default();
+                    self.open_rename_dialog(
+                        RenameTarget::Window {
+                            host_id: hid,
+                            session_id: sid,
+                            window_id: wid,
+                        },
+                        current,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            AppAction::RenamePane => {
+                if let (Some(hid), Some(sid), Some(bid)) = (
+                    self.selected_host_id.clone(),
+                    self.selected_session_id.clone(),
+                    self.focused_block_id.clone(),
+                ) {
+                    let current = self
+                        .snapshots
+                        .iter()
+                        .find(|h| h.config.id == hid)
+                        .and_then(|h| h.views.get(&sid))
+                        .and_then(|v| {
+                            v.windows
+                                .iter()
+                                .flat_map(|w| w.blocks())
+                                .find(|b| b.block_id == bid)
+                                .and_then(|b| custom_block_label(b.label.as_deref()).map(String::from))
+                        })
+                        .unwrap_or_default();
+                    self.open_rename_dialog(
+                        RenameTarget::Block {
+                            host_id: hid,
+                            session_id: sid,
+                            block_id: bid,
+                        },
+                        current,
+                        window,
+                        cx,
+                    );
                 }
             }
             AppAction::SyncHosts => {
@@ -897,7 +1794,7 @@ impl WorkspaceView {
                 let _ = self.config.save();
                 self.refresh_from_backend(cx);
             }
-            AppAction::OpenSettings => self.open_settings(SettingsTab::Appearance, window, cx),
+            AppAction::OpenSettings => self.open_settings(SettingsTab::General, window, cx),
         }
     }
 
@@ -916,17 +1813,58 @@ impl WorkspaceView {
         let font_size = self.config.font_size;
         let font_family = self.config.font_family.clone();
         let theme = self.theme;
+        let lang = self.lang();
+        let copy_on_select = self.config.copy_on_select;
         let focused = self.focused_block_id.as_deref() == Some(block_id);
         let hid = host_id.to_string();
         let sid = session_id.to_string();
         let bid = block_id.to_string();
-        let entity = cx.new(|cx| TerminalView::new(hid, sid, bid, backend, font_size, font_family, theme, focused, cx));
+        let entity = cx.new(|cx| {
+            TerminalView::new(
+                hid,
+                sid,
+                bid,
+                backend,
+                font_size,
+                font_family,
+                theme,
+                lang,
+                copy_on_select,
+                focused,
+                cx,
+            )
+        });
         self.terminals.insert(key, entity.clone());
         entity
     }
 
     fn handle_global_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        if (self.floating_drag.is_some() || self.split_drag.is_some())
+            && ks.key.eq_ignore_ascii_case("escape")
+        {
+            self.floating_drag = None;
+            self.split_drag = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.rename_dialog.is_some() {
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.rename_dialog = None;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.context_menu.is_some() {
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.context_menu = None;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.action_menu_open {
             self.handle_action_menu_key(ev, window, cx);
             return;
@@ -1014,6 +1952,11 @@ impl WorkspaceView {
         }
 
         cx.stop_propagation();
+        if self.config.match_action(ks) == Some(AppAction::ActionMenu) {
+            self.action_menu_open = false;
+            cx.notify();
+            return;
+        }
         match ks.key.to_ascii_lowercase().as_str() {
             "escape" => {
                 self.action_menu_open = false;
@@ -1060,8 +2003,74 @@ impl WorkspaceView {
 
     fn handle_settings_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        // Shortcut conflict confirmation inside Settings -> Shortcuts
+        if let Some(pending) = self.shortcut_conflict.clone() {
+            cx.stop_propagation();
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.shortcut_conflict = None;
+                cx.notify();
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("enter") || ks.key.eq_ignore_ascii_case("return") {
+                self.config.assign_shortcut(
+                    pending.target_action,
+                    pending.replace_idx,
+                    pending.shortcut,
+                    true,
+                );
+                let _ = self.config.save();
+                self.shortcut_conflict = None;
+                cx.notify();
+                return;
+            }
+            return;
+        }
+        // Shortcut recording inside Settings -> Shortcuts
+        if let Some((target_action, replace_idx)) = self.recording_shortcut {
+            cx.stop_propagation();
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.recording_shortcut = None;
+                cx.notify();
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("backspace")
+                && !ks.modifiers.platform
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+            {
+                if let Some(idx) = replace_idx {
+                    self.config.remove_shortcut_at(target_action, idx);
+                } else {
+                    self.config.clear_shortcuts(target_action);
+                }
+                let _ = self.config.save();
+                self.recording_shortcut = None;
+                cx.notify();
+                return;
+            }
+            if let Some(shortcut) = Shortcut::from_keystroke(ks) {
+                let conflicts = self.config.find_conflicts(target_action, &shortcut);
+                self.recording_shortcut = None;
+                if conflicts.is_empty() {
+                    self.config
+                        .assign_shortcut(target_action, replace_idx, shortcut, false);
+                    let _ = self.config.save();
+                } else {
+                    self.shortcut_conflict = Some(PendingShortcutConflict {
+                        target_action,
+                        replace_idx,
+                        shortcut,
+                        conflicts,
+                    });
+                }
+                cx.notify();
+            }
+            return;
+        }
         if ks.key.eq_ignore_ascii_case("escape") {
-            if self.editing_host_id.is_some() {
+            if self.language_dropdown_open {
+                self.language_dropdown_open = false;
+            } else if self.editing_host_id.is_some() {
                 self.editing_host_id = None;
                 self.add_host_error = None;
             } else if self.add_host_popup.is_some() {
@@ -1202,7 +2211,7 @@ impl WorkspaceView {
 
     // ---- Level 1: Rex macOS-style Left Sidebar (Hosts & Sessions) ----
 
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&mut self, is_fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let selected_hid = self.selected_host_id.clone();
         let selected_sid = self.selected_session_id.clone();
@@ -1244,21 +2253,15 @@ impl WorkspaceView {
         }
         let has_waiting = !attentions.is_empty();
 
-        let first_online_host = snapshots
-            .iter()
-            .find(|h| h.status == ConnStatus::Online)
-            .map(|h| h.config.id.clone());
         let first_online_rex_host = snapshots
             .iter()
             .find(|h| h.status == ConnStatus::Online && h.config.backend == HostBackend::Rex)
             .map(|h| h.config.id.clone());
-        let new_session_host = selected_hid.clone().or_else(|| first_online_host.clone());
 
         let lang = self.lang();
         let sc_sidebar = self.shortcut_hint(AppAction::ToggleSidebar);
         let sc_waiting = self.shortcut_hint(AppAction::ShowWaiting);
         let sc_action = self.shortcut_hint(AppAction::ActionMenu);
-        let sc_new_sess = self.shortcut_hint(AppAction::NewSession);
         let sc_settings = self.shortcut_hint(AppAction::OpenSettings);
         let sc_hosts = self.shortcut_hint(AppAction::ManageHosts);
 
@@ -1274,8 +2277,8 @@ impl WorkspaceView {
             .child(
                 div()
                     .h(px(42.0))
-                    .pl(px(if cfg!(target_os = "macos") { 78.0 } else { 12.0 }))
-                    .pr(px(10.0))
+                    .pl(px(if cfg!(target_os = "macos") && !is_fullscreen { 78.0 } else { 12.0 }))
+                    .pr(px(0.0))
                     .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
@@ -1358,34 +2361,6 @@ impl WorkspaceView {
                                     ))
                                     .on_click(cx.listener(|this, _, _, cx| this.open_action_menu(cx)))
                                     .child(icon_command(if action_menu_open { t.accent } else { t.text_dim })),
-                            )
-                            .child(
-                                div()
-                                    .id("sidebar-new-session")
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(7.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                    .tooltip(hover_tooltip(
-                                        lang.pick("New Session", "新建会话"),
-                                        sc_new_sess,
-                                        t,
-                                    ))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(hid) = new_session_host.clone() {
-                                            this.backend.send(HostCommand::NewSession {
-                                                host_id: hid,
-                                                label: None,
-                                            });
-                                        } else {
-                                            this.open_settings(SettingsTab::Hosts, window, cx);
-                                        }
-                                    }))
-                                    .child(icon_plus(t.text_dim, 15.0)),
                             ),
                     ),
             )
@@ -1395,7 +2370,8 @@ impl WorkspaceView {
                     .id("sidebar-scroll")
                     .flex_1()
                     .overflow_y_scroll()
-                    .px(px(10.0))
+                    .pl(px(10.0))
+                    .pr(px(0.0))
                     .py(px(4.0))
                     .flex()
                     .flex_col()
@@ -1409,7 +2385,11 @@ impl WorkspaceView {
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(t.blocked))
-                                .child(format!("NEEDS YOU · {}", attentions.len())),
+                                .child(format!(
+                                    "{} · {}",
+                                    lang.pick("NEEDS YOU", "等待处理"),
+                                    attentions.len()
+                                )),
                         )
                         .children(attentions.into_iter().map(|(hid, sid, wid, bid, host_lbl, meta)| {
                             let is_err = meta.top_status().map(|s| s.state.as_str()) == Some("error");
@@ -1472,94 +2452,28 @@ impl WorkspaceView {
                         };
                         let host_lbl_tip = host.config.label.clone();
                         let session_ids: Vec<String> = host.sessions.iter().map(|s| s.session_id.clone()).collect();
-                        let sessions_to_show: Vec<SessionSummary> = host.sessions.clone();
-
-                        div()
+                        let is_collapsed = self.collapsed_hosts.contains(&hid);
+                        let is_collapsing = self.collapsing_hosts.contains(&hid);
+                        let expand_gen = self.host_expand_gen.get(&hid).copied().unwrap_or(0);
+                        let collapsed_session_count = host.sessions.len();
+                        let sessions_to_show: Vec<SessionSummary> = if is_collapsed && !is_collapsing {
+                            Vec::new()
+                        } else {
+                            host.sessions.clone()
+                        };
+                        let host_group = SharedString::from(format!("host-hdr-{hid}"));
+                        let hid_toggle = hid.clone();
+                        let hid_end_chk = hid.clone();
+                        let hid_end_drop = hid.clone();
+                        let est_list_h = ((host.sessions.len().max(1) as f32) * 38.0 + 12.0).max(44.0);
+                        let session_rows_el = div()
                             .flex()
                             .flex_col()
-                            .when(idx > 0, |el| el.mt(px(14.0)))
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .overflow_hidden()
-                                            .child(host_icon_el)
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(t.text_dim))
-                                                    .truncate()
-                                                    .child(host.config.label.clone()),
-                                            )
-                                            .when(host.config.backend == HostBackend::HerdrCore, |el| {
-                                                el.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px(px(5.0))
-                                                        .py(px(0.5))
-                                                        .rounded(px(4.0))
-                                                        .bg(rgb(t.sidebar_hover))
-                                                        .text_size(px(9.5))
-                                                        .text_color(rgb(t.accent))
-                                                        .child("hc"),
-                                                )
-                                            }),
-                                    )
-                                    .child({
-                                        let hid_btn = hid.clone();
-                                        let is_online = host.status == ConnStatus::Online;
-                                        let tip_text = if is_online {
-                                            format!(
-                                                "{} ({host_lbl_tip})",
-                                                lang.pick("New Session", "新建会话")
-                                            )
-                                        } else {
-                                            format!(
-                                                "{} ({host_lbl_tip})",
-                                                lang.pick("Reconnect", "重新连接")
-                                            )
-                                        };
-                                        div()
-                                            .id(SharedString::from(format!("host-act-{hid}")))
-                                            .w(px(22.0))
-                                            .h(px(22.0))
-                                            .rounded(px(6.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                            .tooltip(hover_tooltip(tip_text, None, t))
-                                            .on_click(cx.listener(move |this, _, _, _| {
-                                                if is_online {
-                                                    this.backend.send(HostCommand::NewSession {
-                                                        host_id: hid_btn.clone(),
-                                                        label: None,
-                                                    });
-                                                } else {
-                                                    this.backend.send(HostCommand::Reconnect {
-                                                        host_id: hid_btn.clone(),
-                                                    });
-                                                }
-                                            }))
-                                            .child(if is_online {
-                                                icon_plus(t.text_faint, 13.0).into_any_element()
-                                            } else {
-                                                icon_refresh(t.text_faint, 12.5).into_any_element()
-                                            })
-                                    }),
-                            )
-                            .when(host.sessions.is_empty() && host.status != ConnStatus::Online, |el| {
-                                let msg = host.error.clone().unwrap_or_else(|| "Connecting…".to_string());
+                            .when(!is_collapsed && host.sessions.is_empty() && host.status != ConnStatus::Online, |el| {
+                                let msg = host
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| lang.pick("Connecting…", "正在连接…").to_string());
                                 el.child(
                                     div()
                                         .px(px(10.0))
@@ -1591,11 +2505,16 @@ impl WorkspaceView {
                                     .filter_map(|m| m.top_status())
                                     .max_by_key(|s| status_rank(&s.state))
                                     .map(|s| s.state.clone());
-                                let session_programs: Vec<String> = metas
-                                    .iter()
-                                    .map(|m| program_name(Some(m)))
-                                    .collect();
-                                let row_ring = if is_sel { t.sidebar_active } else { t.sidebar_bg };
+                                let session_programs: Vec<String> = view
+                                    .map(|v| {
+                                        v.windows
+                                            .iter()
+                                            .flat_map(|w| w.terminal_blocks())
+                                            .map(|b| program_name(host.blocks.get(&b.block_id)))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let sel_pill_bg = if t.dark { t.sidebar_active } else { t.tab_active_bg };
                                 let label = if session.label.trim().is_empty() {
                                     "Default".to_string()
                                 } else {
@@ -1625,35 +2544,56 @@ impl WorkspaceView {
                                 };
                                 let hid_click = hid.clone();
                                 let sid_click = sid.clone();
+                                let hid_ctx = hid.clone();
+                                let sid_ctx = sid.clone();
+                                let lbl_ctx = label.clone();
                                 let hid_drop = hid.clone();
                                 let sid_drop = sid.clone();
                                 let sids_drop = session_ids.clone();
+                                let sids_chk = session_ids.clone();
                                 let hid_check = hid.clone();
                                 let sid_check = sid.clone();
                                 let is_entering = self.entering_sessions.contains(&(hid.clone(), sid.clone()));
+                                let drag_sub = lang.pick("Drop to reorder session", "拖动以调整会话顺序");
 
                                 let row = div()
                                     .id(SharedString::from(format!("sess-{hid}-{sid}")))
+                                    .h(px(32.0))
+                                    .my(px(2.0))
                                     .px(px(10.0))
-                                    .py(px(7.0))
-                                    .rounded(px(12.0))
-                                    .when(is_sel, |el| el.bg(rgb(t.sidebar_active)))
-                                    .when(!is_sel, |el| el.hover(move |s| s.bg(rgb(t.sidebar_hover))))
+                                    .rounded(px(999.0))
+                                    .border_1()
+                                    .when(is_sel, |el| {
+                                        el.bg(rgb(sel_pill_bg))
+                                            .border_color(rgb(t.border_subtle))
+                                            .shadow_xs()
+                                    })
+                                    .when(!is_sel, |el| {
+                                        el.border_color(rgba(0x00000000))
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    })
+                                    .when(!subtitle.is_empty(), |el| {
+                                        el.tooltip(hover_tooltip(subtitle, None, t))
+                                    })
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .gap(px(9.0))
+                                    .gap(px(8.0))
                                     .on_drag(drag_payload, move |drag, _, _, cx| {
                                         cx.new(|_| DragGhostView {
                                             title: drag.label.clone().into(),
-                                            subtitle: "Drop to reorder session".into(),
+                                            subtitle: drag_sub.into(),
                                             program: None,
                                             theme: t,
                                         })
                                     })
                                     .drag_over::<DragSession>(move |style, drag, _, _| {
                                         if drag.host_id == hid_check && drag.session_id != sid_check {
-                                            style.border_t_2().border_color(rgb(t.accent))
+                                            if should_insert_after(&sids_chk, &drag.session_id, &sid_check) {
+                                                style.border_b_2().border_color(rgb(t.accent))
+                                            } else {
+                                                style.border_t_2().border_color(rgb(t.accent))
+                                            }
                                         } else {
                                             style
                                         }
@@ -1662,7 +2602,7 @@ impl WorkspaceView {
                                         if drag.host_id != hid_drop || drag.session_id == sid_drop {
                                             return;
                                         }
-                                        if let Some(before) = compute_reorder_before(&sids_drop, &drag.session_id, &sid_drop, false) {
+                                        if let Some(before) = compute_smart_reorder_before(&sids_drop, &drag.session_id, &sid_drop) {
                                             this.backend.send(HostCommand::MoveSession {
                                                 host_id: hid_drop.clone(),
                                                 session_id: drag.session_id.clone(),
@@ -1670,37 +2610,40 @@ impl WorkspaceView {
                                             });
                                         }
                                     }))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_context_menu(
+                                                ev.position,
+                                                ContextMenuKind::Session {
+                                                    host_id: hid_ctx.clone(),
+                                                    session_id: sid_ctx.clone(),
+                                                    current_label: lbl_ctx.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_session(hid_click.clone(), sid_click.clone(), cx);
                                     }))
-                                    .child(stacked_program_badges(&session_programs, 20.0, row_ring, &t, false))
+                                    .child(vertical_session_badges(&session_programs, &t))
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w(px(0.0))
                                             .overflow_hidden()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(if is_sel { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                                    .text_color(rgb(if is_sel { t.text } else { t.text_dim }))
-                                                    .truncate()
-                                                    .child(label),
-                                            )
-                                            .when(!subtitle.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .text_size(px(10.5))
-                                                        .text_color(rgb(t.text_faint))
-                                                        .truncate()
-                                                        .child(subtitle),
-                                                )
-                                            }),
+                                            .text_size(px(12.5))
+                                            .font_weight(if is_sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                            .text_color(rgb(if is_sel { t.text } else { t.text_dim }))
+                                            .truncate()
+                                            .child(label),
                                     )
                                     .when_some(top_state.as_deref(), |el, st| match st {
                                         "working" => el.child(
                                             div()
+                                                .flex_shrink_0()
                                                 .text_size(px(11.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(t.working))
@@ -1714,14 +2657,15 @@ impl WorkspaceView {
                                                     },
                                                 ),
                                         ),
-                                        "blocked" => el.child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(t.blocked))),
-                                        "error" => el.child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(t.error))),
-                                        "done" => el.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(rgb(t.online))),
+                                        "blocked" => el.child(div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(t.blocked))),
+                                        "error" => el.child(div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(rgb(t.error))),
+                                        "done" => el.child(div().flex_shrink_0().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(rgb(t.online))),
                                         _ => el,
                                     })
                                     .when(win_count > 0, |el| {
                                         el.child(
                                             div()
+                                                .flex_shrink_0()
                                                 .px(px(6.0))
                                                 .py(px(1.0))
                                                 .rounded(px(99.0))
@@ -1739,7 +2683,7 @@ impl WorkspaceView {
                                         .with_animation(
                                             SharedString::from(format!("sess-in-{hid}-{sid}")),
                                             Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
-                                            |el, d| el.max_h(px(56.0 * d)).opacity(d),
+                                            |el, d| el.max_h(px(36.0 * d)).opacity(d),
                                         )
                                         .into_any_element()
                                 } else {
@@ -1747,45 +2691,233 @@ impl WorkspaceView {
                                 }
                             }))
                             // Smoothly collapsing ghost rows for recently removed sessions
-                            .children(
-                                self.exiting_sessions
-                                    .iter()
-                                    .filter(|e| e.host_id == hid)
-                                    .cloned()
-                                    .map(|ex| {
+                            .when(!is_collapsed && !is_collapsing, |el| {
+                                el.children(
+                                    self.exiting_sessions
+                                        .iter()
+                                        .filter(|e| e.host_id == hid)
+                                        .cloned()
+                                        .map(|ex| {
+                                            div()
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h(px(32.0))
+                                                        .my(px(2.0))
+                                                        .px(px(10.0))
+                                                        .rounded(px(999.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .child(program_badge("", &t))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(12.5))
+                                                                .text_color(rgb(t.text_dim))
+                                                                .truncate()
+                                                                .child(ex.label),
+                                                        ),
+                                                )
+                                                .with_animation(
+                                                    SharedString::from(format!("sess-out-{}-{}", ex.host_id, ex.session_id)),
+                                                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                                                    |el, d| el.max_h(px(36.0 * (1.0 - d))).opacity(1.0 - d),
+                                                )
+                                        }),
+                                )
+                            })
+                            // Trailing drop zone so a session can always be dragged directly to the very end
+                            .when(host.sessions.len() > 1, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("sess-end-{hid}")))
+                                        .h(px(6.0))
+                                        .w_full()
+                                        .rounded(px(3.0))
+                                        .drag_over::<DragSession>(move |style, drag, _, _| {
+                                            if drag.host_id == hid_end_chk {
+                                                style.border_t_2().border_color(rgb(t.accent))
+                                            } else {
+                                                style
+                                            }
+                                        })
+                                        .on_drop(cx.listener(move |this, drag: &DragSession, _, _| {
+                                            if drag.host_id == hid_end_drop {
+                                                this.backend.send(HostCommand::MoveSession {
+                                                    host_id: hid_end_drop.clone(),
+                                                    session_id: drag.session_id.clone(),
+                                                    before_session_id: None,
+                                                });
+                                            }
+                                        })),
+                                )
+                            });
+
+                        let animated_sessions: Option<AnyElement> = if is_collapsed && !is_collapsing {
+                            None
+                        } else if is_collapsing {
+                            Some(
+                                div()
+                                    .overflow_hidden()
+                                    .child(session_rows_el)
+                                    .with_animation(
+                                        SharedString::from(format!("host-collapse-{hid}-{expand_gen}")),
+                                        Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
+                                        move |el, d| el.max_h(px(est_list_h * (1.0 - d))).opacity(1.0 - d),
+                                    )
+                                    .into_any_element(),
+                            )
+                        } else if expand_gen > 0 {
+                            Some(
+                                div()
+                                    .overflow_hidden()
+                                    .child(session_rows_el)
+                                    .with_animation(
+                                        SharedString::from(format!("host-expand-{hid}-{expand_gen}")),
+                                        Animation::new(Duration::from_millis(210)).with_easing(ease_out_quint()),
+                                        move |el, d| el.max_h(px(est_list_h * d)).opacity(d),
+                                    )
+                                    .into_any_element(),
+                            )
+                        } else {
+                            Some(session_rows_el.into_any_element())
+                        };
+
+                        div()
+                            .flex()
+                            .flex_col()
+                            .when(idx > 0, |el| el.mt(px(12.0)))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("host-row-{hid}")))
+                                    .group(host_group.clone())
+                                    .h(px(28.0))
+                                    .pl(px(11.0))
+                                    .pr(px(8.0))
+                                    .rounded(px(8.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_host_collapsed(hid_toggle.clone(), cx);
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
                                             .overflow_hidden()
                                             .child(
                                                 div()
-                                                    .px(px(10.0))
-                                                    .py(px(7.0))
-                                                    .rounded(px(12.0))
+                                                    .w(px(28.0))
+                                                    .flex_shrink_0()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(9.0))
-                                                    .child(program_badge("", &t))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .text_color(rgb(t.text_dim))
-                                                            .truncate()
-                                                            .child(ex.label),
-                                                    ),
+                                                    .justify_center()
+                                                    .child(host_icon_el),
                                             )
-                                            .with_animation(
-                                                SharedString::from(format!("sess-out-{}-{}", ex.host_id, ex.session_id)),
-                                                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                                                |el, d| el.max_h(px(48.0 * (1.0 - d))).opacity(1.0 - d),
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text_dim))
+                                                    .truncate()
+                                                    .child(host.config.label.clone()),
                                             )
+                                            .when(host.config.backend == HostBackend::HerdrCore, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(0.5))
+                                                        .rounded(px(4.0))
+                                                        .bg(rgb(t.sidebar_hover))
+                                                        .text_size(px(9.5))
+                                                        .text_color(rgb(t.accent))
+                                                        .child("hc"),
+                                                )
+                                            })
+                                            .when((is_collapsed || is_collapsing) && collapsed_session_count > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(0.5))
+                                                        .rounded(px(99.0))
+                                                        .bg(rgb(t.sidebar_hover))
+                                                        .text_size(px(9.5))
+                                                        .text_color(rgb(t.text_faint))
+                                                        .child(format!("{collapsed_session_count}")),
+                                                )
+                                            }),
+                                    )
+                                    .child({
+                                        let hid_btn = hid.clone();
+                                        let is_online = host.status == ConnStatus::Online;
+                                        let tip_text = if is_online {
+                                            format!(
+                                                "{} ({host_lbl_tip})",
+                                                lang.pick("New Session", "新建会话")
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} ({host_lbl_tip})",
+                                                lang.pick("Reconnect", "重新连接")
+                                            )
+                                        };
+                                        div()
+                                            .id(SharedString::from(format!("host-act-{hid}")))
+                                            .flex_shrink_0()
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .when(is_online, |el| {
+                                                el.opacity(0.0)
+                                                    .group_hover(host_group.clone(), |s| s.opacity(1.0))
+                                            })
+                                            .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                            .tooltip(hover_tooltip(tip_text, None, t))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if is_online {
+                                                    this.expand_host(hid_btn.clone(), cx);
+                                                    this.pending_focus_new_session = Some(hid_btn.clone());
+                                                    this.backend.send(HostCommand::NewSession {
+                                                        host_id: hid_btn.clone(),
+                                                        label: None,
+                                                    });
+                                                } else {
+                                                    this.backend.send(HostCommand::Reconnect {
+                                                        host_id: hid_btn.clone(),
+                                                    });
+                                                }
+                                            }))
+                                            .child(if is_online {
+                                                icon_plus(t.text_faint, 13.0).into_any_element()
+                                            } else {
+                                                icon_refresh(t.text_faint, 12.5).into_any_element()
+                                            })
                                     }),
                             )
+                            .when_some(animated_sessions, |el, s| el.child(s))
                     })),
             )
             // Bottom bar matching Rex.app: bottom-left Settings icon, bottom-right Sync & Hosts (globe) icons!
             .child(
                 div()
                     .h(px(38.0))
-                    .px(px(12.0))
+                    .pl(px(12.0))
+                    .pr(px(2.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1806,7 +2938,7 @@ impl WorkspaceView {
                                 t,
                             ))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings(SettingsTab::Appearance, window, cx);
+                                this.open_settings(SettingsTab::General, window, cx);
                             }))
                             .child(icon_settings(t.text_dim)),
                     )
@@ -1896,32 +3028,81 @@ impl WorkspaceView {
         let lang = self.lang();
         let sc_sidebar = self.shortcut_hint(AppAction::ToggleSidebar);
         let sc_new_tab = self.shortcut_hint(AppAction::NewTab);
+        let sc_new_float = self.shortcut_hint(AppAction::NewFloatingPane);
         let sc_close_tab = self.shortcut_hint(AppAction::CloseTab);
         let hid = host.config.id.clone();
         let sid = session.session_id.clone();
         let sel_wid = self.selected_window_id.clone();
         let ordered_wids: Vec<String> = windows.iter().map(|w| w.window_id.clone()).collect();
-        let need_left_traffic_pad = !self.sidebar_open && cfg!(target_os = "macos");
+        let need_left_traffic_pad = !self.sidebar_open && cfg!(target_os = "macos") && !window.is_fullscreen();
         let is_windows = cfg!(target_os = "windows");
         let is_maximized = window.is_maximized();
+        let hov_wid = self.hovered_tab_id.clone();
+
+        // Rex-style unified capsule tab bar colors:
+        // Light themes: soft recessed gray trough (#E9EAEF) with crisp white raised active pill (#FFFFFF).
+        // Dark themes: recessed darker trough (pane_bg) with raised lighter active pill (sidebar_active).
+        let track_bg = if t.dark { t.pane_bg } else { t.sidebar_hover };
+        let track_border = if t.dark {
+            rgba(0xFFFFFF12)
+        } else {
+            rgba((t.border << 8) | 0x80)
+        };
+        let active_pill_bg = if t.dark { t.sidebar_active } else { t.tab_active_bg };
+        let active_pill_border = if t.dark {
+            rgba(0xFFFFFF1C)
+        } else {
+            rgba((t.border << 8) | 0xA8)
+        };
+        let hover_pill_bg = if t.dark {
+            rgba(0xFFFFFF10)
+        } else {
+            rgba(0x0000000A)
+        };
+        let sep_color = if t.dark {
+            rgba(0xFFFFFF20)
+        } else {
+            rgba(0x00000022)
+        };
+
+        const TAB_MAX_W: f32 = 216.0;
+        const TAB_MIN_W: f32 = 108.0;
+        const SEP_W: f32 = 1.0;
+        const TRACK_PAD: f32 = 2.5;
+
+        let exiting_for_session: Vec<ExitingTab> = self
+            .exiting_tabs
+            .iter()
+            .filter(|et| et.session_id == sid)
+            .cloned()
+            .collect();
+        let has_capsule = !windows.is_empty() || !exiting_for_session.is_empty();
+        let tab_count = windows.len() + exiting_for_session.len();
+        let sep_count = windows.len().saturating_sub(1);
+        // Outer capsule grows with tab count up to `TAB_MAX_W` per tab, then shrinks uniformly
+        // down to `TAB_MIN_W` per tab before horizontal scrolling engages.
+        let ideal_track_w = tab_count as f32 * TAB_MAX_W
+            + sep_count as f32 * SEP_W
+            + TRACK_PAD * 2.0
+            + 2.0;
 
         div()
             .h(px(42.0))
             .w_full()
             .bg(rgb(t.tabbar_bg))
-            .pl(px(if need_left_traffic_pad { 78.0 } else { 4.0 }))
+            .pl(px(if need_left_traffic_pad { 78.0 } else { 10.0 }))
             .pr(px(if is_windows { 0.0 } else { 10.0 }))
             .window_control_area(WindowControlArea::Drag)
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .when(!self.sidebar_open, |el| {
                 el.child(
                     div()
                         .id("sidebar-toggle-out")
                         .w(px(26.0))
                         .h(px(26.0))
-                        .mr(px(4.0))
+                        .mr(px(2.0))
                         .rounded(px(7.0))
                         .flex()
                         .items_center()
@@ -1939,255 +3120,388 @@ impl WorkspaceView {
             })
             .child(
                 div()
-                    .id("horizontal-tabs")
                     .flex_1()
+                    .min_w(px(0.0))
                     .h_full()
-                    .overflow_x_scroll()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .children(windows.iter().map(|w| {
-                        let wid = w.window_id.clone();
-                        let is_sel = sel_wid.as_deref() == Some(wid.as_str());
-                        let rep_bid = representative_block(w, &host.blocks);
-                        let meta = rep_bid.as_deref().and_then(|id| host.blocks.get(id));
-                        let prog = program_name(meta);
-                        let title = window_title(w, meta);
-                        let term_blocks = w.terminal_blocks();
-                        let pane_count = term_blocks.len();
-                        let mut pane_programs: Vec<String> = Vec::with_capacity(pane_count);
-                        if let Some(ref rbid) = rep_bid {
-                            pane_programs.push(program_name(host.blocks.get(rbid)));
-                        }
-                        for b in &term_blocks {
-                            if rep_bid.as_deref() != Some(b.block_id.as_str()) {
-                                pane_programs.push(program_name(host.blocks.get(&b.block_id)));
-                            }
-                        }
-                        let tab_ring = if is_sel { t.tab_active_bg } else { t.tabbar_bg };
-                        let top_state = meta.and_then(|m| m.top_status()).map(|s| s.state.clone());
-
-                        let drag_tab = DragTab {
-                            host_id: hid.clone(),
-                            session_id: sid.clone(),
-                            window_id: wid.clone(),
-                            title: title.clone(),
-                            program: prog.clone(),
-                        };
-
-                        let wid_sel = wid.clone();
-                        let wid_close = wid.clone();
-                        let hid_close = hid.clone();
-                        let sid_close = sid.clone();
-
-                        let hid_tab_chk = hid.clone();
-                        let sid_tab_chk = sid.clone();
-                        let wid_tab_chk = wid.clone();
-                        let hid_tab_drop = hid.clone();
-                        let sid_tab_drop = sid.clone();
-                        let wid_tab_drop = wid.clone();
-                        let wids_drop = ordered_wids.clone();
-
-                        let hid_pane_chk = hid.clone();
-                        let sid_pane_chk = sid.clone();
-                        let wid_pane_chk = wid.clone();
-                        let hid_pane_drop = hid.clone();
-                        let sid_pane_drop = sid.clone();
-                        let wid_pane_drop = wid.clone();
-                        let anchor_bid = rep_bid.clone();
-                        let title_close = title.clone();
-                        let prog_close = prog.clone();
-                        let is_entering_tab = self.entering_windows.contains(&wid);
-
-                        let tab_el = div()
-                            .id(SharedString::from(format!("tab-{wid}")))
-                            .h(px(30.0))
-                            .px(px(11.0))
-                            .rounded(px(10.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .cursor_pointer()
-                            .when(is_sel, |el| {
-                                el.bg(rgb(t.tab_active_bg))
-                                    .border_1()
-                                    .border_color(rgb(t.border_subtle))
-                                    .shadow_xs()
-                            })
-                            .when(!is_sel, |el| el.hover(move |s| s.bg(rgb(t.tab_hover_bg))))
-                            .on_drag(drag_tab, move |drag, _, _, cx| {
-                                cx.new(|_| DragGhostView {
-                                    title: drag.title.clone().into(),
-                                    subtitle: "Drop onto another tab to reorder".into(),
-                                    program: Some(drag.program.clone()),
-                                    theme: t,
-                                })
-                            })
-                            .drag_over::<DragTab>(move |style, drag, _, _| {
-                                if drag.host_id == hid_tab_chk && drag.session_id == sid_tab_chk && drag.window_id != wid_tab_chk {
-                                    style.border_l_2().border_color(rgb(t.accent))
-                                } else {
-                                    style
-                                }
-                            })
-                            .on_drop(cx.listener(move |this, drag: &DragTab, _, _| {
-                                if drag.host_id != hid_tab_drop || drag.session_id != sid_tab_drop || drag.window_id == wid_tab_drop {
-                                    return;
-                                }
-                                if let Some(before) = compute_reorder_before(&wids_drop, &drag.window_id, &wid_tab_drop, false) {
-                                    this.backend.send(HostCommand::MoveWindow {
-                                        host_id: hid_tab_drop.clone(),
-                                        session_id: sid_tab_drop.clone(),
-                                        window_id: drag.window_id.clone(),
-                                        before_window_id: before,
-                                    });
-                                }
-                            }))
-                            .drag_over::<DragPane>(move |style, drag, _, _| {
-                                if drag.host_id == hid_pane_chk && drag.session_id == sid_pane_chk && drag.source_window_id != wid_pane_chk {
-                                    style.bg(rgba(t.accent_soft)).border_1().border_color(rgb(t.accent))
-                                } else {
-                                    style
-                                }
-                            })
-                            .on_drop(cx.listener(move |this, drag: &DragPane, _, cx| {
-                                if drag.host_id != hid_pane_drop || drag.session_id != sid_pane_drop || drag.source_window_id == wid_pane_drop {
-                                    return;
-                                }
-                                if let Some(anchor) = anchor_bid.clone() {
-                                    if anchor != drag.block_id {
-                                        this.mark_block_moved(drag.block_id.clone());
-                                        this.backend.send(HostCommand::MoveBlock {
-                                            host_id: hid_pane_drop.clone(),
-                                            session_id: sid_pane_drop.clone(),
-                                            block_id: drag.block_id.clone(),
-                                            anchor_block_id: anchor,
-                                            direction: "horizontal".into(),
-                                            side: "after".into(),
-                                        });
-                                        this.focus_pane(
-                                            hid_pane_drop.clone(),
-                                            sid_pane_drop.clone(),
-                                            wid_pane_drop.clone(),
-                                            drag.block_id.clone(),
-                                            cx,
-                                        );
-                                    }
-                                }
-                            }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_window(wid_sel.clone(), cx);
-                            }))
-                            .child(stacked_program_badges(&pane_programs, 18.0, tab_ring, &t, true))
-                            .child(
-                                div()
-                                    .max_w(px(170.0))
-                                    .text_size(px(12.0))
-                                    .font_weight(if is_sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                                    .text_color(rgb(if is_sel { t.text } else { t.text_dim }))
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .when(pane_count > 4, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(99.0))
-                                        .bg(rgb(t.sidebar_active))
-                                        .text_size(px(9.5))
-                                        .text_color(rgb(t.accent))
-                                        .child(format!("+{}", pane_count - 4)),
-                                )
-                            })
-                            .when_some(top_state.as_deref(), |el, st| match st {
-                                "working" => el.child(div().text_size(px(10.0)).text_color(rgb(t.working)).child("···")),
-                                "blocked" => el.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(rgb(t.blocked))),
-                                "error" => el.child(div().w(px(6.0)).h(px(6.0)).rounded(px(99.0)).bg(rgb(t.error))),
-                                _ => el,
-                            })
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("tab-close-{wid}")))
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(move |s| s.bg(rgb(t.sidebar_active)))
-                                    .tooltip(hover_tooltip(
-                                        lang.pick("Close Tab", "关闭标签页"),
-                                        sc_close_tab.clone(),
-                                        t,
-                                    ))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_window_animated(
-                                            hid_close.clone(),
-                                            sid_close.clone(),
-                                            wid_close.clone(),
-                                            title_close.clone(),
-                                            prog_close.clone(),
-                                            cx,
-                                        );
-                                    }))
-                                    .child(icon_close(t.text_faint, 11.0)),
-                            );
-
-                        if is_entering_tab {
+                    .when(has_capsule, |el| {
+                        el.child(
                             div()
+                                .h(px(34.0))
+                                .w(px(ideal_track_w))
+                                .max_w_full()
+                                .min_w(px(0.0))
+                                .flex_shrink(1.0)
+                                .p(px(TRACK_PAD))
+                                .rounded(px(999.0))
+                                .bg(rgb(track_bg))
+                                .border_1()
+                                .border_color(track_border)
                                 .overflow_hidden()
-                                .flex_shrink_0()
-                                .child(tab_el)
-                                .with_animation(
-                                    SharedString::from(format!("tab-in-{wid}")),
-                                    Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
-                                    |el, d| el.max_w(px(230.0 * d)).opacity(d),
-                                )
-                                .into_any_element()
-                        } else {
-                            tab_el.into_any_element()
-                        }
-                    }))
-                    // Smoothly shrinking ghost tabs for recently closed windows
-                    .children(
-                        self.exiting_tabs
-                            .iter()
-                            .filter(|et| et.session_id == sid)
-                            .cloned()
-                            .map(|ex| {
-                                div()
-                                    .overflow_hidden()
-                                    .flex_shrink_0()
-                                    .child(
-                                        div()
-                                            .h(px(30.0))
-                                            .px(px(11.0))
-                                            .rounded(px(10.0))
-                                            .bg(rgb(t.tab_hover_bg))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(7.0))
-                                            .child(program_badge(&ex.program, &t))
-                                            .child(
-                                                div()
-                                                    .max_w(px(140.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(rgb(t.text_dim))
-                                                    .truncate()
-                                                    .child(ex.title),
-                                            ),
-                                    )
-                                    .with_animation(
-                                        SharedString::from(format!("tab-out-{}", ex.window_id)),
-                                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
-                                        |el, d| el.max_w(px(180.0 * (1.0 - d))).opacity(1.0 - d),
-                                    )
-                            }),
-                    )
+                                .child(
+                                    div()
+                                        .id("horizontal-tabs")
+                                        .size_full()
+                                        .rounded(px(999.0))
+                                        .overflow_x_scroll()
+                                        .track_scroll(&self.tab_scroll_handle)
+                                        .flex()
+                                        .items_center()
+                                        .children(windows.iter().enumerate().flat_map(|(idx, w)| {
+                                            let wid = w.window_id.clone();
+                                            let is_sel = sel_wid.as_deref() == Some(wid.as_str());
+                                            let is_hov = hov_wid.as_deref() == Some(wid.as_str());
+                                            let prev_is_sel = idx > 0
+                                                && sel_wid.as_deref() == Some(windows[idx - 1].window_id.as_str());
+                                            let prev_is_hov = idx > 0
+                                                && hov_wid.as_deref() == Some(windows[idx - 1].window_id.as_str());
+                                            let show_sep = idx > 0 && !is_sel && !prev_is_sel && !is_hov && !prev_is_hov;
+
+                                            let rep_bid = representative_block(w, &host.blocks);
+                                            let meta = rep_bid.as_deref().and_then(|id| host.blocks.get(id));
+                                            let prog = program_name(meta);
+                                            let title = window_title(w, meta);
+                                            let term_blocks = w.terminal_blocks();
+                                            let pane_count = term_blocks.len();
+                                            let mut pane_programs: Vec<String> = Vec::with_capacity(pane_count);
+                                            if let Some(ref rbid) = rep_bid {
+                                                pane_programs.push(program_name(host.blocks.get(rbid)));
+                                            }
+                                            for b in &term_blocks {
+                                                if rep_bid.as_deref() != Some(b.block_id.as_str()) {
+                                                    pane_programs.push(program_name(host.blocks.get(&b.block_id)));
+                                                }
+                                            }
+                                            let tab_ring = if is_sel { active_pill_bg } else { track_bg };
+                                            let top_state = meta.and_then(|m| m.top_status()).map(|s| s.state.clone());
+
+                                            let drag_tab = DragTab {
+                                                host_id: hid.clone(),
+                                                session_id: sid.clone(),
+                                                window_id: wid.clone(),
+                                                title: title.clone(),
+                                                program: prog.clone(),
+                                            };
+
+                                            let wid_sel = wid.clone();
+                                            let wid_hov = wid.clone();
+                                            let wid_close = wid.clone();
+                                            let hid_close = hid.clone();
+                                            let sid_close = sid.clone();
+
+                                            let hid_tab_chk = hid.clone();
+                                            let sid_tab_chk = sid.clone();
+                                            let wid_tab_chk = wid.clone();
+                                            let wids_chk = ordered_wids.clone();
+                                            let hid_tab_drop = hid.clone();
+                                            let sid_tab_drop = sid.clone();
+                                            let wid_tab_drop = wid.clone();
+                                            let wids_drop = ordered_wids.clone();
+                                            let hid_tab_ctx = hid.clone();
+                                            let sid_tab_ctx = sid.clone();
+                                            let wid_tab_ctx = wid.clone();
+                                            let tab_custom_lbl = custom_window_label(w).unwrap_or("").to_string();
+                                            let title_ctx = title.clone();
+                                            let prog_ctx = prog.clone();
+                                            let tab_drag_sub = lang.pick("Drop onto another tab to reorder", "拖到其他标签页或 + 以调整顺序");
+
+                                            let hid_pane_chk = hid.clone();
+                                            let sid_pane_chk = sid.clone();
+                                            let wid_pane_chk = wid.clone();
+                                            let hid_pane_drop = hid.clone();
+                                            let sid_pane_drop = sid.clone();
+                                            let wid_pane_drop = wid.clone();
+                                            let anchor_bid = rep_bid.clone();
+                                            let title_close = title.clone();
+                                            let prog_close = prog.clone();
+                                            let is_entering_tab = self.entering_windows.contains(&wid);
+                                            let tab_group = SharedString::from(format!("tab-grp-{wid}"));
+                                            let close_chip_bg = if is_sel { active_pill_bg } else { track_bg };
+
+                                            let mut items: Vec<AnyElement> = Vec::with_capacity(2);
+                                            if idx > 0 {
+                                                items.push(
+                                                    div()
+                                                        .w(px(SEP_W))
+                                                        .h(px(14.0))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(1.0))
+                                                        .bg(sep_color)
+                                                        .opacity(if show_sep { 1.0 } else { 0.0 })
+                                                        .into_any_element(),
+                                                );
+                                            }
+
+                                            let tab_el = div()
+                                                .id(SharedString::from(format!("tab-{wid}")))
+                                                .group(tab_group.clone())
+                                                .relative()
+                                                .size_full()
+                                                .px(px(10.0))
+                                                .rounded(px(999.0))
+                                                .overflow_hidden()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .cursor_pointer()
+                                                .when(is_sel, |el| {
+                                                    el.bg(rgb(active_pill_bg))
+                                                        .border_1()
+                                                        .border_color(active_pill_border)
+                                                        .shadow_xs()
+                                                })
+                                                .when(!is_sel, |el| el.hover(move |s| s.bg(hover_pill_bg)))
+                                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                                    if *hovered {
+                                                        if this.hovered_tab_id.as_deref() != Some(wid_hov.as_str()) {
+                                                            this.hovered_tab_id = Some(wid_hov.clone());
+                                                            cx.notify();
+                                                        }
+                                                    } else if this.hovered_tab_id.as_deref() == Some(wid_hov.as_str()) {
+                                                        this.hovered_tab_id = None;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .on_drag(drag_tab, move |drag, _, _, cx| {
+                                                    cx.new(|_| DragGhostView {
+                                                        title: drag.title.clone().into(),
+                                                        subtitle: tab_drag_sub.into(),
+                                                        program: Some(drag.program.clone()),
+                                                        theme: t,
+                                                    })
+                                                })
+                                                .on_drop(cx.listener(move |this, drag: &DragTab, _, _| {
+                                                    if drag.host_id != hid_tab_drop || drag.session_id != sid_tab_drop || drag.window_id == wid_tab_drop {
+                                                        return;
+                                                    }
+                                                    if let Some(before) = compute_smart_reorder_before(&wids_drop, &drag.window_id, &wid_tab_drop) {
+                                                        this.backend.send(HostCommand::MoveWindow {
+                                                            host_id: hid_tab_drop.clone(),
+                                                            session_id: sid_tab_drop.clone(),
+                                                            window_id: drag.window_id.clone(),
+                                                            before_window_id: before,
+                                                        });
+                                                    }
+                                                }))
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
+                                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_context_menu(
+                                                            ev.position,
+                                                            ContextMenuKind::Tab {
+                                                                host_id: hid_tab_ctx.clone(),
+                                                                session_id: sid_tab_ctx.clone(),
+                                                                window_id: wid_tab_ctx.clone(),
+                                                                current_label: tab_custom_lbl.clone(),
+                                                                title: title_ctx.clone(),
+                                                                program: prog_ctx.clone(),
+                                                            },
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .drag_over::<DragPane>(move |style, drag, _, _| {
+                                                    if drag.host_id == hid_pane_chk && drag.session_id == sid_pane_chk && drag.source_window_id != wid_pane_chk {
+                                                        style.bg(rgba(t.accent_soft)).border_1().border_color(rgb(t.accent))
+                                                    } else {
+                                                        style
+                                                    }
+                                                })
+                                                .on_drop(cx.listener(move |this, drag: &DragPane, _, cx| {
+                                                    if drag.host_id != hid_pane_drop || drag.session_id != sid_pane_drop || drag.source_window_id == wid_pane_drop {
+                                                        return;
+                                                    }
+                                                    if let Some(anchor) = anchor_bid.clone() {
+                                                        if anchor != drag.block_id {
+                                                            this.mark_block_moved(drag.block_id.clone());
+                                                            this.backend.send(HostCommand::MoveBlock {
+                                                                host_id: hid_pane_drop.clone(),
+                                                                session_id: sid_pane_drop.clone(),
+                                                                block_id: drag.block_id.clone(),
+                                                                anchor_block_id: anchor,
+                                                                direction: "horizontal".into(),
+                                                                side: "after".into(),
+                                                            });
+                                                            this.focus_pane(
+                                                                hid_pane_drop.clone(),
+                                                                sid_pane_drop.clone(),
+                                                                wid_pane_drop.clone(),
+                                                                drag.block_id.clone(),
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }
+                                                }))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_window(wid_sel.clone(), cx);
+                                                }))
+                                                .child(stacked_program_badges(&pane_programs, 17.5, tab_ring, &t, true))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .overflow_hidden()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(if is_sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                                        .text_color(rgb(if is_sel { t.text } else { t.text_dim }))
+                                                        .truncate()
+                                                        .child(title),
+                                                )
+                                                .when(pane_count > 4, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(99.0))
+                                                            .bg(rgb(t.sidebar_active))
+                                                            .text_size(px(9.5))
+                                                            .text_color(rgb(t.accent))
+                                                            .child(format!("+{}", pane_count - 4)),
+                                                    )
+                                                })
+                                                .when_some(top_state.as_deref(), |el, st| match st {
+                                                    "working" => el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(10.0))
+                                                            .text_color(rgb(t.working))
+                                                            .child("···"),
+                                                    ),
+                                                    "blocked" => el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .w(px(6.0))
+                                                            .h(px(6.0))
+                                                            .rounded(px(99.0))
+                                                            .bg(rgb(t.blocked)),
+                                                    ),
+                                                    "error" => el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .w(px(6.0))
+                                                            .h(px(6.0))
+                                                            .rounded(px(99.0))
+                                                            .bg(rgb(t.error)),
+                                                    ),
+                                                    _ => el,
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!("tab-close-{wid}")))
+                                                        .absolute()
+                                                        .right(px(5.0))
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .my_auto()
+                                                        .w(px(18.0))
+                                                        .h(px(18.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(rgb(close_chip_bg))
+                                                        .opacity(0.0)
+                                                        .group_hover(tab_group, |s| s.opacity(1.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                                        .tooltip(hover_tooltip(
+                                                            lang.pick("Close Tab", "关闭标签页"),
+                                                            sc_close_tab.clone(),
+                                                            t,
+                                                        ))
+                                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.close_window_animated(
+                                                                hid_close.clone(),
+                                                                sid_close.clone(),
+                                                                wid_close.clone(),
+                                                                title_close.clone(),
+                                                                prog_close.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(icon_close(t.text_dim, 10.5)),
+                                                );
+
+                                            let slot = div()
+                                                .flex_1()
+                                                .flex_basis(px(0.0))
+                                                .min_w(px(TAB_MIN_W))
+                                                .max_w(px(TAB_MAX_W))
+                                                .h_full()
+                                                .overflow_hidden()
+                                                .drag_over::<DragTab>(move |style, drag, _, _| {
+                                                    if drag.host_id == hid_tab_chk && drag.session_id == sid_tab_chk && drag.window_id != wid_tab_chk {
+                                                        if should_insert_after(&wids_chk, &drag.window_id, &wid_tab_chk) {
+                                                            style.border_r_2().border_color(rgb(t.accent))
+                                                        } else {
+                                                            style.border_l_2().border_color(rgb(t.accent))
+                                                        }
+                                                    } else {
+                                                        style
+                                                    }
+                                                })
+                                                .child(tab_el);
+
+                                            if is_entering_tab {
+                                                items.push(
+                                                    slot.with_animation(
+                                                        SharedString::from(format!("tab-in-{wid}")),
+                                                        Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
+                                                        |el, d| el.min_w(px(TAB_MIN_W * d)).max_w(px(TAB_MAX_W * d)).opacity(d),
+                                                    )
+                                                    .into_any_element(),
+                                                );
+                                            } else {
+                                                items.push(slot.into_any_element());
+                                            }
+                                            items
+                                        }))
+                                        // Smoothly shrinking ghost tabs for recently closed windows
+                                        .children(exiting_for_session.into_iter().map(|ex| {
+                                            div()
+                                                .h_full()
+                                                .overflow_hidden()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .px(px(10.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(hover_pill_bg)
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(program_badge(&ex.program, &t))
+                                                        .child(
+                                                            div()
+                                                                .max_w(px(140.0))
+                                                                .text_size(px(12.0))
+                                                                .text_color(rgb(t.text_dim))
+                                                                .truncate()
+                                                                .child(ex.title),
+                                                        ),
+                                                )
+                                                .with_animation(
+                                                    SharedString::from(format!("tab-out-{}", ex.window_id)),
+                                                    Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                                                    |el, d| el.max_w(px(180.0 * (1.0 - d))).opacity(1.0 - d),
+                                                )
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .when(is_windows, |el| el.mr(px(4.0)))
                     .child({
                         let hid_new = hid.clone();
                         let sid_new = sid.clone();
@@ -2195,12 +3509,15 @@ impl WorkspaceView {
                         let sid_drop = sid.clone();
                         let hid_chk = hid.clone();
                         let sid_chk = sid.clone();
+                        let hid_tab_end_chk = hid.clone();
+                        let sid_tab_end_chk = sid.clone();
+                        let hid_tab_end_drop = hid.clone();
+                        let sid_tab_end_drop = sid.clone();
                         div()
                             .id("new-tab-btn")
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .ml(px(2.0))
-                            .rounded(px(8.0))
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -2208,10 +3525,27 @@ impl WorkspaceView {
                             .cursor_pointer()
                             .hover(move |s| s.bg(rgb(t.tab_hover_bg)))
                             .tooltip(hover_tooltip(
-                                lang.pick("New Tab (or drop pane here)", "新建标签页（也可拖入窗格）"),
+                                lang.pick("New Tab (or drop pane/tab here)", "新建标签页（也可拖入窗格或标签页）"),
                                 sc_new_tab,
                                 t,
                             ))
+                            .drag_over::<DragTab>(move |style, drag, _, _| {
+                                if drag.host_id == hid_tab_end_chk && drag.session_id == sid_tab_end_chk {
+                                    style.border_l_2().border_color(rgb(t.accent))
+                                } else {
+                                    style
+                                }
+                            })
+                            .on_drop(cx.listener(move |this, drag: &DragTab, _, _| {
+                                if drag.host_id == hid_tab_end_drop && drag.session_id == sid_tab_end_drop {
+                                    this.backend.send(HostCommand::MoveWindow {
+                                        host_id: hid_tab_end_drop.clone(),
+                                        session_id: sid_tab_end_drop.clone(),
+                                        window_id: drag.window_id.clone(),
+                                        before_window_id: None,
+                                    });
+                                }
+                            }))
                             .drag_over::<DragPane>(move |style, drag, _, _| {
                                 if drag.host_id == hid_chk && drag.session_id == sid_chk {
                                     style.bg(rgba(t.accent_soft)).border_1().border_color(rgb(t.accent))
@@ -2222,6 +3556,8 @@ impl WorkspaceView {
                             .on_drop(cx.listener(move |this, drag: &DragPane, _, _| {
                                 if drag.host_id == hid_drop && drag.session_id == sid_drop {
                                     this.mark_block_moved(drag.block_id.clone());
+                                    this.pending_focus_new_window =
+                                        Some((hid_drop.clone(), sid_drop.clone()));
                                     this.backend.send(HostCommand::BreakPaneToNewWindow {
                                         host_id: hid_drop.clone(),
                                         session_id: sid_drop.clone(),
@@ -2230,12 +3566,46 @@ impl WorkspaceView {
                                 }
                             }))
                             .on_click(cx.listener(move |this, _, _, _| {
+                                this.pending_focus_new_window =
+                                    Some((hid_new.clone(), sid_new.clone()));
                                 this.backend.send(HostCommand::NewWindow {
                                     host_id: hid_new.clone(),
                                     session_id: sid_new.clone(),
+                                    anchor_block_id: this.focused_block_id.clone(),
                                 });
                             }))
                             .child(icon_plus(t.text_dim, 14.5))
+                    })
+                    .child({
+                        let hid_flt = hid.clone();
+                        let sid_flt = sid.clone();
+                        div()
+                            .id("new-float-btn")
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.tab_hover_bg)))
+                            .tooltip(hover_tooltip(
+                                lang.pick("New Floating Pane", "新建悬浮窗格"),
+                                sc_new_float,
+                                t,
+                            ))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.pending_focus_new_block =
+                                    Some((hid_flt.clone(), sid_flt.clone()));
+                                this.backend.send(HostCommand::NewFloatingPane {
+                                    host_id: hid_flt.clone(),
+                                    session_id: sid_flt.clone(),
+                                    window_id: this.selected_window_id.clone(),
+                                    anchor_block_id: this.focused_block_id.clone(),
+                                });
+                            }))
+                            .child(icon_new_float(t.text_dim))
                     }),
             )
             .when(is_windows, |el| {
@@ -2245,34 +3615,298 @@ impl WorkspaceView {
 
     // ---- Level 3: Modern Floating Rounded Split Pane Cards (matching Rex.app!) ----
 
+    fn handle_floating_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.split_drag.is_some() {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                self.finish_split_drag(cx);
+                return;
+            }
+            if let Some(ref mut drag) = self.split_drag {
+                let b = drag.container_bounds;
+                let ratio = if drag.is_horizontal {
+                    let w = f32::from(b.size.width).max(1.0) as f64;
+                    ((f32::from(ev.position.x) - f32::from(b.origin.x)) as f64 / w).clamp(0.12, 0.88)
+                } else {
+                    let h = f32::from(b.size.height).max(1.0) as f64;
+                    ((f32::from(ev.position.y) - f32::from(b.origin.y)) as f64 / h).clamp(0.12, 0.88)
+                };
+                if (ratio - drag.live_ratio).abs() > 0.002 {
+                    drag.live_ratio = ratio;
+                    drag.dirty = true;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if self.floating_drag.is_none() {
+            return;
+        }
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.finish_floating_drag(cx);
+            return;
+        }
+        let body = self.workspace_body_bounds.get();
+        let bw = f32::from(body.size.width).max(1.0) as f64;
+        let bh = f32::from(body.size.height).max(1.0) as f64;
+        if let Some(ref mut drag) = self.floating_drag {
+            let dx = (f32::from(ev.position.x) - f32::from(drag.start_mouse.x)) as f64 / bw;
+            let dy = (f32::from(ev.position.y) - f32::from(drag.start_mouse.y)) as f64 / bh;
+            let [sx, sy, sw, sh] = drag.start_bounds;
+            drag.live_bounds = match drag.mode {
+                FloatingDragMode::Move => {
+                    let nx = (sx + dx).clamp(0.0, (1.0 - sw).max(0.0));
+                    let ny = (sy + dy).clamp(0.0, (1.0 - sh).max(0.0));
+                    [nx, ny, sw, sh]
+                }
+                FloatingDragMode::ResizeE => {
+                    let nw = (sw + dx).clamp(0.18, (1.0 - sx).max(0.18));
+                    [sx, sy, nw, sh]
+                }
+                FloatingDragMode::ResizeW => {
+                    let right = sx + sw;
+                    let nx = (sx + dx).clamp(0.0, (right - 0.18).max(0.0));
+                    let nw = (right - nx).clamp(0.18, 1.0);
+                    [nx, sy, nw, sh]
+                }
+                FloatingDragMode::ResizeS => {
+                    let nh = (sh + dy).clamp(0.16, (1.0 - sy).max(0.16));
+                    [sx, sy, sw, nh]
+                }
+                FloatingDragMode::ResizeSE => {
+                    let nw = (sw + dx).clamp(0.18, (1.0 - sx).max(0.18));
+                    let nh = (sh + dy).clamp(0.16, (1.0 - sy).max(0.16));
+                    [sx, sy, nw, nh]
+                }
+                FloatingDragMode::ResizeSW => {
+                    let right = sx + sw;
+                    let nx = (sx + dx).clamp(0.0, (right - 0.18).max(0.0));
+                    let nw = (right - nx).clamp(0.18, 1.0);
+                    let nh = (sh + dy).clamp(0.16, (1.0 - sy).max(0.16));
+                    [nx, sy, nw, nh]
+                }
+            };
+            if dx.abs() > 0.002 || dy.abs() > 0.002 {
+                drag.dirty = true;
+            }
+            cx.notify();
+        }
+    }
+
+    fn finish_split_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.split_drag.take() {
+            if drag.dirty {
+                self.backend.send(HostCommand::ResizePane {
+                    host_id: drag.host_id.clone(),
+                    session_id: drag.session_id.clone(),
+                    direction: drag.direction,
+                    before_block_id: drag.before_block_id,
+                    after_block_id: drag.after_block_id,
+                    ratio: drag.live_ratio,
+                });
+                self.invalidate_window_terminal_sizes(
+                    &drag.host_id,
+                    &drag.session_id,
+                    Some(&drag.window_id),
+                    cx,
+                );
+            }
+            cx.notify();
+        }
+    }
+
+    fn finish_floating_drag(&mut self, cx: &mut Context<Self>) {
+        self.finish_split_drag(cx);
+        if let Some(drag) = self.floating_drag.take() {
+            if drag.dirty {
+                self.backend.send(HostCommand::ResizeLayer {
+                    host_id: drag.host_id.clone(),
+                    session_id: drag.session_id.clone(),
+                    layer_id: drag.layer_id,
+                    bounds: drag.live_bounds,
+                });
+                self.invalidate_window_terminal_sizes(
+                    &drag.host_id,
+                    &drag.session_id,
+                    Some(&drag.window_id),
+                    cx,
+                );
+            }
+            cx.notify();
+        }
+    }
+
     fn render_pane_tree(
         &mut self,
         host: &HostSnapshot,
         session_id: &str,
         win: &WindowView,
         node: &LayoutNode,
+        floating_ctx: Option<(&str, [f64; 4])>,
         pane_count: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if let Some(split) = &node.split {
+            let t = self.theme;
             let is_horizontal = split.direction == "horizontal";
-            let before_el = self.render_pane_tree(host, session_id, win, &split.before, pane_count, cx);
-            let after_el = self.render_pane_tree(host, session_id, win, &split.after, pane_count, cx);
-            let ratio = split.ratio.clamp(0.1, 0.9) as f32;
-            let container = if is_horizontal {
-                div().size_full().flex().flex_row().gap(px(8.0))
+            let before_bid = first_leaf_block_id(&split.before);
+            let after_bid = first_leaf_block_id(&split.after);
+            let split_key = node.split_id.clone().unwrap_or_else(|| {
+                format!(
+                    "{}:{}:{}",
+                    split.direction,
+                    before_bid.as_deref().unwrap_or(""),
+                    after_bid.as_deref().unwrap_or("")
+                )
+            });
+            let is_dragging_this = self
+                .split_drag
+                .as_ref()
+                .is_some_and(|d| d.split_key == split_key && d.host_id == host.config.id && d.session_id == session_id);
+            let live_ratio = self
+                .split_drag
+                .as_ref()
+                .filter(|d| d.split_key == split_key && d.host_id == host.config.id && d.session_id == session_id)
+                .map(|d| d.live_ratio)
+                .unwrap_or(split.ratio)
+                .clamp(0.12, 0.88);
+            let ratio = live_ratio as f32;
+
+            let before_el = self.render_pane_tree(host, session_id, win, &split.before, floating_ctx, pane_count, cx);
+            let after_el = self.render_pane_tree(host, session_id, win, &split.after, floating_ctx, pane_count, cx);
+
+            let bounds_cell = Rc::new(Cell::new(Bounds::default()));
+            let bounds_for_canvas = bounds_cell.clone();
+            let hid_s = host.config.id.clone();
+            let sid_s = session_id.to_string();
+            let wid_s = win.window_id.clone();
+            let dir_s = split.direction.clone();
+            let split_key_s = split_key.clone();
+            let handle_grp = SharedString::from(format!("split-grp-{split_key}"));
+
+            let divider: AnyElement = if let (Some(b_bid), Some(a_bid)) = (before_bid, after_bid) {
+                let handle = div()
+                    .id(SharedString::from(format!("split-handle-{split_key}")))
+                    .group(handle_grp.clone())
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                // Double-click divider resets split evenly to 50/50
+                                this.backend.send(HostCommand::ResizePane {
+                                    host_id: hid_s.clone(),
+                                    session_id: sid_s.clone(),
+                                    direction: dir_s.clone(),
+                                    before_block_id: b_bid.clone(),
+                                    after_block_id: a_bid.clone(),
+                                    ratio: 0.5,
+                                });
+                                this.invalidate_window_terminal_sizes(&hid_s, &sid_s, Some(&wid_s), cx);
+                                cx.notify();
+                                return;
+                            }
+                            let cb = bounds_cell.get();
+                            this.split_drag = Some(SplitDragState {
+                                host_id: hid_s.clone(),
+                                session_id: sid_s.clone(),
+                                window_id: wid_s.clone(),
+                                split_key: split_key_s.clone(),
+                                direction: dir_s.clone(),
+                                before_block_id: b_bid.clone(),
+                                after_block_id: a_bid.clone(),
+                                is_horizontal,
+                                container_bounds: cb,
+                                live_ratio,
+                                dirty: false,
+                            });
+                            cx.notify();
+                        }),
+                    );
+                if is_horizontal {
+                    handle
+                        .w(px(8.0))
+                        .h_full()
+                        .cursor_col_resize()
+                        .child(
+                            div()
+                                .w(px(3.0))
+                                .h(px(36.0))
+                                .rounded(px(99.0))
+                                .bg(rgb(if is_dragging_this { t.accent } else { t.border }))
+                                .opacity(if is_dragging_this { 1.0 } else { 0.0 })
+                                .group_hover(handle_grp, move |s| s.opacity(0.95).bg(rgb(t.accent))),
+                        )
+                        .into_any_element()
+                } else {
+                    handle
+                        .h(px(8.0))
+                        .w_full()
+                        .cursor_row_resize()
+                        .child(
+                            div()
+                                .h(px(3.0))
+                                .w(px(36.0))
+                                .rounded(px(99.0))
+                                .bg(rgb(if is_dragging_this { t.accent } else { t.border }))
+                                .opacity(if is_dragging_this { 1.0 } else { 0.0 })
+                                .group_hover(handle_grp, move |s| s.opacity(0.95).bg(rgb(t.accent))),
+                        )
+                        .into_any_element()
+                }
+            } else if is_horizontal {
+                div().w(px(8.0)).h_full().flex_shrink_0().into_any_element()
             } else {
-                div().size_full().flex().flex_col().gap(px(8.0))
+                div().h(px(8.0)).w_full().flex_shrink_0().into_any_element()
+            };
+
+            let container = if is_horizontal {
+                div().relative().size_full().flex().flex_row()
+            } else {
+                div().relative().size_full().flex().flex_col()
             };
             return container
-                .child(div().flex_basis(px(0.0)).flex_grow(ratio).size_full().overflow_hidden().child(before_el))
-                .child(div().flex_basis(px(0.0)).flex_grow(1.0 - ratio).size_full().overflow_hidden().child(after_el))
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_for_canvas.set(bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .flex_basis(px(0.0))
+                        .flex_grow(ratio)
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .size_full()
+                        .overflow_hidden()
+                        .child(before_el),
+                )
+                .child(divider)
+                .child(
+                    div()
+                        .flex_basis(px(0.0))
+                        .flex_grow(1.0 - ratio)
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .size_full()
+                        .overflow_hidden()
+                        .child(after_el),
+                )
                 .into_any_element();
         }
 
         if let Some(bid) = &node.block_id {
             return self
-                .render_single_pane(host, session_id, win, bid, pane_count, cx)
+                .render_single_pane(host, session_id, win, bid, floating_ctx, pane_count, cx)
                 .into_any_element();
         }
         div().size_full().into_any_element()
@@ -2284,6 +3918,7 @@ impl WorkspaceView {
         session_id: &str,
         win: &WindowView,
         block_id: &str,
+        floating_ctx: Option<(&str, [f64; 4])>,
         pane_count: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2294,10 +3929,22 @@ impl WorkspaceView {
         let bid = block_id.to_string();
         let is_focused = self.focused_block_id.as_deref() == Some(block_id);
         let is_zoomed = win.zoomed_block_id.as_deref() == Some(block_id);
+        let is_floating = floating_ctx.is_some();
+        let floating_layer_id = floating_ctx.map(|(lid, _)| lid.to_string());
+        let floating_bounds = floating_ctx.map(|(_, b)| b);
+        let anchor_tiled_bid = win.first_tiled_block_id().map(String::from);
 
         let meta = host.blocks.get(block_id);
+        let raw_block_label = win
+            .blocks()
+            .into_iter()
+            .find(|b| b.block_id == block_id)
+            .and_then(|b| b.label.clone());
+        let block_custom_label = custom_block_label(raw_block_label.as_deref())
+            .unwrap_or("")
+            .to_string();
         let prog = program_name(meta);
-        let title = block_title(meta);
+        let title = block_title_with_label(raw_block_label.as_deref(), meta);
         let pwd = pretty_path(meta.and_then(|m| m.pwd.as_deref()));
         let subtitle_path = pwd.filter(|p| !title.contains(p) && !p.is_empty());
 
@@ -2320,6 +3967,10 @@ impl WorkspaceView {
         let hid_zoom = hid.clone();
         let sid_zoom = sid.clone();
         let bid_zoom = bid.clone();
+        let hid_flt_btn = hid.clone();
+        let sid_flt_btn = sid.clone();
+        let wid_flt_btn = wid.clone();
+        let bid_flt_btn = bid.clone();
         let hid_close = hid.clone();
         let sid_close = sid.clone();
         let bid_close = bid.clone();
@@ -2328,18 +3979,57 @@ impl WorkspaceView {
         let sid_focus = sid.clone();
         let wid_focus = wid.clone();
         let bid_focus = bid.clone();
+        let lid_focus = floating_layer_id.clone();
+
+        let hid_drag_move = hid.clone();
+        let sid_drag_move = sid.clone();
+        let wid_drag_move = wid.clone();
+        let bid_drag_move = bid.clone();
+        let lid_drag_move = floating_layer_id.clone();
+
+        let hid_drag_res = hid.clone();
+        let sid_drag_res = sid.clone();
+        let wid_drag_res = wid.clone();
+        let bid_drag_res = bid.clone();
+        let lid_drag_res = floating_layer_id.clone();
+
+        let hid_pane_ctx = hid.clone();
+        let sid_pane_ctx = sid.clone();
+        let wid_pane_ctx = wid.clone();
+        let bid_pane_ctx = bid.clone();
+        let anchor_tiled_ctx = anchor_tiled_bid.clone();
+        let pane_drag_sub = self
+            .lang()
+            .pick("Drop onto a tab, +, or another pane", "拖到标签页、+ 或其他窗格");
 
         let hid_drop_chk = hid.clone();
         let sid_drop_chk = sid.clone();
         let bid_drop_chk = bid.clone();
+        let hid_drop_mv = hid.clone();
+        let sid_drop_mv = sid.clone();
+        let bid_drop_mv = bid.clone();
         let hid_drop = hid.clone();
         let sid_drop = sid.clone();
         let wid_drop = wid.clone();
         let bid_drop = bid.clone();
+        let drop_preview_zone = if cx.has_active_drag() {
+            self.pane_drop_preview
+                .as_ref()
+                .filter(|(target_bid, _)| target_bid == &bid)
+                .map(|(_, z)| *z)
+        } else {
+            None
+        };
+        let hid_file_drop = hid.clone();
+        let sid_file_drop = sid.clone();
+        let wid_file_drop = wid.clone();
+        let bid_file_drop = bid.clone();
+        let term_for_file_drop = terminal_entity.clone();
 
         let lang = self.lang();
         let sc_split_h = self.shortcut_hint(AppAction::SplitRight);
         let sc_split_v = self.shortcut_hint(AppAction::SplitDown);
+        let sc_float = self.shortcut_hint(AppAction::ToggleFloatPane);
         let sc_zoom = self.shortcut_hint(AppAction::ZoomPane);
         let sc_close_pane = self.shortcut_hint(AppAction::ClosePane);
         let pane_group = SharedString::from(format!("pane-grp-{hid}-{bid}"));
@@ -2347,63 +4037,169 @@ impl WorkspaceView {
         let is_closing_pane = self.closing_blocks.contains(&bid);
         let moved_seq = self.moved_blocks.get(&bid).copied();
         let can_zoom = pane_count > 1 || is_zoomed;
+        let can_float = pane_count > 1 || is_floating;
 
         // Each split pane is its own modern floating rounded-[12px] card with unified background!
         let card = div()
             .id(SharedString::from(format!("pane-{hid}-{bid}")))
             .group(pane_group.clone())
+            .relative()
             .size_full()
             .rounded(px(12.0))
             .bg(rgb(t.pane_bg))
             .border_1()
-            .border_color(rgb(t.border_subtle))
-            .shadow_xs()
+            .border_color(rgb(if is_floating {
+                if is_focused { t.accent } else { t.border }
+            } else {
+                t.border_subtle
+            }))
+            .when(is_floating, |el| el.shadow_lg())
+            .when(!is_floating, |el| el.shadow_xs())
             .flex()
             .flex_col()
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
-                    if this.focused_block_id.as_deref() != Some(bid_focus.as_str()) {
-                        this.focus_pane(
-                            hid_focus.clone(),
-                            sid_focus.clone(),
-                            wid_focus.clone(),
-                            bid_focus.clone(),
-                            cx,
-                        );
+                    if let Some(ref lid) = lid_focus {
+                        this.backend.send(HostCommand::RaiseLayer {
+                            host_id: hid_focus.clone(),
+                            session_id: sid_focus.clone(),
+                            layer_id: lid.clone(),
+                        });
                     }
+                    this.focus_pane(
+                        hid_focus.clone(),
+                        sid_focus.clone(),
+                        wid_focus.clone(),
+                        bid_focus.clone(),
+                        cx,
+                    );
                 }),
             )
             .drag_over::<DragPane>(move |style, drag, _, _| {
                 if drag.host_id == hid_drop_chk && drag.session_id == sid_drop_chk && drag.block_id != bid_drop_chk {
-                    style.border_2().border_color(rgb(t.accent))
+                    style.border_1().border_color(rgb(t.accent))
                 } else {
                     style
                 }
             })
-            .on_drop(cx.listener(move |this, drag: &DragPane, _, cx| {
-                if drag.host_id != hid_drop || drag.session_id != sid_drop || drag.block_id == bid_drop {
+            .on_drag_move::<DragPane>(cx.listener(move |this, ev: &DragMoveEvent<DragPane>, _, cx| {
+                let drag = ev.drag(cx);
+                let valid = drag.host_id == hid_drop_mv
+                    && drag.session_id == sid_drop_mv
+                    && drag.block_id != bid_drop_mv;
+                if !valid {
                     return;
                 }
+                if ev.bounds.contains(&ev.event.position) {
+                    let zone = compute_pane_drop_zone(ev.event.position, ev.bounds);
+                    let next = Some((bid_drop_mv.clone(), zone));
+                    if this.pane_drop_preview != next {
+                        this.pane_drop_preview = next;
+                        cx.notify();
+                    }
+                } else if this
+                    .pane_drop_preview
+                    .as_ref()
+                    .is_some_and(|(b, _)| b == &bid_drop_mv)
+                {
+                    this.pane_drop_preview = None;
+                    cx.notify();
+                }
+            }))
+            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                style.border_2().border_color(rgb(t.accent))
+            })
+            .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
+                if paths.0.is_empty() {
+                    return;
+                }
+                this.focus_pane(
+                    hid_file_drop.clone(),
+                    sid_file_drop.clone(),
+                    wid_file_drop.clone(),
+                    bid_file_drop.clone(),
+                    cx,
+                );
+                let files = paths.0.to_vec();
+                term_for_file_drop.update(cx, |tv, cx| {
+                    window.focus(&tv.focus_handle, cx);
+                    tv.attach_external_paths(files, cx);
+                });
+            }))
+            .on_drop(cx.listener(move |this, drag: &DragPane, _, cx| {
+                let preview = this.pane_drop_preview.take();
+                if drag.host_id != hid_drop || drag.session_id != sid_drop || drag.block_id == bid_drop {
+                    cx.notify();
+                    return;
+                }
+                let zone = preview
+                    .filter(|(b, _)| b == &bid_drop)
+                    .map(|(_, z)| z)
+                    .unwrap_or(PaneDropZone::Center);
                 this.mark_block_moved(drag.block_id.clone());
-                if drag.source_window_id == wid_drop {
-                    this.mark_block_moved(bid_drop.clone());
-                    this.backend.send(HostCommand::SwapBlocks {
-                        host_id: hid_drop.clone(),
-                        session_id: sid_drop.clone(),
-                        block_id: drag.block_id.clone(),
-                        other_block_id: bid_drop.clone(),
-                    });
-                } else {
-                    this.backend.send(HostCommand::MoveBlock {
-                        host_id: hid_drop.clone(),
-                        session_id: sid_drop.clone(),
-                        block_id: drag.block_id.clone(),
-                        anchor_block_id: bid_drop.clone(),
-                        direction: "horizontal".into(),
-                        side: "after".into(),
-                    });
+                match zone {
+                    PaneDropZone::Left => {
+                        this.backend.send(HostCommand::MoveBlock {
+                            host_id: hid_drop.clone(),
+                            session_id: sid_drop.clone(),
+                            block_id: drag.block_id.clone(),
+                            anchor_block_id: bid_drop.clone(),
+                            direction: "horizontal".into(),
+                            side: "before".into(),
+                        });
+                    }
+                    PaneDropZone::Right => {
+                        this.backend.send(HostCommand::MoveBlock {
+                            host_id: hid_drop.clone(),
+                            session_id: sid_drop.clone(),
+                            block_id: drag.block_id.clone(),
+                            anchor_block_id: bid_drop.clone(),
+                            direction: "horizontal".into(),
+                            side: "after".into(),
+                        });
+                    }
+                    PaneDropZone::Top => {
+                        this.backend.send(HostCommand::MoveBlock {
+                            host_id: hid_drop.clone(),
+                            session_id: sid_drop.clone(),
+                            block_id: drag.block_id.clone(),
+                            anchor_block_id: bid_drop.clone(),
+                            direction: "vertical".into(),
+                            side: "before".into(),
+                        });
+                    }
+                    PaneDropZone::Bottom => {
+                        this.backend.send(HostCommand::MoveBlock {
+                            host_id: hid_drop.clone(),
+                            session_id: sid_drop.clone(),
+                            block_id: drag.block_id.clone(),
+                            anchor_block_id: bid_drop.clone(),
+                            direction: "vertical".into(),
+                            side: "after".into(),
+                        });
+                    }
+                    PaneDropZone::Center => {
+                        if drag.source_window_id == wid_drop {
+                            this.mark_block_moved(bid_drop.clone());
+                            this.backend.send(HostCommand::SwapBlocks {
+                                host_id: hid_drop.clone(),
+                                session_id: sid_drop.clone(),
+                                block_id: drag.block_id.clone(),
+                                other_block_id: bid_drop.clone(),
+                            });
+                        } else {
+                            this.backend.send(HostCommand::MoveBlock {
+                                host_id: hid_drop.clone(),
+                                session_id: sid_drop.clone(),
+                                block_id: drag.block_id.clone(),
+                                anchor_block_id: bid_drop.clone(),
+                                direction: "horizontal".into(),
+                                side: "after".into(),
+                            });
+                        }
+                    }
                 }
                 this.focus_pane(hid_drop.clone(), sid_drop.clone(), wid_drop.clone(), drag.block_id.clone(), cx);
             }))
@@ -2419,13 +4215,69 @@ impl WorkspaceView {
                     .justify_between()
                     .gap(px(8.0))
                     .cursor_grab()
-                    .on_drag(drag_pane, move |drag, _, _, cx| {
-                        cx.new(|_| DragGhostView {
-                            title: drag.title.clone().into(),
-                            subtitle: "Drop onto a tab, +, or another pane".into(),
-                            program: Some(drag.program.clone()),
-                            theme: t,
+                    .when(!is_floating, |el| {
+                        el.on_drag(drag_pane, move |drag, _, _, cx| {
+                            cx.new(|_| DragGhostView {
+                                title: drag.title.clone().into(),
+                                subtitle: pane_drag_sub.into(),
+                                program: Some(drag.program.clone()),
+                                theme: t,
+                            })
                         })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ev.position,
+                                ContextMenuKind::Pane {
+                                    host_id: hid_pane_ctx.clone(),
+                                    session_id: sid_pane_ctx.clone(),
+                                    window_id: wid_pane_ctx.clone(),
+                                    block_id: bid_pane_ctx.clone(),
+                                    current_label: block_custom_label.clone(),
+                                    is_floating,
+                                    can_float,
+                                    anchor_tiled_block_id: anchor_tiled_ctx.clone(),
+                                },
+                                cx,
+                            );
+                        }),
+                    )
+                    .when(is_floating, |el| {
+                        let start_b = floating_bounds.unwrap_or([0.15, 0.12, 0.68, 0.72]);
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(ref lid) = lid_drag_move {
+                                    this.backend.send(HostCommand::RaiseLayer {
+                                        host_id: hid_drag_move.clone(),
+                                        session_id: sid_drag_move.clone(),
+                                        layer_id: lid.clone(),
+                                    });
+                                    this.floating_drag = Some(FloatingDragState {
+                                        host_id: hid_drag_move.clone(),
+                                        session_id: sid_drag_move.clone(),
+                                        window_id: wid_drag_move.clone(),
+                                        layer_id: lid.clone(),
+                                        mode: FloatingDragMode::Move,
+                                        start_mouse: ev.position,
+                                        start_bounds: start_b,
+                                        live_bounds: start_b,
+                                        dirty: false,
+                                    });
+                                }
+                                this.focus_pane(
+                                    hid_drag_move.clone(),
+                                    sid_drag_move.clone(),
+                                    wid_drag_move.clone(),
+                                    bid_drag_move.clone(),
+                                    cx,
+                                );
+                            }),
+                        )
                     })
                     .child(
                         div()
@@ -2470,6 +4322,8 @@ impl WorkspaceView {
                                 t,
                                 true,
                                 cx.listener(move |this, _, _, _| {
+                                    this.pending_focus_new_block =
+                                        Some((hid_split_h.clone(), sid_split_h.clone()));
                                     this.backend.send(HostCommand::SplitBlock {
                                         host_id: hid_split_h.clone(),
                                         session_id: sid_split_h.clone(),
@@ -2486,12 +4340,55 @@ impl WorkspaceView {
                                 t,
                                 true,
                                 cx.listener(move |this, _, _, _| {
+                                    this.pending_focus_new_block =
+                                        Some((hid_split_v.clone(), sid_split_v.clone()));
                                     this.backend.send(HostCommand::SplitBlock {
                                         host_id: hid_split_v.clone(),
                                         session_id: sid_split_v.clone(),
                                         anchor_block_id: bid_split_v.clone(),
                                         direction: "vertical".into(),
                                     });
+                                }),
+                            ))
+                            .child(pane_icon_btn(
+                                format!("float-{bid}"),
+                                icon_float(
+                                    is_floating,
+                                    if !can_float {
+                                        t.text_faint
+                                    } else if is_floating {
+                                        t.accent
+                                    } else {
+                                        t.text_dim
+                                    },
+                                ),
+                                if !can_float {
+                                    lang.pick("Float (split into multiple panes first)", "悬浮（需先分屏）")
+                                } else if is_floating {
+                                    lang.pick("Dock to Tiled Layout", "停靠到平铺布局")
+                                } else {
+                                    lang.pick("Float Pane", "悬浮窗格")
+                                },
+                                if can_float { sc_float } else { None },
+                                t,
+                                can_float,
+                                cx.listener(move |this, _, _, cx| {
+                                    if is_floating {
+                                        this.backend.send(HostCommand::UnfloatBlock {
+                                            host_id: hid_flt_btn.clone(),
+                                            session_id: sid_flt_btn.clone(),
+                                            block_id: bid_flt_btn.clone(),
+                                            anchor_tiled_block_id: anchor_tiled_bid.clone(),
+                                        });
+                                    } else {
+                                        this.backend.send(HostCommand::FloatBlock {
+                                            host_id: hid_flt_btn.clone(),
+                                            session_id: sid_flt_btn.clone(),
+                                            window_id: Some(wid_flt_btn.clone()),
+                                            block_id: bid_flt_btn.clone(),
+                                        });
+                                    }
+                                    cx.notify();
                                 }),
                             ))
                             .child(pane_icon_btn(
@@ -2536,7 +4433,160 @@ impl WorkspaceView {
                     ),
             )
             // Live libghostty-vt GPU terminal canvas (seamless continuation of parent card's rounded pane_bg)
-            .child(div().flex_1().w_full().pb(px(6.0)).overflow_hidden().child(terminal_entity));
+            .child(div().flex_1().min_h(px(0.0)).w_full().pb(px(4.0)).overflow_hidden().child(terminal_entity))
+            // 5-zone pane drop preview overlay (Left / Right / Top / Bottom split, or Center swap)
+            .when_some(drop_preview_zone, |el, zone| {
+                let (zone_label, box_el) = match zone {
+                    PaneDropZone::Left => (
+                        lang.pick("Split Left", "左侧分屏"),
+                        div().absolute().left(px(6.0)).top(px(6.0)).bottom(px(6.0)).w(relative(0.48)),
+                    ),
+                    PaneDropZone::Right => (
+                        lang.pick("Split Right", "右侧分屏"),
+                        div().absolute().right(px(6.0)).top(px(6.0)).bottom(px(6.0)).w(relative(0.48)),
+                    ),
+                    PaneDropZone::Top => (
+                        lang.pick("Split Top", "上方分屏"),
+                        div().absolute().left(px(6.0)).right(px(6.0)).top(px(6.0)).h(relative(0.48)),
+                    ),
+                    PaneDropZone::Bottom => (
+                        lang.pick("Split Bottom", "下方分屏"),
+                        div().absolute().left(px(6.0)).right(px(6.0)).bottom(px(6.0)).h(relative(0.48)),
+                    ),
+                    PaneDropZone::Center => (
+                        lang.pick("Swap Panes", "交换窗格"),
+                        div().absolute().inset(px(8.0)),
+                    ),
+                };
+                el.child(
+                    box_el
+                        .rounded(px(9.0))
+                        .bg(rgba((t.accent << 8) | 0x26))
+                        .border_2()
+                        .border_color(rgb(t.accent))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(999.0))
+                                .bg(rgb(t.accent))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .child(zone_label),
+                        ),
+                )
+            })
+            // Interactive edge & corner resize handles when floating (Right, Left, Bottom, SW, SE)
+            .when(is_floating, |el| {
+                let start_b = floating_bounds.unwrap_or([0.15, 0.12, 0.68, 0.72]);
+                let make_res_handler = |mode: FloatingDragMode| {
+                    let hid_r = hid_drag_res.clone();
+                    let sid_r = sid_drag_res.clone();
+                    let wid_r = wid_drag_res.clone();
+                    let bid_r = bid_drag_res.clone();
+                    let lid_r = lid_drag_res.clone();
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(ref lid) = lid_r {
+                            this.backend.send(HostCommand::RaiseLayer {
+                                host_id: hid_r.clone(),
+                                session_id: sid_r.clone(),
+                                layer_id: lid.clone(),
+                            });
+                            this.floating_drag = Some(FloatingDragState {
+                                host_id: hid_r.clone(),
+                                session_id: sid_r.clone(),
+                                window_id: wid_r.clone(),
+                                layer_id: lid.clone(),
+                                mode,
+                                start_mouse: ev.position,
+                                start_bounds: start_b,
+                                live_bounds: start_b,
+                                dirty: false,
+                            });
+                        }
+                        this.focus_pane(hid_r.clone(), sid_r.clone(), wid_r.clone(), bid_r.clone(), cx);
+                    })
+                };
+                el.child(
+                    // Right edge resize strip
+                    div()
+                        .id(SharedString::from(format!("float-resize-e-{bid}")))
+                        .absolute()
+                        .right_0()
+                        .top(px(36.0))
+                        .bottom(px(16.0))
+                        .w(px(6.0))
+                        .cursor_ew_resize()
+                        .on_mouse_down(MouseButton::Left, make_res_handler(FloatingDragMode::ResizeE)),
+                )
+                .child(
+                    // Left edge resize strip
+                    div()
+                        .id(SharedString::from(format!("float-resize-w-{bid}")))
+                        .absolute()
+                        .left_0()
+                        .top(px(36.0))
+                        .bottom(px(16.0))
+                        .w(px(6.0))
+                        .cursor_ew_resize()
+                        .on_mouse_down(MouseButton::Left, make_res_handler(FloatingDragMode::ResizeW)),
+                )
+                .child(
+                    // Bottom edge resize strip
+                    div()
+                        .id(SharedString::from(format!("float-resize-s-{bid}")))
+                        .absolute()
+                        .bottom_0()
+                        .left(px(16.0))
+                        .right(px(16.0))
+                        .h(px(6.0))
+                        .cursor_ns_resize()
+                        .on_mouse_down(MouseButton::Left, make_res_handler(FloatingDragMode::ResizeS)),
+                )
+                .child(
+                    // Bottom-left corner resize handle
+                    div()
+                        .id(SharedString::from(format!("float-resize-sw-{bid}")))
+                        .absolute()
+                        .left_0()
+                        .bottom_0()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .cursor_nesw_resize()
+                        .on_mouse_down(MouseButton::Left, make_res_handler(FloatingDragMode::ResizeSW)),
+                )
+                .child(
+                    // Bottom-right corner resize grip
+                    div()
+                        .id(SharedString::from(format!("float-resize-{bid}")))
+                        .absolute()
+                        .right(px(1.0))
+                        .bottom(px(1.0))
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .cursor_nwse_resize()
+                        .flex()
+                        .items_end()
+                        .justify_end()
+                        .pr(px(3.0))
+                        .pb(px(3.0))
+                        .on_mouse_down(MouseButton::Left, make_res_handler(FloatingDragMode::ResizeSE))
+                        .child(
+                            div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .border_r_2()
+                                .border_b_2()
+                                .rounded_br(px(2.0))
+                                .border_color(rgb(t.text_faint)),
+                        ),
+                )
+            });
 
         if is_closing_pane {
             div()
@@ -2589,13 +4639,226 @@ impl WorkspaceView {
             });
 
         let content: AnyElement = match tab {
+            SettingsTab::General => {
+                let current_lang = self.config.language.clone();
+                let copy_on_select = self.config.copy_on_select;
+                let lang_open = self.language_dropdown_open;
+                let lang_options = [
+                    ("auto", lang.pick("Auto (System)", "跟随系统")),
+                    ("en", "English"),
+                    ("zh", "简体中文"),
+                ];
+                let active_lang_label = lang_options
+                    .iter()
+                    .find(|(code, _)| *code == current_lang.as_str())
+                    .map(|(_, lbl)| *lbl)
+                    .unwrap_or_else(|| lang.pick("Auto (System)", "跟随系统"));
+
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .child(
+                        div()
+                            .id("settings-general-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
+                            .p(px(20.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            // Language dropdown row
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p(px(12.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.text))
+                                            .child(lang.pick("Language", "语言")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("lang-dropdown-trigger")
+                                            .min_w(px(148.0))
+                                            .h(px(30.0))
+                                            .px(px(10.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(t.sidebar_bg))
+                                            .border_1()
+                                            .border_color(rgb(if lang_open { t.accent } else { t.border }))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.language_dropdown_open = !this.language_dropdown_open;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(t.text))
+                                                    .child(active_lang_label),
+                                            )
+                                            .child(icon_arrow_down(t.text_dim, 12.0)),
+                                    ),
+                            )
+                            // Copy on select toggle
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p(px(12.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text))
+                                                    .child(lang.pick("Copy on select", "选中时自动复制")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(lang.pick(
+                                                        "Automatically copy selected terminal text to clipboard",
+                                                        "鼠标拖动选中终端文本后自动复制到剪贴板",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("toggle-copy-on-select")
+                                            .w(px(40.0))
+                                            .h(px(22.0))
+                                            .p(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(if copy_on_select { t.accent } else { t.sidebar_active }))
+                                            .border_1()
+                                            .border_color(rgb(if copy_on_select { t.accent } else { t.border }))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .when(copy_on_select, |el| el.justify_end())
+                                            .when(!copy_on_select, |el| el.justify_start())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_copy_on_select(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(16.0))
+                                                    .h(px(16.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgb(0xFFFFFF))
+                                                    .shadow_xs(),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Floating language dropdown menu
+                    .when(lang_open, |el| {
+                        el.child(
+                            div()
+                                .id("lang-dropdown-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.language_dropdown_open = false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .id("lang-dropdown-menu")
+                                        .absolute()
+                                        .top(px(66.0))
+                                        .right(px(32.0))
+                                        .w(px(164.0))
+                                        .p(px(4.0))
+                                        .rounded(px(10.0))
+                                        .bg(rgb(t.sidebar_bg))
+                                        .border_1()
+                                        .border_color(rgb(t.border))
+                                        .shadow_lg()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .children(lang_options.into_iter().map(|(code, label)| {
+                                            let active = current_lang == code;
+                                            div()
+                                                .id(SharedString::from(format!("lang-opt-{code}")))
+                                                .px(px(10.0))
+                                                .py(px(6.5))
+                                                .rounded(px(7.0))
+                                                .cursor_pointer()
+                                                .when(active, |e| e.bg(rgb(t.sidebar_active)))
+                                                .when(!active, |e| e.hover(move |s| s.bg(rgb(t.sidebar_hover))))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.language_dropdown_open = false;
+                                                    this.select_language(code, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                                        .text_color(rgb(if active { t.text } else { t.text_dim }))
+                                                        .child(label),
+                                                )
+                                                .when(active, |e| {
+                                                    e.child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(t.accent))
+                                                            .child("✓"),
+                                                    )
+                                                })
+                                        })),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            }
             SettingsTab::Appearance => {
                 let current_appearance = self.config.appearance.clone();
                 let current_light_id = self.config.light_theme.clone();
                 let current_dark_id = self.config.dark_theme.clone();
                 let font_size = self.config.font_size;
                 let current_font = self.config.font_family.clone();
-                let current_lang = self.config.language.clone();
 
                 let render_theme_card =
                     |th: Theme, active: bool, is_dark_slot: bool, t: Theme, cx: &mut Context<Self>| {
@@ -2812,53 +5075,6 @@ impl WorkspaceView {
                                     })),
                             ),
                     )
-                    // Language selector
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text))
-                                    .child(lang.pick("Language", "语言")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .children(
-                                        [
-                                            ("auto", lang.pick("Auto (System)", "跟随系统")),
-                                            ("en", "English"),
-                                            ("zh", "简体中文"),
-                                        ]
-                                        .into_iter()
-                                        .map(|(code, label)| {
-                                            let active = current_lang == code;
-                                            div()
-                                                .id(SharedString::from(format!("lang-{code}")))
-                                                .px(px(11.0))
-                                                .py(px(6.0))
-                                                .rounded(px(8.0))
-                                                .bg(rgb(if active { t.sidebar_active } else { t.pane_bg }))
-                                                .border_1()
-                                                .border_color(rgb(if active { t.accent } else { t.border_subtle }))
-                                                .text_size(px(12.0))
-                                                .text_color(rgb(if active { t.text } else { t.text_dim }))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.select_language(code, cx);
-                                                }))
-                                                .child(label)
-                                        }),
-                                    ),
-                            ),
-                    )
                     // Font size stepper
                     .child(
                         div()
@@ -2966,6 +5182,346 @@ impl WorkspaceView {
                     )
                     .into_any_element()
             }
+            SettingsTab::Shortcuts => {
+                let recording = self.recording_shortcut;
+                let conflict = self.shortcut_conflict.clone();
+                let categories = ["Tabs & Panes", "Sessions & Hosts", "View & App"];
+
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    // Header with Reset Defaults button
+                    .child(
+                        div()
+                            .px(px(20.0))
+                            .pt(px(16.0))
+                            .pb(px(10.0))
+                            .border_b_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text))
+                                            .child(lang.pick("Keyboard Shortcuts", "快捷键")),
+                                    )
+                                    .when(recording.is_some(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(t.accent))
+                                                .child(lang.pick(
+                                                    "Press key combo · ⌫ Remove · Esc Cancel",
+                                                    "按下组合键 · ⌫ 删除 · Esc 取消",
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-reset-shortcuts")
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(t.text_dim))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)).text_color(rgb(t.text)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.keybindings.clear();
+                                        this.recording_shortcut = None;
+                                        this.shortcut_conflict = None;
+                                        let mut disk = AppConfig::load();
+                                        disk.keybindings.clear();
+                                        let _ = disk.save();
+                                        cx.notify();
+                                    }))
+                                    .child(lang.pick("Reset Defaults", "恢复默认")),
+                            ),
+                    )
+                    // Inline conflict banner when newly recorded shortcut collides
+                    .when_some(conflict, |el, pending| {
+                        let conflict_names: String = pending
+                            .conflicts
+                            .iter()
+                            .map(|a| lang.action_title(*a))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let sc_display = pending.shortcut.display_caps().join("");
+                        let p_ok = pending.clone();
+                        el.child(
+                            div()
+                                .mx(px(20.0))
+                                .mt(px(10.0))
+                                .px(px(12.0))
+                                .py(px(9.0))
+                                .rounded(px(9.0))
+                                .bg(rgba((t.blocked << 8) | 0x1A))
+                                .border_1()
+                                .border_color(rgba((t.blocked << 8) | 0x60))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(t.text))
+                                        .child(if lang == Lang::Zh {
+                                            format!("{sc_display} 已被「{conflict_names}」占用，是否替换？")
+                                        } else {
+                                            format!("{sc_display} is already used by {conflict_names}. Replace?")
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("settings-conflict-cancel")
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(t.pane_bg))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(t.text_dim))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.shortcut_conflict = None;
+                                                    cx.notify();
+                                                }))
+                                                .child(lang.pick("Cancel", "取消")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("settings-conflict-confirm")
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .bg(rgb(t.accent))
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.config.assign_shortcut(
+                                                        p_ok.target_action,
+                                                        p_ok.replace_idx,
+                                                        p_ok.shortcut.clone(),
+                                                        true,
+                                                    );
+                                                    let _ = this.config.save();
+                                                    this.shortcut_conflict = None;
+                                                    cx.notify();
+                                                }))
+                                                .child(lang.pick("Replace", "替换绑定")),
+                                        ),
+                                ),
+                        )
+                    })
+                    // Scrollable categorized action rows
+                    .child(
+                        div()
+                            .id("settings-shortcuts-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
+                            .px(px(20.0))
+                            .py(px(14.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .children(categories.into_iter().map(|cat| {
+                                let cat_label = match cat {
+                                    "Tabs & Panes" => lang.pick("Tabs & Panes", "标签页与窗格"),
+                                    "Sessions & Hosts" => lang.pick("Sessions & Hosts", "会话与主机"),
+                                    _ => lang.pick("View & App", "视图与应用"),
+                                };
+                                let actions: Vec<AppAction> = AppAction::ALL
+                                    .iter()
+                                    .copied()
+                                    .filter(|a| a.category() == cat)
+                                    .collect();
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .px(px(4.0))
+                                            .pb(px(2.0))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text_dim))
+                                            .child(cat_label),
+                                    )
+                                    .children(actions.into_iter().map(|action| {
+                                        let shortcuts = self.config.shortcuts_for(action);
+                                        let is_rec_add = recording == Some((action, None));
+                                        let has_any = !shortcuts.is_empty();
+                                        let row_group = SharedString::from(format!("sc-set-row-{}", action.id()));
+                                        div()
+                                            .id(SharedString::from(format!("sc-set-{}", action.id())))
+                                            .group(row_group.clone())
+                                            .w_full()
+                                            .px(px(10.0))
+                                            .py(px(7.0))
+                                            .rounded(px(9.0))
+                                            .bg(rgb(t.pane_bg))
+                                            .border_1()
+                                            .border_color(rgb(t.border_subtle))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(rgb(t.text))
+                                                    .child(lang.action_title(action)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .gap(px(5.0))
+                                                    .children(shortcuts.into_iter().enumerate().map(|(sidx, sc)| {
+                                                        let is_rec_slot = recording == Some((action, Some(sidx)));
+                                                        let caps = sc.display_caps();
+                                                        div()
+                                                            .id(SharedString::from(format!("sc-set-cap-{}-{sidx}", action.id())))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(2.0))
+                                                            .px(px(6.0))
+                                                            .py(px(2.5))
+                                                            .rounded(px(6.0))
+                                                            .bg(rgb(if is_rec_slot { t.accent } else { t.sidebar_hover }))
+                                                            .border_1()
+                                                            .border_color(rgb(if is_rec_slot { t.accent } else { t.border_subtle }))
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.shortcut_conflict = None;
+                                                                this.recording_shortcut = Some((action, Some(sidx)));
+                                                                cx.notify();
+                                                            }))
+                                                            .when(is_rec_slot, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .text_size(px(10.5))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(rgb(0xFFFFFF))
+                                                                        .child(lang.pick("Press keys…", "请按键…")),
+                                                                )
+                                                            })
+                                                            .when(!is_rec_slot, |el| {
+                                                                el.children(caps.into_iter().map(|c| {
+                                                                    div()
+                                                                        .text_size(px(11.0))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(rgb(t.text))
+                                                                        .child(c)
+                                                                }))
+                                                                .child(
+                                                                    div()
+                                                                        .id(SharedString::from(format!("sc-set-del-{}-{sidx}", action.id())))
+                                                                        .ml(px(3.0))
+                                                                        .w(px(14.0))
+                                                                        .h(px(14.0))
+                                                                        .rounded(px(4.0))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.config.remove_shortcut_at(action, sidx);
+                                                                            let _ = this.config.save();
+                                                                            cx.notify();
+                                                                        }))
+                                                                        .child(icon_close(t.text_faint, 9.5)),
+                                                                )
+                                                            })
+                                                    }))
+                                                    .child(if is_rec_add {
+                                                        div()
+                                                            .px(px(7.0))
+                                                            .py(px(2.5))
+                                                            .rounded(px(6.0))
+                                                            .bg(rgb(t.accent))
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(0xFFFFFF))
+                                                            .child(lang.pick("Press keys…", "请按键…"))
+                                                            .into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .id(SharedString::from(format!("sc-set-add-{}", action.id())))
+                                                            .px(px(6.0))
+                                                            .py(px(2.5))
+                                                            .rounded(px(6.0))
+                                                            .bg(rgb(t.sidebar_hover))
+                                                            .border_1()
+                                                            .border_color(rgb(t.border_subtle))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(3.0))
+                                                            .when(has_any, |el| {
+                                                                el.opacity(0.0)
+                                                                    .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                                                            })
+                                                            .hover(move |s| s.border_color(rgb(t.accent)))
+                                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.shortcut_conflict = None;
+                                                                this.recording_shortcut = Some((action, None));
+                                                                cx.notify();
+                                                            }))
+                                                            .child(icon_plus(t.text_dim, 10.5))
+                                                            .when(!has_any, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .text_size(px(10.5))
+                                                                        .text_color(rgb(t.text_faint))
+                                                                        .child(lang.pick("Add", "添加")),
+                                                                )
+                                                            })
+                                                            .into_any_element()
+                                                    }),
+                                            )
+                                    }))
+                            })),
+                    )
+                    .into_any_element()
+            }
             SettingsTab::Hosts => {
                 let snaps = self.snapshots.clone();
                 let host_count = snaps.len();
@@ -3051,16 +5607,6 @@ impl WorkspaceView {
                                     ))
                                     .child(lang.pick("Add ▾", "添加 ▾")),
                             ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(11.0))
-                            .text_color(rgb(t.text_faint))
-                            .child(lang.pick(
-                                "Drag or use ↑↓ to reorder · Edit name, address, backend & SSH jump · Delete anytime",
-                                "拖拽或点击 ↑↓ 调整顺序 · 点击编辑修改名称、地址、后端或跳板机 · 支持随时删除",
-                            )),
                     )
                     // Dedicated Configured Hosts section card
                     .child(
@@ -3400,6 +5946,7 @@ impl WorkspaceView {
 
         div()
             .id("settings-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x00000077))
@@ -3407,10 +5954,12 @@ impl WorkspaceView {
             .items_center()
             .justify_center()
             .track_focus(&self.modal_focus)
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.settings_open = None;
+                    this.language_dropdown_open = false;
                     this.add_host_popup = None;
                     this.editing_host_id = None;
                     this.add_host_error = None;
@@ -3446,7 +5995,7 @@ impl WorkspaceView {
                             .gap(px(4.0))
                             .child(
                                 div()
-                                    .px(px(8.0))
+                                    .px(px(10.0))
                                     .py(px(6.0))
                                     .text_size(px(14.0))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -3454,25 +6003,65 @@ impl WorkspaceView {
                                     .child(lang.pick("Settings", "设置")),
                             )
                             .child(settings_nav_item(
+                                "nav-general",
+                                icon_settings(if tab == SettingsTab::General { t.text } else { t.text_dim }),
+                                lang.pick("General", "通用"),
+                                tab == SettingsTab::General,
+                                t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.settings_open = Some(SettingsTab::General);
+                                    this.language_dropdown_open = false;
+                                    this.add_host_popup = None;
+                                    this.editing_host_id = None;
+                                    this.recording_shortcut = None;
+                                    this.shortcut_conflict = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(settings_nav_item(
                                 "nav-appearance",
-                                lang.pick("☀  Appearance", "☀  外观"),
+                                icon_sun(if tab == SettingsTab::Appearance { t.text } else { t.text_dim }),
+                                lang.pick("Appearance", "外观"),
                                 tab == SettingsTab::Appearance,
                                 t,
                                 cx.listener(|this, _, _, cx| {
                                     this.settings_open = Some(SettingsTab::Appearance);
+                                    this.language_dropdown_open = false;
                                     this.add_host_popup = None;
                                     this.editing_host_id = None;
+                                    this.recording_shortcut = None;
+                                    this.shortcut_conflict = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(settings_nav_item(
+                                "nav-shortcuts",
+                                icon_command(if tab == SettingsTab::Shortcuts { t.text } else { t.text_dim }),
+                                lang.pick("Shortcuts", "快捷键"),
+                                tab == SettingsTab::Shortcuts,
+                                t,
+                                cx.listener(|this, _, _, cx| {
+                                    this.settings_open = Some(SettingsTab::Shortcuts);
+                                    this.language_dropdown_open = false;
+                                    this.add_host_popup = None;
+                                    this.editing_host_id = None;
+                                    this.recording_shortcut = None;
+                                    this.shortcut_conflict = None;
                                     cx.notify();
                                 }),
                             ))
                             .child(settings_nav_item(
                                 "nav-hosts",
-                                lang.pick("◎  Hosts", "◎  主机"),
+                                icon_globe(if tab == SettingsTab::Hosts { t.text } else { t.text_dim }, 14.5),
+                                lang.pick("Hosts", "主机"),
                                 tab == SettingsTab::Hosts,
                                 t,
                                 cx.listener(|this, _, _, cx| {
                                     this.settings_open = Some(SettingsTab::Hosts);
+                                    this.language_dropdown_open = false;
                                     this.add_host_popup = None;
+                                    this.recording_shortcut = None;
+                                    this.shortcut_conflict = None;
                                     cx.notify();
                                 }),
                             ))
@@ -3765,9 +6354,11 @@ impl WorkspaceView {
 
         div()
             .id("add-host-popup-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x00000044))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -4232,12 +6823,17 @@ impl WorkspaceView {
                     let tab_label = window_title(w, rep_meta);
                     for b in w.terminal_blocks() {
                         let m = h.blocks.get(&b.block_id);
-                        let top_st = m.and_then(|meta| meta.top_status());
-                        let any_st = top_st.or_else(|| m.and_then(|meta| meta.statuses.first()));
+                        let any_st = m.and_then(|meta| meta.primary_status());
                         let state_str = any_st
                             .map(|st| st.state.as_str())
                             .unwrap_or("terminal");
 
+                        // Match Rex Activity Overview grouping:
+                        // - Waiting: blocked (5) / error (4)
+                        // - Working: working (3)
+                        // - Done: both `done` and `idle` program_status records (2), sorted together
+                        //   strictly by `updated_at` descending!
+                        // - Other/Terminals: panes with no program_status record (0)
                         let (priority, reason) = match (state_str, any_st.and_then(|s| s.kind.as_deref())) {
                             ("blocked", Some("permission")) => (5u8, lang.pick("Waiting for permission", "等待授权")),
                             ("blocked", Some("question")) => (5u8, lang.pick("Waiting for answer", "等待回答")),
@@ -4246,7 +6842,7 @@ impl WorkspaceView {
                             ("error", _) => (4u8, lang.pick("Failed", "失败")),
                             ("working", _) => (3u8, lang.pick("Working", "运行中")),
                             ("done", _) => (2u8, lang.pick("Done", "已完成")),
-                            ("idle", _) => (1u8, lang.pick("Idle", "空闲")),
+                            ("idle", _) => (2u8, lang.pick("Idle", "空闲")),
                             _ => (0u8, ""),
                         };
 
@@ -4259,7 +6855,7 @@ impl WorkspaceView {
                             None => reason.to_string(),
                         };
 
-                        let last_activity_ms = m.map(|meta| meta.last_activity_ms).unwrap_or(0);
+                        let last_activity_ms = m.map(|meta| meta.status_updated_ms()).unwrap_or(0);
                         let item = ActivityItem {
                             host_id: h.config.id.clone(),
                             session_id: s.session_id.clone(),
@@ -4401,8 +6997,10 @@ impl WorkspaceView {
 
         div()
             .id("waiting-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -4544,6 +7142,7 @@ impl WorkspaceView {
 
         div()
             .id("action-menu-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x00000055))
@@ -4551,6 +7150,7 @@ impl WorkspaceView {
             .items_start()
             .justify_center()
             .pt(px(64.0))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -4965,10 +7565,459 @@ impl WorkspaceView {
                     ),
             )
     }
+
+    fn render_context_menu(
+        &self,
+        menu: ContextMenuState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let vp = window.viewport_size();
+        let menu_w = 186.0f32;
+        let est_h = match &menu.kind {
+            ContextMenuKind::Pane { .. } => 210.0f32,
+            _ => 84.0f32,
+        };
+        let x = f32::from(menu.position.x)
+            .min((f32::from(vp.width) - menu_w - 8.0).max(8.0))
+            .max(8.0);
+        let y = f32::from(menu.position.y)
+            .min((f32::from(vp.height) - est_h - 8.0).max(8.0))
+            .max(8.0);
+
+        let ctx_item = |id: &'static str,
+                        label: &'static str,
+                        danger: bool,
+                        t: Theme,
+                        on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>| {
+            div()
+                .id(id)
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.5))
+                .rounded(px(7.0))
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .text_color(rgb(if danger { t.error } else { t.text }))
+                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |ev, w, cx| {
+                    cx.stop_propagation();
+                    on_click(ev, w, cx);
+                })
+                .child(label)
+        };
+
+        let items: Vec<AnyElement> = match menu.kind {
+            ContextMenuKind::Session {
+                host_id,
+                session_id,
+                current_label,
+            } => {
+                let hid_r = host_id.clone();
+                let sid_r = session_id.clone();
+                let hid_n = host_id;
+                let sid_n = session_id;
+                vec![
+                    ctx_item(
+                        "ctx-rename-sess",
+                        lang.pick("Rename Session…", "重命名会话…"),
+                        false,
+                        t,
+                        Box::new(cx.listener(move |this, _, window, cx| {
+                            this.open_rename_dialog(
+                                RenameTarget::Session {
+                                    host_id: hid_r.clone(),
+                                    session_id: sid_r.clone(),
+                                },
+                                current_label.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                    )
+                    .into_any_element(),
+                    ctx_item(
+                        "ctx-sess-new-tab",
+                        lang.pick("New Tab", "新建标签页"),
+                        false,
+                        t,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.pending_focus_new_window = Some((hid_n.clone(), sid_n.clone()));
+                            this.backend.send(HostCommand::NewWindow {
+                                host_id: hid_n.clone(),
+                                session_id: sid_n.clone(),
+                                anchor_block_id: this.focused_block_id.clone(),
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element(),
+                ]
+            }
+            ContextMenuKind::Tab {
+                host_id,
+                session_id,
+                window_id,
+                current_label,
+                title,
+                program,
+            } => {
+                let hid_r = host_id.clone();
+                let sid_r = session_id.clone();
+                let wid_r = window_id.clone();
+                vec![
+                    ctx_item(
+                        "ctx-rename-tab",
+                        lang.pick("Rename Tab…", "重命名标签页…"),
+                        false,
+                        t,
+                        Box::new(cx.listener(move |this, _, window, cx| {
+                            this.open_rename_dialog(
+                                RenameTarget::Window {
+                                    host_id: hid_r.clone(),
+                                    session_id: sid_r.clone(),
+                                    window_id: wid_r.clone(),
+                                },
+                                current_label.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                    )
+                    .into_any_element(),
+                    ctx_item(
+                        "ctx-close-tab",
+                        lang.pick("Close Tab", "关闭标签页"),
+                        true,
+                        t,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.close_window_animated(
+                                host_id.clone(),
+                                session_id.clone(),
+                                window_id.clone(),
+                                title.clone(),
+                                program.clone(),
+                                cx,
+                            );
+                        })),
+                    )
+                    .into_any_element(),
+                ]
+            }
+            ContextMenuKind::Pane {
+                host_id,
+                session_id,
+                window_id,
+                block_id,
+                current_label,
+                is_floating,
+                can_float,
+                anchor_tiled_block_id,
+            } => {
+                let hid_r = host_id.clone();
+                let sid_r = session_id.clone();
+                let bid_r = block_id.clone();
+                let hid_f = host_id.clone();
+                let sid_f = session_id.clone();
+                let wid_f = window_id.clone();
+                let bid_f = block_id.clone();
+                let hid_sh = host_id.clone();
+                let sid_sh = session_id.clone();
+                let bid_sh = block_id.clone();
+                let hid_sv = host_id.clone();
+                let sid_sv = session_id.clone();
+                let bid_sv = block_id.clone();
+                let hid_clr = host_id.clone();
+                let sid_clr = session_id.clone();
+                let bid_clr = block_id.clone();
+                let mut pane_items = vec![
+                    ctx_item(
+                        "ctx-rename-pane",
+                        lang.pick("Rename Pane…", "重命名窗格…"),
+                        false,
+                        t,
+                        Box::new(cx.listener(move |this, _, window, cx| {
+                            this.open_rename_dialog(
+                                RenameTarget::Block {
+                                    host_id: hid_r.clone(),
+                                    session_id: sid_r.clone(),
+                                    block_id: bid_r.clone(),
+                                },
+                                current_label.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                    )
+                    .into_any_element(),
+                ];
+                if can_float {
+                    pane_items.push(
+                        ctx_item(
+                            "ctx-float-pane",
+                            if is_floating {
+                                lang.pick("Dock to Tiled Layout", "停靠到平铺布局")
+                            } else {
+                                lang.pick("Float Pane", "悬浮窗格")
+                            },
+                            false,
+                            t,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                if is_floating {
+                                    this.backend.send(HostCommand::UnfloatBlock {
+                                        host_id: hid_f.clone(),
+                                        session_id: sid_f.clone(),
+                                        block_id: bid_f.clone(),
+                                        anchor_tiled_block_id: anchor_tiled_block_id.clone(),
+                                    });
+                                } else {
+                                    this.backend.send(HostCommand::FloatBlock {
+                                        host_id: hid_f.clone(),
+                                        session_id: sid_f.clone(),
+                                        window_id: Some(wid_f.clone()),
+                                        block_id: bid_f.clone(),
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                pane_items.extend([
+                    ctx_item(
+                        "ctx-split-h",
+                        lang.pick("Split Pane Right", "向右分屏"),
+                        false,
+                        t,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.pending_focus_new_block = Some((hid_sh.clone(), sid_sh.clone()));
+                            this.backend.send(HostCommand::SplitBlock {
+                                host_id: hid_sh.clone(),
+                                session_id: sid_sh.clone(),
+                                anchor_block_id: bid_sh.clone(),
+                                direction: "horizontal".into(),
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element(),
+                    ctx_item(
+                        "ctx-split-v",
+                        lang.pick("Split Pane Down", "向下分屏"),
+                        false,
+                        t,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.pending_focus_new_block = Some((hid_sv.clone(), sid_sv.clone()));
+                            this.backend.send(HostCommand::SplitBlock {
+                                host_id: hid_sv.clone(),
+                                session_id: sid_sv.clone(),
+                                anchor_block_id: bid_sv.clone(),
+                                direction: "vertical".into(),
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element(),
+                    ctx_item(
+                        "ctx-clear-pane",
+                        lang.pick("Clear Terminal", "清除终端"),
+                        false,
+                        t,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.backend.send(HostCommand::ClearBlock {
+                                host_id: hid_clr.clone(),
+                                session_id: sid_clr.clone(),
+                                block_id: bid_clr.clone(),
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element(),
+                    ctx_item(
+                        "ctx-close-pane",
+                        lang.pick("Close Pane", "关闭窗格"),
+                        true,
+                        t,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.close_block_animated(
+                                host_id.clone(),
+                                session_id.clone(),
+                                block_id.clone(),
+                                cx,
+                            );
+                        })),
+                    )
+                    .into_any_element(),
+                ]);
+                pane_items
+            }
+        };
+
+        div()
+            .id("context-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("context-menu-card")
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(menu_w))
+                    .p(px(5.0))
+                    .rounded(px(11.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .children(items),
+            )
+    }
+
+    fn render_rename_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let Some(ref dlg) = self.rename_dialog else {
+            return div().id("rename-empty").into_any_element();
+        };
+        let title = match &dlg.target {
+            RenameTarget::Session { .. } => lang.pick("Rename Session", "重命名会话"),
+            RenameTarget::Window { .. } => lang.pick("Rename Tab", "重命名标签页"),
+            RenameTarget::Block { .. } => lang.pick("Rename Pane", "重命名窗格"),
+        };
+        let target_save = dlg.target.clone();
+        let input_entity = dlg.input.clone();
+        let input_for_save = dlg.input.clone();
+
+        div()
+            .id("rename-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000055))
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.rename_dialog = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("rename-modal-card")
+                    .w(px(360.0))
+                    .p(px(18.0))
+                    .rounded(px(14.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text))
+                            .child(title),
+                    )
+                    .child(input_entity)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(t.text_faint))
+                            .child(lang.pick(
+                                "Press Enter to save · Esc to cancel · Leave empty to reset",
+                                "按回车保存 · Esc 取消 · 留空恢复默认名称",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("rename-cancel-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.sidebar_hover))
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(t.text_dim))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_active)).text_color(rgb(t.text)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rename_dialog = None;
+                                        cx.notify();
+                                    }))
+                                    .child(lang.pick("Cancel", "取消")),
+                            )
+                            .child(
+                                div()
+                                    .id("rename-save-btn")
+                                    .px(px(14.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.accent))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let val = input_for_save.read(cx).text.clone();
+                                        this.commit_rename(target_save.clone(), val, cx);
+                                    }))
+                                    .child(lang.pick("Save", "保存")),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 fn settings_nav_item(
     id: &'static str,
+    icon: impl IntoElement,
     label: &'static str,
     active: bool,
     t: Theme,
@@ -4981,11 +8030,24 @@ fn settings_nav_item(
         .rounded(px(9.0))
         .when(active, |el| el.bg(rgb(t.sidebar_active)))
         .when(!active, |el| el.hover(move |s| s.bg(rgb(t.sidebar_hover))))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
         .text_size(px(12.5))
         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
         .text_color(rgb(if active { t.text } else { t.text_dim }))
         .cursor_pointer()
         .on_click(on_click)
+        .child(
+            div()
+                .w(px(16.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon),
+        )
         .child(label)
 }
 
@@ -5096,6 +8158,7 @@ impl Render for WorkspaceView {
         let lang = self.lang();
         let is_windows = cfg!(target_os = "windows");
         let is_maximized = window.is_maximized();
+        let is_fullscreen = window.is_fullscreen();
         let active_host = self
             .selected_host_id
             .as_deref()
@@ -5119,27 +8182,118 @@ impl Render for WorkspaceView {
                 .cloned();
 
             let tab_bar = self.render_tab_bar(&host, &session, &windows, window, cx);
+            let body_bounds_cell = self.workspace_body_bounds.clone();
             let body: AnyElement = if let Some(win) = active_win {
                 let pane_count = win.terminal_blocks().len();
+                let floating_layers = win.floating_layers();
+                let has_floating = !floating_layers.is_empty();
+
                 if let Some(zoomed) = win.zoomed_block_id.as_deref() {
-                    self.render_single_pane(&host, &session.session_id, &win, zoomed, pane_count, cx)
-                        .into_any_element()
-                } else if let Some(layout) = win.tiled_layout() {
-                    self.render_pane_tree(&host, &session.session_id, &win, layout, pane_count, cx)
-                } else if let Some(bid) = representative_block(&win, &host.blocks) {
-                    self.render_single_pane(&host, &session.session_id, &win, &bid, pane_count, cx)
+                    self.render_single_pane(&host, &session.session_id, &win, zoomed, None, pane_count, cx)
                         .into_any_element()
                 } else {
+                    let tiled_el: AnyElement = if let Some(layout) = win.tiled_layout() {
+                        self.render_pane_tree(&host, &session.session_id, &win, layout, None, pane_count, cx)
+                    } else if has_floating {
+                        // All panes in this tab are currently floating — keep a clean subtle backdrop.
+                        div()
+                            .size_full()
+                            .rounded(px(12.0))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .into_any_element()
+                    } else if let Some(bid) = representative_block(&win, &host.blocks) {
+                        self.render_single_pane(&host, &session.session_id, &win, &bid, None, pane_count, cx)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .size_full()
+                            .rounded(px(12.0))
+                            .bg(rgb(t.pane_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(13.0))
+                            .text_color(rgb(t.text_dim))
+                            .child(lang.pick("Empty tab", "空标签页"))
+                            .into_any_element()
+                    };
+
+                    let mut floating_els: Vec<AnyElement> = Vec::with_capacity(floating_layers.len());
+                    for (idx, layer) in floating_layers.iter().enumerate() {
+                        let lid = layer
+                            .layer_id
+                            .clone()
+                            .unwrap_or_else(|| format!("float-{idx}"));
+                        let bounds = self
+                            .floating_drag
+                            .as_ref()
+                            .filter(|d| {
+                                d.host_id == host.config.id
+                                    && d.session_id == session.session_id
+                                    && d.layer_id == lid
+                            })
+                            .map(|d| d.live_bounds)
+                            .unwrap_or_else(|| layer.normalized_bounds());
+
+                        let layer_content: Option<AnyElement> = if let Some(ref layout) = layer.layout {
+                            Some(self.render_pane_tree(
+                                &host,
+                                &session.session_id,
+                                &win,
+                                layout,
+                                Some((&lid, bounds)),
+                                pane_count,
+                                cx,
+                            ))
+                        } else {
+                            layer.blocks.first().map(|b| {
+                                self.render_single_pane(
+                                    &host,
+                                    &session.session_id,
+                                    &win,
+                                    &b.block_id,
+                                    Some((&lid, bounds)),
+                                    pane_count,
+                                    cx,
+                                )
+                                .into_any_element()
+                            })
+                        };
+
+                        if let Some(content) = layer_content {
+                            floating_els.push(
+                                div()
+                                    .id(SharedString::from(format!("float-layer-{lid}")))
+                                    .absolute()
+                                    .left(relative(bounds[0] as f32))
+                                    .top(relative(bounds[1] as f32))
+                                    .w(relative(bounds[2] as f32))
+                                    .h(relative(bounds[3] as f32))
+                                    .occlude()
+                                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                                    .child(content)
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+
                     div()
+                        .relative()
                         .size_full()
-                        .rounded(px(12.0))
-                        .bg(rgb(t.pane_bg))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(13.0))
-                        .text_color(rgb(t.text_dim))
-                        .child("Empty tab")
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    body_bounds_cell.set(bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                        )
+                        .child(tiled_el)
+                        .children(floating_els)
                         .into_any_element()
                 }
             } else {
@@ -5152,7 +8306,7 @@ impl Render for WorkspaceView {
                     .justify_center()
                     .text_size(px(13.0))
                     .text_color(rgb(t.text_dim))
-                    .child("No tabs in this session — press + or ⌘T")
+                    .child(lang.pick("No tabs in this session — press + or ⌘T", "当前会话暂无标签页 — 点击 + 或按 ⌘T 新建"))
                     .into_any_element()
             };
 
@@ -5183,10 +8337,9 @@ impl Render for WorkspaceView {
                     div()
                         .flex_1()
                         .w_full()
-                        .pl(px(4.0))
-                        .pr(px(10.0))
+                        .px(px(10.0))
                         .pb(px(10.0))
-                        .pt(px(2.0))
+                        .pt(px(4.0))
                         .overflow_hidden()
                         .child(animated_body),
                 )
@@ -5249,6 +8402,37 @@ impl Render for WorkspaceView {
                 .into_any_element()
         };
 
+        let overlay_open = self.settings_open.is_some()
+            || self.add_host_popup.is_some()
+            || self.action_menu_open
+            || self.waiting_open
+            || self.context_menu.is_some()
+            || self.rename_dialog.is_some();
+        if self.was_overlay_open && !overlay_open {
+            self.pending_terminal_focus = true;
+        }
+        self.was_overlay_open = overlay_open;
+
+        if self.pending_terminal_focus && !overlay_open {
+            if let (Some(hid), Some(bid)) = (
+                self.selected_host_id.as_deref(),
+                self.focused_block_id.as_deref(),
+            ) {
+                if let Some(term) = self
+                    .terminals
+                    .get(&(hid.to_string(), bid.to_string()))
+                    .cloned()
+                {
+                    let handle = term.read(cx).focus_handle.clone();
+                    window.focus(&handle, cx);
+                    self.pending_terminal_focus = false;
+                }
+            }
+        }
+
+        let active_drag_mode = self.floating_drag.as_ref().map(|d| d.mode);
+        let active_split_horiz = self.split_drag.as_ref().map(|d| d.is_horizontal);
+
         div()
             .id("retty-root")
             .relative()
@@ -5256,6 +8440,15 @@ impl Render for WorkspaceView {
             .bg(rgb(t.workspace_bg))
             .track_focus(&self.root_focus)
             .capture_key_down(cx.listener(Self::handle_global_key))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                this.handle_floating_mouse_move(ev, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.finish_floating_drag(cx);
+                }),
+            )
             // Standard macOS / desktop menu bar action handlers
             .on_action(cx.listener(|this, _: &menu::OpenSettings, w, cx| this.run_action(AppAction::OpenSettings, w, cx)))
             .on_action(cx.listener(|this, _: &menu::OpenActionMenu, w, cx| this.run_action(AppAction::ActionMenu, w, cx)))
@@ -5263,9 +8456,12 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &menu::ToggleSidebar, w, cx| this.run_action(AppAction::ToggleSidebar, w, cx)))
             .on_action(cx.listener(|this, _: &menu::NewSession, w, cx| this.run_action(AppAction::NewSession, w, cx)))
             .on_action(cx.listener(|this, _: &menu::NewTab, w, cx| this.run_action(AppAction::NewTab, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::NewFloatingPane, w, cx| this.run_action(AppAction::NewFloatingPane, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::ToggleFloatPane, w, cx| this.run_action(AppAction::ToggleFloatPane, w, cx)))
             .on_action(cx.listener(|this, _: &menu::SplitRight, w, cx| this.run_action(AppAction::SplitRight, w, cx)))
             .on_action(cx.listener(|this, _: &menu::SplitDown, w, cx| this.run_action(AppAction::SplitDown, w, cx)))
             .on_action(cx.listener(|this, _: &menu::ZoomPane, w, cx| this.run_action(AppAction::ZoomPane, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::ClearTerminal, w, cx| this.run_action(AppAction::ClearTerminal, w, cx)))
             .on_action(cx.listener(|this, _: &menu::ClosePane, w, cx| this.run_action(AppAction::ClosePane, w, cx)))
             .on_action(cx.listener(|this, _: &menu::CloseTab, w, cx| this.run_action(AppAction::CloseTab, w, cx)))
             .on_action(cx.listener(|this, _: &menu::NextTab, w, cx| this.run_action(AppAction::NextTab, w, cx)))
@@ -5275,6 +8471,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &menu::FontReset, w, cx| this.run_action(AppAction::FontReset, w, cx)))
             .on_action(cx.listener(|_, _: &menu::Minimize, w, _| w.minimize_window()))
             .on_action(cx.listener(|_, _: &menu::ZoomWindow, w, _| w.zoom_window()))
+            .on_action(cx.listener(|_, _: &menu::ToggleFullscreen, w, _| w.toggle_fullscreen()))
             .on_action(cx.listener(|this, _: &menu::CopyText, _, cx| {
                 if let (Some(hid), Some(bid)) = (this.selected_host_id.clone(), this.focused_block_id.clone()) {
                     if let Some(term) = this.terminals.get(&(hid, bid)).cloned() {
@@ -5292,10 +8489,70 @@ impl Render for WorkspaceView {
             .flex()
             .flex_row()
             .overflow_hidden()
-            .child(self.render_sidebar(cx))
+            .child(self.render_sidebar(is_fullscreen, cx))
             .child(right_pane)
             .when(self.waiting_open, |el| el.child(self.render_waiting_popover(cx)))
             .when(self.action_menu_open, |el| el.child(self.render_action_menu(cx)))
             .when_some(self.settings_open, |el, tab| el.child(self.render_settings_modal(tab, cx)))
+            .when_some(self.context_menu.clone(), |el, menu| el.child(self.render_context_menu(menu, window, cx)))
+            .when(self.rename_dialog.is_some(), |el| el.child(self.render_rename_dialog(cx)))
+            // Topmost drag-capture shield for smooth 60fps floating move/resize & split divider drag.
+            // Because GPUI's `.occlude()` blocks hitboxes underneath from reporting `is_hovered`,
+            // mouse_move / mouse_up / mouse_up_out MUST be bound directly on this topmost shield!
+            .when(active_drag_mode.is_some() || active_split_horiz.is_some(), |el| {
+                let shield = div()
+                    .id("active-drag-shield")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        this.handle_floating_mouse_move(ev, cx);
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.finish_floating_drag(cx);
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.finish_floating_drag(cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.finish_floating_drag(cx);
+                        }),
+                    );
+                let shield = match (active_drag_mode, active_split_horiz) {
+                    (Some(FloatingDragMode::Move), _) => shield.cursor_grabbing(),
+                    (Some(FloatingDragMode::ResizeE | FloatingDragMode::ResizeW), _) => shield.cursor_ew_resize(),
+                    (Some(FloatingDragMode::ResizeS), _) => shield.cursor_ns_resize(),
+                    (Some(FloatingDragMode::ResizeSE), _) => shield.cursor_nwse_resize(),
+                    (Some(FloatingDragMode::ResizeSW), _) => shield.cursor_nesw_resize(),
+                    (None, Some(true)) => shield.cursor_col_resize(),
+                    (None, Some(false)) => shield.cursor_row_resize(),
+                    (None, None) => shield,
+                };
+                el.child(shield)
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{bounds, point, size};
+
+    #[test]
+    fn computes_five_pane_drop_zones_accurately() {
+        let b = bounds(point(px(100.0), px(100.0)), size(px(400.0), px(200.0)));
+        assert_eq!(compute_pane_drop_zone(point(px(300.0), px(200.0)), b), PaneDropZone::Center);
+        assert_eq!(compute_pane_drop_zone(point(px(120.0), px(200.0)), b), PaneDropZone::Left);
+        assert_eq!(compute_pane_drop_zone(point(px(480.0), px(200.0)), b), PaneDropZone::Right);
+        assert_eq!(compute_pane_drop_zone(point(px(300.0), px(115.0)), b), PaneDropZone::Top);
+        assert_eq!(compute_pane_drop_zone(point(px(300.0), px(285.0)), b), PaneDropZone::Bottom);
     }
 }

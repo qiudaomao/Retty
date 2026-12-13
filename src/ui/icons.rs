@@ -26,7 +26,15 @@ const SVG_MAXIMIZE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1
 
 const SVG_MINIMIZE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><polyline points="9.5 3 9.5 6.5 13 6.5"/><polyline points="6.5 13 6.5 9.5 3 9.5"/><line x1="13.5" y1="2.5" x2="9.5" y2="6.5"/><line x1="2.5" y1="13.5" x2="6.5" y2="9.5"/></svg>"#;
 
+const SVG_FLOAT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 3H3.5A1.5 1.5 0 0 0 2 4.5v7A1.5 1.5 0 0 0 3.5 13h7a1.5 1.5 0 0 0 1.5-1.5V10"/><rect x="6.5" y="2.2" width="7.3" height="5.6" rx="1.2"/></svg>"#;
+
+const SVG_DOCK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><polyline points="10.2 6 7.5 8.7 7.5 6.2"/><line x1="10.5" y1="5.7" x2="7.5" y2="8.7"/><rect x="3.5" y="9.5" width="9" height="2.4" rx="0.6"/></svg>"#;
+
+const SVG_NEW_FLOAT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 3H3.5A1.5 1.5 0 0 0 2 4.5v7A1.5 1.5 0 0 0 3.5 13h7a1.5 1.5 0 0 0 1.5-1.5V9.5"/><rect x="6.8" y="2" width="7.2" height="5.8" rx="1.2"/><line x1="10.4" y1="3.6" x2="10.4" y2="6.2"/><line x1="9.1" y1="4.9" x2="11.7" y2="4.9"/></svg>"#;
+
 const SVG_SETTINGS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M13 8a5 5 0 0 0-.08-.88l1.33-1.03-1.2-2.08-1.57.53a5 5 0 0 0-1.52-.88L9.6 2h-3.2l-.36 1.66a5 5 0 0 0-1.52.88l-1.57-.53-1.2 2.08 1.33 1.03a5 5 0 0 0 0 1.76L1.75 9.91l1.2 2.08 1.57-.53a5 5 0 0 0 1.52.88L6.4 14h3.2l.36-1.66a5 5 0 0 0 1.52-.88l1.57.53 1.2-2.08-1.33-1.03c.05-.29.08-.58.08-.88z"/></svg>"#;
+
+const SVG_SUN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.8"/><line x1="8" y1="1.8" x2="8" y2="3.2"/><line x1="8" y1="12.8" x2="8" y2="14.2"/><line x1="1.8" y1="8" x2="3.2" y2="8"/><line x1="12.8" y1="8" x2="14.2" y2="8"/><line x1="3.6" y1="3.6" x2="4.6" y2="4.6"/><line x1="11.4" y1="11.4" x2="12.4" y2="12.4"/><line x1="12.4" y1="3.6" x2="11.4" y2="4.6"/><line x1="4.6" y1="11.4" x2="3.6" y2="12.4"/></svg>"#;
 
 const SVG_REFRESH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5"/><polyline points="13.5 2.5 13.5 5.5 10.5 5.5"/></svg>"#;
 
@@ -91,8 +99,20 @@ pub fn icon_zoom(zoomed: bool, color: u32) -> impl IntoElement {
     svg_icon(if zoomed { SVG_MINIMIZE } else { SVG_MAXIMIZE }, 13.5, color)
 }
 
+pub fn icon_float(is_floating: bool, color: u32) -> impl IntoElement {
+    svg_icon(if is_floating { SVG_DOCK } else { SVG_FLOAT }, 14.0, color)
+}
+
+pub fn icon_new_float(color: u32) -> impl IntoElement {
+    svg_icon(SVG_NEW_FLOAT, 14.5, color)
+}
+
 pub fn icon_settings(color: u32) -> impl IntoElement {
     svg_icon(SVG_SETTINGS, 15.0, color)
+}
+
+pub fn icon_sun(color: u32) -> impl IntoElement {
+    svg_icon(SVG_SUN, 15.0, color)
 }
 
 pub fn icon_refresh(color: u32, size_px: f32) -> impl IntoElement {

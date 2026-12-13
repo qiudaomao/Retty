@@ -16,6 +16,14 @@ use gpui::{
     point, px, size, App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*,
 };
 
+#[cfg(target_os = "macos")]
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn retty_macos_set_app_icon(png_bytes: *const u8, len: usize);
+}
+
 fn main() {
     vt::init_kitty_graphics();
     let config = AppConfig::load();
@@ -26,6 +34,11 @@ fn main() {
     gpui_platform::application()
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                retty_macos_set_app_icon(APP_ICON_PNG.as_ptr(), APP_ICON_PNG.len());
+            }
+
             menu::init_app_menu_handlers(cx);
             menu::apply_menus(lang, cx);
 

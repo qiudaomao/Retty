@@ -1,5 +1,5 @@
 // Auto-synced from Chompy's RexGlyphs (CC0 / MIT / ISC; see assets/glyphs/GLYPH-LICENSES.txt).
-use gpui::{div, img, px, rgb, IntoElement, ParentElement, RenderImage, Styled};
+use gpui::{div, img, px, rgb, rgba, IntoElement, ParentElement, RenderImage, Styled};
 use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -31,6 +31,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "bun" => Some(GlyphSpec { name: "bun", png: include_bytes!("../../assets/glyphs/rex_glyph_bun.png"), colored: false, card_bg: Some(0x000000), card_fg: Some(0xFFFFFF) }),
         "butler" => Some(GlyphSpec { name: "butler", png: include_bytes!("../../assets/glyphs/rex_glyph_butler.png"), colored: false, card_bg: Some(0xFA5C5C), card_fg: Some(0xFFFFFF) }),
         "caffeinate" => Some(GlyphSpec { name: "caffeinate", png: include_bytes!("../../assets/glyphs/rex_glyph_caffeinate.png"), colored: false, card_bg: Some(0x8B5A3C), card_fg: Some(0xFFFFFF) }),
+        "cargo" => Some(GlyphSpec { name: "cargo", png: include_bytes!("../../assets/glyphs/rex_glyph_cargo.png"), colored: false, card_bg: Some(0xCE422B), card_fg: Some(0xFFFFFF) }),
         "clang" => Some(GlyphSpec { name: "clang", png: include_bytes!("../../assets/glyphs/rex_glyph_clang.png"), colored: false, card_bg: Some(0x262D3A), card_fg: Some(0xFFFFFF) }),
         "claude" => Some(GlyphSpec { name: "claude", png: include_bytes!("../../assets/glyphs/rex_glyph_claude.png"), colored: false, card_bg: Some(0xD97757), card_fg: Some(0xFFFFFF) }),
         "cloudflare" => Some(GlyphSpec { name: "cloudflare", png: include_bytes!("../../assets/glyphs/rex_glyph_cloudflare.png"), colored: false, card_bg: Some(0xF38020), card_fg: Some(0xFFFFFF) }),
@@ -144,11 +145,21 @@ const SHELLS: &[&str] = &[
 
 /// Resolve a process/agent name into its canonical Rex glyph name (None = unknown program).
 pub fn resolve_glyph_name(program: &str) -> Option<&'static str> {
-    let p = program.trim().to_ascii_lowercase();
+    let raw = program.trim().to_ascii_lowercase();
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('-');
+    let p = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(base);
     if p.is_empty() {
         return None;
     }
-    if SHELLS.contains(&p.as_str()) {
+    if SHELLS.contains(&p) {
         return Some("terminal");
     }
     if p.starts_with("claude") {
@@ -157,7 +168,23 @@ pub fn resolve_glyph_name(program: &str) -> Option<&'static str> {
     if p.starts_with("python") {
         return Some("python");
     }
-    let aliased = match p.as_str() {
+    if p == "cargo" || p.starts_with("cargo-") {
+        return lookup_spec("cargo")
+            .or_else(|| lookup_spec("rust"))
+            .map(|s| s.name);
+    }
+    if p == "rustc"
+        || p == "rustup"
+        || p == "rustfmt"
+        || p == "rustdoc"
+        || p == "clippy-driver"
+        || p.starts_with("rust-")
+    {
+        return lookup_spec("rustc")
+            .or_else(|| lookup_spec("rust"))
+            .map(|s| s.name);
+    }
+    let aliased = match p {
         "claude-code" => "claude",
         "nvim" => "neovim",
         "vi" => "vim",
@@ -174,8 +201,6 @@ pub fn resolve_glyph_name(program: &str) -> Option<&'static str> {
         "glab" => "gitlab",
         "lazydocker" => "docker",
         "kubectl" => "kube",
-        "cargo" => "rust",
-        "rustc" => "rust",
         "irb" => "ruby",
         "iex" => "elixir",
         "mix" => "elixir",
@@ -266,6 +291,219 @@ pub fn rex_program_icon(
     tile
 }
 
+/// Return true if a resolved Rex glyph name represents an AI coding agent.
+pub fn is_agent_glyph(glyph: &str) -> bool {
+    matches!(
+        glyph,
+        "claude"
+            | "codex"
+            | "opencode"
+            | "antigravity"
+            | "gemini"
+            | "amp"
+            | "cursor"
+            | "copilot"
+            | "crush"
+            | "devin"
+            | "droid"
+            | "grok"
+            | "kiro"
+            | "openclaw"
+            | "prime-agent"
+            | "pi"
+    )
+}
+
+fn program_priority(glyph: Option<&'static str>) -> u8 {
+    match glyph {
+        Some(g) if is_agent_glyph(g) => 0,
+        Some("terminal" | "zsh" | "bash" | "fish" | "nushell") | None => 2,
+        Some(_) => 1,
+    }
+}
+
+/// Render a landscape (wide, heavily rounded) Rex card icon tailored for compact vertical
+/// stacking in the sidebar session list (matching Rex's flat pill-rectangle cards).
+pub fn rex_session_card_icon(
+    program: &str,
+    w_px: f32,
+    h_px: f32,
+    plain_tile_bg: u32,
+    plain_tile_fg: u32,
+) -> impl IntoElement {
+    let resolved = resolve_glyph_name(program);
+    let terminal_spec = lookup_spec("terminal").unwrap();
+    let (spec, bg, fg) = match resolved.and_then(lookup_spec) {
+        Some(s) => (
+            s,
+            s.card_bg.unwrap_or(plain_tile_bg),
+            s.card_fg.unwrap_or(plain_tile_fg),
+        ),
+        None => (terminal_spec, plain_tile_bg, plain_tile_fg),
+    };
+    let glyph_px = (h_px * 0.72).round().max(8.0);
+    let radius = (h_px * 0.34).max(3.8);
+    let mut tile = div()
+        .w(px(w_px))
+        .h(px(h_px))
+        .rounded(px(radius))
+        .bg(rgb(bg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0();
+    if let Some(ri) = cached_glyph_image(spec, fg) {
+        tile = tile.child(img(ri).w(px(glyph_px)).h(px(glyph_px)));
+    }
+    tile
+}
+
+/// Select up to `max_count` session icons, prioritizing distinct AI coding agents first,
+/// then distinct tools/editors, then shells, and finally filling any remaining slots up to
+/// `min(programs.len(), max_count)` from extra panes so multi-pane sessions visibly stack up to 3.
+pub fn select_session_stack_programs(programs: &[String], max_count: usize) -> Vec<String> {
+    if max_count == 0 {
+        return Vec::new();
+    }
+    let mut distinct: Vec<(u8, String)> = Vec::new();
+    let mut seen_keys: Vec<Option<&'static str>> = Vec::new();
+    let mut leftovers: Vec<(u8, String)> = Vec::new();
+    for p in programs {
+        let key = resolve_glyph_name(p);
+        let prio = program_priority(key);
+        if !seen_keys.contains(&key) {
+            seen_keys.push(key);
+            distinct.push((prio, p.clone()));
+        } else {
+            leftovers.push((prio, p.clone()));
+        }
+    }
+    // Stable sort keeps original order within the same priority tier.
+    distinct.sort_by_key(|(prio, _)| *prio);
+    leftovers.sort_by_key(|(prio, _)| *prio);
+
+    let mut picked: Vec<String> = distinct
+        .into_iter()
+        .take(max_count)
+        .map(|(_, p)| p)
+        .collect();
+    for (_, p) in leftovers {
+        if picked.len() >= max_count {
+            break;
+        }
+        picked.push(p);
+    }
+    if picked.is_empty() {
+        picked.push(String::new());
+    }
+    picked
+}
+
+/// Render Rex-style compact vertical perspective card-deck stack (up to 3, agent-priority)
+/// using flat landscape rounded-rectangle cards (width > height) with Rex's signature outer
+/// bezel frame, hairline border, and soft drop shadow inside a fixed-width slot.
+pub fn rex_vertical_stacked_icons(
+    programs: &[String],
+    slot_w: f32,
+    dark: bool,
+    plain_tile_bg: u32,
+    plain_tile_fg: u32,
+) -> impl IntoElement {
+    const MAX_VERTICAL_STACK: usize = 3;
+    let picked = select_session_stack_programs(programs, MAX_VERTICAL_STACK);
+    // Rex card bezel: crisp white frame + soft hairline border on light theme, subtle elevated rim on dark.
+    let bezel_bg = if dark { 0x353840 } else { 0xFFFFFF };
+    let bezel_border = if dark { 0xFFFFFF24 } else { 0x00000022 };
+
+    if picked.len() == 1 {
+        let card_w = (slot_w - 3.5).clamp(19.0, 24.5);
+        let card_h = (card_w * 0.72).round();
+        let pad = 0.65f32;
+        let border = 1.0f32;
+        let outer_w = card_w + (pad + border) * 2.0;
+        let outer_h = card_h + (pad + border) * 2.0;
+        let outer_r = (card_h * 0.34 + pad + border).max(4.8);
+        return div()
+            .w(px(slot_w))
+            .h(px(outer_h))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(outer_w))
+                    .h(px(outer_h))
+                    .rounded(px(outer_r))
+                    .bg(rgb(bezel_bg))
+                    .border_1()
+                    .border_color(rgba(bezel_border))
+                    .shadow_xs()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(rex_session_card_icon(
+                        &picked[0],
+                        card_w,
+                        card_h,
+                        plain_tile_bg,
+                        plain_tile_fg,
+                    )),
+            );
+    }
+
+    let count = picked.len();
+    let pad = 0.6f32;
+    let border = 1.0f32;
+    let step_y = if count == 2 { 4.2f32 } else { 3.8f32 };
+    let front_w = (slot_w - (pad + border) * 2.0 - 0.5).clamp(19.0, 24.5);
+    let front_h = if count == 2 { 17.0f32 } else { 16.0f32 };
+    let taper_w = 2.6f32; // 1.3px inset per side for each card tucked behind
+    let taper_h = 1.4f32;
+    let front_outer_h = front_h + (pad + border) * 2.0;
+    let total_h = (front_outer_h + step_y * (count - 1) as f32).ceil();
+
+    // Draw back-to-front: idx = count-1 (topmost back card) down to idx = 0 (bottom front agent card).
+    let mut stack = div()
+        .relative()
+        .w(px(slot_w))
+        .h(px(total_h))
+        .flex_shrink_0();
+    for idx in (0..count).rev() {
+        let card_w = (front_w - idx as f32 * taper_w).max(12.0);
+        let card_h = (front_h - idx as f32 * taper_h).max(10.0);
+        let outer_w = card_w + (pad + border) * 2.0;
+        let outer_h = card_h + (pad + border) * 2.0;
+        let top = (count - 1 - idx) as f32 * step_y;
+        let left = ((slot_w - outer_w) * 0.5).max(0.0);
+        let radius = (card_h * 0.34 + pad + border).max(4.8);
+        stack = stack.child(
+            div()
+                .absolute()
+                .top(px(top))
+                .left(px(left))
+                .w(px(outer_w))
+                .h(px(outer_h))
+                .rounded(px(radius))
+                .bg(rgb(bezel_bg))
+                .border_1()
+                .border_color(rgba(bezel_border))
+                .shadow_xs()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(rex_session_card_icon(
+                    &picked[idx],
+                    card_w,
+                    card_h,
+                    plain_tile_bg,
+                    plain_tile_fg,
+                )),
+        );
+    }
+    stack
+}
+
 /// Render stacked Rex icons for a tab (or session) containing multiple panes.
 /// Shows up to 4 overlapping rounded-square brand cards separated by a crisp ring.
 /// When `fill_duplicates` is true (e.g. for multi-pane tabs), 2–4 panes running the same
@@ -313,11 +551,11 @@ pub fn rex_stacked_icons(
             .child(rex_program_icon(&picked[0], size_px, plain_tile_bg, plain_tile_fg));
     }
 
-    let step = (size_px * 0.44).round();
-    let ring = 1.5f32;
+    let step = (size_px * 0.34).round().max(5.0);
+    let ring = 0.75f32;
     let outer = size_px + ring * 2.0;
     let total_w = outer + step * (picked.len() - 1) as f32;
-    let radius = (size_px * 0.27 + ring).max(4.5);
+    let radius = (size_px * 0.27 + ring).max(4.0);
 
     // Draw back-to-front so the primary (leftmost) icon sits cleanly on top
     let mut stack = div()
@@ -357,12 +595,44 @@ mod tests {
         assert_eq!(resolve_glyph_name("codex"), Some("codex"));
         assert_eq!(resolve_glyph_name("gemini"), Some("gemini"));
         assert_eq!(resolve_glyph_name("nvim"), Some("neovim"));
-        assert_eq!(resolve_glyph_name("cargo"), Some("rust"));
+        assert_eq!(resolve_glyph_name("cargo"), Some("cargo"));
+        assert_eq!(resolve_glyph_name("cargo.exe"), Some("cargo"));
+        assert_eq!(resolve_glyph_name("cargo-clippy"), Some("cargo"));
+        assert_eq!(resolve_glyph_name("rustc"), Some("rust"));
+        assert_eq!(resolve_glyph_name("rustc.exe"), Some("rust"));
+        assert_eq!(resolve_glyph_name("rustup"), Some("rust"));
+        assert_eq!(resolve_glyph_name("rust-analyzer"), Some("rust"));
         assert_eq!(resolve_glyph_name("zsh"), Some("terminal"));
         assert_eq!(resolve_glyph_name("unknown-tool-xyz"), None);
-        for name in ["claude", "antigravity", "opencode", "codex", "gemini", "neovim", "node", "python", "rust", "terminal", "btop", "docker"] {
+        for name in ["claude", "antigravity", "opencode", "codex", "gemini", "neovim", "node", "python", "cargo", "rust", "terminal", "btop", "docker"] {
             let spec = lookup_spec(name).expect(name);
             assert!(cached_glyph_image(spec, spec.card_fg.unwrap_or(0xFFFFFF)).is_some(), "failed to decode {name}");
         }
+    }
+
+    #[test]
+    fn session_stack_prioritizes_agents_deduplicates_and_caps_at_three() {
+        let input: Vec<String> = vec![
+            "zsh".into(),
+            "zsh".into(),
+            "neovim".into(),
+            "claude".into(),
+            "opencode".into(),
+            "codex".into(),
+            "antigravity".into(),
+        ];
+        let picked = select_session_stack_programs(&input, 3);
+        assert_eq!(picked, vec!["claude", "opencode", "codex"]);
+
+        let mixed: Vec<String> = vec!["bash".into(), "neovim".into(), "gemini".into()];
+        let picked2 = select_session_stack_programs(&mixed, 3);
+        assert_eq!(picked2, vec!["gemini", "neovim", "bash"]);
+
+        // Sessions with 3 panes where 2 are shells still show 3 stacked cards (agent in front + 2 shells behind)
+        let dup_shells: Vec<String> = vec!["zsh".into(), "zsh".into(), "claude".into()];
+        assert_eq!(select_session_stack_programs(&dup_shells, 3), vec!["claude", "zsh", "zsh"]);
+
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(select_session_stack_programs(&empty, 3), vec![""]);
     }
 }

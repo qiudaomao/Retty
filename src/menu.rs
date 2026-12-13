@@ -10,15 +10,19 @@ actions!(
         ShowAll,
         Minimize,
         ZoomWindow,
+        ToggleFullscreen,
         OpenSettings,
         OpenActionMenu,
         ShowWaiting,
         ToggleSidebar,
         NewSession,
         NewTab,
+        NewFloatingPane,
+        ToggleFloatPane,
         SplitRight,
         SplitDown,
         ZoomPane,
+        ClearTerminal,
         ClosePane,
         CloseTab,
         NextTab,
@@ -44,11 +48,15 @@ pub fn init_app_menu_handlers(cx: &mut App) {
             KeyBinding::new("cmd-h", Hide, None),
             KeyBinding::new("cmd-alt-h", HideOthers, None),
             KeyBinding::new("cmd-m", Minimize, None),
+            KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         ]);
     }
     #[cfg(not(target_os = "macos"))]
     {
-        cx.bind_keys([KeyBinding::new("alt-f4", Quit, None)]);
+        cx.bind_keys([
+            KeyBinding::new("alt-f4", Quit, None),
+            KeyBinding::new("f11", ToggleFullscreen, None),
+        ]);
     }
 }
 
@@ -76,9 +84,11 @@ pub fn apply_menus(lang: Lang, cx: &mut App) {
             items: vec![
                 MenuItem::action(lang.pick("New Session", "新建会话"), NewSession),
                 MenuItem::action(lang.pick("New Tab", "新建标签页"), NewTab),
+                MenuItem::action(lang.pick("New Floating Pane", "新建悬浮窗格"), NewFloatingPane),
                 MenuItem::separator(),
                 MenuItem::action(lang.pick("Split Pane Right", "向右分屏"), SplitRight),
                 MenuItem::action(lang.pick("Split Pane Down", "向下分屏"), SplitDown),
+                MenuItem::action(lang.pick("Float / Tile Pane", "悬浮 / 停靠窗格"), ToggleFloatPane),
                 MenuItem::separator(),
                 MenuItem::action(lang.pick("Close Pane", "关闭窗格"), ClosePane),
                 MenuItem::action(lang.pick("Close Tab", "关闭标签页"), CloseTab),
@@ -90,6 +100,8 @@ pub fn apply_menus(lang: Lang, cx: &mut App) {
             items: vec![
                 MenuItem::os_action(lang.pick("Copy", "拷贝"), CopyText, OsAction::Copy),
                 MenuItem::os_action(lang.pick("Paste", "粘贴"), PasteText, OsAction::Paste),
+                MenuItem::separator(),
+                MenuItem::action(lang.pick("Clear Terminal", "清除终端"), ClearTerminal),
             ],
         },
         Menu {
@@ -105,6 +117,8 @@ pub fn apply_menus(lang: Lang, cx: &mut App) {
                 MenuItem::action(lang.pick("Increase Font Size", "增大字体"), FontIncrease),
                 MenuItem::action(lang.pick("Decrease Font Size", "减小字体"), FontDecrease),
                 MenuItem::action(lang.pick("Reset Font Size", "重置字体大小"), FontReset),
+                MenuItem::separator(),
+                MenuItem::action(lang.pick("Toggle Full Screen", "进入 / 退出全屏"), ToggleFullscreen),
             ],
         },
         Menu {

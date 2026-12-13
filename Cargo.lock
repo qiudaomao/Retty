@@ -3,6 +3,30 @@
 version = 4
 
 [[package]]
+name = "Retty"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "base64 0.22.1",
+ "cc",
+ "dirs",
+ "futures-util",
+ "gpui",
+ "gpui_platform",
+ "http",
+ "image",
+ "log",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "accesskit"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3878,30 +3902,6 @@ dependencies = [
  "tiny-skia",
  "usvg",
  "zune-jpeg",
-]
-
-[[package]]
-name = "retty"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "base64 0.22.1",
- "cc",
- "dirs",
- "futures-util",
- "gpui",
- "gpui_platform",
- "http",
- "image",
- "log",
- "serde",
- "serde_json",
- "smallvec",
- "tokio",
- "tokio-tungstenite",
- "url",
- "uuid",
 ]
 
 [[package]]

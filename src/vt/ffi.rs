@@ -123,6 +123,9 @@ extern "C" {
     pub fn retty_free_bytes(ptr: *mut u8);
     pub fn retty_term_is_alt_screen(term: *mut c_void) -> bool;
     pub fn retty_term_mouse_tracking(term: *mut c_void) -> bool;
+    pub fn retty_term_bracketed_paste(term: *mut c_void) -> bool;
+    pub fn retty_term_pwd(term: *mut c_void, out_buf: *mut u8, out_cap: usize) -> usize;
+    pub fn retty_term_size(term: *mut c_void, out_cols: *mut u16, out_rows: *mut u16);
     pub fn retty_term_encode_mouse(
         term: *mut c_void,
         action: u8,

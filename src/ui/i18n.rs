@@ -1,4 +1,5 @@
 use crate::config::AppAction;
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -16,44 +17,54 @@ impl Lang {
     }
 
     fn detect_system() -> Self {
-        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = std::env::var(var) {
-                let lower = val.to_ascii_lowercase();
-                if lower.starts_with("zh") {
-                    return Self::Zh;
-                }
-                if lower.starts_with("en") {
-                    return Self::En;
-                }
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(out) = std::process::Command::new("defaults")
-                .args(["read", "-g", "AppleLanguages"])
-                .output()
+        static DETECTED: OnceLock<Lang> = OnceLock::new();
+        *DETECTED.get_or_init(|| {
+            // On macOS, GUI apps launched from a terminal often inherit `LANG=en_US.UTF-8`
+            // even when System Settings prefers Chinese (`AppleLanguages = ("zh-Hans-CN", ...)`).
+            // Check macOS `AppleLanguages` first so "Auto (System)" follows macOS System Settings!
+            #[cfg(target_os = "macos")]
             {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if let Some(first) = text.lines().find(|l| l.contains('"')) {
-                    if first.to_ascii_lowercase().contains("zh") {
-                        return Self::Zh;
+                if let Ok(out) = std::process::Command::new("defaults")
+                    .args(["read", "-g", "AppleLanguages"])
+                    .output()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    if let Some(first) = text.lines().find(|l| l.contains('"')) {
+                        let lower = first.to_ascii_lowercase();
+                        if lower.contains("zh") {
+                            return Self::Zh;
+                        }
+                        if lower.contains("en") {
+                            return Self::En;
+                        }
                     }
                 }
             }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn GetUserDefaultUILanguage() -> u16;
+            #[cfg(target_os = "windows")]
+            {
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn GetUserDefaultUILanguage() -> u16;
+                }
+                let lang_id = unsafe { GetUserDefaultUILanguage() };
+                // Primary language ID 0x04 = LANG_CHINESE
+                if (lang_id & 0x03FF) == 0x04 {
+                    return Self::Zh;
+                }
             }
-            let lang_id = unsafe { GetUserDefaultUILanguage() };
-            // Primary language ID 0x04 = LANG_CHINESE
-            if (lang_id & 0x03FF) == 0x04 {
-                return Self::Zh;
+            for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+                if let Ok(val) = std::env::var(var) {
+                    let lower = val.to_ascii_lowercase();
+                    if lower.starts_with("zh") {
+                        return Self::Zh;
+                    }
+                    if lower.starts_with("en") {
+                        return Self::En;
+                    }
+                }
             }
-        }
-        Self::En
+            Self::En
+        })
     }
 
     #[inline]
@@ -70,14 +81,20 @@ impl Lang {
             AppAction::ShowWaiting => self.pick("Show Waiting Agents", "显示等待中的任务"),
             AppAction::ToggleSidebar => self.pick("Toggle Sidebar", "切换侧边栏"),
             AppAction::NewTab => self.pick("New Tab", "新建标签页"),
+            AppAction::NewFloatingPane => self.pick("New Floating Pane", "新建悬浮窗格"),
+            AppAction::ToggleFloatPane => self.pick("Float / Tile Pane", "悬浮 / 停靠窗格"),
             AppAction::SplitRight => self.pick("Split Pane Right", "向右分屏"),
             AppAction::SplitDown => self.pick("Split Pane Down", "向下分屏"),
             AppAction::ZoomPane => self.pick("Zoom / Restore Pane", "最大化 / 还原窗格"),
+            AppAction::ClearTerminal => self.pick("Clear Terminal", "清除终端"),
             AppAction::ClosePane => self.pick("Close Pane", "关闭窗格"),
             AppAction::CloseTab => self.pick("Close Tab", "关闭标签页"),
             AppAction::NextTab => self.pick("Next Tab", "下一个标签页"),
             AppAction::PrevTab => self.pick("Previous Tab", "上一个标签页"),
             AppAction::NewSession => self.pick("New Session", "新建会话"),
+            AppAction::RenameSession => self.pick("Rename Session", "重命名会话"),
+            AppAction::RenameTab => self.pick("Rename Tab", "重命名标签页"),
+            AppAction::RenamePane => self.pick("Rename Pane", "重命名窗格"),
             AppAction::SyncHosts => self.pick("Sync Hosts from Rex", "从 Rex 同步主机"),
             AppAction::ManageHosts => self.pick("Manage Hosts", "管理主机"),
             AppAction::FontIncrease => self.pick("Increase Font Size", "增大字体"),
@@ -93,5 +110,25 @@ impl Lang {
             "Sessions & Hosts" => self.pick("Sessions & Hosts", "会话与主机"),
             _ => self.pick("View & App", "视图与应用"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_explicit_english_and_chinese_languages_and_rename_actions() {
+        assert_eq!(Lang::resolve("en"), Lang::En);
+        assert_eq!(Lang::resolve("zh"), Lang::Zh);
+        assert_eq!(Lang::resolve("zh-CN"), Lang::Zh);
+        assert_eq!(Lang::En.action_title(AppAction::RenameSession), "Rename Session");
+        assert_eq!(Lang::Zh.action_title(AppAction::RenameSession), "重命名会话");
+        assert_eq!(Lang::Zh.action_title(AppAction::RenameTab), "重命名标签页");
+        assert_eq!(Lang::Zh.action_title(AppAction::RenamePane), "重命名窗格");
+        // Rename actions intentionally have no default shortcuts
+        assert!(AppAction::RenameSession.default_shortcuts().is_empty());
+        assert!(AppAction::RenameTab.default_shortcuts().is_empty());
+        assert!(AppAction::RenamePane.default_shortcuts().is_empty());
     }
 }

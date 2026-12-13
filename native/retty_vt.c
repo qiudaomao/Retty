@@ -591,6 +591,39 @@ bool retty_term_mouse_tracking(RettyTerm* term) {
     return v;
 }
 
+bool retty_term_bracketed_paste(RettyTerm* term) {
+    if (!term) return false;
+    GhosttyTerminalModeConfig cfg = {
+        .mode = GHOSTTY_MODE_BRACKETED_PASTE,
+        .value = false,
+    };
+    if (ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_MODE, &cfg) != GHOSTTY_SUCCESS) {
+        return false;
+    }
+    return cfg.value;
+}
+
+size_t retty_term_pwd(RettyTerm* term, uint8_t* out_buf, size_t out_cap) {
+    if (!term || !out_buf || out_cap == 0) return 0;
+    GhosttyString pwd = {0};
+    if (ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_PWD, &pwd) != GHOSTTY_SUCCESS) {
+        return 0;
+    }
+    if (!pwd.ptr || pwd.len == 0) return 0;
+    size_t n = pwd.len < out_cap ? pwd.len : out_cap;
+    memcpy(out_buf, pwd.ptr, n);
+    return n;
+}
+
+void retty_term_size(RettyTerm* term, uint16_t* out_cols, uint16_t* out_rows) {
+    if (!term) return;
+    uint16_t cols = 0, rows = 0;
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols);
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+    if (out_cols) *out_cols = cols;
+    if (out_rows) *out_rows = rows;
+}
+
 size_t retty_term_encode_mouse(
     RettyTerm* term,
     uint8_t action, // 0=press, 1=release, 2=motion

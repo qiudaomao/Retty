@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" width="128" height="128" alt="Retty App Icon" />
+</p>
+
 # Retty
 
 A native macOS & Windows GPUI + `libghostty-vt` client for [Rex](https://www.superlogical.com), styled after Rex (macOS) with a 3-level workspace hierarchy:

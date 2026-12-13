@@ -5,6 +5,7 @@ use crate::vt::{RenderedFrame, VtTerminal};
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio::time::{sleep, Duration};
@@ -27,6 +28,12 @@ pub struct LiveTerminalState {
     pub dirty: watch::Sender<u64>,
     pub remote_cols: Mutex<u16>,
     pub remote_rows: Mutex<u16>,
+    /// Most recent viewport size computed by the UI so initial attaches/reconnects use real dimensions.
+    pub desired_size: Mutex<Option<(u16, u16)>>,
+    /// Incremented whenever a fresh snapshot is restored, a stream reconnects, or a remote resize arrives.
+    pub stream_gen: AtomicU64,
+    /// Optional transient upload/paste progress or error banner shown inside the terminal view.
+    pub upload_status: Mutex<Option<String>>,
 }
 
 impl LiveTerminalState {
@@ -42,7 +49,39 @@ impl LiveTerminalState {
             dirty,
             remote_cols: Mutex::new(cols),
             remote_rows: Mutex::new(rows),
+            desired_size: Mutex::new(None),
+            stream_gen: AtomicU64::new(0),
+            upload_status: Mutex::new(None),
         })
+    }
+
+    pub fn stream_gen(&self) -> u64 {
+        self.stream_gen.load(Ordering::Relaxed)
+    }
+
+    pub fn bump_stream_gen(&self) {
+        self.stream_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_desired_size(&self, cols: u16, rows: u16) {
+        if let Ok(mut d) = self.desired_size.lock() {
+            *d = Some((cols, rows));
+        }
+    }
+
+    pub fn desired_size(&self) -> Option<(u16, u16)> {
+        self.desired_size.lock().ok().and_then(|d| *d)
+    }
+
+    pub fn set_upload_status(&self, msg: Option<String>) {
+        if let Ok(mut slot) = self.upload_status.lock() {
+            *slot = msg;
+        }
+        self.notify_dirty();
+    }
+
+    pub fn upload_status(&self) -> Option<String> {
+        self.upload_status.lock().ok().and_then(|s| s.clone())
     }
 
     pub fn notify_dirty(&self) {
@@ -81,6 +120,22 @@ impl LiveTerminalState {
         self.rerender();
     }
 
+    /// Clear local `libghostty-vt` scrollback history (and optionally the active screen when `clear_screen` is true).
+    /// No-op while an alternate-screen TUI app (vim, less, htop, etc.) is active.
+    pub fn clear_local(&self, clear_screen: bool) {
+        if let Ok(mut vt) = self.vt.lock() {
+            vt.scroll_bottom();
+            if !vt.is_alt_screen() {
+                if clear_screen {
+                    vt.write(b"\x1b[3J\x1b[2J\x1b[H");
+                } else {
+                    vt.write(b"\x1b[3J");
+                }
+            }
+        }
+        self.rerender();
+    }
+
     pub fn encode_key(&self, ghostty_key: u32, mods: u16, consumed: u16, utf8: &str, unshifted: u32) -> Option<Vec<u8>> {
         self.vt.lock().ok()?.encode_key(ghostty_key, mods, consumed, utf8, unshifted)
     }
@@ -91,6 +146,14 @@ impl LiveTerminalState {
 
     pub fn mouse_tracking(&self) -> bool {
         self.vt.lock().map(|v| v.mouse_tracking()).unwrap_or(false)
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.vt.lock().map(|v| v.bracketed_paste()).unwrap_or(false)
+    }
+
+    pub fn pwd(&self) -> Option<String> {
+        self.vt.lock().ok().and_then(|v| v.pwd())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -294,6 +357,7 @@ pub async fn run_block_stream<F, Fut>(
                                         snapshot_buf.clear();
                                         snapshot_applied = true;
                                     }
+                                    state.bump_stream_gen();
                                     changed = true;
                                 }
                             }
@@ -336,18 +400,41 @@ pub async fn run_block_stream<F, Fut>(
 fn apply_snapshot(state: &LiveTerminalState, bytes: &[u8], default_colors: (u32, u32, u32)) {
     if let Some(mut restored) = VtTerminal::from_snapshot(bytes) {
         restored.set_default_colors(default_colors.0, default_colors.1, default_colors.2);
+        let (cols, rows) = restored.size();
+        if cols > 0 && rows > 0 {
+            if let Ok(mut rc) = state.remote_cols.lock() {
+                *rc = cols;
+            }
+            if let Ok(mut rr) = state.remote_rows.lock() {
+                *rr = rows;
+            }
+        }
         if let Ok(mut vt) = state.vt.lock() {
             *vt = restored;
         }
+        state.bump_stream_gen();
     }
 }
 
-fn handle_stream_message(state: &LiveTerminalState, msg: &Value) {
+pub(crate) fn handle_stream_message(state: &LiveTerminalState, msg: &Value) {
     if msg.get("type").and_then(|t| t.as_str()) == Some("resize") {
-        let cols = msg.get("columns").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+        // Rex sends `"cols"` in `/api/data` APC resize messages (while RPC uses `"columns"`).
+        let cols = msg
+            .get("cols")
+            .or_else(|| msg.get("columns"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u16;
         let rows = msg.get("rows").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-        let cw = msg.get("cell_width_px").and_then(|v| v.as_u64()).unwrap_or(8) as u32;
-        let ch = msg.get("cell_height_px").and_then(|v| v.as_u64()).unwrap_or(16) as u32;
+        let cw = msg
+            .get("cell_width_px")
+            .or_else(|| msg.get("cell_w"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(8) as u32;
+        let ch = msg
+            .get("cell_height_px")
+            .or_else(|| msg.get("cell_h"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(16) as u32;
         if cols > 0 && rows > 0 {
             if let Ok(mut rc) = state.remote_cols.lock() {
                 *rc = cols;
@@ -359,5 +446,33 @@ fn handle_stream_message(state: &LiveTerminalState, msg: &Value) {
                 vt.resize(cols, rows, cw.max(1), ch.max(1));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn handle_stream_message_accepts_rex_cols_and_columns_resize() {
+        let state = LiveTerminalState::new(80, 24, 0xE6E8EC, 0x17181B, 0x5B9BF8);
+
+        // Real Rex `/api/data` APC resize messages use `"cols"`, not `"columns"`.
+        handle_stream_message(&state, &json!({ "type": "resize", "cols": 132, "rows": 42 }));
+        state.rerender();
+        let frame = state.snapshot_frame();
+        assert_eq!((frame.cols, frame.rows), (132, 42));
+        assert_eq!(*state.remote_cols.lock().unwrap(), 132);
+        assert_eq!(*state.remote_rows.lock().unwrap(), 42);
+
+        // Also keep compatibility with `"columns"`.
+        handle_stream_message(
+            &state,
+            &json!({ "type": "resize", "columns": 96, "rows": 30, "cell_width_px": 9, "cell_height_px": 18 }),
+        );
+        state.rerender();
+        let frame = state.snapshot_frame();
+        assert_eq!((frame.cols, frame.rows), (96, 30));
     }
 }

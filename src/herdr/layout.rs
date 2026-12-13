@@ -15,6 +15,8 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HerdrHostLayout {
     pub sessions: Vec<HerdrSession>,
+    #[serde(default)]
+    pub block_labels: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,12 +28,39 @@ pub struct HerdrSession {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HerdrFloatingLayer {
+    pub layer_id: String,
+    pub bounds: [f64; 4],
+    pub layout: LayoutNode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HerdrWindow {
     pub window_id: String,
     pub label: Option<String>,
     pub focused_block_id: Option<String>,
     pub zoomed_block_id: Option<String>,
     pub layout: LayoutNode,
+    #[serde(default)]
+    pub floating: Vec<HerdrFloatingLayer>,
+}
+
+impl HerdrWindow {
+    fn all_block_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.layout.leaves().into_iter().map(|(id, _)| id).collect();
+        for fl in &self.floating {
+            out.extend(fl.layout.leaves().into_iter().map(|(id, _)| id));
+        }
+        out
+    }
+
+    fn contains_block(&self, block_id: &str) -> bool {
+        self.layout.leaves().iter().any(|(b, _)| b == block_id)
+            || self
+                .floating
+                .iter()
+                .any(|fl| fl.layout.leaves().iter().any(|(b, _)| b == block_id))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -91,13 +120,21 @@ impl HerdrHostLayout {
     pub fn reconcile(&mut self, live_addresses: &[String]) {
         let live_set: HashSet<&str> = live_addresses.iter().map(String::as_str).collect();
 
-        // 1. Prune removed/finished terminals from existing windows
+        // 1. Prune removed/finished terminals from existing windows (both tiled and floating layers)
         for sess in &mut self.sessions {
             let mut kept_windows = Vec::new();
             for mut win in std::mem::take(&mut sess.windows) {
-                if let Some(pruned) = prune_layout(&win.layout, &live_set) {
-                    win.layout = pruned;
-                    let leaves: Vec<String> = win.layout.leaves().into_iter().map(|(id, _)| id).collect();
+                win.layout = prune_layout(&win.layout, &live_set).unwrap_or_else(empty_layout);
+                let mut kept_floating = Vec::new();
+                for mut fl in std::mem::take(&mut win.floating) {
+                    if let Some(pruned) = prune_layout(&fl.layout, &live_set) {
+                        fl.layout = pruned;
+                        kept_floating.push(fl);
+                    }
+                }
+                win.floating = kept_floating;
+                let leaves = win.all_block_ids();
+                if !leaves.is_empty() {
                     if win
                         .focused_block_id
                         .as_deref()
@@ -108,7 +145,7 @@ impl HerdrHostLayout {
                     if win
                         .zoomed_block_id
                         .as_deref()
-                        .is_some_and(|z| !leaves.iter().any(|l| l == z))
+                        .is_some_and(|z| !win.layout.leaves().iter().any(|(l, _)| l == z))
                     {
                         win.zoomed_block_id = None;
                     }
@@ -130,7 +167,7 @@ impl HerdrHostLayout {
         let mut mapped: HashSet<String> = HashSet::new();
         for sess in &self.sessions {
             for win in &sess.windows {
-                for (bid, _) in win.layout.leaves() {
+                for bid in win.all_block_ids() {
                     mapped.insert(bid);
                 }
             }
@@ -159,6 +196,7 @@ impl HerdrHostLayout {
                     focused_block_id: Some(addr.clone()),
                     zoomed_block_id: None,
                     layout: leaf_node(addr),
+                    floating: Vec::new(),
                 });
                 if sess.active_window_id.is_none() {
                     sess.active_window_id = Some(wid);
@@ -171,7 +209,7 @@ impl HerdrHostLayout {
     pub fn session_of_block(&self, block_id: &str) -> Option<String> {
         for sess in &self.sessions {
             for win in &sess.windows {
-                if win.layout.leaves().iter().any(|(b, _)| b == block_id) {
+                if win.contains_block(block_id) {
                     return Some(sess.session_id.clone());
                 }
             }
@@ -195,6 +233,7 @@ impl HerdrHostLayout {
                 focused_block_id: Some(terminal_addr.clone()),
                 zoomed_block_id: None,
                 layout: leaf_node(&terminal_addr),
+                floating: Vec::new(),
             }],
         });
         sid
@@ -214,9 +253,127 @@ impl HerdrHostLayout {
             focused_block_id: Some(terminal_addr.clone()),
             zoomed_block_id: None,
             layout: leaf_node(&terminal_addr),
+            floating: Vec::new(),
         });
         sess.active_window_id = Some(wid.clone());
         Some(wid)
+    }
+
+    pub fn add_floating_layer(
+        &mut self,
+        session_id: &str,
+        window_id: Option<&str>,
+        terminal_addr: String,
+        bounds: [f64; 4],
+    ) -> Option<String> {
+        let sess_idx = self
+            .sessions
+            .iter()
+            .position(|s| s.session_id == session_id)
+            .or_else(|| if self.sessions.is_empty() { None } else { Some(0) })?;
+        let sess = &mut self.sessions[sess_idx];
+        let target_wid = window_id
+            .map(String::from)
+            .or_else(|| sess.active_window_id.clone());
+        let win_idx = target_wid
+            .as_deref()
+            .and_then(|wid| sess.windows.iter().position(|w| w.window_id == wid))
+            .or_else(|| if sess.windows.is_empty() { None } else { Some(0) })?;
+        let win = &mut sess.windows[win_idx];
+        let lid = format!("hc-fl-{}", short_id());
+        win.floating.push(HerdrFloatingLayer {
+            layer_id: lid.clone(),
+            bounds,
+            layout: leaf_node(&terminal_addr),
+        });
+        win.focused_block_id = Some(terminal_addr);
+        win.zoomed_block_id = None;
+        Some(lid)
+    }
+
+    pub fn float_block(&mut self, session_id: &str, block_id: &str, bounds: [f64; 4]) -> bool {
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.session_id == session_id) else {
+            return false;
+        };
+        for win in &mut sess.windows {
+            if win.layout.leaves().iter().any(|(b, _)| b == block_id) {
+                win.layout = remove_from_layout(&win.layout, block_id).unwrap_or_else(empty_layout);
+                if win.zoomed_block_id.as_deref() == Some(block_id) {
+                    win.zoomed_block_id = None;
+                }
+                let lid = format!("hc-fl-{}", short_id());
+                win.floating.push(HerdrFloatingLayer {
+                    layer_id: lid,
+                    bounds,
+                    layout: leaf_node(block_id),
+                });
+                win.focused_block_id = Some(block_id.to_string());
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn unfloat_block(&mut self, session_id: &str, block_id: &str) -> bool {
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.session_id == session_id) else {
+            return false;
+        };
+        for win in &mut sess.windows {
+            let mut found = false;
+            let mut kept_fl = Vec::new();
+            for mut fl in std::mem::take(&mut win.floating) {
+                if fl.layout.leaves().iter().any(|(b, _)| b == block_id) {
+                    found = true;
+                    if let Some(pruned) = remove_from_layout(&fl.layout, block_id) {
+                        fl.layout = pruned;
+                        kept_fl.push(fl);
+                    }
+                } else {
+                    kept_fl.push(fl);
+                }
+            }
+            win.floating = kept_fl;
+            if found {
+                let tiled_leaves = win.layout.leaves();
+                if let Some((anchor, _)) = tiled_leaves.last() {
+                    insert_split(&mut win.layout, anchor, block_id, "horizontal", "after");
+                } else {
+                    win.layout = leaf_node(block_id);
+                }
+                win.focused_block_id = Some(block_id.to_string());
+                win.zoomed_block_id = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn raise_layer(&mut self, session_id: &str, layer_id: &str) -> bool {
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
+            for win in &mut sess.windows {
+                if let Some(pos) = win.floating.iter().position(|fl| fl.layer_id == layer_id) {
+                    if pos + 1 == win.floating.len() {
+                        return false;
+                    }
+                    let item = win.floating.remove(pos);
+                    win.floating.push(item);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn resize_layer(&mut self, session_id: &str, layer_id: &str, bounds: [f64; 4]) -> bool {
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
+            for win in &mut sess.windows {
+                if let Some(fl) = win.floating.iter_mut().find(|fl| fl.layer_id == layer_id) {
+                    fl.bounds = bounds;
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn split_block(
@@ -235,6 +392,12 @@ impl HerdrHostLayout {
                 win.zoomed_block_id = None;
                 return true;
             }
+            for fl in &mut win.floating {
+                if insert_split(&mut fl.layout, anchor_block_id, &new_block_id, direction, "after") {
+                    win.focused_block_id = Some(new_block_id);
+                    return true;
+                }
+            }
         }
         false
     }
@@ -243,7 +406,7 @@ impl HerdrHostLayout {
         let mut keep_set = HashSet::new();
         for sess in &self.sessions {
             for win in &sess.windows {
-                for (b, _) in win.layout.leaves() {
+                for b in win.all_block_ids() {
                     if b != block_id {
                         keep_set.insert(b);
                     }
@@ -259,7 +422,7 @@ impl HerdrHostLayout {
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
             if let Some(pos) = sess.windows.iter().position(|w| w.window_id == window_id) {
                 let win = sess.windows.remove(pos);
-                removed_blocks = win.layout.leaves().into_iter().map(|(id, _)| id).collect();
+                removed_blocks = win.all_block_ids();
                 if sess.active_window_id.as_deref() == Some(window_id) {
                     sess.active_window_id = sess.windows.get(pos.saturating_sub(1))
                         .or_else(|| sess.windows.first())
@@ -290,7 +453,7 @@ impl HerdrHostLayout {
     pub fn focus_block(&mut self, session_id: &str, block_id: &str) {
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
             for win in &mut sess.windows {
-                if win.layout.leaves().iter().any(|(b, _)| b == block_id) {
+                if win.contains_block(block_id) {
                     win.focused_block_id = Some(block_id.to_string());
                     sess.active_window_id = Some(win.window_id.clone());
                     break;
@@ -395,6 +558,7 @@ impl HerdrHostLayout {
             focused_block_id: Some(block_id.to_string()),
             zoomed_block_id: None,
             layout: leaf_node(block_id),
+            floating: Vec::new(),
         });
         sess.active_window_id = Some(wid);
     }
@@ -430,6 +594,70 @@ impl HerdrHostLayout {
         self.sessions.push(sess);
     }
 
+    pub fn rename_session(&mut self, session_id: &str, label: &str) -> bool {
+        let trimmed = label.trim();
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
+            sess.label = if trimmed.is_empty() {
+                "Default".to_string()
+            } else {
+                trimmed.to_string()
+            };
+            return true;
+        }
+        false
+    }
+
+    pub fn rename_window(&mut self, session_id: &str, window_id: &str, label: &str) -> bool {
+        let trimmed = label.trim();
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
+            if let Some(win) = sess.windows.iter_mut().find(|w| w.window_id == window_id) {
+                win.label = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn rename_block(&mut self, block_id: &str, label: &str) -> bool {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            self.block_labels.remove(block_id).is_some()
+        } else {
+            self.block_labels
+                .insert(block_id.to_string(), trimmed.to_string());
+            true
+        }
+    }
+
+    pub fn resize_pane(
+        &mut self,
+        session_id: &str,
+        direction: &str,
+        before_block_id: &str,
+        after_block_id: &str,
+        ratio: f64,
+    ) -> bool {
+        let clamped = ratio.clamp(0.1, 0.9);
+        let Some(sess) = self.sessions.iter_mut().find(|s| s.session_id == session_id) else {
+            return false;
+        };
+        for win in &mut sess.windows {
+            if resize_split_in_node(&mut win.layout, direction, before_block_id, after_block_id, clamped) {
+                return true;
+            }
+            for fl in &mut win.floating {
+                if resize_split_in_node(&mut fl.layout, direction, before_block_id, after_block_id, clamped) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Project the client-side `herdr-core` layout into the exact Rex `SessionSummary` + `SessionView` types
     /// consumed by the GPUI workspace UI.
     pub fn to_rex_views(&self) -> (Vec<SessionSummary>, HashMap<String, SessionView>) {
@@ -451,25 +679,51 @@ impl HerdrHostLayout {
                         .leaves()
                         .into_iter()
                         .map(|(bid, _)| BlockInfo {
+                            label: self.block_labels.get(&bid).cloned(),
                             block_id: bid,
-                            label: None,
                             creator_name: Some(TERMINAL_CREATOR.to_string()),
                             flavor: Some(SHELL_FLAVOR.to_string()),
                             host_id: None,
                             owner: None,
                         })
                         .collect();
+                    let mut layers = vec![Layer {
+                        layer_id: Some(format!("tiled-{}", w.window_id)),
+                        kind: "tiled".to_string(),
+                        state: Some("normal".to_string()),
+                        bounds: vec![0.0, 0.0, 1.0, 1.0],
+                        layout: (!blocks.is_empty()).then(|| w.layout.clone()),
+                        blocks,
+                    }];
+                    for fl in &w.floating {
+                        let fl_blocks: Vec<BlockInfo> = fl
+                            .layout
+                            .leaves()
+                            .into_iter()
+                            .map(|(bid, _)| BlockInfo {
+                                block_id: bid,
+                                label: None,
+                                creator_name: Some(TERMINAL_CREATOR.to_string()),
+                                flavor: Some(SHELL_FLAVOR.to_string()),
+                                host_id: None,
+                                owner: None,
+                            })
+                            .collect();
+                        layers.push(Layer {
+                            layer_id: Some(fl.layer_id.clone()),
+                            kind: "floating".to_string(),
+                            state: Some("normal".to_string()),
+                            bounds: fl.bounds.to_vec(),
+                            layout: Some(fl.layout.clone()),
+                            blocks: fl_blocks,
+                        });
+                    }
                     WindowView {
                         window_id: w.window_id.clone(),
                         label: w.label.clone(),
                         focused_block_id: w.focused_block_id.clone(),
                         zoomed_block_id: w.zoomed_block_id.clone(),
-                        layers: vec![Layer {
-                            kind: "tiled".to_string(),
-                            bounds: vec![0.0, 0.0, 1.0, 1.0],
-                            layout: Some(w.layout.clone()),
-                            blocks,
-                        }],
+                        layers,
                     }
                 })
                 .collect();
@@ -500,6 +754,15 @@ fn leaf_node(block_id: &str) -> LayoutNode {
         rect: vec![0.0, 0.0, 1.0, 1.0],
         split_id: None,
         block_id: Some(block_id.to_string()),
+        split: None,
+    }
+}
+
+fn empty_layout() -> LayoutNode {
+    LayoutNode {
+        rect: vec![0.0, 0.0, 1.0, 1.0],
+        split_id: None,
+        block_id: None,
         split: None,
     }
 }
@@ -605,6 +868,40 @@ fn swap_in_layout(node: &mut LayoutNode, a: &str, b: &str) {
     }
 }
 
+fn node_contains_block(node: &LayoutNode, block_id: &str) -> bool {
+    if let Some(split) = &node.split {
+        node_contains_block(&split.before, block_id) || node_contains_block(&split.after, block_id)
+    } else {
+        node.block_id.as_deref() == Some(block_id)
+    }
+}
+
+fn resize_split_in_node(
+    node: &mut LayoutNode,
+    direction: &str,
+    before_block_id: &str,
+    after_block_id: &str,
+    ratio: f64,
+) -> bool {
+    let Some(split) = &mut node.split else {
+        return false;
+    };
+    // Search innermost matching split first
+    if resize_split_in_node(&mut split.before, direction, before_block_id, after_block_id, ratio)
+        || resize_split_in_node(&mut split.after, direction, before_block_id, after_block_id, ratio)
+    {
+        return true;
+    }
+    if split.direction == direction
+        && node_contains_block(&split.before, before_block_id)
+        && node_contains_block(&split.after, after_block_id)
+    {
+        split.ratio = ratio;
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +931,94 @@ mod tests {
         // Pruning a dead terminal collapses the split back to a single leaf
         layout.reconcile(&["t1".into(), "t2".into()]);
         assert_eq!(layout.sessions[0].windows[1].layout.leaves().len(), 1);
+    }
+
+    #[test]
+    fn supports_floating_layers_float_unfloat_raise_and_resize() {
+        let mut layout = HerdrHostLayout::default();
+        layout.reconcile(&["t1".into()]);
+        let sid = layout.sessions[0].session_id.clone();
+        let wid = layout.sessions[0].windows[0].window_id.clone();
+
+        // Directly add a floating pane to the active window
+        let lid1 = layout
+            .add_floating_layer(&sid, Some(&wid), "f1".into(), [0.15, 0.12, 0.68, 0.72])
+            .expect("add floating layer");
+        assert_eq!(layout.sessions[0].windows[0].floating.len(), 1);
+
+        // Float the tiled pane t1 as a second floating layer
+        assert!(layout.float_block(&sid, "t1", [0.20, 0.16, 0.60, 0.65]));
+        assert_eq!(layout.sessions[0].windows[0].layout.leaves().len(), 0);
+        assert_eq!(layout.sessions[0].windows[0].floating.len(), 2);
+
+        // Raise lid1 above t1's floating layer & resize it
+        assert!(layout.raise_layer(&sid, &lid1));
+        assert_eq!(layout.sessions[0].windows[0].floating.last().unwrap().layer_id, lid1);
+        assert!(layout.resize_layer(&sid, &lid1, [0.10, 0.10, 0.50, 0.50]));
+        assert_eq!(
+            layout.sessions[0].windows[0].floating.last().unwrap().bounds,
+            [0.10, 0.10, 0.50, 0.50]
+        );
+
+        // Project to Rex SessionView and verify WindowView helpers
+        let (_, views) = layout.to_rex_views();
+        let win_view = &views[&sid].windows[0];
+        assert!(win_view.tiled_layout().is_none());
+        assert_eq!(win_view.floating_layers().len(), 2);
+        assert!(win_view.is_block_floating("f1"));
+        assert!(win_view.is_block_floating("t1"));
+
+        // Dock t1 back into the tiled layer
+        assert!(layout.unfloat_block(&sid, "t1"));
+        assert_eq!(layout.sessions[0].windows[0].layout.leaves().len(), 1);
+        assert_eq!(layout.sessions[0].windows[0].floating.len(), 1);
+        let (_, views2) = layout.to_rex_views();
+        let win_view2 = &views2[&sid].windows[0];
+        assert!(win_view2.tiled_layout().is_some());
+        assert!(!win_view2.is_block_floating("t1"));
+        assert!(win_view2.is_block_floating("f1"));
+        assert_eq!(win_view2.first_tiled_block_id().as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn renames_sessions_windows_and_blocks_and_projects_labels() {
+        let mut layout = HerdrHostLayout::default();
+        layout.reconcile(&["t1".into()]);
+        let sid = layout.sessions[0].session_id.clone();
+        let wid = layout.sessions[0].windows[0].window_id.clone();
+
+        assert!(layout.rename_session(&sid, "我的会话"));
+        assert!(layout.rename_window(&sid, &wid, "主标签页"));
+        assert!(layout.rename_block("t1", "构建日志"));
+
+        let (summaries, views) = layout.to_rex_views();
+        assert_eq!(summaries[0].label, "我的会话");
+        let win = &views[&sid].windows[0];
+        assert_eq!(win.label.as_deref(), Some("主标签页"));
+        assert_eq!(win.blocks()[0].label.as_deref(), Some("构建日志"));
+
+        // Clearing labels resets to default
+        assert!(layout.rename_window(&sid, &wid, "   "));
+        assert!(layout.rename_block("t1", ""));
+        let (_, views2) = layout.to_rex_views();
+        assert!(views2[&sid].windows[0].label.is_none());
+        assert!(views2[&sid].windows[0].blocks()[0].label.is_none());
+    }
+
+    #[test]
+    fn resizes_innermost_matching_split_ratio() {
+        let mut layout = HerdrHostLayout::default();
+        layout.reconcile(&["t1".into()]);
+        let sid = layout.sessions[0].session_id.clone();
+        assert!(layout.split_block(&sid, "t1", "t2".into(), "horizontal"));
+        assert!(layout.split_block(&sid, "t2", "t3".into(), "vertical"));
+
+        assert!(layout.resize_pane(&sid, "horizontal", "t1", "t2", 0.65));
+        assert!(layout.resize_pane(&sid, "vertical", "t2", "t3", 0.30));
+
+        let root_split = layout.sessions[0].windows[0].layout.split.as_ref().unwrap();
+        assert!((root_split.ratio - 0.65).abs() < 1e-6);
+        let right_split = root_split.after.split.as_ref().unwrap();
+        assert!((right_split.ratio - 0.30).abs() < 1e-6);
     }
 }

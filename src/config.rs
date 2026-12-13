@@ -141,6 +141,18 @@ pub struct AppConfig {
     pub language: String,
     #[serde(default = "default_true")]
     pub sidebar_open: bool,
+    /// Automatically copy selected terminal text to clipboard when mouse selection ends.
+    #[serde(default = "default_true")]
+    pub copy_on_select: bool,
+    /// Last active workspace selection, restored automatically on restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_window_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_block_id: Option<String>,
     /// User-customized shortcuts keyed by `AppAction::id()` (e.g. `"new_tab" -> ["cmd+t", "ctrl+t"]`).
     /// An empty list `[]` explicitly unbinds a default shortcut.
     /// Backward-compatible with legacy single-string values (`"new_tab": "cmd+t"`).
@@ -226,6 +238,11 @@ impl Default for AppConfig {
             font_family: default_font_family(),
             language: default_language(),
             sidebar_open: true,
+            copy_on_select: true,
+            last_host_id: None,
+            last_session_id: None,
+            last_window_id: None,
+            last_block_id: None,
             keybindings: HashMap::new(),
         }
     }
@@ -238,14 +255,20 @@ pub enum AppAction {
     ShowWaiting,
     ToggleSidebar,
     NewTab,
+    NewFloatingPane,
+    ToggleFloatPane,
     SplitRight,
     SplitDown,
     ZoomPane,
+    ClearTerminal,
     ClosePane,
     CloseTab,
     NextTab,
     PrevTab,
     NewSession,
+    RenameSession,
+    RenameTab,
+    RenamePane,
     SyncHosts,
     ManageHosts,
     FontIncrease,
@@ -257,14 +280,20 @@ pub enum AppAction {
 impl AppAction {
     pub const ALL: &'static [AppAction] = &[
         Self::NewTab,
+        Self::NewFloatingPane,
+        Self::ToggleFloatPane,
         Self::SplitRight,
         Self::SplitDown,
         Self::ZoomPane,
+        Self::ClearTerminal,
         Self::ClosePane,
         Self::CloseTab,
         Self::NextTab,
         Self::PrevTab,
         Self::NewSession,
+        Self::RenameSession,
+        Self::RenameTab,
+        Self::RenamePane,
         Self::ToggleSidebar,
         Self::ShowWaiting,
         Self::SyncHosts,
@@ -282,14 +311,20 @@ impl AppAction {
             Self::ShowWaiting => "show_waiting",
             Self::ToggleSidebar => "toggle_sidebar",
             Self::NewTab => "new_tab",
+            Self::NewFloatingPane => "new_floating_pane",
+            Self::ToggleFloatPane => "toggle_float_pane",
             Self::SplitRight => "split_right",
             Self::SplitDown => "split_down",
             Self::ZoomPane => "zoom_pane",
+            Self::ClearTerminal => "clear_terminal",
             Self::ClosePane => "close_pane",
             Self::CloseTab => "close_tab",
             Self::NextTab => "next_tab",
             Self::PrevTab => "prev_tab",
             Self::NewSession => "new_session",
+            Self::RenameSession => "rename_session",
+            Self::RenameTab => "rename_tab",
+            Self::RenamePane => "rename_pane",
             Self::SyncHosts => "sync_hosts",
             Self::ManageHosts => "manage_hosts",
             Self::FontIncrease => "font_increase",
@@ -305,14 +340,20 @@ impl AppAction {
             Self::ShowWaiting => "Show Waiting Agents",
             Self::ToggleSidebar => "Toggle Sidebar",
             Self::NewTab => "New Tab",
+            Self::NewFloatingPane => "New Floating Pane",
+            Self::ToggleFloatPane => "Float / Tile Pane",
             Self::SplitRight => "Split Pane Right",
             Self::SplitDown => "Split Pane Down",
             Self::ZoomPane => "Zoom / Restore Pane",
+            Self::ClearTerminal => "Clear Terminal",
             Self::ClosePane => "Close Pane",
             Self::CloseTab => "Close Tab",
             Self::NextTab => "Next Tab",
             Self::PrevTab => "Previous Tab",
             Self::NewSession => "New Session",
+            Self::RenameSession => "Rename Session",
+            Self::RenameTab => "Rename Tab",
+            Self::RenamePane => "Rename Pane",
             Self::SyncHosts => "Sync Hosts from Rex",
             Self::ManageHosts => "Manage Hosts",
             Self::FontIncrease => "Increase Font Size",
@@ -325,14 +366,19 @@ impl AppAction {
     pub fn category(self) -> &'static str {
         match self {
             Self::NewTab
+            | Self::NewFloatingPane
+            | Self::ToggleFloatPane
             | Self::SplitRight
             | Self::SplitDown
             | Self::ZoomPane
+            | Self::ClearTerminal
+            | Self::RenameTab
+            | Self::RenamePane
             | Self::ClosePane
             | Self::CloseTab
             | Self::NextTab
             | Self::PrevTab => "Tabs & Panes",
-            Self::NewSession | Self::SyncHosts | Self::ManageHosts => "Sessions & Hosts",
+            Self::NewSession | Self::RenameSession | Self::SyncHosts | Self::ManageHosts => "Sessions & Hosts",
             Self::ToggleSidebar
             | Self::ShowWaiting
             | Self::FontIncrease
@@ -343,53 +389,70 @@ impl AppAction {
         }
     }
 
-    pub fn default_shortcut(self) -> &'static str {
+    pub fn default_shortcuts(self) -> &'static [&'static str] {
         #[cfg(target_os = "macos")]
         {
             match self {
-                Self::ActionMenu => "cmd+k",
-                Self::ShowWaiting => "cmd+shift+a",
-                Self::ToggleSidebar => "cmd+b",
-                Self::NewTab => "cmd+t",
-                Self::SplitRight => "cmd+d",
-                Self::SplitDown => "cmd+shift+d",
-                Self::ZoomPane => "cmd+shift+z",
-                Self::ClosePane => "cmd+w",
-                Self::CloseTab => "cmd+shift+w",
-                Self::NextTab => "cmd+shift+]",
-                Self::PrevTab => "cmd+shift+[",
-                Self::NewSession => "cmd+n",
-                Self::SyncHosts => "",
-                Self::ManageHosts => "cmd+shift+h",
-                Self::FontIncrease => "cmd+=",
-                Self::FontDecrease => "cmd+-",
-                Self::FontReset => "cmd+0",
-                Self::OpenSettings => "cmd+,",
+                Self::ActionMenu => &["cmd+shift+p"],
+                Self::ShowWaiting => &["cmd+shift+a"],
+                Self::ToggleSidebar => &["cmd+b"],
+                Self::NewTab => &["cmd+t"],
+                Self::NewFloatingPane => &["cmd+shift+f"],
+                Self::ToggleFloatPane => &["cmd+alt+f"],
+                Self::SplitRight => &["cmd+d"],
+                Self::SplitDown => &["cmd+shift+d"],
+                Self::ZoomPane => &["cmd+shift+z"],
+                Self::ClearTerminal => &["cmd+k"],
+                Self::ClosePane => &["cmd+w"],
+                Self::CloseTab => &["cmd+shift+w"],
+                Self::NextTab => &["cmd+shift+]"],
+                Self::PrevTab => &["cmd+shift+["],
+                Self::NewSession => &["cmd+n"],
+                Self::RenameSession => &[],
+                Self::RenameTab => &[],
+                Self::RenamePane => &[],
+                Self::SyncHosts => &[],
+                Self::ManageHosts => &["cmd+shift+h"],
+                Self::FontIncrease => &["cmd+="],
+                Self::FontDecrease => &["cmd+-"],
+                Self::FontReset => &["cmd+0"],
+                Self::OpenSettings => &["cmd+,"],
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
             match self {
-                Self::ActionMenu => "ctrl+shift+p",
-                Self::ShowWaiting => "ctrl+shift+a",
-                Self::ToggleSidebar => "ctrl+shift+b",
-                Self::NewTab => "ctrl+shift+t",
-                Self::SplitRight => "ctrl+shift+d",
-                Self::SplitDown => "ctrl+alt+d",
-                Self::ZoomPane => "ctrl+shift+z",
-                Self::ClosePane => "ctrl+shift+w",
-                Self::CloseTab => "ctrl+alt+w",
-                Self::NextTab => "ctrl+tab",
-                Self::PrevTab => "ctrl+shift+tab",
-                Self::NewSession => "ctrl+shift+n",
-                Self::SyncHosts => "",
-                Self::ManageHosts => "ctrl+shift+h",
-                Self::FontIncrease => "ctrl+=",
-                Self::FontDecrease => "ctrl+-",
-                Self::FontReset => "ctrl+0",
-                Self::OpenSettings => "ctrl+,",
+                Self::ActionMenu => &["ctrl+shift+p"],
+                Self::ShowWaiting => &["ctrl+shift+a"],
+                Self::ToggleSidebar => &["ctrl+shift+b"],
+                Self::NewTab => &["ctrl+shift+t"],
+                Self::NewFloatingPane => &["ctrl+shift+f"],
+                Self::ToggleFloatPane => &["ctrl+alt+f"],
+                Self::SplitRight => &["ctrl+shift+d"],
+                Self::SplitDown => &["ctrl+alt+d"],
+                Self::ZoomPane => &["ctrl+shift+z"],
+                Self::ClearTerminal => &["ctrl+shift+k"],
+                Self::ClosePane => &["ctrl+shift+w"],
+                Self::CloseTab => &["ctrl+alt+w"],
+                Self::NextTab => &["ctrl+tab"],
+                Self::PrevTab => &["ctrl+shift+tab"],
+                Self::NewSession => &["ctrl+shift+n"],
+                Self::RenameSession => &[],
+                Self::RenameTab => &[],
+                Self::RenamePane => &[],
+                Self::SyncHosts => &[],
+                Self::ManageHosts => &["ctrl+shift+h"],
+                Self::FontIncrease => &["ctrl+="],
+                Self::FontDecrease => &["ctrl+-"],
+                Self::FontReset => &["ctrl+0"],
+                Self::OpenSettings => &["ctrl+,"],
             }
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn default_shortcut(self) -> &'static str {
+        self.default_shortcuts().first().copied().unwrap_or("")
     }
 }
 
@@ -504,36 +567,79 @@ impl Shortcut {
     }
 
     pub fn matches_keystroke(&self, ks: &gpui::Keystroke) -> bool {
-        let k = ks.key.to_ascii_lowercase();
-        let key_match = self.key == k || (self.key == "=" && k == "+");
-        key_match
+        let raw_k = ks.key.to_ascii_lowercase();
+        // On macOS, GPUI collapses Shift+symbol keystrokes into the shifted symbol with
+        // `modifiers.shift = false` (e.g. `Cmd+Shift+[` arrives as `platform: true, shift: false, key: "{"`).
+        let (eff_key, eff_shift) = match unshifted_symbol(&raw_k) {
+            Some(base) => (base, true),
+            None => (raw_k.as_str(), ks.modifiers.shift),
+        };
+        let (self_key, self_shift) = match unshifted_symbol(&self.key) {
+            Some(base) => (base, true),
+            None => (self.key.as_str(), self.shift),
+        };
+        let key_and_shift_match = (self_key == eff_key && self_shift == eff_shift)
+            // Allow both `Cmd+=` and `Cmd+Shift+=` (`Cmd++`) to match `cmd+=` (FontIncrease).
+            || (self.key == "=" && !self.shift && eff_key == "=" && eff_shift);
+        key_and_shift_match
             && self.platform == ks.modifiers.platform
             && self.control == ks.modifiers.control
             && self.alt == ks.modifiers.alt
-            && self.shift == ks.modifiers.shift
     }
 
     /// Build a recordable shortcut from a GPUI keystroke (requires at least one modifier or F-key).
     pub fn from_keystroke(ks: &gpui::Keystroke) -> Option<Self> {
-        let key = ks.key.to_ascii_lowercase();
+        let raw_key = ks.key.to_ascii_lowercase();
         if matches!(
-            key.as_str(),
+            raw_key.as_str(),
             "" | "shift" | "control" | "ctrl" | "alt" | "option" | "platform" | "super" | "cmd" | "meta"
         ) {
             return None;
         }
-        let is_fn_key = key.starts_with('f') && key[1..].parse::<u8>().is_ok();
+        let is_fn_key = raw_key.starts_with('f') && raw_key[1..].parse::<u8>().is_ok();
         let has_mod = ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt;
         if !has_mod && !is_fn_key {
             return None;
         }
+        let (key, shift) = match unshifted_symbol(&raw_key) {
+            Some(base) => (base.to_string(), true),
+            None => (raw_key, ks.modifiers.shift),
+        };
         Some(Self {
             platform: ks.modifiers.platform,
             control: ks.modifiers.control,
             alt: ks.modifiers.alt,
-            shift: ks.modifiers.shift,
+            shift,
             key,
         })
+    }
+}
+
+/// Map a shifted US-QWERTY symbol produced by GPUI on macOS back to its base key.
+fn unshifted_symbol(key: &str) -> Option<&'static str> {
+    match key {
+        "{" => Some("["),
+        "}" => Some("]"),
+        "+" => Some("="),
+        "_" => Some("-"),
+        "|" => Some("\\"),
+        ":" => Some(";"),
+        "\"" => Some("'"),
+        "<" => Some(","),
+        ">" => Some("."),
+        "?" => Some("/"),
+        "~" => Some("`"),
+        "!" => Some("1"),
+        "@" => Some("2"),
+        "#" => Some("3"),
+        "$" => Some("4"),
+        "%" => Some("5"),
+        "^" => Some("6"),
+        "&" => Some("7"),
+        "*" => Some("8"),
+        "(" => Some("9"),
+        ")" => Some("0"),
+        _ => None,
     }
 }
 
@@ -544,7 +650,11 @@ impl AppConfig {
         if let Some(specs) = self.keybindings.get(action.id()) {
             specs.iter().filter_map(|s| Shortcut::parse(s)).collect()
         } else {
-            Shortcut::parse(action.default_shortcut()).into_iter().collect()
+            action
+                .default_shortcuts()
+                .iter()
+                .filter_map(|s| Shortcut::parse(s))
+                .collect()
         }
     }
 
@@ -911,6 +1021,22 @@ mod tests {
         let parsed: AppConfig = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.shortcuts_for(AppAction::NewTab), vec![Shortcut::parse("cmd+k").unwrap()]);
         assert!(parsed.shortcuts_for(AppAction::ClosePane).is_empty());
+
+        // Last active selection & copy_on_select round-trip cleanly through config JSON
+        let mut with_last = AppConfig::default();
+        assert!(with_last.copy_on_select);
+        with_last.copy_on_select = false;
+        with_last.last_host_id = Some("local".into());
+        with_last.last_session_id = Some("sess-1".into());
+        with_last.last_window_id = Some("win-2".into());
+        with_last.last_block_id = Some("blk-3".into());
+        let json = serde_json::to_string(&with_last).unwrap();
+        let restored: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(!restored.copy_on_select);
+        assert_eq!(restored.last_host_id.as_deref(), Some("local"));
+        assert_eq!(restored.last_session_id.as_deref(), Some("sess-1"));
+        assert_eq!(restored.last_window_id.as_deref(), Some("win-2"));
+        assert_eq!(restored.last_block_id.as_deref(), Some("blk-3"));
     }
 
     #[test]
@@ -946,5 +1072,66 @@ mod tests {
             crate::ui::theme::Theme::resolve("light", "catppuccin-latte", "gruvbox-dark", true).id,
             "catppuccin-latte"
         );
+    }
+
+    #[test]
+    fn matches_macos_shifted_brackets_and_action_menu_shortcuts() {
+        let cfg = AppConfig::default();
+
+        // GPUI on macOS sends `Cmd+Shift+[` as `platform: true, shift: false, key: "{"`
+        let ks_prev_macos = gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                platform: true,
+                shift: false,
+                ..Default::default()
+            },
+            key: "{".into(),
+            key_char: None,
+        };
+        let ks_next_macos = gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                platform: true,
+                shift: false,
+                ..Default::default()
+            },
+            key: "}".into(),
+            key_char: None,
+        };
+        let sc_prev = Shortcut::parse("cmd+shift+[").unwrap();
+        let sc_next = Shortcut::parse("cmd+shift+]").unwrap();
+        assert!(sc_prev.matches_keystroke(&ks_prev_macos));
+        assert!(sc_next.matches_keystroke(&ks_next_macos));
+        assert_eq!(Shortcut::from_keystroke(&ks_prev_macos), Some(sc_prev.clone()));
+        assert_eq!(Shortcut::from_keystroke(&ks_next_macos), Some(sc_next.clone()));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(cfg.match_action(&ks_prev_macos), Some(AppAction::PrevTab));
+            assert_eq!(cfg.match_action(&ks_next_macos), Some(AppAction::NextTab));
+
+            let ks_cmd_shift_p = gpui::Keystroke {
+                modifiers: gpui::Modifiers {
+                    platform: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                key: "p".into(),
+                key_char: None,
+            };
+            let ks_cmd_k = gpui::Keystroke {
+                modifiers: gpui::Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
+                key: "k".into(),
+                key_char: None,
+            };
+            assert_eq!(cfg.match_action(&ks_cmd_shift_p), Some(AppAction::ActionMenu));
+            assert_eq!(cfg.match_action(&ks_cmd_k), Some(AppAction::ClearTerminal));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cfg;
+        }
     }
 }

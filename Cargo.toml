@@ -1,9 +1,13 @@
 [package]
-name = "retty"
+name = "Retty"
 version = "0.1.0"
 edition = "2021"
 description = "A native macOS & Windows GPUI + libghostty client for Rex with a 3-level Host/Session → Horizontal Tabs → Split Panes workspace"
 license = "Apache-2.0"
+
+[[bin]]
+name = "Retty"
+path = "src/main.rs"
 
 [dependencies]
 gpui = "0.3.0"
@@ -15,7 +19,7 @@ base64 = "0.22"
 dirs = "6"
 futures-util = "0.3"
 http = "1"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

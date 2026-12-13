@@ -101,6 +101,28 @@ pub fn compute_reorder_before(
     Some(ordered_ids.get(slot).cloned())
 }
 
+/// Directional drag-to-sort helper: dragging an item forward/downward onto a later target inserts
+/// AFTER that target (so dragging onto the last item moves it to the very end, returning `Some(None)`),
+/// while dragging backward/upward onto an earlier target inserts BEFORE it.
+pub fn should_insert_after(ordered_ids: &[String], dragged_id: &str, target_id: &str) -> bool {
+    match (
+        ordered_ids.iter().position(|id| id == dragged_id),
+        ordered_ids.iter().position(|id| id == target_id),
+    ) {
+        (Some(d), Some(t)) => d < t,
+        _ => false,
+    }
+}
+
+pub fn compute_smart_reorder_before(
+    ordered_ids: &[String],
+    dragged_id: &str,
+    target_id: &str,
+) -> Option<Option<String>> {
+    let insert_after = should_insert_after(ordered_ids, dragged_id, target_id);
+    compute_reorder_before(ordered_ids, dragged_id, target_id, insert_after)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +135,12 @@ mod tests {
         assert_eq!(compute_reorder_before(&ids, "a", "d", true), Some(None));
         assert_eq!(compute_reorder_before(&ids, "d", "a", false), Some(Some("a".into())));
         assert_eq!(compute_reorder_before(&ids, "c", "b", true), None);
+
+        // Smart directional reorder: dragging any item onto the last item moves it to the end (`None`)
+        assert_eq!(compute_smart_reorder_before(&ids, "a", "d"), Some(None));
+        assert_eq!(compute_smart_reorder_before(&ids, "c", "d"), Some(None));
+        assert_eq!(compute_smart_reorder_before(&ids, "a", "b"), Some(Some("c".into())));
+        assert_eq!(compute_smart_reorder_before(&ids, "d", "a"), Some(Some("a".into())));
+        assert_eq!(compute_smart_reorder_before(&ids, "c", "b"), Some(Some("b".into())));
     }
 }

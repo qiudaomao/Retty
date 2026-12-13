@@ -406,3 +406,14 @@ pub fn stacked_program_badges(
     let plain_fg = if theme.dark { 0xE2E5EC } else { 0x3B3F47 };
     crate::ui::glyphs::rex_stacked_icons(programs, size_px, ring_bg, plain_bg, plain_fg, fill_duplicates)
 }
+
+/// Vertically stacked Rex program icons (max 3, agent-priority) in a fixed-width sidebar column
+/// so every session title aligns cleanly on the left edge.
+pub fn vertical_session_badges(
+    programs: &[String],
+    theme: &Theme,
+) -> impl IntoElement {
+    let plain_bg = if theme.dark { 0x34363A } else { 0xE4E6EB };
+    let plain_fg = if theme.dark { 0xE2E5EC } else { 0x3B3F47 };
+    crate::ui::glyphs::rex_vertical_stacked_icons(programs, 28.0, theme.dark, plain_bg, plain_fg)
+}

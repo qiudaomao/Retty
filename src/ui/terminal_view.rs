@@ -1,5 +1,6 @@
 use crate::rex::data::{LiveTerminalState, StreamStatus};
-use crate::state::host::{Backend, HostCommand};
+use crate::state::host::{Backend, FileAttachment, HostCommand};
+use crate::ui::i18n::Lang;
 use crate::ui::theme::Theme;
 use crate::vt::ffi::RETTY_FLAG_WIDE;
 use crate::vt::{
@@ -9,16 +10,18 @@ use crate::vt::{
 };
 use gpui::{
     bounds, canvas, div, fill, outline, point, prelude::*, px, rgb, rgba, size, BorderStyle,
-    Bounds, ContentMask, Context, Corners, ElementInputHandler, EntityInputHandler, FocusHandle,
-    Focusable, Font, FontFallbacks, FontStyle, FontWeight, Hsla, IntoElement, KeyDownEvent,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    RenderImage, ScrollDelta, ScrollEvent, SharedString, StrikethroughStyle, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window,
+    Bounds, ClipboardEntry, ContentMask, Context, Corners, ElementInputHandler, EntityInputHandler,
+    ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontStyle, FontWeight, Hsla,
+    ImageFormat, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
+    StrikethroughStyle, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Default)]
 struct CanvasMetrics {
@@ -59,10 +62,16 @@ pub struct TerminalView {
     pub font_size: f32,
     pub font_family: SharedString,
     pub theme: Theme,
+    pub lang: Lang,
+    pub copy_on_select: bool,
     pub focused_pane: bool,
 
     last_sent_size: Option<(u16, u16)>,
+    pending_resize: Option<(u16, u16, u32, u32)>,
+    resize_task: Option<Task<()>>,
     was_live: bool,
+    was_window_active: bool,
+    last_stream_gen: u64,
     metrics: CanvasMetrics,
     scroll_accum: f32,
     pressed_button: Option<MouseButton>,
@@ -85,6 +94,8 @@ impl TerminalView {
         font_size: f32,
         font_family: String,
         theme: Theme,
+        lang: Lang,
+        copy_on_select: bool,
         focused_pane: bool,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -100,9 +111,15 @@ impl TerminalView {
             font_size,
             font_family: font_family.into(),
             theme,
+            lang,
+            copy_on_select,
             focused_pane,
             last_sent_size: None,
+            pending_resize: None,
+            resize_task: None,
             was_live: false,
+            was_window_active: false,
+            last_stream_gen: 0,
             metrics: CanvasMetrics::default(),
             scroll_accum: 0.0,
             pressed_button: None,
@@ -124,8 +141,44 @@ impl TerminalView {
     }
 
     pub fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
-        if let Some(item) = cx.read_from_clipboard() {
-            if let Some(text) = item.text() {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+
+        // 1. Prioritize copied files (e.g. Finder Cmd+C / Explorer Ctrl+C), since macOS pasteboard
+        //    also includes a plain-text filename alongside NSFilenamesPboardType.
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in &item.entries {
+            if let ClipboardEntry::ExternalPaths(ep) = entry {
+                paths.extend(ep.0.iter().cloned());
+            }
+        }
+        if !paths.is_empty() {
+            self.attach_external_paths(paths, cx);
+            return;
+        }
+
+        // 2. Next, check for in-memory clipboard images (screenshots, browser Copy Image, Preview).
+        for entry in &item.entries {
+            if let ClipboardEntry::Image(img) = entry {
+                if let Some((name, bytes)) = normalize_clipboard_image(img) {
+                    self.state.scroll_bottom();
+                    self.selection = None;
+                    self.backend.send(HostCommand::AttachFiles {
+                        host_id: self.host_id.clone(),
+                        session_id: self.session_id.clone(),
+                        block_id: self.block_id.clone(),
+                        items: vec![FileAttachment::Bytes { name, bytes }],
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        // 3. Fall back to plain text paste.
+        if let Some(text) = item.text() {
+            if !text.is_empty() {
                 self.state.scroll_bottom();
                 self.selection = None;
                 self.backend.send(HostCommand::PasteBlock {
@@ -138,16 +191,75 @@ impl TerminalView {
         }
     }
 
-    pub fn sync_appearance(&mut self, font_size: f32, font_family: &str, theme: Theme, focused_pane: bool) {
+    pub fn attach_external_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let items: Vec<FileAttachment> = paths
+            .into_iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(FileAttachment::LocalPath)
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        self.state.scroll_bottom();
+        self.selection = None;
+        self.backend.send(HostCommand::AttachFiles {
+            host_id: self.host_id.clone(),
+            session_id: self.session_id.clone(),
+            block_id: self.block_id.clone(),
+            items,
+        });
+        cx.notify();
+    }
+
+    pub fn invalidate_size(&mut self) {
+        self.last_sent_size = None;
+        self.pending_resize = None;
+        self.resize_task = None;
+    }
+
+    pub fn sync_appearance(
+        &mut self,
+        font_size: f32,
+        font_family: &str,
+        theme: Theme,
+        lang: Lang,
+        copy_on_select: bool,
+        focused_pane: bool,
+    ) {
         let font_changed =
             (self.font_size - font_size).abs() > 0.01 || self.font_family.as_ref() != font_family;
         if font_changed || (focused_pane && !self.focused_pane) {
-            self.last_sent_size = None;
+            self.invalidate_size();
         }
         self.font_size = font_size;
         self.font_family = SharedString::from(font_family.to_string());
         self.theme = theme;
+        self.lang = lang;
+        self.copy_on_select = copy_on_select;
         self.focused_pane = focused_pane;
+    }
+
+    pub fn take_over_size(&mut self, cx: &mut Context<Self>) {
+        let cols = self.metrics.fit_cols;
+        let rows = self.metrics.fit_rows;
+        if cols < 4 || rows < 2 {
+            return;
+        }
+        let cell_w = self.metrics.cell_w.round().max(1.0) as u32;
+        let cell_h = self.metrics.cell_h.round().max(1.0) as u32;
+        self.last_sent_size = Some((cols, rows));
+        self.pending_resize = None;
+        self.resize_task = None;
+        self.backend.send(HostCommand::TakeOverBlock {
+            host_id: self.host_id.clone(),
+            session_id: self.session_id.clone(),
+            block_id: self.block_id.clone(),
+            cols,
+            rows,
+            cell_w,
+            cell_h,
+        });
+        cx.notify();
     }
 
     fn send_bytes(&self, bytes: &[u8]) {
@@ -217,11 +329,25 @@ impl TerminalView {
     fn handle_mouse_down(&mut self, button: MouseButton, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         self.backend.mark_seen(&self.host_id, &self.block_id);
-        self.backend.send(HostCommand::OwnBlock {
-            host_id: self.host_id.clone(),
-            session_id: self.session_id.clone(),
-            block_id: self.block_id.clone(),
-        });
+        // Clicking the terminal takes over ownership & immediately fits to Retty's local pane size.
+        if self.metrics.fit_cols >= 4 && self.metrics.fit_rows >= 2 {
+            let frame = self.state.snapshot_frame();
+            if (frame.cols, frame.rows) != (self.metrics.fit_cols, self.metrics.fit_rows) {
+                self.take_over_size(cx);
+            } else {
+                self.backend.send(HostCommand::OwnBlock {
+                    host_id: self.host_id.clone(),
+                    session_id: self.session_id.clone(),
+                    block_id: self.block_id.clone(),
+                });
+            }
+        } else {
+            self.backend.send(HostCommand::OwnBlock {
+                host_id: self.host_id.clone(),
+                session_id: self.session_id.clone(),
+                block_id: self.block_id.clone(),
+            });
+        }
         self.pressed_button = Some(button);
 
         if self.state.mouse_tracking() && !ev.modifiers.shift {
@@ -237,18 +363,27 @@ impl TerminalView {
         }
     }
 
+    fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        self.selecting = false;
+        if let Some((a, b)) = self.selection {
+            if a == b {
+                self.selection = None;
+            } else if self.copy_on_select {
+                let frame = self.state.snapshot_frame();
+                let text = frame.range_text(a, b);
+                if !text.is_empty() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+            }
+        }
+    }
+
     fn handle_mouse_up(&mut self, button: MouseButton, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let was_pressed = self.pressed_button.take();
         if self.state.mouse_tracking() && !ev.modifiers.shift {
             self.send_mouse_to_terminal(1, Self::ghostty_button(button), &ev.modifiers, false, ev.position);
         } else if self.selecting && was_pressed == Some(MouseButton::Left) {
-            self.selecting = false;
-            // Clear single-cell non-drag click selection
-            if let Some((a, b)) = self.selection {
-                if a == b {
-                    self.selection = None;
-                }
-            }
+            self.finish_selection(cx);
             cx.notify();
         }
     }
@@ -262,11 +397,18 @@ impl TerminalView {
                 .map(Self::ghostty_button)
                 .unwrap_or(0);
             self.send_mouse_to_terminal(2, btn, &ev.modifiers, any_pressed, ev.position);
-        } else if self.selecting && ev.pressed_button == Some(MouseButton::Left) {
-            let (_, _, col, row) = self.metrics.hit_test(ev.position);
-            let abs_row = row.saturating_add(self.metrics.row_start);
-            if let Some((anchor, _)) = self.selection {
-                self.selection = Some((anchor, (col, abs_row)));
+        } else if self.selecting {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                let (_, _, col, row) = self.metrics.hit_test(ev.position);
+                let abs_row = row.saturating_add(self.metrics.row_start);
+                if let Some((anchor, _)) = self.selection {
+                    self.selection = Some((anchor, (col, abs_row)));
+                    cx.notify();
+                }
+            } else {
+                // Mouse button was released outside the terminal bounds — finalize & copy if enabled.
+                self.pressed_button = None;
+                self.finish_selection(cx);
                 cx.notify();
             }
         }
@@ -318,7 +460,25 @@ impl TerminalView {
         let (gkey, unshifted) = map_gpui_key(&ks.key);
         let mods = Self::mods_bits(&ks.modifiers);
 
-        let utf8_str = ks.key_char.as_deref().unwrap_or("");
+        // Per Ghostty's key_event contract, do NOT pass control characters (`\r`, `\t`, `\x1b`,
+        // `\x7f`, etc.) or macOS PUA function-key codepoints as `utf8`, and NEVER mark `Shift`
+        // as consumed for functional keys (otherwise `Shift+Enter` collapses to plain `\r` instead
+        // of Kitty CSI u `\x1b[13;2u` and `Shift+Tab` breaks).
+        let raw_utf8 = ks.key_char.as_deref().unwrap_or("");
+        let is_named_non_text = matches!(
+            ks.key.to_ascii_lowercase().as_str(),
+            "enter" | "return" | "tab" | "escape" | "backspace" | "delete" | "space"
+        );
+        let is_printable_utf8 = !raw_utf8.is_empty()
+            && !raw_utf8.chars().any(|c| {
+                let cp = c as u32;
+                c.is_control() || (0xF700..=0xF8FF).contains(&cp)
+            });
+        let utf8_str = if !is_named_non_text && is_printable_utf8 {
+            raw_utf8
+        } else {
+            ""
+        };
         let consumed = if ks.modifiers.shift && !utf8_str.is_empty() && !ks.modifiers.control && !ks.modifiers.alt {
             1 << 0
         } else {
@@ -327,7 +487,20 @@ impl TerminalView {
 
         if gkey != 0 {
             if let Some(encoded) = self.state.encode_key(gkey, mods, consumed, utf8_str, unshifted) {
-                self.send_bytes(&encoded);
+                // In Kitty keyboard mode (`\x1b[13;2u`) and modifyOtherKeys (`\x1b[27;2;13~`),
+                // libghostty-vt already encodes Shift+Enter distinctly. When a program/shell has
+                // neither mode active and Ghostty falls back to plain `\r`, emit `\x1b\r` so
+                // coding agents (Claude Code, OpenCode, Codex, Antigravity) still insert a newline.
+                let is_shift_enter = ks.modifiers.shift
+                    && !ks.modifiers.control
+                    && !ks.modifiers.alt
+                    && !ks.modifiers.platform
+                    && (ks.key.eq_ignore_ascii_case("enter") || ks.key.eq_ignore_ascii_case("return"));
+                if is_shift_enter && encoded == b"\r" {
+                    self.send_bytes(b"\x1b\r");
+                } else {
+                    self.send_bytes(&encoded);
+                }
                 cx.stop_propagation();
                 return;
             }
@@ -375,35 +548,88 @@ impl TerminalView {
         }
     }
 
-    fn sync_size_with_rex(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32, is_live: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn sync_size_with_rex(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_w: u32,
+        cell_h: u32,
+        is_live: bool,
+        is_window_active: bool,
+        stream_gen: u64,
+        frame_cols: u16,
+        frame_rows: u16,
+        cx: &mut Context<Self>,
+    ) {
         if cols < 4 || rows < 2 {
             return;
         }
-        if is_live && !self.was_live {
-            self.last_sent_size = None;
+        self.state.set_desired_size(cols, rows);
+
+        let became_live = is_live && !self.was_live;
+        let stream_reset = stream_gen != self.last_stream_gen && (frame_cols, frame_rows) != (cols, rows);
+        let window_activated =
+            is_window_active && !self.was_window_active && (frame_cols, frame_rows) != (cols, rows);
+        if became_live || stream_reset || window_activated {
+            self.invalidate_size();
         }
         self.was_live = is_live;
+        self.was_window_active = is_window_active;
+        self.last_stream_gen = stream_gen;
+
         if !is_live {
             return;
         }
         if self.last_sent_size == Some((cols, rows)) {
+            self.pending_resize = None;
+            self.resize_task = None;
             return;
         }
-        self.last_sent_size = Some((cols, rows));
-        self.backend.send(HostCommand::OwnBlock {
-            host_id: self.host_id.clone(),
-            session_id: self.session_id.clone(),
-            block_id: self.block_id.clone(),
-        });
-        self.backend.send(HostCommand::ResizeBlock {
-            host_id: self.host_id.clone(),
-            session_id: self.session_id.clone(),
-            block_id: self.block_id.clone(),
-            cols,
-            rows,
-            cell_w,
-            cell_h,
-        });
+
+        // Send immediately on first fit / tab switch / reconnect / activation so there is zero lag.
+        if self.last_sent_size.is_none() {
+            self.last_sent_size = Some((cols, rows));
+            self.pending_resize = None;
+            self.resize_task = None;
+            self.backend.send(HostCommand::ResizeBlock {
+                host_id: self.host_id.clone(),
+                session_id: self.session_id.clone(),
+                block_id: self.block_id.clone(),
+                cols,
+                rows,
+                cell_w,
+                cell_h,
+            });
+            return;
+        }
+
+        // Debounce continuous size changes (window drag-resize, pane enter/zoom animation)
+        // so we don't flood the remote PTY or SSH tunnel with intermediate SIGWINCHs.
+        if self.pending_resize == Some((cols, rows, cell_w, cell_h)) && self.resize_task.is_some() {
+            return;
+        }
+        self.pending_resize = Some((cols, rows, cell_w, cell_h));
+        self.resize_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(60)).await;
+            let _ = this.update(cx, |view, _| {
+                if let Some((c, r, cw, ch)) = view.pending_resize.take() {
+                    view.resize_task = None;
+                    if view.last_sent_size != Some((c, r)) {
+                        view.last_sent_size = Some((c, r));
+                        view.backend.send(HostCommand::ResizeBlock {
+                            host_id: view.host_id.clone(),
+                            session_id: view.session_id.clone(),
+                            block_id: view.block_id.clone(),
+                            cols: c,
+                            rows: r,
+                            cell_w: cw,
+                            cell_h: ch,
+                        });
+                    }
+                }
+            });
+        }));
     }
 
     /// Resolve (or upload & cache) a GPUI `RenderImage` for each visible Kitty Graphics placement.
@@ -528,7 +754,11 @@ impl EntityInputHandler for TerminalView {
         let ch = self.metrics.cell_h.max(16.0);
         let cx_px = ox + frame.cursor_x as f32 * cw;
         let cy_px = oy + frame.cursor_y.saturating_sub(self.metrics.row_start) as f32 * ch;
-        Some(bounds(point(px(cx_px), px(cy_px)), size(px(cw), px(ch))))
+        let is_wide = frame
+            .cell(frame.cursor_x, frame.cursor_y)
+            .is_some_and(|c| (c.flags & RETTY_FLAG_WIDE) != 0);
+        let cursor_w = if is_wide { cw * 2.0 } else { cw };
+        Some(bounds(point(px(cx_px), px(cy_px)), size(px(cursor_w), px(ch))))
     }
 
     fn character_index_for_point(
@@ -546,10 +776,13 @@ impl Render for TerminalView {
         let frame = self.state.snapshot_frame();
         let kitty_draw = self.resolve_kitty_images(&frame.images);
         let status = self.state.status();
+        let upload_status = self.state.upload_status();
+        let stream_gen = self.state.stream_gen();
         let is_live = status == StreamStatus::Live;
         let font_size = px(self.font_size);
         let theme = self.theme;
-        let is_focused = window.is_window_active() && (self.focus_handle.is_focused(window) || self.focused_pane);
+        let window_active = window.is_window_active();
+        let is_focused = window_active && (self.focus_handle.is_focused(window) || self.focused_pane);
         let scrolled_back = !frame.viewport_active && frame.scrollback_rows > 0;
         let selection = self.selection;
         let marked_text = self.marked_text.clone();
@@ -579,6 +812,25 @@ impl Render for TerminalView {
             fallbacks: Some(cjk_fallbacks),
             weight: FontWeight::NORMAL,
             style: FontStyle::Normal,
+        };
+
+        let lang = self.lang;
+        let size_mismatch = is_live
+            && self.metrics.fit_cols >= 4
+            && self.metrics.fit_rows >= 2
+            && self.pending_resize.is_none()
+            && (frame.cols != self.metrics.fit_cols || frame.rows != self.metrics.fit_rows);
+        let mismatch_cols = frame.cols;
+        let mismatch_rows = frame.rows;
+        let pill_bg = if theme.dark {
+            rgba((theme.sidebar_active << 8) | 0xEB)
+        } else {
+            rgba((theme.sidebar_hover << 8) | 0xEC)
+        };
+        let pill_hover_bg = if theme.dark {
+            rgb(theme.sidebar_hover)
+        } else {
+            rgb(theme.sidebar_active)
         };
 
         div()
@@ -613,6 +865,9 @@ impl Render for TerminalView {
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_scroll(cx.listener(Self::handle_scroll))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.bg(rgba((theme.accent << 8) | 0x12))
+            })
             .child(
                 canvas(
                     move |canvas_bounds: Bounds<Pixels>, window: &mut Window, cx: &mut gpui::App| {
@@ -637,6 +892,8 @@ impl Render for TerminalView {
                         let avail_h = (f32::from(canvas_bounds.size.height) - pad_y * 2.0).max(cell_h);
                         let fit_cols = (avail_w / cell_w).floor().clamp(4.0, 400.0) as u16;
                         let fit_rows = (avail_h / cell_h).floor().clamp(2.0, 200.0) as u16;
+                        let extra_x = (avail_w - fit_cols as f32 * cell_w).max(0.0);
+                        let eff_pad_x = pad_x + (extra_x * 0.5).floor();
                         let row_start = if frame.viewport_active && frame.rows > fit_rows && frame.cursor_y >= fit_rows {
                             (frame.cursor_y + 1).saturating_sub(fit_rows)
                         } else {
@@ -648,13 +905,13 @@ impl Render for TerminalView {
                             origin_y: f32::from(canvas_bounds.origin.y),
                             cell_w,
                             cell_h,
-                            pad_x,
+                            pad_x: eff_pad_x,
                             pad_y,
                             fit_cols,
                             fit_rows,
                             row_start,
                         };
-                        entity.update(cx, |view, _| {
+                        entity.update(cx, |view, cx| {
                             view.metrics = m;
                             view.sync_size_with_rex(
                                 fit_cols,
@@ -662,6 +919,11 @@ impl Render for TerminalView {
                                 cell_w.round() as u32,
                                 cell_h.round() as u32,
                                 is_live,
+                                window_active,
+                                stream_gen,
+                                frame.cols,
+                                frame.rows,
+                                cx,
                             );
                         });
                         (m, base_font.clone())
@@ -672,21 +934,30 @@ impl Render for TerminalView {
                             ElementInputHandler::new(canvas_bounds, entity_for_paint.clone()),
                             cx,
                         );
-                        window.with_content_mask(Some(ContentMask { bounds: canvas_bounds }), |window| {
-                            let ox = m.origin_x + m.pad_x;
-                            let oy = m.origin_y + m.pad_y;
-                            let cell_w = m.cell_w;
-                            let cell_h = m.cell_h;
+                        let ox = m.origin_x + m.pad_x;
+                        let oy = m.origin_y + m.pad_y;
+                        let cell_w = m.cell_w;
+                        let cell_h = m.cell_h;
+                        let grid_clip = bounds(
+                            point(px(m.origin_x), px((oy - 1.0).max(m.origin_y))),
+                            size(
+                                canvas_bounds.size.width,
+                                px(m.fit_rows as f32 * cell_h + 2.0),
+                            ),
+                        )
+                        .intersect(&canvas_bounds);
+                        window.with_content_mask(Some(ContentMask { bounds: grid_clip }), |window| {
                             let default_fg = rgb(frame.default_fg);
                             let default_bg = rgb(frame.default_bg);
                             let visible_cols = frame.cols.min(m.fit_cols);
                             let row_start = m.row_start;
+                            let row_end = frame.rows.min(row_start.saturating_add(m.fit_rows));
 
                             // 0. Kitty Graphics BELOW_BACKGROUND (layer 0)
                             paint_kitty_layer(&kitty_draw, 0, ox, oy, cell_w, cell_h, row_start, window);
 
                             // 1. Per-cell custom / inverse backgrounds (run-merged)
-                            for row in row_start..frame.rows {
+                            for row in row_start..row_end {
                                 let y = oy + (row - row_start) as f32 * cell_h;
                                 let mut col = 0u16;
                                 while col < visible_cols {
@@ -719,26 +990,28 @@ impl Render for TerminalView {
                             paint_kitty_layer(&kitty_draw, 1, ox, oy, cell_w, cell_h, row_start, window);
 
                             // 1c. Drag text selection highlight
-                            if let Some((a, b)) = selection {
-                                if a != b {
-                                    let ((sc, sr), (ec, er)) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
-                                    let sel_color: Hsla = rgba((theme.accent << 8) | 0x44).into();
-                                    for row in sr.max(row_start)..=er.min(frame.rows.saturating_sub(1)) {
-                                        let c0 = if row == sr { sc } else { 0 };
-                                        let c1 = if row == er {
-                                            ec.min(visible_cols.saturating_sub(1))
-                                        } else {
-                                            visible_cols.saturating_sub(1)
-                                        };
-                                        if c1 >= c0 {
-                                            let y = oy + (row - row_start) as f32 * cell_h;
-                                            window.paint_quad(fill(
-                                                bounds(
-                                                    point(px(ox + c0 as f32 * cell_w), px(y)),
-                                                    size(px((c1 - c0 + 1) as f32 * cell_w), px(cell_h)),
-                                                ),
-                                                sel_color,
-                                            ));
+                            if row_end > row_start {
+                                if let Some((a, b)) = selection {
+                                    if a != b {
+                                        let ((sc, sr), (ec, er)) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
+                                        let sel_color: Hsla = rgba((theme.accent << 8) | 0x44).into();
+                                        for row in sr.max(row_start)..=er.min(row_end.saturating_sub(1)) {
+                                            let c0 = if row == sr { sc } else { 0 };
+                                            let c1 = if row == er {
+                                                ec.min(visible_cols.saturating_sub(1))
+                                            } else {
+                                                visible_cols.saturating_sub(1)
+                                            };
+                                            if c1 >= c0 {
+                                                let y = oy + (row - row_start) as f32 * cell_h;
+                                                window.paint_quad(fill(
+                                                    bounds(
+                                                        point(px(ox + c0 as f32 * cell_w), px(y)),
+                                                        size(px((c1 - c0 + 1) as f32 * cell_w), px(cell_h)),
+                                                    ),
+                                                    sel_color,
+                                                ));
+                                            }
                                         }
                                     }
                                 }
@@ -748,7 +1021,7 @@ impl Render for TerminalView {
                             let mut seg_text = String::with_capacity(visible_cols as usize + 16);
                             let mut seg_runs: Vec<TextRun> = Vec::with_capacity(16);
 
-                            for row in row_start..frame.rows {
+                            for row in row_start..row_end {
                                 let y = oy + (row - row_start) as f32 * cell_h;
                                 let mut col = 0u16;
                                 while col < visible_cols {
@@ -844,11 +1117,16 @@ impl Render for TerminalView {
                             if frame.cursor_visible
                                 && frame.cursor_x < visible_cols
                                 && frame.cursor_y >= row_start
-                                && frame.cursor_y < frame.rows
+                                && frame.cursor_y < row_end
                             {
                                 let cx_px = ox + frame.cursor_x as f32 * cell_w;
                                 let cy_px = oy + (frame.cursor_y - row_start) as f32 * cell_h;
-                                let block_rect = bounds(point(px(cx_px), px(cy_px)), size(px(cell_w), px(cell_h)));
+                                let cursor_is_wide = frame
+                                    .cell(frame.cursor_x, frame.cursor_y)
+                                    .is_some_and(|c| (c.flags & RETTY_FLAG_WIDE) != 0)
+                                    && frame.cursor_x.saturating_add(1) < visible_cols;
+                                let cursor_w = if cursor_is_wide { cell_w * 2.0 } else { cell_w };
+                                let block_rect = bounds(point(px(cx_px), px(cy_px)), size(px(cursor_w), px(cell_h)));
                                 if let Some(ref preedit) = marked_text {
                                     let run = TextRun {
                                         len: preedit.len(),
@@ -883,7 +1161,7 @@ impl Render for TerminalView {
                                     let cursor_color: Hsla = rgba((frame.cursor_rgb << 8) | 0xCC).into();
                                     let rect = match frame.cursor_style {
                                         0 => bounds(point(px(cx_px), px(cy_px + 1.0)), size(px(2.0), px(cell_h - 2.0))),
-                                        2 => bounds(point(px(cx_px), px(cy_px + cell_h - 2.0)), size(px(cell_w), px(2.0))),
+                                        2 => bounds(point(px(cx_px), px(cy_px + cell_h - 2.0)), size(px(cursor_w), px(2.0))),
                                         _ => block_rect,
                                     };
                                     window.paint_quad(fill(rect, cursor_color));
@@ -896,10 +1174,22 @@ impl Render for TerminalView {
             )
             .when(status != StreamStatus::Live, |el| {
                 let msg = match &status {
-                    StreamStatus::Connecting => "Connecting…".to_string(),
-                    StreamStatus::Reconnecting(d) => format!("Reconnecting ({d})…"),
-                    StreamStatus::Ended => "Pane closed".to_string(),
-                    StreamStatus::Failed(d) => format!("Stream failed: {d}"),
+                    StreamStatus::Connecting => lang.pick("Connecting…", "正在连接…").to_string(),
+                    StreamStatus::Reconnecting(d) => {
+                        if lang == Lang::Zh {
+                            format!("正在重连（{d}）…")
+                        } else {
+                            format!("Reconnecting ({d})…")
+                        }
+                    }
+                    StreamStatus::Ended => lang.pick("Pane closed", "窗格已关闭").to_string(),
+                    StreamStatus::Failed(d) => {
+                        if lang == Lang::Zh {
+                            format!("数据流失败：{d}")
+                        } else {
+                            format!("Stream failed: {d}")
+                        }
+                    }
                     StreamStatus::Live => String::new(),
                 };
                 el.child(
@@ -916,6 +1206,68 @@ impl Render for TerminalView {
                         .text_size(px(11.0))
                         .text_color(rgb(theme.text_dim))
                         .child(msg),
+                )
+            })
+            .when_some(upload_status, |el, msg| {
+                let top_offset = if status != StreamStatus::Live { 34.0 } else { 8.0 };
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(top_offset))
+                        .right(px(12.0))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(8.0))
+                        .bg(rgba((theme.sidebar_active << 8) | 0xE8))
+                        .border_1()
+                        .border_color(rgb(theme.accent))
+                        .text_size(px(11.0))
+                        .text_color(rgb(theme.text))
+                        .child(msg),
+                )
+            })
+            .when(size_mismatch, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(10.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("takeover-{}", self.block_id)))
+                                .px(px(12.0))
+                                .py(px(4.5))
+                                .rounded(px(999.0))
+                                .bg(pill_bg)
+                                .border_1()
+                                .border_color(rgb(theme.border_subtle))
+                                .shadow_xs()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pill_hover_bg))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.take_over_size(cx);
+                                }))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme.text_dim))
+                                .child(lang.pick("Sized by another client", "由其他客户端调整大小"))
+                                .child("·")
+                                .child(format!("{mismatch_cols}×{mismatch_rows}"))
+                                .child("·")
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme.text))
+                                        .child(lang.pick("Take over", "接管")),
+                                ),
+                        ),
                 )
             })
             .when(scrolled_back, |el| {
@@ -939,7 +1291,7 @@ impl Render for TerminalView {
                             this.state.scroll_bottom();
                             cx.notify();
                         }))
-                        .child("↓ Bottom"),
+                        .child(lang.pick("↓ Bottom", "↓ 底部")),
                 )
             })
     }
@@ -1061,6 +1413,37 @@ fn make_text_run(
         background_color: None,
         underline,
         strikethrough,
+    }
+}
+
+/// Convert a GPUI clipboard image into a standard `(filename, bytes)` ready for saving or uploading.
+/// TIFF / BMP images (common on macOS/Windows clipboards) are transcoded to PNG so coding agents
+/// (Claude Code, OpenCode, Codex, etc.) can always inspect them natively.
+fn normalize_clipboard_image(img: &gpui::Image) -> Option<(String, Vec<u8>)> {
+    if img.bytes.is_empty() {
+        return None;
+    }
+    let ts = crate::state::host::now_epoch_ms();
+    match img.format {
+        ImageFormat::Png => Some((format!("clipboard-{ts}.png"), img.bytes.clone())),
+        ImageFormat::Jpeg => Some((format!("clipboard-{ts}.jpg"), img.bytes.clone())),
+        ImageFormat::Webp => Some((format!("clipboard-{ts}.webp"), img.bytes.clone())),
+        ImageFormat::Gif => Some((format!("clipboard-{ts}.gif"), img.bytes.clone())),
+        ImageFormat::Svg => Some((format!("clipboard-{ts}.svg"), img.bytes.clone())),
+        ImageFormat::Tiff | ImageFormat::Bmp | ImageFormat::Ico | ImageFormat::Pnm => {
+            let decoded = match img.format {
+                ImageFormat::Tiff => image::load_from_memory_with_format(&img.bytes, image::ImageFormat::Tiff),
+                ImageFormat::Bmp => image::load_from_memory_with_format(&img.bytes, image::ImageFormat::Bmp),
+                _ => image::load_from_memory(&img.bytes),
+            }
+            .or_else(|_| image::load_from_memory(&img.bytes))
+            .ok()?;
+            let mut png_bytes = Vec::new();
+            decoded
+                .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                .ok()?;
+            Some((format!("clipboard-{ts}.png"), png_bytes))
+        }
     }
 }
 

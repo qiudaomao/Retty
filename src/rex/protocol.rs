@@ -95,14 +95,40 @@ impl BlockInfo {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
+    #[serde(default)]
+    pub layer_id: Option<String>,
     #[serde(default = "default_layer_kind")]
     pub kind: String,
+    #[serde(default)]
+    pub state: Option<String>,
     #[serde(default = "default_rect")]
     pub bounds: Vec<f64>,
     #[serde(default)]
     pub layout: Option<LayoutNode>,
     #[serde(default)]
     pub blocks: Vec<BlockInfo>,
+}
+
+impl Layer {
+    pub fn is_tiled(&self) -> bool {
+        self.kind == "tiled"
+    }
+
+    pub fn is_floating(&self) -> bool {
+        !self.is_tiled()
+    }
+
+    pub fn is_minimized(&self) -> bool {
+        self.state.as_deref() == Some("minimized")
+    }
+
+    pub fn normalized_bounds(&self) -> [f64; 4] {
+        let x = self.bounds.first().copied().unwrap_or(0.15).clamp(0.0, 0.85);
+        let y = self.bounds.get(1).copied().unwrap_or(0.12).clamp(0.0, 0.85);
+        let w = self.bounds.get(2).copied().unwrap_or(0.70).clamp(0.18, 1.0 - x);
+        let h = self.bounds.get(3).copied().unwrap_or(0.72).clamp(0.18, 1.0 - y);
+        [x, y, w, h]
+    }
 }
 
 fn default_layer_kind() -> String {
@@ -131,12 +157,37 @@ impl WindowView {
         self.blocks().into_iter().filter(|b| b.is_terminal()).collect()
     }
 
+    pub fn tiled_layer(&self) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.is_tiled())
+    }
+
     pub fn tiled_layout(&self) -> Option<&LayoutNode> {
+        self.tiled_layer()
+            .and_then(|l| l.layout.as_ref())
+            .filter(|n| !n.leaves().is_empty())
+    }
+
+    pub fn floating_layers(&self) -> Vec<&Layer> {
         self.layers
             .iter()
-            .find(|l| l.kind == "tiled")
-            .and_then(|l| l.layout.as_ref())
-            .or_else(|| self.layers.first().and_then(|l| l.layout.as_ref()))
+            .filter(|l| l.is_floating() && !l.is_minimized() && !l.blocks.is_empty())
+            .collect()
+    }
+
+    pub fn layer_of_block(&self, block_id: &str) -> Option<&Layer> {
+        self.layers
+            .iter()
+            .find(|l| l.blocks.iter().any(|b| b.block_id == block_id))
+    }
+
+    pub fn is_block_floating(&self, block_id: &str) -> bool {
+        self.layer_of_block(block_id).is_some_and(Layer::is_floating)
+    }
+
+    pub fn first_tiled_block_id(&self) -> Option<String> {
+        self.tiled_layer()
+            .and_then(|l| l.blocks.iter().find(|b| b.is_terminal()))
+            .map(|b| b.block_id.clone())
     }
 }
 

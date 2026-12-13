@@ -327,6 +327,28 @@ impl HerdrClient {
         Ok(res.text)
     }
 
+    /// Write raw file bytes beside a live terminal via `terminal.put` (max 8 MB raw).
+    /// Returns the path on the terminal's machine so the caller can paste it into the terminal.
+    pub async fn put_terminal(&self, address: &str, name: &str, bytes: &[u8]) -> Result<String> {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let val = self
+            .call(
+                "terminal.put",
+                json!({
+                    "terminal": address,
+                    "name": name,
+                    "data": data,
+                }),
+            )
+            .await?;
+        val.get("path")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .ok_or_else(|| anyhow!("terminal.put returned no path"))
+    }
+
     pub async fn run_shell(
         &self,
         cwd: Option<&str>,
