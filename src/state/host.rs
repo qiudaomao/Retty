@@ -771,10 +771,18 @@ impl Backend {
             });
             match name {
                 "title_changed" => {
-                    meta.title = data.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let t = data.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    if !t.is_empty() && t != meta.title {
+                        meta.last_activity_ms = meta.last_activity_ms.max(now);
+                    }
+                    meta.title = t.to_string();
                 }
                 "pwd_changed" => {
-                    meta.pwd = data.get("pwd").and_then(|v| v.as_str()).map(String::from);
+                    let next_pwd = data.get("pwd").and_then(|v| v.as_str()).map(String::from);
+                    if next_pwd.is_some() && next_pwd != meta.pwd {
+                        meta.last_activity_ms = meta.last_activity_ms.max(now);
+                    }
+                    meta.pwd = next_pwd;
                 }
                 "process_changed" => {
                     let fg = data.get("foreground");
@@ -783,6 +791,7 @@ impl Backend {
                     meta.argv0 = fg.and_then(|o| o.get("argv0")).and_then(|v| v.as_str()).map(String::from);
                     meta.script = fg.and_then(|o| o.get("script")).and_then(|v| v.as_str()).map(String::from);
                     meta.exited = false;
+                    meta.last_activity_ms = meta.last_activity_ms.max(now);
                 }
                 "child_exited" => {
                     meta.exited = true;

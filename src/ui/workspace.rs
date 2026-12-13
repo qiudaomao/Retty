@@ -15,6 +15,7 @@ use crate::ui::drag::{
     compute_smart_reorder_before, should_insert_after, DragGhostView, DragHost, DragPane,
     DragSession, DragTab,
 };
+use crate::ui::glyphs::SessionIconCandidate;
 use crate::ui::i18n::Lang;
 use crate::ui::icons::{
     hover_tooltip, icon_alert, icon_arrow_down, icon_arrow_up, icon_close, icon_command,
@@ -2645,15 +2646,50 @@ impl WorkspaceView {
                                     .filter_map(|m| m.top_status())
                                     .max_by_key(|s| status_rank(&s.state))
                                     .map(|s| s.state.clone());
-                                let session_programs: Vec<String> = view
-                                    .map(|v| {
-                                        v.windows
-                                            .iter()
-                                            .flat_map(|w| w.terminal_blocks())
-                                            .map(|b| program_name(host.blocks.get(&b.block_id)))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
+                                let active_wid_for_session = if is_sel {
+                                    self.selected_window_id.as_deref()
+                                } else {
+                                    view.and_then(|v| v.active_window_id.as_deref())
+                                };
+                                let mut session_icon_candidates: Vec<SessionIconCandidate> = Vec::new();
+                                if let Some(v) = view {
+                                    for w in &v.windows {
+                                        let win_is_active = active_wid_for_session
+                                            .map(|aid| aid == w.window_id)
+                                            .unwrap_or(false);
+                                        let win_focused_bid = if is_sel && win_is_active {
+                                            self.focused_block_id
+                                                .as_deref()
+                                                .or(w.focused_block_id.as_deref())
+                                        } else {
+                                            w.focused_block_id.as_deref()
+                                        };
+                                        let blocks = w.terminal_blocks();
+                                        let single = blocks.len() == 1;
+                                        for b in blocks {
+                                            let meta = host.blocks.get(&b.block_id);
+                                            let st = meta.and_then(|m| m.primary_status());
+                                            let status_priority = match st.map(|s| s.state.as_str()) {
+                                                Some("blocked") => 5,
+                                                Some("error") => 4,
+                                                Some("working") => 3,
+                                                Some("done" | "idle") => 2,
+                                                _ => 0,
+                                            };
+                                            let last_activity_ms = meta
+                                                .map(|m| m.status_updated_ms().max(m.last_activity_ms))
+                                                .unwrap_or(0);
+                                            let is_active = win_is_active
+                                                && (single || win_focused_bid == Some(b.block_id.as_str()));
+                                            session_icon_candidates.push(SessionIconCandidate {
+                                                program: program_name(meta),
+                                                status_priority,
+                                                last_activity_ms,
+                                                is_active,
+                                            });
+                                        }
+                                    }
+                                }
                                 let sel_pill_bg = if t.dark { t.sidebar_active } else { t.tab_active_bg };
                                 let label = if session.label.trim().is_empty() {
                                     "Default".to_string()
@@ -2768,7 +2804,7 @@ impl WorkspaceView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_session(hid_click.clone(), sid_click.clone(), cx);
                                     }))
-                                    .child(vertical_session_badges(&session_programs, &t))
+                                    .child(vertical_session_badges(&session_icon_candidates, &t))
                                     .child(
                                         div()
                                             .flex_1()

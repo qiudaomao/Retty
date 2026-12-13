@@ -389,9 +389,89 @@ pub fn rex_session_card_icon(
     tile
 }
 
+/// Candidate pane entry for activity-ordered sidebar session icon stacking.
+#[derive(Clone, Debug)]
+pub struct SessionIconCandidate {
+    pub program: String,
+    /// Primary activity rank: 5 = blocked (waiting), 4 = error, 3 = working, 2 = done/idle status, 0 = none.
+    pub status_priority: u8,
+    /// Most recent activity timestamp (epoch ms).
+    pub last_activity_ms: u64,
+    /// True if this pane is the focused/active pane in the session.
+    pub is_active: bool,
+}
+
+/// Select up to `max_count` session icons ordered with the **most active pane in front** (`idx 0`):
+/// 1. Urgent/active status (`blocked` > `error` > `working` > `done`/`idle` > none)
+/// 2. Most recent activity timestamp (`last_activity_ms` descending)
+/// 3. Currently focused/active pane in the session (`is_active`)
+/// 4. Program category tie-breaker (AI Agent > Tool/Editor > Shell)
+/// Distinct program icons appear first; remaining slots up to `min(candidates.len(), max_count)`
+/// are filled from extra panes in activity order so multi-pane sessions visibly stack up to 3.
+pub fn select_session_stack_by_activity(
+    candidates: &[SessionIconCandidate],
+    max_count: usize,
+) -> Vec<String> {
+    if max_count == 0 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(usize, u8, u64, bool, u8, Option<&'static str>, &str)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(orig_idx, c)| {
+            let key = resolve_glyph_name(&c.program);
+            // Invert `program_priority` (0=agent, 1=tool, 2=shell) into descending tier (2=agent, 1=tool, 0=shell)
+            let prog_tier = 2u8.saturating_sub(program_priority(key));
+            (
+                orig_idx,
+                c.status_priority,
+                c.last_activity_ms,
+                c.is_active,
+                prog_tier,
+                key,
+                c.program.as_str(),
+            )
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| b.4.cmp(&a.4))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut picked: Vec<String> = Vec::with_capacity(max_count);
+    let mut seen_keys: Vec<Option<&'static str>> = Vec::with_capacity(max_count);
+    let mut leftovers: Vec<String> = Vec::new();
+
+    for (_, _, _, _, _, key, prog) in ranked {
+        if !seen_keys.contains(&key) {
+            seen_keys.push(key);
+            if picked.len() < max_count {
+                picked.push(prog.to_string());
+            }
+        } else {
+            leftovers.push(prog.to_string());
+        }
+    }
+    for prog in leftovers {
+        if picked.len() >= max_count {
+            break;
+        }
+        picked.push(prog);
+    }
+    if picked.is_empty() {
+        picked.push(String::new());
+    }
+    picked
+}
+
 /// Select up to `max_count` session icons, prioritizing distinct AI coding agents first,
 /// then distinct tools/editors, then shells, and finally filling any remaining slots up to
 /// `min(programs.len(), max_count)` from extra panes so multi-pane sessions visibly stack up to 3.
+#[allow(dead_code)]
 pub fn select_session_stack_programs(programs: &[String], max_count: usize) -> Vec<String> {
     if max_count == 0 {
         return Vec::new();
@@ -430,18 +510,18 @@ pub fn select_session_stack_programs(programs: &[String], max_count: usize) -> V
     picked
 }
 
-/// Render Rex-style compact vertical perspective card-deck stack (up to 3, agent-priority)
+/// Render Rex-style compact vertical perspective card-deck stack (up to 3, most-active in front)
 /// using flat landscape rounded-rectangle cards (width > height) with Rex's signature outer
 /// bezel frame, hairline border, and soft drop shadow inside a fixed-width slot.
 pub fn rex_vertical_stacked_icons(
-    programs: &[String],
+    candidates: &[SessionIconCandidate],
     slot_w: f32,
     dark: bool,
     plain_tile_bg: u32,
     plain_tile_fg: u32,
 ) -> impl IntoElement {
     const MAX_VERTICAL_STACK: usize = 3;
-    let picked = select_session_stack_programs(programs, MAX_VERTICAL_STACK);
+    let picked = select_session_stack_by_activity(candidates, MAX_VERTICAL_STACK);
     // Rex card bezel: crisp white frame + soft hairline border on light theme, subtle elevated rim on dark.
     let bezel_bg = if dark { 0x353840 } else { 0xFFFFFF };
     let bezel_border = if dark { 0xFFFFFF24 } else { 0x00000022 };
@@ -675,5 +755,66 @@ mod tests {
 
         let empty: Vec<String> = Vec::new();
         assert_eq!(select_session_stack_programs(&empty, 3), vec![""]);
+    }
+
+    #[test]
+    fn session_stack_orders_most_active_in_front() {
+        let candidates = vec![
+            SessionIconCandidate {
+                program: "antigravity".into(),
+                status_priority: 2, // done, older
+                last_activity_ms: 1000,
+                is_active: false,
+            },
+            SessionIconCandidate {
+                program: "opencode".into(),
+                status_priority: 3, // working!
+                last_activity_ms: 5000,
+                is_active: false,
+            },
+            SessionIconCandidate {
+                program: "claude".into(),
+                status_priority: 5, // blocked / waiting -> most urgent!
+                last_activity_ms: 4000,
+                is_active: false,
+            },
+            SessionIconCandidate {
+                program: "zsh".into(),
+                status_priority: 0,
+                last_activity_ms: 6000,
+                is_active: true,
+            },
+        ];
+        // blocked (claude) > working (opencode) > done (antigravity)
+        assert_eq!(
+            select_session_stack_by_activity(&candidates, 3),
+            vec!["claude", "opencode", "antigravity"]
+        );
+
+        // When no OSC status exists, most recently active / focused pane sits in front!
+        let plain = vec![
+            SessionIconCandidate {
+                program: "claude".into(),
+                status_priority: 0,
+                last_activity_ms: 100,
+                is_active: false,
+            },
+            SessionIconCandidate {
+                program: "hermes".into(),
+                status_priority: 0,
+                last_activity_ms: 900,
+                is_active: true,
+            },
+            SessionIconCandidate {
+                program: "leaf".into(),
+                status_priority: 0,
+                last_activity_ms: 500,
+                is_active: false,
+            },
+        ];
+        assert_eq!(
+            select_session_stack_by_activity(&plain, 3),
+            vec!["hermes", "leaf", "claude"]
+        );
     }
 }
