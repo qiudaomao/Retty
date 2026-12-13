@@ -192,6 +192,15 @@ pub struct AppConfig {
     /// so Retty respects that choice across restarts unless the user adds it back manually.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dismissed_local_herdr_core: bool,
+    /// GitHub repository (`owner/repo`) used for OTA release update checks.
+    #[serde(default = "default_update_repo")]
+    pub update_repo: String,
+    /// Automatically check GitHub Releases for newer versions on startup.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// Optional GitHub PAT for private release repositories (falls back to `GITHUB_TOKEN`/`gh auth token`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_token: Option<String>,
 }
 
 fn deserialize_keybindings<'de, D>(deserializer: D) -> Result<HashMap<String, Vec<String>>, D::Error>
@@ -285,6 +294,10 @@ fn default_language() -> String {
     "auto".to_string()
 }
 
+fn default_update_repo() -> String {
+    "qiudaomao/Retty".to_string()
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -305,6 +318,9 @@ impl Default for AppConfig {
             last_block_id: None,
             keybindings: HashMap::new(),
             dismissed_local_herdr_core: false,
+            update_repo: default_update_repo(),
+            auto_check_updates: true,
+            github_token: None,
         }
     }
 }
@@ -344,6 +360,7 @@ pub enum AppAction {
     FontIncrease,
     FontDecrease,
     FontReset,
+    CheckForUpdates,
     OpenSettings,
 }
 
@@ -380,6 +397,7 @@ impl AppAction {
         Self::FontIncrease,
         Self::FontDecrease,
         Self::FontReset,
+        Self::CheckForUpdates,
         Self::OpenSettings,
         Self::ActionMenu,
     ];
@@ -418,6 +436,7 @@ impl AppAction {
             Self::FontIncrease => "font_increase",
             Self::FontDecrease => "font_decrease",
             Self::FontReset => "font_reset",
+            Self::CheckForUpdates => "check_for_updates",
             Self::OpenSettings => "open_settings",
         }
     }
@@ -456,6 +475,7 @@ impl AppAction {
             Self::FontIncrease => "Increase Font Size",
             Self::FontDecrease => "Decrease Font Size",
             Self::FontReset => "Reset Font Size",
+            Self::CheckForUpdates => "Check for Updates",
             Self::OpenSettings => "Open Settings",
         }
     }
@@ -490,6 +510,7 @@ impl AppAction {
             | Self::FontIncrease
             | Self::FontDecrease
             | Self::FontReset
+            | Self::CheckForUpdates
             | Self::OpenSettings
             | Self::ActionMenu => "View & App",
         }
@@ -546,6 +567,7 @@ impl AppAction {
             Self::FontIncrease => &["cmd+="],
             Self::FontDecrease => &["cmd+-"],
             Self::FontReset => &["cmd+0"],
+            Self::CheckForUpdates => &[],
             Self::OpenSettings => &["cmd+,"],
         }
     }
@@ -586,6 +608,7 @@ impl AppAction {
                 Self::FontIncrease => &["ctrl+="],
                 Self::FontDecrease => &["ctrl+-"],
                 Self::FontReset => &["ctrl+0"],
+                Self::CheckForUpdates => &[],
                 Self::OpenSettings => &["ctrl+,"],
             },
             WindowsShortcutPreset::Alt => match self {
@@ -621,6 +644,7 @@ impl AppAction {
                 Self::FontIncrease => &["alt+="],
                 Self::FontDecrease => &["alt+-"],
                 Self::FontReset => &["alt+0"],
+                Self::CheckForUpdates => &[],
                 Self::OpenSettings => &["alt+,"],
             },
         }

@@ -109,6 +109,7 @@ impl Lang {
             AppAction::FontIncrease => self.pick("Increase Font Size", "增大字体"),
             AppAction::FontDecrease => self.pick("Decrease Font Size", "减小字体"),
             AppAction::FontReset => self.pick("Reset Font Size", "重置字体大小"),
+            AppAction::CheckForUpdates => self.pick("Check for Updates", "检查更新"),
             AppAction::OpenSettings => self.pick("Open Settings", "打开设置"),
         }
     }

@@ -25,6 +25,10 @@ use crate::ui::icons::{
 };
 use crate::ui::terminal_view::TerminalView;
 use crate::ui::theme::{program_badge, stacked_program_badges, vertical_session_badges, Theme};
+use crate::updater::{
+    check_latest_release, download_and_install, ReleaseUpdate, UpdateCheckOutcome,
+    UpdateInstallStage, UpdateStatus, CURRENT_VERSION,
+};
 use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, relative, rgb, rgba, Animation, AnimationExt,
     AnyElement, Bounds, Context, DragMoveEvent, ElementInputHandler, Entity, EntityInputHandler,
@@ -552,6 +556,7 @@ pub struct WorkspaceView {
     add_host_backend: HostBackend,
     add_host_focus_field: usize, // 0 = address, 1 = label, 2 = jump host, 3 = ssh password
     add_host_error: Option<String>,
+    update_status: UpdateStatus,
     modal_focus: FocusHandle,
 
     root_focus: FocusHandle,
@@ -681,11 +686,19 @@ impl WorkspaceView {
             add_host_backend: HostBackend::Rex,
             add_host_focus_field: 0,
             add_host_error: None,
+            update_status: UpdateStatus::Idle,
             modal_focus,
             root_focus,
         };
         view.try_restore_last_selection(cx);
         view.ensure_valid_selection();
+        if view.config.auto_check_updates {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let _ = this.update(cx, |v, cx| v.check_for_updates(true, cx));
+            })
+            .detach();
+        }
         view
     }
 
@@ -1500,6 +1513,100 @@ impl WorkspaceView {
         self.refresh_from_backend(cx);
     }
 
+    fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        self.config.auto_check_updates = !self.config.auto_check_updates;
+        let mut disk = AppConfig::load();
+        disk.auto_check_updates = self.config.auto_check_updates;
+        let _ = disk.save();
+        cx.notify();
+    }
+
+    fn check_for_updates(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Checking | UpdateStatus::Installing(_)
+        ) {
+            return;
+        }
+        if !silent {
+            self.update_status = UpdateStatus::Checking;
+            cx.notify();
+        }
+        let repo = self.config.update_repo.clone();
+        let token = self.config.github_token.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { check_latest_release(&repo, token.as_deref()) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(UpdateCheckOutcome::Available(upd)) => {
+                        view.update_status = UpdateStatus::Available(upd);
+                    }
+                    Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => {
+                        if !silent {
+                            view.update_status = UpdateStatus::UpToDate { latest };
+                        }
+                    }
+                    Err(err) => {
+                        if !silent {
+                            view.update_status = UpdateStatus::Error(err.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_available_update(&mut self, update: ReleaseUpdate, cx: &mut Context<Self>) {
+        if matches!(self.update_status, UpdateStatus::Installing(_)) {
+            return;
+        }
+        self.update_status = UpdateStatus::Installing(UpdateInstallStage::Downloading);
+        cx.notify();
+        let token = self.config.github_token.clone();
+        let (stage_tx, stage_rx) = async_channel::unbounded::<UpdateInstallStage>();
+        cx.spawn(async move |this, cx| {
+            while let Ok(stage) = stage_rx.recv().await {
+                if this
+                    .update(cx, |view, cx| {
+                        view.update_status = UpdateStatus::Installing(stage);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = download_and_install(&update, token.as_deref(), |stage| {
+                        let _ = stage_tx.try_send(stage);
+                    });
+                    drop(stage_tx);
+                    r
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(()) => {
+                    cx.quit();
+                }
+                Err(err) => {
+                    view.update_status = UpdateStatus::Error(err.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn open_settings(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
         self.waiting_open = false;
         self.action_menu_open = false;
@@ -1867,6 +1974,10 @@ impl WorkspaceView {
                 self.config.font_size = 13.0;
                 let _ = self.config.save();
                 self.refresh_from_backend(cx);
+            }
+            AppAction::CheckForUpdates => {
+                self.open_settings(SettingsTab::General, window, cx);
+                self.check_for_updates(false, cx);
             }
             AppAction::OpenSettings => self.open_settings(SettingsTab::General, window, cx),
         }
@@ -3149,24 +3260,62 @@ impl WorkspaceView {
                     .justify_between()
                     .child(
                         div()
-                            .id("footer-settings")
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded(px(7.0))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                            .tooltip(hover_tooltip(
-                                lang.pick("Settings", "设置"),
-                                sc_settings,
-                                t,
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings(SettingsTab::General, window, cx);
-                            }))
-                            .child(icon_settings(t.text_dim)),
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("footer-settings")
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(7.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .tooltip(hover_tooltip(
+                                        lang.pick("Settings", "设置"),
+                                        sc_settings,
+                                        t,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings(SettingsTab::General, window, cx);
+                                    }))
+                                    .child(icon_settings(t.text_dim)),
+                            )
+                            .when_some(
+                                match &self.update_status {
+                                    UpdateStatus::Available(u) => Some(u.version.clone()),
+                                    _ => None,
+                                },
+                                |el, ver| {
+                                    el.child(
+                                        div()
+                                            .id("footer-update-badge")
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(t.accent_soft))
+                                            .border_1()
+                                            .border_color(rgb(t.accent))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.accent))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.accent)).text_color(rgb(0xFFFFFF)))
+                                            .tooltip(hover_tooltip(
+                                                lang.pick("Update available — click to install", "有新版本可用，点击更新"),
+                                                None,
+                                                t,
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_settings(SettingsTab::General, window, cx);
+                                            }))
+                                            .child(format!("↑ v{ver}")),
+                                    )
+                                },
+                            ),
                     )
                     .child(
                         div()
@@ -5032,7 +5181,237 @@ impl WorkspaceView {
                                                     .shadow_xs(),
                                             ),
                                     ),
-                            ),
+                            )
+                            // Software Update (GitHub OTA) card
+                            .child({
+                                let auto_update = self.config.auto_check_updates;
+                                let update_repo = self.config.update_repo.clone();
+                                let upd_status = self.update_status.clone();
+                                let busy = matches!(
+                                    upd_status,
+                                    UpdateStatus::Checking | UpdateStatus::Installing(_)
+                                );
+                                let (status_text, status_color) = match &upd_status {
+                                    UpdateStatus::Idle => (
+                                        format!(
+                                            "{} v{CURRENT_VERSION} · {update_repo}",
+                                            lang.pick("Current version", "当前版本")
+                                        ),
+                                        t.text_dim,
+                                    ),
+                                    UpdateStatus::Checking => (
+                                        lang.pick(
+                                            "Checking GitHub Releases…",
+                                            "正在从 GitHub Releases 检查更新…",
+                                        )
+                                        .to_string(),
+                                        t.text_dim,
+                                    ),
+                                    UpdateStatus::UpToDate { latest } => (
+                                        format!(
+                                            "{} (v{latest})",
+                                            lang.pick("You're up to date", "已是最新版本")
+                                        ),
+                                        t.online,
+                                    ),
+                                    UpdateStatus::Available(u) => {
+                                        let mb = (u.asset_size as f64) / (1024.0 * 1024.0);
+                                        let sz = if u.asset_size > 0 {
+                                            format!(" · {mb:.1} MB")
+                                        } else {
+                                            String::new()
+                                        };
+                                        (
+                                            format!(
+                                                "{} v{} ({}{sz})",
+                                                lang.pick("Update available:", "发现新版本："),
+                                                u.version,
+                                                u.asset_name
+                                            ),
+                                            t.accent,
+                                        )
+                                    }
+                                    UpdateStatus::Installing(stage) => {
+                                        let s = match stage {
+                                            UpdateInstallStage::Downloading => lang.pick(
+                                                "Downloading update from GitHub…",
+                                                "正在从 GitHub 下载更新包…",
+                                            ),
+                                            UpdateInstallStage::Verifying => lang.pick(
+                                                "Verifying SHA-256 checksum…",
+                                                "正在校验 SHA-256 完整性…",
+                                            ),
+                                            UpdateInstallStage::Extracting => lang.pick(
+                                                "Extracting update archive…",
+                                                "正在解压更新包…",
+                                            ),
+                                            UpdateInstallStage::Installing => lang.pick(
+                                                "Installing update and restarting…",
+                                                "正在安装更新并重启 Retty…",
+                                            ),
+                                        };
+                                        (s.to_string(), t.accent)
+                                    }
+                                    UpdateStatus::Error(err) => (err.clone(), t.error),
+                                };
+                                let available_update = match &upd_status {
+                                    UpdateStatus::Available(u) => Some(u.clone()),
+                                    _ => None,
+                                };
+                                let release_notes = available_update
+                                    .as_ref()
+                                    .map(|u| u.notes.clone())
+                                    .filter(|n| !n.is_empty());
+
+                                div()
+                                    .w_full()
+                                    .rounded(px(12.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .px(px(14.0))
+                                            .py(px(12.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(t.text))
+                                                            .child(lang.pick("Software Update", "软件更新 (OTA)")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(status_color))
+                                                            .child(status_text),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .when_some(available_update, |el, upd| {
+                                                        el.child(
+                                                            div()
+                                                                .id("btn-install-update")
+                                                                .px(px(11.0))
+                                                                .py(px(5.0))
+                                                                .rounded(px(7.0))
+                                                                .bg(rgb(t.accent))
+                                                                .text_size(px(11.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(0xFFFFFF))
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.opacity(0.9))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.install_available_update(upd.clone(), cx);
+                                                                }))
+                                                                .child(lang.pick("Download & Install", "下载并安装")),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id("btn-check-updates")
+                                                            .px(px(10.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(rgb(t.sidebar_bg))
+                                                            .border_1()
+                                                            .border_color(rgb(t.border))
+                                                            .text_size(px(11.5))
+                                                            .text_color(rgb(if busy { t.text_faint } else { t.text }))
+                                                            .when(!busy, |el| {
+                                                                el.cursor_pointer()
+                                                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.check_for_updates(false, cx);
+                                                                    }))
+                                                            })
+                                                            .child(if matches!(upd_status, UpdateStatus::Checking) {
+                                                                lang.pick("Checking…", "检查中…")
+                                                            } else {
+                                                                lang.pick("Check Now", "检查更新")
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .when_some(release_notes, |el, notes| {
+                                        let preview: String = notes.lines().take(5).collect::<Vec<_>>().join("\n");
+                                        el.child(
+                                            div()
+                                                .px(px(14.0))
+                                                .py(px(8.0))
+                                                .border_t_1()
+                                                .border_color(rgb(t.border_subtle))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(t.text_dim))
+                                                .child(preview),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .px(px(14.0))
+                                            .py(px(10.0))
+                                            .border_t_1()
+                                            .border_color(rgb(t.border_subtle))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(lang.pick(
+                                                        "Automatically check for updates on startup",
+                                                        "启动时自动检查 GitHub 新版本",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("toggle-auto-update")
+                                                    .w(px(36.0))
+                                                    .h(px(20.0))
+                                                    .p(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgb(if auto_update { t.accent } else { t.sidebar_active }))
+                                                    .border_1()
+                                                    .border_color(rgb(if auto_update { t.accent } else { t.border }))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(auto_update, |el| el.justify_end())
+                                                    .when(!auto_update, |el| el.justify_start())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_auto_check_updates(cx);
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .w(px(14.0))
+                                                            .h(px(14.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(rgb(0xFFFFFF))
+                                                            .shadow_xs(),
+                                                    ),
+                                            ),
+                                    )
+                            }),
                     )
                     // Floating language dropdown menu
                     .when(lang_open, |el| {

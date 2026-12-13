@@ -6,6 +6,7 @@ mod rex;
 mod ssh;
 mod state;
 mod ui;
+mod updater;
 mod vt;
 
 use crate::config::AppConfig;
