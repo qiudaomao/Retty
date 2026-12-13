@@ -1,3 +1,4 @@
+use crate::config::WindowsShortcutPreset;
 use crate::rex::data::{LiveTerminalState, StreamStatus};
 use crate::state::host::{Backend, FileAttachment, HostCommand};
 use crate::ui::i18n::Lang;
@@ -64,6 +65,7 @@ pub struct TerminalView {
     pub theme: Theme,
     pub lang: Lang,
     pub copy_on_select: bool,
+    pub windows_shortcut_preset: WindowsShortcutPreset,
     pub focused_pane: bool,
 
     last_sent_size: Option<(u16, u16)>,
@@ -96,6 +98,7 @@ impl TerminalView {
         theme: Theme,
         lang: Lang,
         copy_on_select: bool,
+        windows_shortcut_preset: WindowsShortcutPreset,
         focused_pane: bool,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -113,6 +116,7 @@ impl TerminalView {
             theme,
             lang,
             copy_on_select,
+            windows_shortcut_preset,
             focused_pane,
             last_sent_size: None,
             pending_resize: None,
@@ -417,9 +421,14 @@ impl TerminalView {
     fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
         let platform_mod = if cfg!(target_os = "macos") {
-            ks.modifiers.platform
+            ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt
         } else {
-            ks.modifiers.control && ks.modifiers.shift
+            let ctrl_shift = ks.modifiers.control && ks.modifiers.shift && !ks.modifiers.alt;
+            let alt_only = self.windows_shortcut_preset == WindowsShortcutPreset::Alt
+                && ks.modifiers.alt
+                && !ks.modifiers.control
+                && !ks.modifiers.shift;
+            ctrl_shift || alt_only
         };
 
         if platform_mod && ks.key.eq_ignore_ascii_case("v") {

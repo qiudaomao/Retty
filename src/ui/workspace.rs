@@ -1,6 +1,6 @@
 use crate::config::{
     normalize_host_url_for_backend, normalize_jump_host, split_inline_jump, AppAction, AppConfig,
-    HostBackend, HostConfig, Shortcut,
+    HostBackend, HostConfig, Shortcut, WindowsShortcutPreset,
 };
 use crate::discovery::DiscoveredRemote;
 use crate::herdr::client::local_herdr_available;
@@ -1687,6 +1687,36 @@ impl WorkspaceView {
                     }
                 }
             }
+            AppAction::SelectTab1
+            | AppAction::SelectTab2
+            | AppAction::SelectTab3
+            | AppAction::SelectTab4
+            | AppAction::SelectTab5
+            | AppAction::SelectTab6
+            | AppAction::SelectTab7
+            | AppAction::SelectTab8
+            | AppAction::SelectTab9 => {
+                if let Some(target_slot) = action.select_tab_index() {
+                    if let (Some(hid), Some(sid)) = (self.selected_host_id.as_deref(), self.selected_session_id.as_deref()) {
+                        if let Some(h) = self.snapshots.iter().find(|h| h.config.id == hid) {
+                            if let Some(v) = h.views.get(sid) {
+                                if !v.windows.is_empty() {
+                                    let idx = if target_slot == 8 {
+                                        // Cmd+9 / Ctrl+9 / Alt+9 jumps to the last tab
+                                        v.windows.len() - 1
+                                    } else {
+                                        target_slot
+                                    };
+                                    if let Some(win) = v.windows.get(idx) {
+                                        let wid = win.window_id.clone();
+                                        self.select_window(wid, cx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             AppAction::NewSession => {
                 let target_host = self.selected_host_id.clone().or_else(|| {
                     self.snapshots
@@ -1815,6 +1845,7 @@ impl WorkspaceView {
         let theme = self.theme;
         let lang = self.lang();
         let copy_on_select = self.config.copy_on_select;
+        let win_preset = self.config.windows_shortcut_preset;
         let focused = self.focused_block_id.as_deref() == Some(block_id);
         let hid = host_id.to_string();
         let sid = session_id.to_string();
@@ -1830,6 +1861,7 @@ impl WorkspaceView {
                 theme,
                 lang,
                 copy_on_select,
+                win_preset,
                 focused,
                 cx,
             )
@@ -5361,6 +5393,120 @@ impl WorkspaceView {
                             .flex()
                             .flex_col()
                             .gap(px(14.0))
+                            // Windows shortcut preset selector (Rex Windows default vs Mac-like Alt)
+                            .child({
+                                let cur_preset = self.config.windows_shortcut_preset;
+                                div()
+                                    .w_full()
+                                    .px(px(12.0))
+                                    .py(px(10.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text))
+                                                    .child(lang.pick(
+                                                        "Windows Shortcut Preset",
+                                                        "Windows 快捷键预设",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(lang.pick(
+                                                        "Rex Default uses Ctrl+Shift; Alt preset replaces Cmd with Alt (Alt+T, Alt+W, Alt+1–9, Alt+C/V) to avoid terminal Ctrl conflicts",
+                                                        "默认与 Rex Windows 一致（Ctrl+Shift）；Alt 方案将 Cmd 映射为 Alt（Alt+T/W/1~9/C/V），避免终端 Ctrl 冲突并与 macOS 保持一致",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .p(px(2.5))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(t.sidebar_bg))
+                                            .border_1()
+                                            .border_color(rgb(t.border_subtle))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .children(
+                                                [
+                                                    (
+                                                        WindowsShortcutPreset::Rex,
+                                                        lang.pick("Rex Default", "Rex 默认"),
+                                                        "win-preset-rex",
+                                                    ),
+                                                    (
+                                                        WindowsShortcutPreset::Alt,
+                                                        lang.pick("Alt (Mac-like)", "Alt (类 Mac)"),
+                                                        "win-preset-alt",
+                                                    ),
+                                                ]
+                                                .into_iter()
+                                                .map(|(preset, lbl, id)| {
+                                                    let active = cur_preset == preset;
+                                                    div()
+                                                        .id(id)
+                                                        .px(px(9.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .when(active, |el| {
+                                                            el.bg(rgb(t.pane_bg))
+                                                                .border_1()
+                                                                .border_color(rgb(t.border_subtle))
+                                                                .shadow_xs()
+                                                        })
+                                                        .when(!active, |el| {
+                                                            el.hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                        })
+                                                        .cursor_pointer()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(if active {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(rgb(if active {
+                                                            t.text
+                                                        } else {
+                                                            t.text_dim
+                                                        }))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if this.config.windows_shortcut_preset != preset {
+                                                                this.config.windows_shortcut_preset = preset;
+                                                                for term in this.terminals.values() {
+                                                                    term.update(cx, |tv, _| {
+                                                                        tv.windows_shortcut_preset = preset;
+                                                                    });
+                                                                }
+                                                                let mut disk = AppConfig::load();
+                                                                disk.windows_shortcut_preset = preset;
+                                                                let _ = disk.save();
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                        .child(lbl)
+                                                }),
+                                            ),
+                                    )
+                            })
                             .children(categories.into_iter().map(|cat| {
                                 let cat_label = match cat {
                                     "Tabs & Panes" => lang.pick("Tabs & Panes", "标签页与窗格"),

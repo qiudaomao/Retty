@@ -13,6 +13,18 @@ pub enum HostBackend {
     HerdrCore,
 }
 
+/// Default keyboard shortcut preset on Windows/Linux.
+/// - `Rex`: Matches Rex Windows defaults (`Ctrl+Shift+...` / `Ctrl+...`).
+/// - `Alt`: Replaces macOS `Cmd` with `Alt` (`Alt+T`, `Alt+W`, `Alt+1..9`, `Alt+C/V`) to avoid
+///   terminal `Ctrl` conflicts and keep muscle memory consistent with macOS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowsShortcutPreset {
+    #[default]
+    Rex,
+    Alt,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostConfig {
     pub id: String,
@@ -144,6 +156,9 @@ pub struct AppConfig {
     /// Automatically copy selected terminal text to clipboard when mouse selection ends.
     #[serde(default = "default_true")]
     pub copy_on_select: bool,
+    /// Shortcut preset on Windows/Linux (`"rex"` default or `"alt"` Mac-like).
+    #[serde(default)]
+    pub windows_shortcut_preset: WindowsShortcutPreset,
     /// Last active workspace selection, restored automatically on restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_host_id: Option<String>,
@@ -239,6 +254,7 @@ impl Default for AppConfig {
             language: default_language(),
             sidebar_open: true,
             copy_on_select: true,
+            windows_shortcut_preset: WindowsShortcutPreset::default(),
             last_host_id: None,
             last_session_id: None,
             last_window_id: None,
@@ -265,6 +281,15 @@ pub enum AppAction {
     CloseTab,
     NextTab,
     PrevTab,
+    SelectTab1,
+    SelectTab2,
+    SelectTab3,
+    SelectTab4,
+    SelectTab5,
+    SelectTab6,
+    SelectTab7,
+    SelectTab8,
+    SelectTab9,
     NewSession,
     RenameSession,
     RenameTab,
@@ -290,6 +315,15 @@ impl AppAction {
         Self::CloseTab,
         Self::NextTab,
         Self::PrevTab,
+        Self::SelectTab1,
+        Self::SelectTab2,
+        Self::SelectTab3,
+        Self::SelectTab4,
+        Self::SelectTab5,
+        Self::SelectTab6,
+        Self::SelectTab7,
+        Self::SelectTab8,
+        Self::SelectTab9,
         Self::NewSession,
         Self::RenameSession,
         Self::RenameTab,
@@ -321,6 +355,15 @@ impl AppAction {
             Self::CloseTab => "close_tab",
             Self::NextTab => "next_tab",
             Self::PrevTab => "prev_tab",
+            Self::SelectTab1 => "select_tab_1",
+            Self::SelectTab2 => "select_tab_2",
+            Self::SelectTab3 => "select_tab_3",
+            Self::SelectTab4 => "select_tab_4",
+            Self::SelectTab5 => "select_tab_5",
+            Self::SelectTab6 => "select_tab_6",
+            Self::SelectTab7 => "select_tab_7",
+            Self::SelectTab8 => "select_tab_8",
+            Self::SelectTab9 => "select_tab_9",
             Self::NewSession => "new_session",
             Self::RenameSession => "rename_session",
             Self::RenameTab => "rename_tab",
@@ -350,6 +393,15 @@ impl AppAction {
             Self::CloseTab => "Close Tab",
             Self::NextTab => "Next Tab",
             Self::PrevTab => "Previous Tab",
+            Self::SelectTab1 => "Switch to Tab 1",
+            Self::SelectTab2 => "Switch to Tab 2",
+            Self::SelectTab3 => "Switch to Tab 3",
+            Self::SelectTab4 => "Switch to Tab 4",
+            Self::SelectTab5 => "Switch to Tab 5",
+            Self::SelectTab6 => "Switch to Tab 6",
+            Self::SelectTab7 => "Switch to Tab 7",
+            Self::SelectTab8 => "Switch to Tab 8",
+            Self::SelectTab9 => "Switch to Last Tab",
             Self::NewSession => "New Session",
             Self::RenameSession => "Rename Session",
             Self::RenameTab => "Rename Tab",
@@ -377,7 +429,16 @@ impl AppAction {
             | Self::ClosePane
             | Self::CloseTab
             | Self::NextTab
-            | Self::PrevTab => "Tabs & Panes",
+            | Self::PrevTab
+            | Self::SelectTab1
+            | Self::SelectTab2
+            | Self::SelectTab3
+            | Self::SelectTab4
+            | Self::SelectTab5
+            | Self::SelectTab6
+            | Self::SelectTab7
+            | Self::SelectTab8
+            | Self::SelectTab9 => "Tabs & Panes",
             Self::NewSession | Self::RenameSession | Self::SyncHosts | Self::ManageHosts => "Sessions & Hosts",
             Self::ToggleSidebar
             | Self::ShowWaiting
@@ -389,39 +450,65 @@ impl AppAction {
         }
     }
 
-    pub fn default_shortcuts(self) -> &'static [&'static str] {
-        #[cfg(target_os = "macos")]
-        {
-            match self {
-                Self::ActionMenu => &["cmd+shift+p"],
-                Self::ShowWaiting => &["cmd+shift+a"],
-                Self::ToggleSidebar => &["cmd+b"],
-                Self::NewTab => &["cmd+t"],
-                Self::NewFloatingPane => &["cmd+shift+f"],
-                Self::ToggleFloatPane => &["cmd+alt+f"],
-                Self::SplitRight => &["cmd+d"],
-                Self::SplitDown => &["cmd+shift+d"],
-                Self::ZoomPane => &["cmd+shift+z"],
-                Self::ClearTerminal => &["cmd+k"],
-                Self::ClosePane => &["cmd+w"],
-                Self::CloseTab => &["cmd+shift+w"],
-                Self::NextTab => &["cmd+shift+]"],
-                Self::PrevTab => &["cmd+shift+["],
-                Self::NewSession => &["cmd+n"],
-                Self::RenameSession => &[],
-                Self::RenameTab => &[],
-                Self::RenamePane => &[],
-                Self::SyncHosts => &[],
-                Self::ManageHosts => &["cmd+shift+h"],
-                Self::FontIncrease => &["cmd+="],
-                Self::FontDecrease => &["cmd+-"],
-                Self::FontReset => &["cmd+0"],
-                Self::OpenSettings => &["cmd+,"],
-            }
+    /// Return the 0-based tab slot (`0..=8`) if this action is `SelectTab1..=SelectTab9`.
+    pub fn select_tab_index(self) -> Option<usize> {
+        match self {
+            Self::SelectTab1 => Some(0),
+            Self::SelectTab2 => Some(1),
+            Self::SelectTab3 => Some(2),
+            Self::SelectTab4 => Some(3),
+            Self::SelectTab5 => Some(4),
+            Self::SelectTab6 => Some(5),
+            Self::SelectTab7 => Some(6),
+            Self::SelectTab8 => Some(7),
+            Self::SelectTab9 => Some(8),
+            _ => None,
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            match self {
+    }
+
+    #[allow(dead_code)]
+    pub fn macos_default_shortcuts(self) -> &'static [&'static str] {
+        match self {
+            Self::ActionMenu => &["cmd+shift+p"],
+            Self::ShowWaiting => &["cmd+shift+a"],
+            Self::ToggleSidebar => &["cmd+b"],
+            Self::NewTab => &["cmd+t"],
+            Self::NewFloatingPane => &["cmd+shift+f"],
+            Self::ToggleFloatPane => &["cmd+alt+f"],
+            Self::SplitRight => &["cmd+d"],
+            Self::SplitDown => &["cmd+shift+d"],
+            Self::ZoomPane => &["cmd+shift+z"],
+            Self::ClearTerminal => &["cmd+k"],
+            Self::ClosePane => &["cmd+w"],
+            Self::CloseTab => &["cmd+shift+w"],
+            Self::NextTab => &["cmd+shift+]"],
+            Self::PrevTab => &["cmd+shift+["],
+            Self::SelectTab1 => &["cmd+1"],
+            Self::SelectTab2 => &["cmd+2"],
+            Self::SelectTab3 => &["cmd+3"],
+            Self::SelectTab4 => &["cmd+4"],
+            Self::SelectTab5 => &["cmd+5"],
+            Self::SelectTab6 => &["cmd+6"],
+            Self::SelectTab7 => &["cmd+7"],
+            Self::SelectTab8 => &["cmd+8"],
+            Self::SelectTab9 => &["cmd+9"],
+            Self::NewSession => &["cmd+n"],
+            Self::RenameSession => &[],
+            Self::RenameTab => &[],
+            Self::RenamePane => &[],
+            Self::SyncHosts => &[],
+            Self::ManageHosts => &["cmd+shift+h"],
+            Self::FontIncrease => &["cmd+="],
+            Self::FontDecrease => &["cmd+-"],
+            Self::FontReset => &["cmd+0"],
+            Self::OpenSettings => &["cmd+,"],
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn windows_default_shortcuts(self, preset: WindowsShortcutPreset) -> &'static [&'static str] {
+        match preset {
+            WindowsShortcutPreset::Rex => match self {
                 Self::ActionMenu => &["ctrl+shift+p"],
                 Self::ShowWaiting => &["ctrl+shift+a"],
                 Self::ToggleSidebar => &["ctrl+shift+b"],
@@ -436,6 +523,15 @@ impl AppAction {
                 Self::CloseTab => &["ctrl+alt+w"],
                 Self::NextTab => &["ctrl+tab"],
                 Self::PrevTab => &["ctrl+shift+tab"],
+                Self::SelectTab1 => &["ctrl+1"],
+                Self::SelectTab2 => &["ctrl+2"],
+                Self::SelectTab3 => &["ctrl+3"],
+                Self::SelectTab4 => &["ctrl+4"],
+                Self::SelectTab5 => &["ctrl+5"],
+                Self::SelectTab6 => &["ctrl+6"],
+                Self::SelectTab7 => &["ctrl+7"],
+                Self::SelectTab8 => &["ctrl+8"],
+                Self::SelectTab9 => &["ctrl+9"],
                 Self::NewSession => &["ctrl+shift+n"],
                 Self::RenameSession => &[],
                 Self::RenameTab => &[],
@@ -446,8 +542,60 @@ impl AppAction {
                 Self::FontDecrease => &["ctrl+-"],
                 Self::FontReset => &["ctrl+0"],
                 Self::OpenSettings => &["ctrl+,"],
-            }
+            },
+            WindowsShortcutPreset::Alt => match self {
+                Self::ActionMenu => &["alt+shift+p"],
+                Self::ShowWaiting => &["alt+shift+a"],
+                Self::ToggleSidebar => &["alt+b"],
+                Self::NewTab => &["alt+t"],
+                Self::NewFloatingPane => &["alt+shift+f"],
+                Self::ToggleFloatPane => &["ctrl+alt+f"],
+                Self::SplitRight => &["alt+d"],
+                Self::SplitDown => &["alt+shift+d"],
+                Self::ZoomPane => &["alt+shift+z"],
+                Self::ClearTerminal => &["alt+k"],
+                Self::ClosePane => &["alt+w"],
+                Self::CloseTab => &["alt+shift+w"],
+                Self::NextTab => &["alt+shift+]"],
+                Self::PrevTab => &["alt+shift+["],
+                Self::SelectTab1 => &["alt+1"],
+                Self::SelectTab2 => &["alt+2"],
+                Self::SelectTab3 => &["alt+3"],
+                Self::SelectTab4 => &["alt+4"],
+                Self::SelectTab5 => &["alt+5"],
+                Self::SelectTab6 => &["alt+6"],
+                Self::SelectTab7 => &["alt+7"],
+                Self::SelectTab8 => &["alt+8"],
+                Self::SelectTab9 => &["alt+9"],
+                Self::NewSession => &["alt+n"],
+                Self::RenameSession => &[],
+                Self::RenameTab => &[],
+                Self::RenamePane => &[],
+                Self::SyncHosts => &[],
+                Self::ManageHosts => &["alt+shift+h"],
+                Self::FontIncrease => &["alt+="],
+                Self::FontDecrease => &["alt+-"],
+                Self::FontReset => &["alt+0"],
+                Self::OpenSettings => &["alt+,"],
+            },
         }
+    }
+
+    pub fn default_shortcuts_for(self, win_preset: WindowsShortcutPreset) -> &'static [&'static str] {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = win_preset;
+            self.macos_default_shortcuts()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.windows_default_shortcuts(win_preset)
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn default_shortcuts(self) -> &'static [&'static str] {
+        self.default_shortcuts_for(WindowsShortcutPreset::default())
     }
 
     #[allow(dead_code)]
@@ -651,7 +799,7 @@ impl AppConfig {
             specs.iter().filter_map(|s| Shortcut::parse(s)).collect()
         } else {
             action
-                .default_shortcuts()
+                .default_shortcuts_for(self.windows_shortcut_preset)
                 .iter()
                 .filter_map(|s| Shortcut::parse(s))
                 .collect()
@@ -1128,10 +1276,91 @@ mod tests {
             };
             assert_eq!(cfg.match_action(&ks_cmd_shift_p), Some(AppAction::ActionMenu));
             assert_eq!(cfg.match_action(&ks_cmd_k), Some(AppAction::ClearTerminal));
+
+            for (digit, expected) in [
+                ("1", AppAction::SelectTab1),
+                ("2", AppAction::SelectTab2),
+                ("5", AppAction::SelectTab5),
+                ("9", AppAction::SelectTab9),
+            ] {
+                let ks_num = gpui::Keystroke {
+                    modifiers: gpui::Modifiers {
+                        platform: true,
+                        ..Default::default()
+                    },
+                    key: digit.into(),
+                    key_char: None,
+                };
+                assert_eq!(cfg.match_action(&ks_num), Some(expected));
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = cfg;
         }
+
+        // Verify both Windows shortcut presets (Rex default vs Mac-like Alt) across all OS builds
+        assert_eq!(
+            AppAction::NewTab.windows_default_shortcuts(WindowsShortcutPreset::Rex),
+            &["ctrl+shift+t"]
+        );
+        assert_eq!(
+            AppAction::ClosePane.windows_default_shortcuts(WindowsShortcutPreset::Rex),
+            &["ctrl+shift+w"]
+        );
+        assert_eq!(
+            AppAction::SelectTab1.windows_default_shortcuts(WindowsShortcutPreset::Rex),
+            &["ctrl+1"]
+        );
+        assert_eq!(
+            AppAction::SelectTab9.windows_default_shortcuts(WindowsShortcutPreset::Rex),
+            &["ctrl+9"]
+        );
+
+        assert_eq!(
+            AppAction::NewTab.windows_default_shortcuts(WindowsShortcutPreset::Alt),
+            &["alt+t"]
+        );
+        assert_eq!(
+            AppAction::ClosePane.windows_default_shortcuts(WindowsShortcutPreset::Alt),
+            &["alt+w"]
+        );
+        assert_eq!(
+            AppAction::CloseTab.windows_default_shortcuts(WindowsShortcutPreset::Alt),
+            &["alt+shift+w"]
+        );
+        assert_eq!(
+            AppAction::SelectTab1.windows_default_shortcuts(WindowsShortcutPreset::Alt),
+            &["alt+1"]
+        );
+        assert_eq!(
+            AppAction::SelectTab9.windows_default_shortcuts(WindowsShortcutPreset::Alt),
+            &["alt+9"]
+        );
+        assert_eq!(
+            AppAction::NextTab.windows_default_shortcuts(WindowsShortcutPreset::Alt),
+            &["alt+shift+]"]
+        );
+        assert_eq!(
+            AppAction::PrevTab.windows_default_shortcuts(WindowsShortcutPreset::Alt),
+            &["alt+shift+["]
+        );
+        assert_eq!(
+            AppAction::ClearTerminal.windows_default_shortcuts(WindowsShortcutPreset::Alt),
+            &["alt+k"]
+        );
+        assert_eq!(
+            AppAction::ActionMenu.windows_default_shortcuts(WindowsShortcutPreset::Alt),
+            &["alt+shift+p"]
+        );
+        let ks_alt_t = gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            key: "t".into(),
+            key_char: None,
+        };
+        assert!(Shortcut::parse("alt+t").unwrap().matches_keystroke(&ks_alt_t));
     }
 }
