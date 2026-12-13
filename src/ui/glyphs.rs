@@ -62,6 +62,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "gnu" => Some(GlyphSpec { name: "gnu", png: include_bytes!("../../assets/glyphs/rex_glyph_gnu.png"), colored: false, card_bg: Some(0xA42E2B), card_fg: Some(0xFFFFFF) }),
         "go" => Some(GlyphSpec { name: "go", png: include_bytes!("../../assets/glyphs/rex_glyph_go.png"), colored: false, card_bg: Some(0x00ADD8), card_fg: Some(0xFFFFFF) }),
         "grok" => Some(GlyphSpec { name: "grok", png: include_bytes!("../../assets/glyphs/rex_glyph_grok.png"), colored: false, card_bg: Some(0x000000), card_fg: Some(0xFFFFFF) }),
+        "hermes" => Some(GlyphSpec { name: "hermes", png: include_bytes!("../../assets/glyphs/rex_glyph_hermes.png"), colored: false, card_bg: Some(0x5B46E8), card_fg: Some(0xFFFFFF) }),
         "heroku" => Some(GlyphSpec { name: "heroku", png: include_bytes!("../../assets/glyphs/rex_glyph_heroku.png"), colored: true, card_bg: Some(0xFFFFFF), card_fg: Some(0x000000) }),
         "homey" => Some(GlyphSpec { name: "homey", png: include_bytes!("../../assets/glyphs/rex_glyph_homey.png"), colored: true, card_bg: Some(0xFFFFFF), card_fg: Some(0xFFFFFF) }),
         "htop" => Some(GlyphSpec { name: "htop", png: include_bytes!("../../assets/glyphs/rex_glyph_htop.png"), colored: false, card_bg: Some(0x009020), card_fg: Some(0xFFFFFF) }),
@@ -166,7 +167,31 @@ pub fn resolve_glyph_name(program: &str) -> Option<&'static str> {
     if p.starts_with("claude") {
         return Some("claude");
     }
-    if p.starts_with("python") {
+    if p == "hermes" || p.starts_with("hermes-") || p.starts_with("hermes_") {
+        return Some("hermes");
+    }
+    if p == "agy" || p.starts_with("antigravity") {
+        return Some("antigravity");
+    }
+    if p == "gemini" || p.starts_with("gemini-") {
+        return Some("gemini");
+    }
+    if p == "codex" || p.starts_with("codex-") {
+        return Some("codex");
+    }
+    if p == "opencode" || p.starts_with("opencode-") {
+        return Some("opencode");
+    }
+    if p == "openclaw" || p.starts_with("openclaw-") {
+        return Some("openclaw");
+    }
+    if p.starts_with("jupyter") {
+        return Some("jupyter");
+    }
+    if p.starts_with("llama-") {
+        return Some("llama-cpp");
+    }
+    if p.starts_with("python") || p == "pypy" || p == "pypy3" {
         return Some("python");
     }
     if p == "leaf" || p.starts_with("leaf-") || p.starts_with("leafmc") {
@@ -191,36 +216,37 @@ pub fn resolve_glyph_name(program: &str) -> Option<&'static str> {
     let aliased = match p {
         "claude-code" => "claude",
         "nvim" => "neovim",
-        "vi" => "vim",
+        "vi" | "gvim" | "vimdiff" => "vim",
+        "emacsclient" => "emacs",
         "helix" => "hx",
         "kak" => "kakoune",
-        "ipython" => "python",
-        "npm" => "node",
-        "npx" => "node",
-        "deno" => "node",
+        "ipython" | "pytest" | "pip" | "pip3" | "poetry" | "pdm" | "ruff" => "python",
+        "nodejs" | "npm" | "npx" | "yarn" | "deno" | "tsx" | "ts-node" => "node",
+        "pnpx" => "pnpm",
         "bunx" => "bun",
-        "lazygit" => "git",
-        "tig" => "git",
-        "gh" => "github",
+        "lazygit" | "tig" => "git",
+        "gh" | "gh-dash" => "github",
         "glab" => "gitlab",
-        "lazydocker" => "docker",
-        "kubectl" => "kube",
-        "irb" => "ruby",
-        "iex" => "elixir",
-        "mix" => "elixir",
+        "lazydocker" | "docker-compose" => "docker",
+        "kubectl" | "helm" | "kubectx" | "kubens" => "kube",
+        "irb" | "bundle" | "rails" => "ruby",
+        "iex" | "mix" => "elixir",
         "uvx" => "uv",
         "sqlite3" => "sqlite",
-        "psql" => "postgres",
+        "psql" | "pgcli" => "postgres",
         "wrangler" => "cloudflare",
         "cursor-agent" => "cursor",
         "kiro-cli" => "kiro",
         "buck2" => "buck",
         "tofu" => "terraform",
-        "delta" => "hunk",
-        "diff" => "hunk",
-        "tail" => "log",
-        "less" => "log",
+        "delta" | "diff" => "hunk",
+        "tail" | "less" => "log",
         "glances" => "top",
+        "bpytop" => "btop",
+        "batcat" => "bat",
+        "ya" => "yazi",
+        "clang++" | "gcc" | "g++" | "cc" | "c++" => "clang",
+        "gofmt" | "gopls" => "go",
         other => other,
     };
     lookup_spec(aliased).map(|s| s.name)
@@ -311,6 +337,7 @@ pub fn is_agent_glyph(glyph: &str) -> bool {
             | "devin"
             | "droid"
             | "grok"
+            | "hermes"
             | "kiro"
             | "openclaw"
             | "prime-agent"
@@ -610,9 +637,15 @@ mod tests {
         assert_eq!(resolve_glyph_name("leaf.exe"), Some("leaf"));
         assert_eq!(resolve_glyph_name("leaf-1.21.4"), Some("leaf"));
         assert_eq!(resolve_glyph_name("leafmc"), Some("leaf"));
+        assert_eq!(resolve_glyph_name("hermes"), Some("hermes"));
+        assert_eq!(resolve_glyph_name("hermes-agent"), Some("hermes"));
+        assert_eq!(resolve_glyph_name("agy"), Some("antigravity"));
+        assert_eq!(resolve_glyph_name("gemini-cli"), Some("gemini"));
+        assert_eq!(resolve_glyph_name("jupyter-lab"), Some("jupyter"));
+        assert!(is_agent_glyph("hermes"));
         assert_eq!(resolve_glyph_name("zsh"), Some("terminal"));
         assert_eq!(resolve_glyph_name("unknown-tool-xyz"), None);
-        for name in ["claude", "antigravity", "opencode", "codex", "gemini", "neovim", "node", "python", "cargo", "rust", "leaf", "terminal", "btop", "docker"] {
+        for name in ["claude", "antigravity", "opencode", "codex", "gemini", "hermes", "neovim", "node", "python", "cargo", "rust", "leaf", "terminal", "btop", "docker"] {
             let spec = lookup_spec(name).expect(name);
             assert!(cached_glyph_image(spec, spec.card_fg.unwrap_or(0xFFFFFF)).is_some(), "failed to decode {name}");
         }

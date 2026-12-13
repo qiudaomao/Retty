@@ -258,7 +258,11 @@ pub struct ProcessRef {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    pub invoked_path: Option<String>,
+    #[serde(default)]
     pub argv0: Option<String>,
+    #[serde(default)]
+    pub script: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
 }

@@ -36,7 +36,9 @@ pub struct BlockMeta {
     pub title: String,
     pub pwd: Option<String>,
     pub process: Option<String>,
+    pub invoked_path: Option<String>,
     pub argv0: Option<String>,
+    pub script: Option<String>,
     pub statuses: Vec<ProgramStatus>,
     pub exited: bool,
     pub unseen: bool,
@@ -777,7 +779,9 @@ impl Backend {
                 "process_changed" => {
                     let fg = data.get("foreground");
                     meta.process = fg.and_then(|o| o.get("name")).and_then(|v| v.as_str()).map(String::from);
+                    meta.invoked_path = fg.and_then(|o| o.get("invoked_path")).and_then(|v| v.as_str()).map(String::from);
                     meta.argv0 = fg.and_then(|o| o.get("argv0")).and_then(|v| v.as_str()).map(String::from);
+                    meta.script = fg.and_then(|o| o.get("script")).and_then(|v| v.as_str()).map(String::from);
                     meta.exited = false;
                 }
                 "child_exited" => {
@@ -886,7 +890,9 @@ impl Backend {
                     }
                     if let Ok(pr) = proc_r {
                         meta.process = pr.foreground.as_ref().map(|f| f.name.clone());
-                        meta.argv0 = pr.foreground.and_then(|f| f.argv0);
+                        meta.invoked_path = pr.foreground.as_ref().and_then(|f| f.invoked_path.clone());
+                        meta.argv0 = pr.foreground.as_ref().and_then(|f| f.argv0.clone());
+                        meta.script = pr.foreground.and_then(|f| f.script);
                     }
                     if let Ok(st) = st_r {
                         let newest = st
@@ -2986,35 +2992,148 @@ pub fn pretty_path(pwd: Option<&str>) -> Option<String> {
     Some(path)
 }
 
+fn clean_program_token(raw: &str) -> String {
+    // Take first whitespace token first so argv0 strings like `"npm run b"` yield `"npm"`.
+    let first = raw.split_whitespace().next().unwrap_or("");
+    let base = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    let stripped = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".py"))
+        .or_else(|| base.strip_suffix(".js"))
+        .or_else(|| base.strip_suffix(".mjs"))
+        .or_else(|| base.strip_suffix(".cjs"))
+        .or_else(|| base.strip_suffix(".ts"))
+        .or_else(|| base.strip_suffix(".rb"))
+        .or_else(|| base.strip_suffix(".sh"))
+        .or_else(|| base.strip_suffix(".jar"))
+        .unwrap_or(&base);
+    stripped.to_string()
+}
+
+/// Extract the meaningful program name from Rex's `script` path (e.g.
+/// `/Users/.../.hermes/hermes-agent/venv/bin/hermes` -> `"hermes"`,
+/// `.../node_modules/@anthropic-ai/claude-code/cli.js` -> `"claude-code"`).
+fn extract_script_program(script_path: &str) -> Option<String> {
+    let trimmed = script_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const GENERIC_FILES: &[&str] = &[
+        "cli", "main", "__main__", "index", "app", "run", "bin", "entry", "server", "start",
+        "wrapper", "launcher", "script",
+    ];
+    const GENERIC_DIRS: &[&str] = &[
+        "bin", "dist", "build", "out", "src", "lib", "pkg", "node_modules", "site-packages",
+        "libexec", "venv", ".venv", "versions", "current", "local", "share", "usr", "opt",
+        "homebrew", "cellar", "python", "python3", "scripts", "tools",
+    ];
+
+    let base = clean_program_token(trimmed);
+    if !base.is_empty() && !GENERIC_FILES.contains(&base.as_str()) {
+        return Some(base);
+    }
+    // Generic entrypoint (e.g. `.../claude-code/cli.js` or `.../hermes_cli/main.py`):
+    // walk up parent directories to find the package/tool name.
+    for seg in trimmed.rsplit(['/', '\\']).skip(1) {
+        let norm = seg.trim().trim_start_matches('@').to_ascii_lowercase();
+        if norm.is_empty()
+            || norm.starts_with('.')
+            || norm.ends_with(':')
+            || GENERIC_DIRS.contains(&norm.as_str())
+            || norm.starts_with("python3.")
+            || norm.starts_with("cpython-")
+            || norm.starts_with("node-v")
+        {
+            continue;
+        }
+        return Some(norm);
+    }
+    if !base.is_empty() { Some(base) } else { None }
+}
+
+fn is_interpreter_runtime(name: &str) -> bool {
+    name == "python"
+        || name.starts_with("python2")
+        || name.starts_with("python3")
+        || name == "pypy"
+        || name == "pypy3"
+        || matches!(
+            name,
+            "node" | "nodejs" | "bun" | "deno" | "ruby" | "perl" | "java" | "javaw" | "php" | "env"
+        )
+}
+
 pub fn program_name(meta: Option<&BlockMeta>) -> String {
     let Some(m) = meta else { return String::new() };
+    let script_prog = m.script.as_deref().and_then(extract_script_program);
+
+    // 1. Explicit OSC 7501 `app` wins — unless it's a bare interpreter and `script` identifies a specific tool.
     if let Some(app) = m.app().filter(|a| !a.is_empty()) {
-        return app.to_ascii_lowercase();
+        let app_lc = app.to_ascii_lowercase();
+        if !is_interpreter_runtime(&app_lc) {
+            return app_lc;
+        }
+        if let Some(ref sp) = script_prog {
+            return sp.clone();
+        }
+        return app_lc;
     }
-    let clean = |raw: &str| -> String {
-        let base = raw
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('-')
-            .to_ascii_lowercase();
-        base.strip_suffix(".exe").unwrap_or(&base).to_string()
-    };
-    let proc = clean(m.process.as_deref().unwrap_or(""));
-    let argv0 = m.argv0.as_deref().map(clean).unwrap_or_default();
+
+    let proc = clean_program_token(m.process.as_deref().unwrap_or(""));
+    let invoked = clean_program_token(m.invoked_path.as_deref().unwrap_or(""));
+    let argv0 = clean_program_token(m.argv0.as_deref().unwrap_or(""));
     let shells = ["zsh", "bash", "fish", "sh", "nu", "pwsh", "powershell", "cmd", "login"];
-    let resolved = if !argv0.is_empty() && argv0 != proc && !shells.contains(&proc.as_str()) {
+
+    // 2. Per Rex's official process spec: use the first of `script`, `argv0`, `invoked_path`, and `name`.
+    //    (When `script` is present for python/node/ruby/etc., it carries the real CLI/agent name like `hermes`!)
+    let resolved = if let Some(sp) = script_prog {
+        sp
+    } else if !argv0.is_empty()
+        && argv0 != proc
+        && !shells.contains(&proc.as_str())
+        && !is_interpreter_runtime(&argv0)
+    {
+        argv0
+    } else if !invoked.is_empty()
+        && invoked != proc
+        && !shells.contains(&proc.as_str())
+        && !is_interpreter_runtime(&invoked)
+    {
+        invoked
+    } else if !proc.is_empty() {
+        proc
+    } else if !argv0.is_empty() {
         argv0
     } else {
-        proc
+        invoked
     };
-    if resolved == "java" {
+
+    // 3. Last-resort title inspection when still a generic interpreter runtime (e.g. `java -jar leaf.jar`
+    //    or `python -m hermes_cli` where Rex couldn't populate `script`).
+    if is_interpreter_runtime(&resolved) && !m.title.is_empty() {
         let title_lc = m.title.to_ascii_lowercase();
-        let has_leaf = title_lc
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| tok == "leaf" || tok == "leafmc");
-        if has_leaf {
-            return "leaf".into();
+        for tok in title_lc.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
+            match tok {
+                "leaf" | "leafmc" => return "leaf".into(),
+                "hermes" | "hermes-agent" | "hermes_cli" => return "hermes".into(),
+                "claude" | "claude-code" => return "claude".into(),
+                "codex" => return "codex".into(),
+                "opencode" => return "opencode".into(),
+                "openclaw" => return "openclaw".into(),
+                "gemini" | "gemini-cli" => return "gemini".into(),
+                "antigravity" | "agy" => return "antigravity".into(),
+                "jupyter" | "jupyterlab" => return "jupyter".into(),
+                "vite" => return "vite".into(),
+                "expo" => return "expo".into(),
+                _ => {}
+            }
         }
     }
     resolved
@@ -3025,8 +3144,11 @@ pub fn display_program(meta: Option<&BlockMeta>) -> String {
         "claude" | "claude-code" => "Claude".into(),
         "codex" => "Codex".into(),
         "opencode" => "OpenCode".into(),
-        "gemini" => "Gemini".into(),
-        "nvim" => "Neovim".into(),
+        "openclaw" => "OpenClaw".into(),
+        "gemini" | "gemini-cli" => "Gemini".into(),
+        "antigravity" | "agy" => "Antigravity".into(),
+        "hermes" | "hermes-agent" | "hermes-cli" | "hermes_cli" => "Hermes".into(),
+        "nvim" | "neovim" => "Neovim".into(),
         "vim" => "Vim".into(),
         "python" | "python3" => "Python".into(),
         "node" => "Node".into(),
@@ -3635,5 +3757,51 @@ mod tests {
             encode_bracketed_paste("a\x1b[201~b", true),
             b"\x1b[200~ab\x1b[201~"
         );
+    }
+
+    #[test]
+    fn resolves_script_invoked_path_and_multiword_argv0_programs() {
+        // Real Rex foreground metadata for Hermes running inside a Python venv
+        let hermes = BlockMeta {
+            process: Some("python3.11".into()),
+            invoked_path: Some("/Users/zfu/.hermes/hermes-agent/venv/bin/python3".into()),
+            argv0: Some("/Users/zfu/.hermes/hermes-agent/venv/bin/python3".into()),
+            script: Some("/Users/zfu/.hermes/hermes-agent/venv/bin/hermes".into()),
+            ..Default::default()
+        };
+        assert_eq!(program_name(Some(&hermes)), "hermes");
+        assert_eq!(display_program(Some(&hermes)), "Hermes");
+
+        // Generic entrypoint (`cli.js` / `main.py`) recovers parent package name
+        let claude_node = BlockMeta {
+            process: Some("node".into()),
+            script: Some("/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js".into()),
+            ..Default::default()
+        };
+        assert_eq!(program_name(Some(&claude_node)), "claude-code");
+
+        // Multi-word argv0 (e.g. `npm run b` under node)
+        let npm_run = BlockMeta {
+            process: Some("node".into()),
+            argv0: Some("npm run b".into()),
+            ..Default::default()
+        };
+        assert_eq!(program_name(Some(&npm_run)), "npm");
+
+        // Symlinked binary via invoked_path (e.g. rustc -> rustup)
+        let rustc = BlockMeta {
+            process: Some("rustup".into()),
+            invoked_path: Some("/opt/homebrew/bin/rustc".into()),
+            ..Default::default()
+        };
+        assert_eq!(program_name(Some(&rustc)), "rustc");
+
+        // Bare java running Leaf detected via title
+        let leaf_java = BlockMeta {
+            process: Some("java".into()),
+            title: "Leaf 1.21.4".into(),
+            ..Default::default()
+        };
+        assert_eq!(program_name(Some(&leaf_java)), "leaf");
     }
 }
