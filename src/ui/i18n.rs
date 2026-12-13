@@ -41,6 +41,18 @@ impl Lang {
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetUserDefaultUILanguage() -> u16;
+            }
+            let lang_id = unsafe { GetUserDefaultUILanguage() };
+            // Primary language ID 0x04 = LANG_CHINESE
+            if (lang_id & 0x03FF) == 0x04 {
+                return Self::Zh;
+            }
+        }
         Self::En
     }
 

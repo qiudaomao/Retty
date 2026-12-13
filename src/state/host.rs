@@ -2134,6 +2134,9 @@ mod tests {
             cell_w: 8,
             cell_h: 16,
         });
+        if cfg!(windows) {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
         backend.send(HostCommand::WriteBlock {
             host_id: host_id.clone(),
             session_id: sid.clone(),
@@ -2142,7 +2145,8 @@ mod tests {
         });
 
         let mut saw_output = false;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(if cfg!(windows) { 10 } else { 5 });
         while std::time::Instant::now() < deadline {
             if term_state.snapshot_frame().plain_text().contains("BACKEND_HERDR_OK") {
                 saw_output = true;
@@ -2223,5 +2227,78 @@ mod tests {
         // Give async kill_and_rm RPCs a moment to finish on daemon and clean up test layout
         std::thread::sleep(std::time::Duration::from_millis(300));
         HerdrHostLayout::remove_host(&host_id);
+    }
+
+    #[test]
+    fn live_local_rex_and_remote_discovery() {
+        let rex_id = format!("test-rex-{}", uuid::Uuid::new_v4().simple());
+        let hc_id = format!("test-hc-disc-{}", uuid::Uuid::new_v4().simple());
+        let mut hosts = vec![HostConfig {
+            id: rex_id.clone(),
+            label: "Local Rex Test".into(),
+            url: "local://".into(),
+            backend: HostBackend::Rex,
+            jump_host: None,
+            icon: None,
+        }];
+        if local_herdr_available() {
+            hosts.push(HostConfig {
+                id: hc_id.clone(),
+                label: "Local HC Disc".into(),
+                url: "local://".into(),
+                backend: HostBackend::HerdrCore,
+                jump_host: None,
+                icon: None,
+            });
+        }
+        let cfg = AppConfig {
+            hosts,
+            ..AppConfig::default()
+        };
+        let backend = Backend::start(cfg, crate::ui::theme::Theme::REX_DARK.terminal_spec());
+
+        // Wait for local Rex (and local herdr-core if installed) to come online
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let mut rex_online = false;
+        let mut hc_online = !local_herdr_available();
+        while std::time::Instant::now() < deadline {
+            let snaps = backend.snapshots();
+            if snaps.iter().any(|h| h.config.id == rex_id && h.status == ConnStatus::Online) {
+                rex_online = true;
+            }
+            if snaps.iter().any(|h| h.config.id == hc_id && h.status == ConnStatus::Online) {
+                hc_online = true;
+            }
+            if rex_online && hc_online {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(rex_online, "expected local Rex to come online");
+        assert!(hc_online, "expected local herdr-core to come online");
+
+        // Trigger remote discovery across local Rex + local herdr-core + ~/.ssh/config
+        backend.send(HostCommand::DiscoverRemotes { from_host_id: None });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if !backend.is_discovering() && !backend.discovered_remotes().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let discovered = backend.discovered_remotes();
+        println!(
+            "Discovered {} remotes: {:?}",
+            discovered.len(),
+            discovered
+                .iter()
+                .map(|r| format!("{} ({} via {:?} from {})", r.label, r.url, r.jump_host, r.source_label))
+                .collect::<Vec<_>>()
+        );
+        HerdrHostLayout::remove_host(&hc_id);
+        assert!(
+            !discovered.is_empty(),
+            "expected DiscoverRemotes to discover remotes from Rex / herdr-core / ~/.ssh/config"
+        );
     }
 }

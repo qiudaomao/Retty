@@ -562,6 +562,8 @@ fn find_local_hc_binary() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         if let Some(local_app) = dirs::data_local_dir() {
+            candidates.push(local_app.join("Programs").join("herdr-core").join("hc.exe"));
+            candidates.push(local_app.join("Programs").join("herdr-core").join("herdr-core.exe"));
             candidates.push(local_app.join("herdr-core").join("hc.exe"));
             candidates.push(local_app.join("herdr-core").join("herdr-core.exe"));
         }
@@ -769,15 +771,20 @@ mod tests {
         assert!(sub.channel.is_some());
 
         // Spawn a temporary shell on local herdr-core with auto-remove on exit
+        let run_params = if cfg!(windows) {
+            json!({
+                "size": { "cols": 80, "rows": 24 },
+                "rm": true
+            })
+        } else {
+            json!({
+                "argv": ["/bin/sh"],
+                "size": { "cols": 80, "rows": 24 },
+                "rm": true
+            })
+        };
         let created = client
-            .call(
-                "terminal.run",
-                json!({
-                    "argv": ["/bin/sh"],
-                    "size": { "cols": 80, "rows": 24 },
-                    "rm": true
-                }),
-            )
+            .call("terminal.run", run_params)
             .await
             .expect("spawn temporary shell");
         let term: HcTerminal = serde_json::from_value(created).expect("parse HcTerminal");
@@ -793,11 +800,15 @@ mod tests {
             crate::ui::theme::Theme::REX_LIGHT.terminal_spec(),
         );
         client.send_resize(attached.channel, 100, 30);
+        // Wait briefly for Windows PowerShell/ConPTY prompt initialization if needed
+        if cfg!(windows) {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
         client.send_data(attached.channel, b"echo RETTY_HERDR_LOCAL_TEST_OK\r");
 
         let mut vt = VtTerminal::new(100, 30).expect("libghostty vt");
         let mut saw_marker = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(if cfg!(windows) { 10 } else { 5 });
         while tokio::time::Instant::now() < deadline {
             match timeout(Duration::from_millis(250), attached.rx.recv()).await {
                 Ok(Some(ChannelPacket::Data(bytes))) => {
@@ -832,6 +843,7 @@ mod tests {
         assert!(saw_event, "expected live events for {addr} on herdr-core events.subscribe");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn live_local_herdr_core_notifies_terminal_process_on_theme_change() {
         if !local_herdr_available() {

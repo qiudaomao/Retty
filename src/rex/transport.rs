@@ -208,6 +208,21 @@ fn find_local_rex_binary() -> Option<PathBuf> {
             return Some(local_bin);
         }
     }
+    #[cfg(target_os = "windows")]
+    if let Some(local_app) = dirs::data_local_dir() {
+        for rel in [
+            "Superlogical\\Rex\\bin\\rex-server.exe",
+            "Superlogical\\Rex\\rex.com",
+            "Superlogical\\Rex\\rex.exe",
+            "Programs\\Rex\\bin\\rex-server.exe",
+            "Programs\\Rex\\rex.exe",
+        ] {
+            let p = local_app.join(rel);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
     None
 }
 
