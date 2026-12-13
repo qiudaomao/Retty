@@ -84,6 +84,12 @@ Build `ghostty-vt.dll` / `ghostty-vt.lib` with Zig via `scripts/build-libghostty
 cargo run --release
 ```
 
+To build a Windows installer (`dist\Retty-windows-x86_64-setup.exe`, requires Inno Setup 6):
+
+```powershell
+.\scripts\build-windows-installer.ps1
+```
+
 ### Linux (Wayland & X11)
 
 Build `libghostty_vt.a` with Zig via `scripts/build-libghostty-linux.sh`, then build and install the binary + desktop entry:
