@@ -167,23 +167,78 @@ pub fn resolve_glyph_name(program: &str) -> Option<&'static str> {
     if p.starts_with("claude") {
         return Some("claude");
     }
+    if p == "omp"
+        || p.starts_with("omp-")
+        || p == "oh-my-pi"
+        || p == "oh_my_pi"
+        || p == "pi"
+        || p.starts_with("pi-")
+        || p.starts_with("pi_")
+    {
+        return Some("pi");
+    }
     if p == "hermes" || p.starts_with("hermes-") || p.starts_with("hermes_") {
         return Some("hermes");
     }
-    if p == "agy" || p.starts_with("antigravity") {
+    if p == "agy" || p.starts_with("agy-") || p.starts_with("antigravity") {
         return Some("antigravity");
     }
-    if p == "gemini" || p.starts_with("gemini-") {
+    if p == "gemini" || p.starts_with("gemini-") || p.starts_with("gemini_") {
         return Some("gemini");
     }
-    if p == "codex" || p.starts_with("codex-") {
+    if p == "codex" || p.starts_with("codex-") || p.starts_with("codex_") || p == "openai-codex" {
         return Some("codex");
     }
-    if p == "opencode" || p.starts_with("opencode-") {
+    if p == "opencode"
+        || p.starts_with("opencode-")
+        || p.starts_with("opencode_")
+        || p == "open-code"
+    {
         return Some("opencode");
     }
-    if p == "openclaw" || p.starts_with("openclaw-") {
+    if p == "openclaw"
+        || p.starts_with("openclaw-")
+        || p == "open-claw"
+        || p == "clawdbot"
+        || p == "moltbot"
+    {
         return Some("openclaw");
+    }
+    if p == "amp" || p == "ampcode" || p == "amp-code" || p.starts_with("amp-") {
+        return Some("amp");
+    }
+    if p == "cursor" || p.starts_with("cursor-") {
+        return Some("cursor");
+    }
+    if p == "copilot" || p.starts_with("github-copilot") || p.starts_with("copilot-") {
+        return Some("copilot");
+    }
+    if p == "crush" || p.starts_with("crush-") {
+        return Some("crush");
+    }
+    if p == "devin" || p.starts_with("devin-") {
+        return Some("devin");
+    }
+    if p == "droid" || p == "factory-droid" || p == "factory" || p.starts_with("droid-") {
+        return Some("droid");
+    }
+    if p == "grok" || p.starts_with("grok-") {
+        return Some("grok");
+    }
+    if p == "kiro" || p.starts_with("kiro-") {
+        return Some("kiro");
+    }
+    if p == "mistral" || p == "vibe" || p == "vibe-cli" || p.starts_with("mistral-") {
+        return Some("mistral");
+    }
+    if p == "poolside" || p.starts_with("poolside-") || p == "poolside-icon" {
+        return Some("poolside-icon");
+    }
+    if p == "prime-agent" || p == "prime_agent" {
+        return Some("prime-agent");
+    }
+    if p == "mastra" || p.starts_with("mastra-") {
+        return Some("mastra");
     }
     if p.starts_with("jupyter") {
         return Some("jupyter");
@@ -339,7 +394,10 @@ pub fn is_agent_glyph(glyph: &str) -> bool {
             | "grok"
             | "hermes"
             | "kiro"
+            | "mastra"
+            | "mistral"
             | "openclaw"
+            | "poolside-icon"
             | "prime-agent"
             | "pi"
     )
@@ -846,6 +904,26 @@ mod tests {
         assert_eq!(resolve_glyph_name("opencode"), Some("opencode"));
         assert_eq!(resolve_glyph_name("codex"), Some("codex"));
         assert_eq!(resolve_glyph_name("gemini"), Some("gemini"));
+        assert_eq!(resolve_glyph_name("omp"), Some("pi"));
+        assert_eq!(resolve_glyph_name("oh-my-pi"), Some("pi"));
+        assert_eq!(resolve_glyph_name("pi-coding-agent"), Some("pi"));
+        assert_eq!(resolve_glyph_name("amp-cli"), Some("amp"));
+        assert_eq!(resolve_glyph_name("cursor-agent"), Some("cursor"));
+        assert_eq!(resolve_glyph_name("copilot-cli"), Some("copilot"));
+        assert_eq!(resolve_glyph_name("crush"), Some("crush"));
+        assert_eq!(resolve_glyph_name("devin-cli"), Some("devin"));
+        assert_eq!(resolve_glyph_name("factory-droid"), Some("droid"));
+        assert_eq!(resolve_glyph_name("grok-cli"), Some("grok"));
+        assert_eq!(resolve_glyph_name("kiro-cli"), Some("kiro"));
+        assert_eq!(resolve_glyph_name("vibe"), Some("mistral"));
+        assert_eq!(resolve_glyph_name("poolside"), Some("poolside-icon"));
+        assert_eq!(resolve_glyph_name("mastra"), Some("mastra"));
+        assert_eq!(resolve_glyph_name("prime-agent"), Some("prime-agent"));
+        assert_eq!(resolve_glyph_name("hermes"), Some("hermes"));
+        assert!(is_agent_glyph("pi"));
+        assert!(is_agent_glyph("mistral"));
+        assert!(is_agent_glyph("poolside-icon"));
+        assert!(is_agent_glyph("mastra"));
         assert_eq!(resolve_glyph_name("nvim"), Some("neovim"));
         assert_eq!(resolve_glyph_name("cargo"), Some("cargo"));
         assert_eq!(resolve_glyph_name("cargo.exe"), Some("cargo"));

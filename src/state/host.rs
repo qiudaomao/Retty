@@ -3057,15 +3057,8 @@ pub fn pretty_path(pwd: Option<&str>) -> Option<String> {
     Some(path)
 }
 
-fn clean_program_token(raw: &str) -> String {
-    // Take first whitespace token first so argv0 strings like `"npm run b"` yield `"npm"`.
-    let first = raw.split_whitespace().next().unwrap_or("");
-    let base = first
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim_start_matches('-')
-        .to_ascii_lowercase();
+fn strip_program_ext(raw_name: &str) -> String {
+    let base = raw_name.trim().trim_start_matches('-').to_ascii_lowercase();
     let stripped = base
         .strip_suffix(".exe")
         .or_else(|| base.strip_suffix(".cmd"))
@@ -3082,9 +3075,47 @@ fn clean_program_token(raw: &str) -> String {
     stripped.to_string()
 }
 
-/// Extract the meaningful program name from Rex's `script` path (e.g.
+fn clean_program_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // Preserve paths containing spaces (e.g. macOS `/Users/.../Application Support/...` or
+    // Windows `C:\Program Files\...`), while still taking the first token for multi-word
+    // command strings like `"npm run b"`.
+    let candidate = if looks_like_path(trimmed) {
+        trimmed
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    let file = candidate.rsplit(['/', '\\']).next().unwrap_or("");
+    strip_program_ext(file)
+}
+
+/// Detect version-stamped binary names such as `19.4.7` (omp), `2.1.70` (claude), or `v22.14.0`
+/// so parent directory inspection can recover the real tool name (`.../omp/versions/19.4.7` -> `"omp"`).
+fn is_version_token(name: &str) -> bool {
+    let trimmed = name.trim().trim_start_matches('v');
+    if !trimmed.contains('.') {
+        return false;
+    }
+    let mut parts = trimmed.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    !first.is_empty()
+        && first.bytes().all(|b| b.is_ascii_digit())
+        && !second.is_empty()
+        && second.bytes().take_while(|b| b.is_ascii_digit()).count() > 0
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+}
+
+/// Extract the meaningful program name from Rex's `script` / `invoked_path` path (e.g.
 /// `/Users/.../.hermes/hermes-agent/venv/bin/hermes` -> `"hermes"`,
-/// `.../node_modules/@anthropic-ai/claude-code/cli.js` -> `"claude-code"`).
+/// `.../node_modules/@anthropic-ai/claude-code/cli.js` -> `"claude-code"`,
+/// `.../Tern/omp/versions/19.4.7` -> `"omp"`).
 fn extract_script_program(script_path: &str) -> Option<String> {
     let trimmed = script_path.trim();
     if trimmed.is_empty() {
@@ -3100,11 +3131,15 @@ fn extract_script_program(script_path: &str) -> Option<String> {
         "homebrew", "cellar", "python", "python3", "scripts", "tools",
     ];
 
-    let base = clean_program_token(trimmed);
-    if !base.is_empty() && !GENERIC_FILES.contains(&base.as_str()) {
+    let base = strip_program_ext(trimmed.rsplit(['/', '\\']).next().unwrap_or(""));
+    if !base.is_empty()
+        && !GENERIC_FILES.contains(&base.as_str())
+        && !is_version_token(&base)
+    {
         return Some(base);
     }
-    // Generic entrypoint (e.g. `.../claude-code/cli.js` or `.../hermes_cli/main.py`):
+    // Generic entrypoint (e.g. `.../claude-code/cli.js`, `.../hermes_cli/main.py`) or
+    // version-stamped binary (e.g. `.../omp/versions/19.4.7`, `.../claude/versions/2.1.70`):
     // walk up parent directories to find the package/tool name.
     for seg in trimmed.rsplit(['/', '\\']).skip(1) {
         let norm = seg.trim().trim_start_matches('@').to_ascii_lowercase();
@@ -3112,6 +3147,7 @@ fn extract_script_program(script_path: &str) -> Option<String> {
             || norm.starts_with('.')
             || norm.ends_with(':')
             || GENERIC_DIRS.contains(&norm.as_str())
+            || is_version_token(&norm)
             || norm.starts_with("python3.")
             || norm.starts_with("cpython-")
             || norm.starts_with("node-v")
@@ -3152,8 +3188,23 @@ pub fn program_name(meta: Option<&BlockMeta>) -> String {
     }
 
     let proc = clean_program_token(m.process.as_deref().unwrap_or(""));
-    let invoked = clean_program_token(m.invoked_path.as_deref().unwrap_or(""));
-    let argv0 = clean_program_token(m.argv0.as_deref().unwrap_or(""));
+    let invoked = m
+        .invoked_path
+        .as_deref()
+        .and_then(extract_script_program)
+        .unwrap_or_default();
+    let argv0 = m
+        .argv0
+        .as_deref()
+        .map(|raw| {
+            let tok = clean_program_token(raw);
+            if (is_version_token(&tok) || tok.is_empty()) && (raw.contains('/') || raw.contains('\\')) {
+                extract_script_program(raw).unwrap_or(tok)
+            } else {
+                tok
+            }
+        })
+        .unwrap_or_default();
     let shells = ["zsh", "bash", "fish", "sh", "nu", "pwsh", "powershell", "cmd", "login"];
 
     // 2. Per Rex's official process spec: use the first of `script`, `argv0`, `invoked_path`, and `name`.
@@ -3164,12 +3215,14 @@ pub fn program_name(meta: Option<&BlockMeta>) -> String {
         && argv0 != proc
         && !shells.contains(&proc.as_str())
         && !is_interpreter_runtime(&argv0)
+        && !is_version_token(&argv0)
     {
         argv0
     } else if !invoked.is_empty()
         && invoked != proc
         && !shells.contains(&proc.as_str())
         && !is_interpreter_runtime(&invoked)
+        && !is_version_token(&invoked)
     {
         invoked
     } else if !proc.is_empty() {
@@ -3180,20 +3233,46 @@ pub fn program_name(meta: Option<&BlockMeta>) -> String {
         invoked
     };
 
-    // 3. Last-resort title inspection when still a generic interpreter runtime (e.g. `java -jar leaf.jar`
-    //    or `python -m hermes_cli` where Rex couldn't populate `script`).
-    if is_interpreter_runtime(&resolved) && !m.title.is_empty() {
+    // 3. Last-resort title inspection when still a generic interpreter runtime or versioned binary
+    //    (e.g. `java -jar leaf.jar`, `python -m hermes_cli`, or `19.4.7` with `π > workspace`).
+    if (is_interpreter_runtime(&resolved) || is_version_token(&resolved) || resolved.is_empty())
+        && !m.title.is_empty()
+    {
+        let trimmed_title = m.title.trim_start();
+        if trimmed_title.starts_with('π') {
+            return "omp".into();
+        }
+        if trimmed_title.starts_with("OC | ") || trimmed_title.starts_with("OC |") {
+            return "opencode".into();
+        }
         let title_lc = m.title.to_ascii_lowercase();
         for tok in title_lc.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
             match tok {
                 "leaf" | "leafmc" => return "leaf".into(),
-                "hermes" | "hermes-agent" | "hermes_cli" => return "hermes".into(),
+                "omp" | "oh-my-pi" | "oh_my_pi" | "pi-coding-agent" | "pi_coding_agent" => {
+                    return "omp".into();
+                }
+                "pi" => return "pi".into(),
+                "hermes" | "hermes-agent" | "hermes-cli" | "hermes_cli" => return "hermes".into(),
                 "claude" | "claude-code" => return "claude".into(),
-                "codex" => return "codex".into(),
-                "opencode" => return "opencode".into(),
-                "openclaw" => return "openclaw".into(),
+                "codex" | "openai-codex" => return "codex".into(),
+                "opencode" | "open-code" => return "opencode".into(),
+                "openclaw" | "open-claw" | "clawdbot" | "moltbot" => return "openclaw".into(),
                 "gemini" | "gemini-cli" => return "gemini".into(),
                 "antigravity" | "agy" => return "antigravity".into(),
+                "amp" | "ampcode" | "amp-code" | "amp-cli" => return "amp".into(),
+                "cursor" | "cursor-agent" => return "cursor".into(),
+                "copilot" | "github-copilot" | "copilot-cli" => return "copilot".into(),
+                "crush" => return "crush".into(),
+                "devin" => return "devin".into(),
+                "droid" | "factory-droid" => return "droid".into(),
+                "grok" | "grok-cli" => return "grok".into(),
+                "kiro" | "kiro-cli" => return "kiro".into(),
+                "mistral" | "mistral-vibe" | "vibe" | "vibe-cli" => return "mistral".into(),
+                "mastra" => return "mastra".into(),
+                "poolside" => return "poolside".into(),
+                "prime-agent" | "prime_agent" => return "prime-agent".into(),
+                "ollama" => return "ollama".into(),
                 "jupyter" | "jupyterlab" => return "jupyter".into(),
                 "vite" => return "vite".into(),
                 "expo" => return "expo".into(),
@@ -3207,12 +3286,27 @@ pub fn program_name(meta: Option<&BlockMeta>) -> String {
 pub fn display_program(meta: Option<&BlockMeta>) -> String {
     match program_name(meta).as_str() {
         "claude" | "claude-code" => "Claude".into(),
-        "codex" => "Codex".into(),
-        "opencode" => "OpenCode".into(),
-        "openclaw" => "OpenClaw".into(),
+        "codex" | "openai-codex" => "Codex".into(),
+        "opencode" | "open-code" => "OpenCode".into(),
+        "openclaw" | "open-claw" | "clawdbot" | "moltbot" => "OpenClaw".into(),
         "gemini" | "gemini-cli" => "Gemini".into(),
         "antigravity" | "agy" => "Antigravity".into(),
         "hermes" | "hermes-agent" | "hermes-cli" | "hermes_cli" => "Hermes".into(),
+        "omp" | "oh-my-pi" | "oh_my_pi" => "omp".into(),
+        "pi" | "pi-coding-agent" | "pi_coding_agent" => "Pi".into(),
+        "amp" | "ampcode" | "amp-code" | "amp-cli" => "Amp".into(),
+        "cursor" | "cursor-agent" => "Cursor".into(),
+        "copilot" | "github-copilot" | "copilot-cli" => "Copilot".into(),
+        "crush" => "Crush".into(),
+        "devin" => "Devin".into(),
+        "droid" | "factory-droid" => "Droid".into(),
+        "grok" | "grok-cli" => "Grok".into(),
+        "kiro" | "kiro-cli" => "Kiro".into(),
+        "mistral" | "mistral-vibe" | "vibe" | "vibe-cli" => "Mistral".into(),
+        "mastra" => "Mastra".into(),
+        "poolside" | "poolside-icon" => "Poolside".into(),
+        "prime-agent" | "prime_agent" => "Prime Agent".into(),
+        "ollama" => "Ollama".into(),
         "nvim" | "neovim" => "Neovim".into(),
         "vim" => "Vim".into(),
         "python" | "python3" => "Python".into(),
@@ -3979,6 +4073,30 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(program_name(Some(&leaf_java)), "leaf");
+
+        // Version-stamped omp binary (`19.4.7` under `Tern/omp/versions/19.4.7`) with `π > ...` title
+        let omp_versioned_path = BlockMeta {
+            process: Some("19.4.7".into()),
+            invoked_path: Some(
+                "/Users/zfu/Library/Application Support/Tern/omp/versions/19.4.7".into(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(program_name(Some(&omp_versioned_path)), "omp");
+
+        let omp_title_only = BlockMeta {
+            process: Some("19.4.7".into()),
+            title: "π > workspace".into(),
+            ..Default::default()
+        };
+        assert_eq!(program_name(Some(&omp_title_only)), "omp");
+
+        let claude_versioned = BlockMeta {
+            process: Some("2.1.70".into()),
+            invoked_path: Some("/Users/zfu/.local/share/claude/versions/2.1.70".into()),
+            ..Default::default()
+        };
+        assert_eq!(program_name(Some(&claude_versioned)), "claude");
     }
 
     #[test]

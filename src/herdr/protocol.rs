@@ -199,9 +199,19 @@ impl HcTerminal {
             statuses.push(st.to_program_status(Some(id.clone())));
         }
 
-        let (process, argv0, pwd) = if let Some(fg) = &self.foreground {
+        let (process, argv0, script, pwd) = if let Some(fg) = &self.foreground {
             let proc_name = (!fg.name.trim().is_empty()).then(|| fg.name.clone());
             let a0 = fg.argv.first().cloned().or_else(|| self.argv.first().cloned());
+            // When an interpreter runs a script (e.g. `["python3", ".../bin/hermes"]`), capture the script arg.
+            let script_arg = if fg.argv.len() >= 2 {
+                fg.argv
+                    .iter()
+                    .skip(1)
+                    .find(|a| !a.is_empty() && !a.starts_with('-'))
+                    .cloned()
+            } else {
+                None
+            };
             let dir = if !fg.cwd.trim().is_empty() {
                 Some(fg.cwd.clone())
             } else if !self.cwd.trim().is_empty() {
@@ -209,7 +219,7 @@ impl HcTerminal {
             } else {
                 None
             };
-            (proc_name, a0, dir)
+            (proc_name, a0, script_arg, dir)
         } else {
             let a0 = self.argv.first().cloned();
             let proc_name = a0
@@ -217,7 +227,7 @@ impl HcTerminal {
                 .and_then(|s| s.rsplit('/').next())
                 .map(|s| s.trim_start_matches('-').to_string());
             let dir = (!self.cwd.trim().is_empty()).then(|| self.cwd.clone());
-            (proc_name, a0, dir)
+            (proc_name, a0, None, dir)
         };
 
         let title = if !self.title.trim().is_empty() {
@@ -235,7 +245,7 @@ impl HcTerminal {
             process,
             invoked_path: None,
             argv0,
-            script: None,
+            script,
             statuses,
             exited: !self.is_live(),
             unseen: false,
