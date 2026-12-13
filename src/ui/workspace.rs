@@ -16,7 +16,9 @@ use crate::ui::drag::{
     compute_smart_reorder_before, should_insert_after, DragGhostView, DragHost, DragPane,
     DragSession, DragTab,
 };
-use crate::ui::glyphs::{resolve_icon_status_kind, retty_dino_icon, SessionIconCandidate};
+use crate::ui::glyphs::{
+    program_accent_color, resolve_icon_status_kind, retty_dino_icon, SessionIconCandidate,
+};
 use crate::ui::i18n::Lang;
 use crate::ui::icons::{
     hover_tooltip, icon_alert, icon_arrow_down, icon_arrow_up, icon_close, icon_command,
@@ -25,16 +27,18 @@ use crate::ui::icons::{
     icon_sun, icon_win_close, icon_win_maximize, icon_win_minimize, icon_zoom,
 };
 use crate::ui::terminal_view::TerminalView;
-use crate::ui::theme::{program_badge, stacked_program_badges, vertical_session_badges, Theme};
+use crate::ui::theme::{
+    pane_corner_badge, program_badge, stacked_program_badges, vertical_session_badges, Theme,
+};
 use crate::updater::{
     check_latest_release, download_and_install, ReleaseUpdate, UpdateCheckOutcome,
     UpdateInstallStage, UpdateStatus, CURRENT_VERSION,
 };
 use gpui::{
     canvas, div, ease_out_quint, point, prelude::*, px, relative, rgb, rgba, Animation,
-    AnimationExt, AnyElement, Bounds, BoxShadow, Context, DragMoveEvent, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
+    AnimationExt, AnyElement, Bounds, Context, DragMoveEvent, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render,
     ScrollHandle, SharedString, UTF16Selection, Window, WindowAppearance, WindowControlArea,
 };
 use std::cell::Cell;
@@ -45,6 +49,403 @@ use std::time::Duration;
 
 const SIDEBAR_WIDTH: f32 = 244.0;
 const PANE_CORNER_RADIUS: f32 = if cfg!(target_os = "macos") { 12.0 } else { 15.0 };
+const PANE_CORNER_ICON_SIZE: f32 = 22.0;
+const PANE_CORNER_ICON_INSET: f32 = 4.0;
+const PANE_HEADER_HEIGHT: f32 = 30.0; // midline = 15.0px == 4.0 + 22.0 / 2.0
+/// Top-left cutout pocket dimensions around the floating 22×22 pane icon (`4 + 22 + 5px` concentric gap).
+const PANE_NOTCH_SIZE: f32 = 31.0;
+const PANE_NOTCH_OUTER_R: f32 = 8.0;
+/// Concave fillet radius (`~6.0` icon corner radius + `5.0` air gap = `11.0` exact concentric arc).
+const PANE_NOTCH_INNER_R: f32 = 11.0;
+
+/// Build a closed vector path for a pane card whose top-left corner curves smoothly around
+/// the floating process/agent icon (`[o]`).
+///
+/// Uses Minkowski-invariant quarter-circle cubic Béziers (`k = 0.55228475`) so positive `inset`
+/// yields an exact inner border stroke and negative `inset` yields exact conformal shadow layers
+/// with zero kinks or self-intersections.
+fn build_notched_pane_path(
+    mut pb: PathBuilder,
+    rect: Bounds<Pixels>,
+    ro: f32,
+    inset: f32,
+    dx: f32,
+    dy: f32,
+) -> Option<gpui::Path> {
+    const K: f32 = 0.552_284_75;
+    let w = f32::from(rect.size.width);
+    let h = f32::from(rect.size.height);
+    if w <= 2.0 || h <= 2.0 {
+        return None;
+    }
+
+    let s = -inset; // positive = outward spread, negative = inward inset
+    let x0 = f32::from(rect.origin.x) + dx;
+    let y0 = f32::from(rect.origin.y) + dy;
+    let xl = x0 - s;
+    let xr = x0 + w + s;
+    let yt = y0 - s;
+    let yb = y0 + h + s;
+    let r_out = (ro + s).max(1.0).min((xr - xl) * 0.45).min((yb - yt) * 0.45);
+
+    let nx = PANE_NOTCH_SIZE;
+    let ny = PANE_NOTCH_SIZE;
+    let rn = PANE_NOTCH_OUTER_R;
+    let ri = PANE_NOTCH_INNER_R;
+    let can_notch = w >= nx + rn + ro + 4.0 && h >= ny + rn + ro + 4.0;
+
+    if !can_notch {
+        pb.move_to(point(px(xl + r_out), px(yt)));
+        pb.line_to(point(px(xr - r_out), px(yt)));
+        pb.cubic_bezier_to(
+            point(px(xr), px(yt + r_out)),
+            point(px(xr - r_out + K * r_out), px(yt)),
+            point(px(xr), px(yt + r_out - K * r_out)),
+        );
+        pb.line_to(point(px(xr), px(yb - r_out)));
+        pb.cubic_bezier_to(
+            point(px(xr - r_out), px(yb)),
+            point(px(xr), px(yb - r_out + K * r_out)),
+            point(px(xr - r_out + K * r_out), px(yb)),
+        );
+        pb.line_to(point(px(xl + r_out), px(yb)));
+        pb.cubic_bezier_to(
+            point(px(xl), px(yb - r_out)),
+            point(px(xl + r_out - K * r_out), px(yb)),
+            point(px(xl), px(yb - r_out + K * r_out)),
+        );
+        pb.line_to(point(px(xl), px(yt + r_out)));
+        pb.cubic_bezier_to(
+            point(px(xl + r_out), px(yt)),
+            point(px(xl), px(yt + r_out - K * r_out)),
+            point(px(xl + r_out - K * r_out), px(yt)),
+        );
+        pb.close();
+        return pb.build().ok();
+    }
+
+    let x_n = x0 + nx - s;
+    let y_n = y0 + ny - s;
+    let r_n = (rn + s).max(1.0);
+    let r_in = (ri - s).max(0.75);
+
+    // 1. Start on top edge immediately after the top-left notch entry arc.
+    pb.move_to(point(px(x_n + r_n), px(yt)));
+    // 2. Top edge -> top-right convex corner
+    pb.line_to(point(px(xr - r_out), px(yt)));
+    pb.cubic_bezier_to(
+        point(px(xr), px(yt + r_out)),
+        point(px(xr - r_out + K * r_out), px(yt)),
+        point(px(xr), px(yt + r_out - K * r_out)),
+    );
+    // 3. Right edge -> bottom-right convex corner
+    pb.line_to(point(px(xr), px(yb - r_out)));
+    pb.cubic_bezier_to(
+        point(px(xr - r_out), px(yb)),
+        point(px(xr), px(yb - r_out + K * r_out)),
+        point(px(xr - r_out + K * r_out), px(yb)),
+    );
+    // 4. Bottom edge -> bottom-left convex corner
+    pb.line_to(point(px(xl + r_out), px(yb)));
+    pb.cubic_bezier_to(
+        point(px(xl), px(yb - r_out)),
+        point(px(xl + r_out - K * r_out), px(yb)),
+        point(px(xl), px(yb - r_out + K * r_out)),
+    );
+    // 5. Left edge up -> notch left-exit convex corner
+    pb.line_to(point(px(xl), px(y_n + r_n)));
+    pb.cubic_bezier_to(
+        point(px(xl + r_n), px(y_n)),
+        point(px(xl), px(y_n + r_n - K * r_n)),
+        point(px(xl + r_n - K * r_n), px(y_n)),
+    );
+    // 6. Notch bottom horizontal shelf -> inner CONCAVE fillet hugging the icon
+    pb.line_to(point(px(x_n - r_in), px(y_n)));
+    pb.cubic_bezier_to(
+        point(px(x_n), px(y_n - r_in)),
+        point(px(x_n - r_in + K * r_in), px(y_n)),
+        point(px(x_n), px(y_n - r_in + K * r_in)),
+    );
+    // 7. Notch vertical wall up -> top-entry convex corner back onto top edge
+    pb.line_to(point(px(x_n), px(yt + r_n)));
+    pb.cubic_bezier_to(
+        point(px(x_n + r_n), px(yt)),
+        point(px(x_n), px(yt + r_n - K * r_n)),
+        point(px(x_n + r_n - K * r_n), px(yt)),
+    );
+    pb.close();
+    pb.build().ok()
+}
+
+/// Paint conformal multi-layer Gaussian drop shadow + opaque fill + 1px hairline border
+/// for a notched pane card.
+fn paint_notched_pane_surface(
+    rect: Bounds<Pixels>,
+    fill_rgb: u32,
+    border_color: Hsla,
+    is_dark: bool,
+    is_floating: bool,
+    window: &mut Window,
+) {
+    // Multi-layer conformal shadow passes (outermost/faintest first, tightest/strongest last)
+    // so the shadow hugs all 4 outer corners AND curves smoothly around the top-left icon cutout.
+    let shadow_layers: &[(f32, f32, u32)] = if is_floating {
+        if is_dark {
+            &[
+                (11.5, 8.5, 0x05),
+                (9.5, 7.0, 0x07),
+                (7.6, 5.6, 0x0A),
+                (5.8, 4.3, 0x0D),
+                (4.2, 3.1, 0x11),
+                (2.8, 2.2, 0x15),
+                (1.6, 1.4, 0x19),
+                (0.6, 0.9, 0x1E),
+            ]
+        } else {
+            &[
+                (11.5, 8.5, 0x02),
+                (9.5, 7.0, 0x03),
+                (7.6, 5.6, 0x04),
+                (5.8, 4.3, 0x06),
+                (4.2, 3.1, 0x07),
+                (2.8, 2.2, 0x09),
+                (1.6, 1.4, 0x0B),
+                (0.6, 0.9, 0x0E),
+            ]
+        }
+    } else if is_dark {
+        &[
+            (7.5, 3.4, 0x04),
+            (6.0, 2.8, 0x06),
+            (4.6, 2.2, 0x08),
+            (3.4, 1.8, 0x0B),
+            (2.3, 1.4, 0x0E),
+            (1.3, 1.1, 0x12),
+            (0.5, 0.8, 0x16),
+        ]
+    } else {
+        &[
+            (7.5, 3.6, 0x02),
+            (6.0, 2.9, 0x03),
+            (4.6, 2.3, 0x04),
+            (3.4, 1.8, 0x05),
+            (2.3, 1.4, 0x06),
+            (1.3, 1.1, 0x08),
+            (0.4, 0.8, 0x0B),
+        ]
+    };
+
+    for &(spread, dy, alpha) in shadow_layers {
+        if let Some(path) =
+            build_notched_pane_path(PathBuilder::fill(), rect, PANE_CORNER_RADIUS, -spread, 0.0, dy)
+        {
+            window.paint_path(path, rgba(alpha));
+        }
+    }
+
+    if let Some(fill_path) =
+        build_notched_pane_path(PathBuilder::fill(), rect, PANE_CORNER_RADIUS, 0.0, 0.0, 0.0)
+    {
+        window.paint_path(fill_path, rgb(fill_rgb));
+    }
+
+    if let Some(border_path) = build_notched_pane_path(
+        PathBuilder::stroke(px(1.0)),
+        rect,
+        PANE_CORNER_RADIUS,
+        0.5,
+        0.0,
+        0.0,
+    ) {
+        window.paint_path(border_path, border_color);
+    }
+}
+
+/// Sample a point at normalized arc-length `t` (`0.0..1.0`, clockwise) along a rounded rectangle
+/// perimeter so an orbiting comet moves at constant linear speed across both straights and corners.
+fn sample_rounded_rect_point(
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    t: f32,
+) -> (f32, f32) {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    let sx = (w - 2.0 * r).max(0.0);
+    let sy = (h - 2.0 * r).max(0.0);
+    let arc = std::f32::consts::FRAC_PI_2 * r;
+    let total = 2.0 * (sx + sy) + 4.0 * arc;
+    if total <= 1e-4 {
+        return (x0, y0);
+    }
+    let mut d = t.rem_euclid(1.0) * total;
+
+    // 1. Top straight
+    if d <= sx {
+        return (x0 + r + d, y0);
+    }
+    d -= sx;
+    // 2. Top-right arc (-PI/2 -> 0)
+    if d <= arc {
+        let a = -std::f32::consts::FRAC_PI_2 + (d / arc) * std::f32::consts::FRAC_PI_2;
+        return (x0 + w - r + r * a.cos(), y0 + r + r * a.sin());
+    }
+    d -= arc;
+    // 3. Right straight
+    if d <= sy {
+        return (x0 + w, y0 + r + d);
+    }
+    d -= sy;
+    // 4. Bottom-right arc (0 -> PI/2)
+    if d <= arc {
+        let a = (d / arc) * std::f32::consts::FRAC_PI_2;
+        return (x0 + w - r + r * a.cos(), y0 + h - r + r * a.sin());
+    }
+    d -= arc;
+    // 5. Bottom straight
+    if d <= sx {
+        return (x0 + w - r - d, y0 + h);
+    }
+    d -= sx;
+    // 6. Bottom-left arc (PI/2 -> PI)
+    if d <= arc {
+        let a = std::f32::consts::FRAC_PI_2 + (d / arc) * std::f32::consts::FRAC_PI_2;
+        return (x0 + r + r * a.cos(), y0 + h - r + r * a.sin());
+    }
+    d -= arc;
+    // 7. Left straight
+    if d <= sy {
+        return (x0, y0 + h - r - d);
+    }
+    d -= sy;
+    // 8. Top-left arc (PI -> 3PI/2)
+    let frac = if arc > 1e-4 { (d / arc).clamp(0.0, 1.0) } else { 0.0 };
+    let a = std::f32::consts::PI + frac * std::f32::consts::FRAC_PI_2;
+    (x0 + r + r * a.cos(), y0 + r + r * a.sin())
+}
+
+fn lerp_rgb_u32(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |ca: u32, cb: u32| -> u32 {
+        ((ca as f32) + ((cb as f32) - (ca as f32)) * t).round().clamp(0.0, 255.0) as u32
+    };
+    let r = mix((a >> 16) & 0xFF, (b >> 16) & 0xFF);
+    let g = mix((a >> 8) & 0xFF, (b >> 8) & 0xFF);
+    let bl = mix(a & 0xFF, b & 0xFF);
+    (r << 16) | (g << 8) | bl
+}
+
+/// Paint a smooth glowing comet tail orbiting around a rounded-square pane icon while `working`.
+fn paint_working_icon_comet(
+    rect: Bounds<Pixels>,
+    progress: f32,
+    color_rgb: u32,
+    is_dark: bool,
+    window: &mut Window,
+) {
+    let x0 = f32::from(rect.origin.x) + 1.5;
+    let y0 = f32::from(rect.origin.y) + 1.5;
+    let w = (f32::from(rect.size.width) - 3.0).max(2.0);
+    let h = (f32::from(rect.size.height) - 3.0).max(2.0);
+    let r = 7.5f32;
+
+    // 1. Subtle orbital guide ring around the icon
+    {
+        const RING_STEPS: usize = 36;
+        let mut pb = PathBuilder::stroke(px(1.0));
+        let (sx, sy) = sample_rounded_rect_point(x0, y0, w, h, r, 0.0);
+        pb.move_to(point(px(sx), px(sy)));
+        for i in 1..=RING_STEPS {
+            let (px_i, py_i) =
+                sample_rounded_rect_point(x0, y0, w, h, r, i as f32 / RING_STEPS as f32);
+            pb.line_to(point(px(px_i), px(py_i)));
+        }
+        pb.close();
+        if let Ok(path) = pb.build() {
+            let ring_alpha = if is_dark { 0x26 } else { 0x1E };
+            window.paint_path(path, rgba((color_rgb << 8) | ring_alpha));
+        }
+    }
+
+    // 2. Tapering luminous comet tail (outer soft bloom + crisp bright core)
+    const TAIL_LEN: f32 = 0.44;
+    const SEGS: usize = 28;
+    let mut pts = [(0.0f32, 0.0f32); SEGS + 1];
+    for (i, slot) in pts.iter_mut().enumerate() {
+        let u = i as f32 / SEGS as f32; // 0.0 = tail tip, 1.0 = comet head
+        let t = progress - (1.0 - u) * TAIL_LEN;
+        *slot = sample_rounded_rect_point(x0, y0, w, h, r, t);
+    }
+
+    for i in 0..SEGS {
+        let u = (i as f32 + 0.5) / SEGS as f32;
+        let ease = u * u;
+        let (ax, ay) = pts[i];
+        let (bx, by) = pts[i + 1];
+
+        // Outer optical bloom halo
+        let glow_w = 1.4 + 3.0 * ease;
+        let glow_a = ((if is_dark { 0.34 } else { 0.24 }) * ease * 255.0) as u32;
+        if glow_a > 0 {
+            let mut pb = PathBuilder::stroke(px(glow_w));
+            pb.move_to(point(px(ax), px(ay)));
+            pb.line_to(point(px(bx), px(by)));
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, rgba((color_rgb << 8) | glow_a.min(255)));
+            }
+        }
+
+        // Core bright light tail (gradually warms toward luminous white near the head)
+        let core_w = 0.75 + 1.45 * ease;
+        let core_a = (0.94 * ease * 255.0) as u32;
+        if core_a > 0 {
+            let hot_rgb = lerp_rgb_u32(color_rgb, 0xFFFFFF, u.powi(4) * if is_dark { 0.72 } else { 0.55 });
+            let mut pb = PathBuilder::stroke(px(core_w));
+            pb.move_to(point(px(ax), px(ay)));
+            pb.line_to(point(px(bx), px(by)));
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, rgba((hot_rgb << 8) | core_a.min(255)));
+            }
+        }
+    }
+
+    // 3. Hot bright comet head point + soft bloom circle
+    let (hx, hy) = pts[SEGS];
+    let paint_dot = |cx: f32, cy: f32, rad: f32, color: u32, window: &mut Window| {
+        const K: f32 = 0.552_284_75;
+        let mut pb = PathBuilder::fill();
+        pb.move_to(point(px(cx), px(cy - rad)));
+        pb.cubic_bezier_to(
+            point(px(cx + rad), px(cy)),
+            point(px(cx + K * rad), px(cy - rad)),
+            point(px(cx + rad), px(cy - K * rad)),
+        );
+        pb.cubic_bezier_to(
+            point(px(cx), px(cy + rad)),
+            point(px(cx + rad), px(cy + K * rad)),
+            point(px(cx + K * rad), px(cy + rad)),
+        );
+        pb.cubic_bezier_to(
+            point(px(cx - rad), px(cy)),
+            point(px(cx - K * rad), px(cy + rad)),
+            point(px(cx - rad), px(cy + K * rad)),
+        );
+        pb.cubic_bezier_to(
+            point(px(cx), px(cy - rad)),
+            point(px(cx - rad), px(cy - K * rad)),
+            point(px(cx - K * rad), px(cy - rad)),
+        );
+        pb.close();
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, rgba(color));
+        }
+    };
+    let head_glow_a = if is_dark { 0x48 } else { 0x36 };
+    paint_dot(hx, hy, 3.2, (color_rgb << 8) | head_glow_a, window);
+    let head_core = lerp_rgb_u32(color_rgb, 0xFFFFFF, if is_dark { 0.85 } else { 0.72 });
+    paint_dot(hx, hy, 1.45, (head_core << 8) | 0xF5, window);
+}
 #[cfg(target_os = "macos")]
 const FONT_CHOICES: &[&str] = &["Menlo", "SF Mono", "JetBrains Mono", "Fira Code", "Hack"];
 #[cfg(target_os = "windows")]
@@ -4455,9 +4856,6 @@ impl WorkspaceView {
             .lang()
             .pick("Drop onto a tab, +, or another pane", "拖到标签页、+ 或其他窗格");
 
-        let hid_drop_chk = hid.clone();
-        let sid_drop_chk = sid.clone();
-        let bid_drop_chk = bid.clone();
         let hid_drop_mv = hid.clone();
         let sid_drop_mv = sid.clone();
         let bid_drop_mv = bid.clone();
@@ -4492,84 +4890,102 @@ impl WorkspaceView {
         let can_zoom = pane_count > 1 || is_zoomed;
         let can_float = pane_count > 1 || is_floating;
 
-        // Each split pane is an opaque, subtly lifted Rex-style rounded card
-        // with a tight, refined elevation shadow that doesn't bleed heavily into the sidebar.
-        let pane_border = if is_floating {
+        let pane_state = meta.and_then(|m| m.top_status()).map(|st| st.state.as_str());
+        let pane_is_working = pane_state == Some("working");
+        let pane_has_unseen = meta.is_some_and(|m| m.unseen && !is_focused);
+        let pane_icon_badge = resolve_icon_status_kind(pane_state, pane_has_unseen);
+        let working_comet_rgb = program_accent_color(&prog, t.dark, t.working);
+        let working_comet_id = SharedString::from(format!("pane-comet-{hid}-{bid}"));
+
+        // Each split pane is an opaque, subtly lifted Rex-style notched card whose top-left
+        // contour wraps cleanly around the floating process/agent icon with conformal shadow & border.
+        let pane_border: Hsla = if drop_preview_zone.is_some() {
+            rgb(t.accent).into()
+        } else if is_floating {
             if is_focused {
                 rgb(t.accent).into()
             } else {
                 rgb(t.border).into()
             }
         } else if t.dark {
-            rgba(0xFFFFFF15)
+            rgba(0xFFFFFF18).into()
         } else {
-            rgba(0x00000012)
+            rgba(0x00000014).into()
         };
-        let pane_shadows: Vec<BoxShadow> = if is_floating {
-            vec![
-                BoxShadow {
-                    color: rgba(if t.dark { 0x00000066 } else { 0x00000022 }).into(),
-                    offset: point(px(0.0), px(8.0)),
-                    blur_radius: px(20.0),
-                    spread_radius: px(-2.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba(if t.dark { 0x00000048 } else { 0x00000014 }).into(),
-                    offset: point(px(0.0), px(1.5)),
-                    blur_radius: px(4.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-            ]
-        } else if t.dark {
-            vec![
-                BoxShadow {
-                    color: rgba(0x00000032).into(),
-                    offset: point(px(0.0), px(2.0)),
-                    blur_radius: px(7.0),
-                    spread_radius: px(-1.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba(0x00000036).into(),
-                    offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(2.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-            ]
-        } else {
-            vec![
-                BoxShadow {
-                    color: rgba(0x00000012).into(),
-                    offset: point(px(0.0), px(2.5)),
-                    blur_radius: px(8.0),
-                    spread_radius: px(-1.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba(0x00000010).into(),
-                    offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(2.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-            ]
-        };
+        let pane_fill_rgb = t.pane_bg;
+        let pane_dark = t.dark;
         let card = div()
             .id(SharedString::from(format!("pane-{hid}-{bid}")))
             .group(pane_group.clone())
             .relative()
             .size_full()
-            .rounded(px(PANE_CORNER_RADIUS))
-            .bg(rgb(t.pane_bg))
-            .border_1()
-            .border_color(pane_border)
-            .shadow(pane_shadows)
             .flex()
             .flex_col()
-            .overflow_hidden()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |rect, _, window, _| {
+                        paint_notched_pane_surface(
+                            rect,
+                            pane_fill_rgb,
+                            pane_border,
+                            pane_dark,
+                            is_floating,
+                            window,
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            // Floating top-left process/agent icon card sitting inside the notched glass pocket,
+            // complete with its Rex corner status dot badge and orbiting light-tail when `working`.
+            .when(pane_is_working, |el| {
+                let orbit_inset = PANE_CORNER_ICON_INSET - 3.0;
+                let orbit_size = PANE_CORNER_ICON_SIZE + 6.0;
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(orbit_inset))
+                        .top(px(orbit_inset))
+                        .w(px(orbit_size))
+                        .h(px(orbit_size))
+                        .with_animation(
+                            working_comet_id,
+                            Animation::new(Duration::from_millis(1450)).repeat(),
+                            move |wrap, delta| {
+                                wrap.child(
+                                    canvas(
+                                        |_, _, _| {},
+                                        move |rect, _, window, _| {
+                                            paint_working_icon_comet(
+                                                rect,
+                                                delta,
+                                                working_comet_rgb,
+                                                pane_dark,
+                                                window,
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                )
+                            },
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(px(PANE_CORNER_ICON_INSET))
+                    .top(px(PANE_CORNER_ICON_INSET))
+                    .child(pane_corner_badge(
+                        &prog,
+                        PANE_CORNER_ICON_SIZE,
+                        &t,
+                        pane_icon_badge,
+                    )),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -4589,13 +5005,6 @@ impl WorkspaceView {
                     );
                 }),
             )
-            .drag_over::<DragPane>(move |style, drag, _, _| {
-                if drag.host_id == hid_drop_chk && drag.session_id == sid_drop_chk && drag.block_id != bid_drop_chk {
-                    style.border_1().border_color(rgb(t.accent))
-                } else {
-                    style
-                }
-            })
             .on_drag_move::<DragPane>(cx.listener(move |this, ev: &DragMoveEvent<DragPane>, _, cx| {
                 let drag = ev.drag(cx);
                 let valid = drag.host_id == hid_drop_mv
@@ -4621,7 +5030,10 @@ impl WorkspaceView {
                 }
             }))
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
-                style.border_2().border_color(rgb(t.accent))
+                style
+                    .rounded(px(PANE_CORNER_RADIUS))
+                    .border_2()
+                    .border_color(rgb(t.accent))
             })
             .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
                 if paths.0.is_empty() {
@@ -4715,13 +5127,15 @@ impl WorkspaceView {
                 }
                 this.focus_pane(hid_drop.clone(), sid_drop.clone(), wid_drop.clone(), drag.block_id.clone(), cx);
             }))
-            // Seamless Rex macOS pane titlebar: inherits parent card's rounded pane_bg (no square corners!)
+            // Seamless notched pane titlebar: title midline (15px) matches the 22×22 corner icon midline.
             .child(
                 div()
                     .id(SharedString::from(format!("pane-hdr-{bid}")))
-                    .h(px(36.0))
+                    .h(px(PANE_HEADER_HEIGHT))
+                    .mb(px((PANE_NOTCH_SIZE - PANE_HEADER_HEIGHT).max(0.0)))
                     .w_full()
-                    .px(px(12.0))
+                    .pl(px(PANE_NOTCH_SIZE + 10.0))
+                    .pr(px(10.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4798,8 +5212,6 @@ impl WorkspaceView {
                             .overflow_hidden()
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
-                            .child(program_badge(&prog, &t))
                             .child(
                                 div()
                                     .flex_1()
@@ -4960,8 +5372,17 @@ impl WorkspaceView {
                             )),
                     ),
             )
-            // Live libghostty-vt GPU terminal canvas (seamless continuation of parent card's rounded pane_bg)
-            .child(div().flex_1().min_h(px(0.0)).w_full().pb(px(4.0)).overflow_hidden().child(terminal_entity))
+            // Live libghostty-vt GPU terminal canvas (clipped to bottom rounded corners of notched card)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .pb(px(4.0))
+                    .rounded_b(px(PANE_CORNER_RADIUS))
+                    .overflow_hidden()
+                    .child(terminal_entity),
+            )
             // 5-zone pane drop preview overlay (Left / Right / Top / Bottom split, or Center swap)
             .when_some(drop_preview_zone, |el, zone| {
                 let (zone_label, box_el) = match zone {

@@ -376,6 +376,142 @@ pub fn rex_program_icon(
     tile
 }
 
+/// Render a lifted Rex brand icon card nestled in a pane's top-left notched corner pocket,
+/// complete with subtle bezel/shadow and optional Rex top-right status dot badge.
+pub fn rex_pane_corner_icon(
+    program: &str,
+    size_px: f32,
+    dark: bool,
+    plain_tile_bg: u32,
+    plain_tile_fg: u32,
+    status_badge_rgb: Option<u32>,
+) -> impl IntoElement {
+    let resolved = resolve_glyph_name(program);
+    let terminal_spec = lookup_spec("terminal").unwrap();
+    let (spec, bg, fg) = match resolved.and_then(lookup_spec) {
+        Some(s) => (
+            s,
+            s.card_bg.unwrap_or(plain_tile_bg),
+            s.card_fg.unwrap_or(plain_tile_fg),
+        ),
+        None => (terminal_spec, plain_tile_bg, plain_tile_fg),
+    };
+    let glyph_px = (size_px * 0.64).round();
+    let radius = (size_px * 0.27).clamp(5.0, 7.0);
+    let badge_outer = (size_px * 0.41).clamp(8.5, 10.5);
+    let badge_inner = (badge_outer - 3.2).max(5.2);
+    let badge_offset = -(badge_outer * 0.22);
+    let rim_border = if dark { 0xFFFFFF24 } else { 0x0000001A };
+    let badge_ring_bg = if dark { 0x26282E } else { 0xFFFFFF };
+    let badge_ring_border = if dark { 0xFFFFFF22 } else { 0x00000018 };
+
+    let mut tile = div()
+        .relative()
+        .w(px(size_px))
+        .h(px(size_px))
+        .rounded(px(radius))
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgba(rim_border))
+        .shadow(vec![
+            gpui::BoxShadow {
+                color: rgba(if dark { 0x00000050 } else { 0x0000001E }).into(),
+                offset: gpui::point(px(0.0), px(1.5)),
+                blur_radius: px(4.5),
+                spread_radius: px(-0.5),
+                inset: false,
+            },
+            gpui::BoxShadow {
+                color: rgba(if dark { 0x00000038 } else { 0x00000012 }).into(),
+                offset: gpui::point(px(0.0), px(0.5)),
+                blur_radius: px(1.5),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ])
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0();
+    if let Some(ri) = cached_glyph_image(spec, fg) {
+        tile = tile.child(img(ri).w(px(glyph_px)).h(px(glyph_px)));
+    }
+    if let Some(dot_rgb) = status_badge_rgb {
+        tile = tile.child(
+            div()
+                .absolute()
+                .top(px(badge_offset))
+                .right(px(badge_offset))
+                .w(px(badge_outer))
+                .h(px(badge_outer))
+                .rounded(px(999.0))
+                .bg(rgb(badge_ring_bg))
+                .border_1()
+                .border_color(rgba(badge_ring_border))
+                .shadow_xs()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(badge_inner))
+                        .h(px(badge_inner))
+                        .rounded(px(999.0))
+                        .bg(rgb(dot_rgb)),
+                ),
+        );
+    }
+    tile
+}
+
+/// Resolve a luminous brand accent RGB color for a program's `working` orbital light-tail.
+/// Colored agents/tools match their official icon card color (gently lifted on dark themes for
+/// crisp contrast); monochrome black/white/gray icons fall back to `fallback_rgb`.
+pub fn program_accent_color(program: &str, dark: bool, fallback_rgb: u32) -> u32 {
+    let Some(name) = resolve_glyph_name(program) else {
+        return fallback_rgb;
+    };
+    let explicit = match name {
+        "claude" => Some(0xD97757),
+        "antigravity" => Some(0x3888F8),
+        "gemini" => Some(0x9A7CF6),
+        "hermes" => Some(0x7460FF),
+        "amp" => Some(0xF04838),
+        "crush" => Some(0x7B61FF),
+        "devin" => Some(0x20C098),
+        "kiro" => Some(0x9850FF),
+        "mistral" => Some(0xFA520F),
+        "openclaw" => Some(0xE04444),
+        "leaf" => Some(0x26C485),
+        _ => None,
+    };
+    if let Some(c) = explicit {
+        return c;
+    }
+    let Some(spec) = lookup_spec(name) else {
+        return fallback_rgb;
+    };
+    let Some(bg) = spec.card_bg else {
+        return fallback_rgb;
+    };
+    let r = ((bg >> 16) & 0xFF) as f32;
+    let g = ((bg >> 8) & 0xFF) as f32;
+    let b = (bg & 0xFF) as f32;
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let chroma = max_c - min_c;
+    // Skip monochrome/near-black/near-white tiles (e.g. OpenCode, Codex, Pi, Cursor, terminal)
+    if chroma < 38.0 || max_c < 60.0 {
+        return fallback_rgb;
+    }
+    // Gently brighten darker saturated colors on dark backgrounds so the comet glows crisply.
+    if dark && (0.299 * r + 0.587 * g + 0.114 * b) < 110.0 {
+        let lift = |v: f32| -> u32 { (v + (255.0 - v) * 0.28).round().clamp(0.0, 255.0) as u32 };
+        return (lift(r) << 16) | (lift(g) << 8) | lift(b);
+    }
+    bg
+}
+
 /// Return true if a resolved Rex glyph name represents an AI coding agent.
 pub fn is_agent_glyph(glyph: &str) -> bool {
     matches!(
@@ -941,6 +1077,11 @@ mod tests {
     #[test]
     fn resolves_and_decodes_major_agent_and_process_glyphs() {
         assert!(cached_retty_dino_image().is_some());
+        assert_eq!(program_accent_color("claude", true, 0x3B82F6), 0xD97757);
+        assert_eq!(program_accent_color("antigravity", false, 0x3B82F6), 0x3888F8);
+        assert_eq!(program_accent_color("hermes", true, 0x3B82F6), 0x7460FF);
+        assert_eq!(program_accent_color("opencode", true, 0x3B82F6), 0x3B82F6);
+        assert_eq!(program_accent_color("omp", false, 0x3B82F6), 0x3B82F6);
         assert_eq!(resolve_glyph_name("claude-code"), Some("claude"));
         assert_eq!(resolve_glyph_name("antigravity"), Some("antigravity"));
         assert_eq!(resolve_glyph_name("opencode"), Some("opencode"));
