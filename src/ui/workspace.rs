@@ -2617,6 +2617,8 @@ impl WorkspaceView {
     }
 
     /// Animate a pane fading/shrinking out smoothly for 130ms before sending CloseBlock to Rex.
+    /// Keeps the pane hidden in `closing_blocks` until the backend actually removes it from the
+    /// snapshot (avoiding a 1-frame full-opacity flash on floating/tiled panes while awaiting RPC).
     fn close_block_animated(&mut self, host_id: String, session_id: String, block_id: String, cx: &mut Context<Self>) {
         let key = (host_id.clone(), block_id.clone());
         if !self.closing_blocks.insert(key.clone()) {
@@ -2625,14 +2627,19 @@ impl WorkspaceView {
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(130)).await;
-            let _ = this.update(cx, |v, cx| {
+            let _ = this.update(cx, |v, _| {
                 v.backend.send(HostCommand::CloseBlock {
                     host_id,
                     session_id,
                     block_id,
                 });
-                v.closing_blocks.remove(&key);
-                cx.notify();
+            });
+            // Safety fallback: only unhide if the server failed to close the pane after 2.5s.
+            cx.background_executor().timer(Duration::from_millis(2500)).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.closing_blocks.remove(&key) {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -6975,7 +6982,7 @@ impl WorkspaceView {
                 .size_full()
                 .child(card)
                 .with_animation(
-                    SharedString::from(format!("pane-out-{bid}")),
+                    SharedString::from(format!("pane-out-{hid}-{bid}")),
                     Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
                     |el, d| el.p(px(10.0 * d)).opacity(1.0 - d),
                 )
@@ -6985,7 +6992,7 @@ impl WorkspaceView {
                 .size_full()
                 .child(card)
                 .with_animation(
-                    SharedString::from(format!("pane-in-{bid}")),
+                    SharedString::from(format!("pane-in-{hid}-{bid}")),
                     Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
                     |el, d| el.p(px(10.0 * (1.0 - d))).opacity(0.25 + 0.75 * d),
                 )
@@ -6995,7 +7002,7 @@ impl WorkspaceView {
                 .size_full()
                 .child(card)
                 .with_animation(
-                    SharedString::from(format!("pane-move-{bid}-{seq}")),
+                    SharedString::from(format!("pane-move-{hid}-{bid}-{seq}")),
                     Animation::new(Duration::from_millis(210)).with_easing(ease_out_quint()),
                     |el, d| el.p(px(8.0 * (1.0 - d))).opacity(0.6 + 0.4 * d),
                 )
