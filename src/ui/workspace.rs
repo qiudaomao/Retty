@@ -761,10 +761,13 @@ struct RenameDialogState {
     input: Entity<RenameInputView>,
 }
 
-/// Lightweight IME-capable single-line text input (supports Chinese Pinyin IME, Cmd/Ctrl+V paste,
-/// Backspace, Enter to submit, and Esc to cancel).
+/// Lightweight IME-capable single-line text input with full selection & cursor support
+/// (opens with all text selected for instant overwrite; supports Chinese Pinyin IME,
+/// Left/Right/Home/End/Shift-select, Cmd/Ctrl+A/C/X/V, Backspace/Delete, Enter, and Esc).
 struct RenameInputView {
     text: String,
+    anchor: usize,
+    cursor: usize,
     marked_text: Option<String>,
     placeholder: SharedString,
     theme: Theme,
@@ -772,6 +775,125 @@ struct RenameInputView {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     on_submit: Box<dyn Fn(String, &mut Window, &mut gpui::App)>,
     on_cancel: Box<dyn Fn(&mut Window, &mut gpui::App)>,
+}
+
+impl RenameInputView {
+    fn selection_range(&self) -> std::ops::Range<usize> {
+        let a = self.anchor.min(self.text.len());
+        let c = self.cursor.min(self.text.len());
+        a.min(c)..a.max(c)
+    }
+
+    fn has_selection(&self) -> bool {
+        self.anchor != self.cursor
+    }
+
+    fn prev_char_boundary(&self, idx: usize) -> usize {
+        self.text[..idx.min(self.text.len())]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    fn next_char_boundary(&self, idx: usize) -> usize {
+        let clamped = idx.min(self.text.len());
+        self.text[clamped..]
+            .chars()
+            .next()
+            .map(|c| clamped + c.len_utf8())
+            .unwrap_or(self.text.len())
+    }
+
+    fn prev_word_boundary(&self, idx: usize) -> usize {
+        let slice = &self.text[..idx.min(self.text.len())];
+        let mut iter = slice.char_indices().rev().peekable();
+        while let Some(&(_, c)) = iter.peek() {
+            if c.is_whitespace() {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let mut pos = 0;
+        for (i, c) in iter {
+            if c.is_whitespace() || c == '/' || c == '-' || c == '_' {
+                pos = i + c.len_utf8();
+                break;
+            }
+            pos = i;
+        }
+        pos
+    }
+
+    fn next_word_boundary(&self, idx: usize) -> usize {
+        let clamped = idx.min(self.text.len());
+        let slice = &self.text[clamped..];
+        let mut iter = slice.char_indices().peekable();
+        while let Some(&(_, c)) = iter.peek() {
+            if c.is_whitespace() {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        for (i, c) in iter {
+            if c.is_whitespace() || c == '/' || c == '-' || c == '_' {
+                return clamped + i;
+            }
+        }
+        self.text.len()
+    }
+
+    fn byte_to_utf16(&self, byte_idx: usize) -> usize {
+        self.text[..byte_idx.min(self.text.len())]
+            .encode_utf16()
+            .count()
+    }
+
+    fn utf16_to_byte(&self, utf16_idx: usize) -> usize {
+        let mut u16_count = 0usize;
+        for (byte_idx, ch) in self.text.char_indices() {
+            if u16_count >= utf16_idx {
+                return byte_idx;
+            }
+            u16_count += ch.len_utf16();
+        }
+        self.text.len()
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let range = self.selection_range();
+        if range.is_empty() {
+            return false;
+        }
+        self.text.replace_range(range.clone(), "");
+        self.cursor = range.start;
+        self.anchor = range.start;
+        true
+    }
+
+    fn insert_text(&mut self, incoming: &str) {
+        let clean: String = incoming.chars().filter(|c| !c.is_control()).collect();
+        let range = self.selection_range();
+        self.text.replace_range(range.clone(), &clean);
+        let new_pos = range.start + clean.len();
+        self.cursor = new_pos;
+        self.anchor = new_pos;
+    }
+
+    fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.text.len();
+    }
+
+    fn move_cursor(&mut self, pos: usize, extend_selection: bool) {
+        let clamped = pos.min(self.text.len());
+        self.cursor = clamped;
+        if !extend_selection {
+            self.anchor = clamped;
+        }
+    }
 }
 
 impl Focusable for RenameInputView {
@@ -783,12 +905,16 @@ impl Focusable for RenameInputView {
 impl EntityInputHandler for RenameInputView {
     fn text_for_range(
         &mut self,
-        _range: std::ops::Range<usize>,
-        _adjusted_range: &mut Option<std::ops::Range<usize>>,
+        range: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        Some(self.text.clone())
+        let start = self.utf16_to_byte(range.start);
+        let end = self.utf16_to_byte(range.end);
+        let clamped = start.min(end)..start.max(end);
+        *adjusted_range = Some(self.byte_to_utf16(clamped.start)..self.byte_to_utf16(clamped.end));
+        Some(self.text[clamped].to_string())
     }
 
     fn selected_text_range(
@@ -797,10 +923,10 @@ impl EntityInputHandler for RenameInputView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let len16 = self.text.encode_utf16().count();
+        let sel = self.selection_range();
         Some(UTF16Selection {
-            range: len16..len16,
-            reversed: false,
+            range: self.byte_to_utf16(sel.start)..self.byte_to_utf16(sel.end),
+            reversed: self.cursor < self.anchor,
         })
     }
 
@@ -810,7 +936,7 @@ impl EntityInputHandler for RenameInputView {
         _cx: &mut Context<Self>,
     ) -> Option<std::ops::Range<usize>> {
         self.marked_text.as_ref().map(|m| {
-            let base = self.text.encode_utf16().count();
+            let base = self.byte_to_utf16(self.selection_range().start);
             base..base + m.encode_utf16().count()
         })
     }
@@ -823,27 +949,48 @@ impl EntityInputHandler for RenameInputView {
 
     fn replace_text_in_range(
         &mut self,
-        _range: Option<std::ops::Range<usize>>,
+        range: Option<std::ops::Range<usize>>,
         text: &str,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.marked_text = None;
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-        if !clean.is_empty() {
-            self.text.push_str(&clean);
-            cx.notify();
+        if let Some(r16) = range {
+            let s = self.utf16_to_byte(r16.start);
+            let e = self.utf16_to_byte(r16.end);
+            let br = s.min(e)..s.max(e);
+            self.text.replace_range(br.clone(), &clean);
+            let pos = br.start + clean.len();
+            self.cursor = pos;
+            self.anchor = pos;
+        } else {
+            self.insert_text(&clean);
         }
+        cx.notify();
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        _range: Option<std::ops::Range<usize>>,
+        range: Option<std::ops::Range<usize>>,
         new_text: &str,
         _new_selected_range: Option<std::ops::Range<usize>>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(r16) = range {
+            let s = self.utf16_to_byte(r16.start);
+            let e = self.utf16_to_byte(r16.end);
+            let br = s.min(e)..s.max(e);
+            if !br.is_empty() {
+                self.text.replace_range(br.clone(), "");
+                self.cursor = br.start;
+                self.anchor = br.start;
+            }
+        } else if !new_text.is_empty() {
+            // Starting IME composition with selected text immediately replaces the selection.
+            self.delete_selection();
+        }
         self.marked_text = if new_text.is_empty() {
             None
         } else {
@@ -868,7 +1015,7 @@ impl EntityInputHandler for RenameInputView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.text.encode_utf16().count())
+        Some(self.byte_to_utf16(self.cursor))
     }
 }
 
@@ -878,10 +1025,16 @@ impl Render for RenameInputView {
         let focus = self.focus_handle.clone();
         let entity = cx.entity().clone();
         let bounds_cell = self.bounds.clone();
-        let display_text = self.text.clone();
         let preedit = self.marked_text.clone();
         let placeholder = self.placeholder.clone();
-        let is_empty = display_text.is_empty() && preedit.is_none();
+        let sel = self.selection_range();
+        let before = self.text[..sel.start].to_string();
+        let selected = self.text[sel.start..sel.end].to_string();
+        let after = self.text[sel.end..].to_string();
+        let is_empty = self.text.is_empty() && preedit.is_none();
+        let has_sel = !selected.is_empty();
+        let focused = self.focus_handle.is_focused(window);
+        let sel_bg = rgba((t.accent << 8) | if t.dark { 0x5A } else { 0x3D });
 
         div()
             .id("rename-input-box")
@@ -897,15 +1050,28 @@ impl Render for RenameInputView {
             .flex()
             .items_center()
             .overflow_hidden()
+            .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
+                    if ev.click_count >= 2 {
+                        this.select_all();
+                    } else if this.has_selection() {
+                        let end = this.text.len();
+                        this.move_cursor(end, false);
+                    }
+                    cx.notify();
                     cx.stop_propagation();
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let ks = &ev.keystroke;
+                let primary_mod = if cfg!(target_os = "macos") {
+                    ks.modifiers.platform
+                } else {
+                    ks.modifiers.control
+                };
                 // While an OS IME composition (e.g. Chinese Pinyin) is active, let the IME handle plain keys.
                 if this.marked_text.is_some()
                     && !ks.modifiers.platform
@@ -923,35 +1089,146 @@ impl Render for RenameInputView {
                     "enter" | "return" => {
                         cx.stop_propagation();
                         if let Some(m) = this.marked_text.take() {
-                            this.text.push_str(&m);
+                            this.insert_text(&m);
                         }
                         let val = this.text.clone();
                         (this.on_submit)(val, window, cx);
+                    }
+                    "a" if primary_mod => {
+                        cx.stop_propagation();
+                        this.marked_text = None;
+                        this.select_all();
+                        cx.notify();
+                    }
+                    "c" if primary_mod => {
+                        cx.stop_propagation();
+                        let range = this.selection_range();
+                        let copied = if range.is_empty() {
+                            this.text.clone()
+                        } else {
+                            this.text[range].to_string()
+                        };
+                        if !copied.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied));
+                        }
+                    }
+                    "x" if primary_mod => {
+                        cx.stop_propagation();
+                        let range = this.selection_range();
+                        if !range.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                this.text[range].to_string(),
+                            ));
+                            this.delete_selection();
+                            cx.notify();
+                        }
+                    }
+                    "v" if primary_mod || ks.modifiers.control => {
+                        cx.stop_propagation();
+                        this.marked_text = None;
+                        if let Some(item) = cx.read_from_clipboard() {
+                            if let Some(pasted) = item.text() {
+                                this.insert_text(&pasted);
+                                cx.notify();
+                            }
+                        }
+                    }
+                    "left" => {
+                        cx.stop_propagation();
+                        let shift = ks.modifiers.shift;
+                        if !shift && this.has_selection() {
+                            let start = this.selection_range().start;
+                            this.move_cursor(start, false);
+                        } else if primary_mod {
+                            this.move_cursor(0, shift);
+                        } else if ks.modifiers.alt
+                            || (!cfg!(target_os = "macos") && ks.modifiers.control)
+                        {
+                            let target = this.prev_word_boundary(this.cursor);
+                            this.move_cursor(target, shift);
+                        } else {
+                            let target = this.prev_char_boundary(this.cursor);
+                            this.move_cursor(target, shift);
+                        }
+                        cx.notify();
+                    }
+                    "right" => {
+                        cx.stop_propagation();
+                        let shift = ks.modifiers.shift;
+                        if !shift && this.has_selection() {
+                            let end = this.selection_range().end;
+                            this.move_cursor(end, false);
+                        } else if primary_mod {
+                            let len = this.text.len();
+                            this.move_cursor(len, shift);
+                        } else if ks.modifiers.alt
+                            || (!cfg!(target_os = "macos") && ks.modifiers.control)
+                        {
+                            let target = this.next_word_boundary(this.cursor);
+                            this.move_cursor(target, shift);
+                        } else {
+                            let target = this.next_char_boundary(this.cursor);
+                            this.move_cursor(target, shift);
+                        }
+                        cx.notify();
+                    }
+                    "home" => {
+                        cx.stop_propagation();
+                        this.move_cursor(0, ks.modifiers.shift);
+                        cx.notify();
+                    }
+                    "end" => {
+                        cx.stop_propagation();
+                        let len = this.text.len();
+                        this.move_cursor(len, ks.modifiers.shift);
+                        cx.notify();
                     }
                     "backspace" => {
                         cx.stop_propagation();
                         if this.marked_text.is_some() {
                             this.marked_text = None;
-                        } else if ks.modifiers.platform || ks.modifiers.control {
-                            this.text.clear();
-                        } else {
-                            this.text.pop();
+                        } else if this.delete_selection() {
+                            // Deleted active selection
+                        } else if ks.modifiers.platform {
+                            let c = this.cursor;
+                            this.text.replace_range(0..c, "");
+                            this.cursor = 0;
+                            this.anchor = 0;
+                        } else if ks.modifiers.alt
+                            || (!cfg!(target_os = "macos") && ks.modifiers.control)
+                        {
+                            let prev = this.prev_word_boundary(this.cursor);
+                            let c = this.cursor;
+                            this.text.replace_range(prev..c, "");
+                            this.cursor = prev;
+                            this.anchor = prev;
+                        } else if this.cursor > 0 {
+                            let prev = this.prev_char_boundary(this.cursor);
+                            let c = this.cursor;
+                            this.text.replace_range(prev..c, "");
+                            this.cursor = prev;
+                            this.anchor = prev;
                         }
                         cx.notify();
                     }
-                    "v" if ks.modifiers.platform || ks.modifiers.control => {
+                    "delete" => {
                         cx.stop_propagation();
-                        if let Some(item) = cx.read_from_clipboard() {
-                            if let Some(pasted) = item.text() {
-                                let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
-                                this.text.push_str(&clean);
-                                cx.notify();
-                            }
+                        if this.marked_text.is_some() {
+                            this.marked_text = None;
+                        } else if this.delete_selection() {
+                            // Deleted active selection
+                        } else if this.cursor < this.text.len() {
+                            let next = this.next_char_boundary(this.cursor);
+                            let c = this.cursor;
+                            this.text.replace_range(c..next, "");
                         }
+                        cx.notify();
                     }
                     "u" if ks.modifiers.control => {
                         cx.stop_propagation();
                         this.text.clear();
+                        this.cursor = 0;
+                        this.anchor = 0;
                         this.marked_text = None;
                         cx.notify();
                     }
@@ -977,23 +1254,41 @@ impl Render for RenameInputView {
                 div()
                     .flex()
                     .items_center()
+                    .whitespace_nowrap()
                     .text_size(px(13.0))
                     .text_color(rgb(if is_empty { t.text_faint } else { t.text }))
-                    .when(is_empty, |el| el.child(placeholder))
+                    .when(is_empty, |el| {
+                        el.when(focused, |row| {
+                            row.child(div().w(px(1.5)).h(px(15.0)).mr(px(1.0)).bg(rgb(t.accent)))
+                        })
+                        .child(placeholder)
+                    })
                     .when(!is_empty, |el| {
-                        el.child(display_text)
-                            .when_some(preedit, |el, m| {
-                                el.child(
+                        el.when(!before.is_empty(), |row| row.child(before))
+                            .when(has_sel, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(1.5))
+                                        .rounded(px(3.0))
+                                        .bg(sel_bg)
+                                        .text_color(rgb(t.text))
+                                        .child(selected),
+                                )
+                            })
+                            .when_some(preedit, |row, m| {
+                                row.child(
                                     div()
                                         .bg(rgba(t.accent_soft))
+                                        .border_b_1()
+                                        .border_color(rgb(t.accent))
                                         .text_color(rgb(t.text))
                                         .child(m),
                                 )
                             })
-                            .child(div().w(px(1.5)).h(px(15.0)).ml(px(1.0)).bg(rgb(t.accent)))
-                    })
-                    .when(is_empty && self.focus_handle.is_focused(window), |el| {
-                        el.child(div().w(px(1.5)).h(px(15.0)).ml(px(1.0)).bg(rgb(t.accent)))
+                            .when(!has_sel && focused, |row| {
+                                row.child(div().w(px(1.5)).h(px(15.0)).bg(rgb(t.accent)))
+                            })
+                            .when(!after.is_empty(), |row| row.child(after))
                     }),
             )
     }
@@ -2847,8 +3142,11 @@ impl WorkspaceView {
         let workspace = cx.entity().downgrade();
         let ws_cancel = workspace.clone();
         let target_submit = target.clone();
+        let initial_len = initial.len();
         let input_entity = cx.new(|cx| RenameInputView {
             text: initial,
+            anchor: 0,
+            cursor: initial_len,
             marked_text: None,
             placeholder,
             theme,
@@ -11550,6 +11848,21 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_, _: &menu::ZoomWindow, w, _| w.zoom_window()))
             .on_action(cx.listener(|_, _: &menu::ToggleFullscreen, w, _| w.toggle_fullscreen()))
             .on_action(cx.listener(|this, _: &menu::CopyText, _, cx| {
+                if let Some(ref dlg) = this.rename_dialog {
+                    let input = dlg.input.clone();
+                    input.update(cx, |inp, cx| {
+                        let range = inp.selection_range();
+                        let copied = if range.is_empty() {
+                            inp.text.clone()
+                        } else {
+                            inp.text[range].to_string()
+                        };
+                        if !copied.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied));
+                        }
+                    });
+                    return;
+                }
                 if let (Some(hid), Some(bid)) = (this.selected_host_id.clone(), this.focused_block_id.clone()) {
                     if let Some(term) = this.terminals.get(&(hid, bid)).cloned() {
                         term.update(cx, |tv, cx| tv.copy_to_clipboard(cx));
@@ -11557,6 +11870,19 @@ impl Render for WorkspaceView {
                 }
             }))
             .on_action(cx.listener(|this, _: &menu::PasteText, _, cx| {
+                if let Some(ref dlg) = this.rename_dialog {
+                    let input = dlg.input.clone();
+                    if let Some(item) = cx.read_from_clipboard() {
+                        if let Some(pasted) = item.text() {
+                            input.update(cx, |inp, cx| {
+                                inp.marked_text = None;
+                                inp.insert_text(&pasted);
+                                cx.notify();
+                            });
+                        }
+                    }
+                    return;
+                }
                 if let (Some(hid), Some(bid)) = (this.selected_host_id.clone(), this.focused_block_id.clone()) {
                     if let Some(term) = this.terminals.get(&(hid, bid)).cloned() {
                         term.update(cx, |tv, cx| tv.paste_from_clipboard(cx));
