@@ -620,6 +620,7 @@ struct ExitingSession {
 
 #[derive(Clone)]
 struct ExitingTab {
+    host_id: String,
     session_id: String,
     window_id: String,
     title: String,
@@ -1358,17 +1359,17 @@ pub struct WorkspaceView {
     entering_sessions: HashSet<(String, String)>,
     exiting_sessions: Vec<ExitingSession>,
 
-    known_windows: HashSet<String>,
-    entering_windows: HashSet<String>,
+    known_windows: HashSet<(String, String)>,
+    entering_windows: HashSet<(String, String)>,
     exiting_tabs: Vec<ExitingTab>,
 
-    known_blocks: HashMap<String, String>, // block_id -> window_id
-    entering_blocks: HashSet<String>,
-    closing_blocks: HashSet<String>,
-    moved_blocks: HashMap<String, usize>,
+    known_blocks: HashMap<(String, String), String>, // (host_id, block_id) -> window_id
+    entering_blocks: HashSet<(String, String)>,
+    closing_blocks: HashSet<(String, String)>,
+    moved_blocks: HashMap<(String, String), usize>,
     move_anim_seq: usize,
 
-    last_zoomed: HashMap<String, Option<String>>, // window_id -> zoomed_block_id
+    last_zoomed: HashMap<(String, String), Option<String>>, // (host_id, window_id) -> zoomed_block_id
     zoom_anim_gen: usize,
 
     // Interactive floating pane drag (move / bottom-right resize) + split divider drag + 5-zone pane drop
@@ -2370,7 +2371,7 @@ impl WorkspaceView {
         let mut added_windows: Vec<(String, String, String)> = Vec::new();
         let mut removed_tabs = Vec::new();
         let mut added_blocks: Vec<(String, String, String, String)> = Vec::new();
-        let mut moved_block_ids = Vec::new();
+        let mut moved_block_ids: Vec<(String, String)> = Vec::new();
         let mut zoom_changed = false;
 
         for h in &self.snapshots {
@@ -2412,18 +2413,20 @@ impl WorkspaceView {
 
             let mut current_wids = HashSet::new();
             let mut current_bids = HashSet::new();
+            let mut seen_bids_this_pass = HashSet::new();
             for (sid, view) in &h.views {
                 let prev_view = prev_host.and_then(|ph| ph.views.get(sid));
                 for w in &view.windows {
+                    let wkey = (hid.clone(), w.window_id.clone());
                     current_wids.insert(w.window_id.clone());
-                    if !self.known_windows.contains(&w.window_id) {
-                        self.known_windows.insert(w.window_id.clone());
+                    if !self.known_windows.contains(&wkey) {
+                        self.known_windows.insert(wkey.clone());
                         if !first_load {
                             added_windows.push((hid.clone(), sid.clone(), w.window_id.clone()));
                         }
                     }
                     // Detect zoom / unzoom changes
-                    let prev_z = self.last_zoomed.insert(w.window_id.clone(), w.zoomed_block_id.clone());
+                    let prev_z = self.last_zoomed.insert(wkey, w.zoomed_block_id.clone());
                     if !first_load {
                         if let Some(old_z) = prev_z {
                             if old_z != w.zoomed_block_id {
@@ -2433,9 +2436,13 @@ impl WorkspaceView {
                     }
                     for b in w.terminal_blocks() {
                         current_bids.insert(b.block_id.clone());
-                        match self.known_blocks.get(&b.block_id) {
+                        if !seen_bids_this_pass.insert(b.block_id.clone()) {
+                            continue;
+                        }
+                        let bkey = (hid.clone(), b.block_id.clone());
+                        match self.known_blocks.get(&bkey) {
                             None => {
-                                self.known_blocks.insert(b.block_id.clone(), w.window_id.clone());
+                                self.known_blocks.insert(bkey, w.window_id.clone());
                                 if !first_load {
                                     added_blocks.push((
                                         hid.clone(),
@@ -2446,9 +2453,9 @@ impl WorkspaceView {
                                 }
                             }
                             Some(old_wid) if old_wid != &w.window_id => {
-                                self.known_blocks.insert(b.block_id.clone(), w.window_id.clone());
+                                self.known_blocks.insert(bkey.clone(), w.window_id.clone());
                                 if !first_load {
-                                    moved_block_ids.push(b.block_id.clone());
+                                    moved_block_ids.push(bkey);
                                 }
                             }
                             _ => {}
@@ -2459,12 +2466,18 @@ impl WorkspaceView {
                     if let Some(pv) = prev_view {
                         for old_w in &pv.windows {
                             if !current_wids.contains(&old_w.window_id) {
-                                self.known_windows.remove(&old_w.window_id);
-                                self.last_zoomed.remove(&old_w.window_id);
-                                if !self.exiting_tabs.iter().any(|et| et.window_id == old_w.window_id) {
+                                let old_wkey = (hid.clone(), old_w.window_id.clone());
+                                self.known_windows.remove(&old_wkey);
+                                self.last_zoomed.remove(&old_wkey);
+                                if !self
+                                    .exiting_tabs
+                                    .iter()
+                                    .any(|et| et.host_id == *hid && et.window_id == old_w.window_id)
+                                {
                                     let meta = prev_host
                                         .and_then(|ph| representative_block(old_w, &ph.blocks).and_then(|id| ph.blocks.get(&id)));
                                     removed_tabs.push(ExitingTab {
+                                        host_id: hid.clone(),
                                         session_id: sid.clone(),
                                         window_id: old_w.window_id.clone(),
                                         title: window_title(old_w, meta),
@@ -2476,15 +2489,16 @@ impl WorkspaceView {
                     }
                 }
             }
-            self.closing_blocks.retain(|bid| current_bids.contains(bid));
+            self.closing_blocks
+                .retain(|(ch, cb)| ch != hid || current_bids.contains(cb));
             self.seeded_hosts.insert(hid.clone());
         }
 
         if zoom_changed {
             self.zoom_anim_gen = self.zoom_anim_gen.wrapping_add(1);
         }
-        for bid in moved_block_ids {
-            self.mark_block_moved(bid);
+        for (hid, bid) in moved_block_ids {
+            self.mark_block_moved(hid, bid, cx);
         }
         for key in &added_sessions {
             let key = key.clone();
@@ -2546,35 +2560,39 @@ impl WorkspaceView {
             }
         }
 
-        for (_, _, wid) in added_windows {
-            self.entering_windows.insert(wid.clone());
+        for (hid, _, wid) in added_windows {
+            let key = (hid, wid);
+            self.entering_windows.insert(key.clone());
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(220)).await;
                 let _ = this.update(cx, |v, cx| {
-                    v.entering_windows.remove(&wid);
+                    v.entering_windows.remove(&key);
                     cx.notify();
                 });
             })
             .detach();
         }
         for ex in removed_tabs {
+            let hid = ex.host_id.clone();
             let wid = ex.window_id.clone();
             self.exiting_tabs.push(ex);
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(180)).await;
                 let _ = this.update(cx, |v, cx| {
-                    v.exiting_tabs.retain(|e| e.window_id != wid);
+                    v.exiting_tabs
+                        .retain(|e| !(e.host_id == hid && e.window_id == wid));
                     cx.notify();
                 });
             })
             .detach();
         }
-        for (_, _, _, bid) in added_blocks {
-            self.entering_blocks.insert(bid.clone());
+        for (hid, _, _, bid) in added_blocks {
+            let key = (hid, bid);
+            self.entering_blocks.insert(key.clone());
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(240)).await;
                 let _ = this.update(cx, |v, cx| {
-                    v.entering_blocks.remove(&bid);
+                    v.entering_blocks.remove(&key);
                     cx.notify();
                 });
             })
@@ -2582,14 +2600,26 @@ impl WorkspaceView {
         }
     }
 
-    fn mark_block_moved(&mut self, block_id: String) {
+    fn mark_block_moved(&mut self, host_id: String, block_id: String, cx: &mut Context<Self>) {
         self.move_anim_seq = self.move_anim_seq.wrapping_add(1);
-        self.moved_blocks.insert(block_id, self.move_anim_seq);
+        let seq = self.move_anim_seq;
+        let key = (host_id, block_id);
+        self.moved_blocks.insert(key.clone(), seq);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(240)).await;
+            let _ = this.update(cx, |v, _| {
+                if v.moved_blocks.get(&key).copied() == Some(seq) {
+                    v.moved_blocks.remove(&key);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Animate a pane fading/shrinking out smoothly for 130ms before sending CloseBlock to Rex.
     fn close_block_animated(&mut self, host_id: String, session_id: String, block_id: String, cx: &mut Context<Self>) {
-        if !self.closing_blocks.insert(block_id.clone()) {
+        let key = (host_id.clone(), block_id.clone());
+        if !self.closing_blocks.insert(key.clone()) {
             return;
         }
         cx.notify();
@@ -2599,9 +2629,9 @@ impl WorkspaceView {
                 v.backend.send(HostCommand::CloseBlock {
                     host_id,
                     session_id,
-                    block_id: block_id.clone(),
+                    block_id,
                 });
-                v.closing_blocks.remove(&block_id);
+                v.closing_blocks.remove(&key);
                 cx.notify();
             });
         })
@@ -2618,18 +2648,25 @@ impl WorkspaceView {
         program: String,
         cx: &mut Context<Self>,
     ) {
-        if !self.exiting_tabs.iter().any(|e| e.window_id == window_id) {
+        if !self
+            .exiting_tabs
+            .iter()
+            .any(|e| e.host_id == host_id && e.window_id == window_id)
+        {
             self.exiting_tabs.push(ExitingTab {
+                host_id: host_id.clone(),
                 session_id: session_id.clone(),
                 window_id: window_id.clone(),
                 title,
                 program,
             });
+            let hid = host_id.clone();
             let wid = window_id.clone();
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(170)).await;
                 let _ = this.update(cx, |v, cx| {
-                    v.exiting_tabs.retain(|e| e.window_id != wid);
+                    v.exiting_tabs
+                        .retain(|e| !(e.host_id == hid && e.window_id == wid));
                     cx.notify();
                 });
             })
@@ -5193,7 +5230,7 @@ impl WorkspaceView {
         let exiting_for_session: Vec<ExitingTab> = self
             .exiting_tabs
             .iter()
-            .filter(|et| et.session_id == sid)
+            .filter(|et| et.host_id == hid && et.session_id == sid)
             .cloned()
             .collect();
         let has_capsule = !windows.is_empty() || !exiting_for_session.is_empty();
@@ -5368,7 +5405,9 @@ impl WorkspaceView {
                                             let anchor_bid = rep_bid.clone();
                                             let title_close = title.clone();
                                             let prog_close = prog.clone();
-                                            let is_entering_tab = self.entering_windows.contains(&wid);
+                                            let is_entering_tab = self
+                                                .entering_windows
+                                                .contains(&(hid.clone(), wid.clone()));
                                             let tab_group = SharedString::from(format!("tab-grp-{wid}"));
                                             let close_chip_bg = if is_sel { active_pill_bg } else { track_bg_rgb };
 
@@ -5468,7 +5507,7 @@ impl WorkspaceView {
                                                     }
                                                     if let Some(anchor) = anchor_bid.clone() {
                                                         if anchor != drag.block_id {
-                                                            this.mark_block_moved(drag.block_id.clone());
+                                                            this.mark_block_moved(hid_pane_drop.clone(), drag.block_id.clone(), cx);
                                                             this.backend.send(HostCommand::MoveBlock {
                                                                 host_id: hid_pane_drop.clone(),
                                                                 session_id: sid_pane_drop.clone(),
@@ -5730,9 +5769,9 @@ impl WorkspaceView {
                                     style
                                 }
                             })
-                            .on_drop(cx.listener(move |this, drag: &DragPane, _, _| {
+                            .on_drop(cx.listener(move |this, drag: &DragPane, _, cx| {
                                 if drag.host_id == hid_drop && drag.session_id == sid_drop {
-                                    this.mark_block_moved(drag.block_id.clone());
+                                    this.mark_block_moved(hid_drop.clone(), drag.block_id.clone(), cx);
                                     this.pending_focus_new_window =
                                         Some((hid_drop.clone(), sid_drop.clone()));
                                     this.backend.send(HostCommand::BreakPaneToNewWindow {
@@ -6204,9 +6243,10 @@ impl WorkspaceView {
         let sc_zoom = self.shortcut_hint(AppAction::ZoomPane);
         let sc_close_pane = self.shortcut_hint(AppAction::ClosePane);
         let pane_group = SharedString::from(format!("pane-grp-{hid}-{bid}"));
-        let is_entering_pane = self.entering_blocks.contains(&bid);
-        let is_closing_pane = self.closing_blocks.contains(&bid);
-        let moved_seq = self.moved_blocks.get(&bid).copied();
+        let bkey = (hid.clone(), bid.clone());
+        let is_entering_pane = self.entering_blocks.contains(&bkey);
+        let is_closing_pane = self.closing_blocks.contains(&bkey);
+        let moved_seq = self.moved_blocks.get(&bkey).copied();
         let can_zoom = pane_count > 1 || is_zoomed;
         let can_float = pane_count > 1 || is_floating;
 
@@ -6441,7 +6481,7 @@ impl WorkspaceView {
                     .filter(|(b, _)| b == &bid_drop)
                     .map(|(_, z)| z)
                     .unwrap_or(PaneDropZone::Center);
-                this.mark_block_moved(drag.block_id.clone());
+                this.mark_block_moved(hid_drop.clone(), drag.block_id.clone(), cx);
                 match zone {
                     PaneDropZone::Left => {
                         this.backend.send(HostCommand::MoveBlock {
@@ -6485,7 +6525,7 @@ impl WorkspaceView {
                     }
                     PaneDropZone::Center => {
                         if drag.source_window_id == wid_drop {
-                            this.mark_block_moved(bid_drop.clone());
+                            this.mark_block_moved(hid_drop.clone(), bid_drop.clone(), cx);
                             this.backend.send(HostCommand::SwapBlocks {
                                 host_id: hid_drop.clone(),
                                 session_id: sid_drop.clone(),

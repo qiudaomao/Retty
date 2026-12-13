@@ -120,14 +120,25 @@ impl HerdrHostLayout {
     pub fn reconcile(&mut self, live_addresses: &[String]) {
         let live_set: HashSet<&str> = live_addresses.iter().map(String::as_str).collect();
 
-        // 1. Prune removed/finished terminals from existing windows (both tiled and floating layers)
-        for sess in &mut self.sessions {
+        // 1. Prune removed/finished terminals AND deduplicate any terminal accidentally placed
+        //    in multiple windows (e.g. from a `terminal.created` event racing with `add_session`),
+        //    iterating in reverse so newer user-created sessions keep ownership over auto-reconciled Default tabs.
+        let mut seen_blocks: HashSet<String> = HashSet::new();
+        for sess in self.sessions.iter_mut().rev() {
             let mut kept_windows = Vec::new();
-            for mut win in std::mem::take(&mut sess.windows) {
-                win.layout = prune_layout(&win.layout, &live_set).unwrap_or_else(empty_layout);
+            for mut win in std::mem::take(&mut sess.windows).into_iter().rev() {
+                let mut allowed: HashSet<&str> = HashSet::new();
+                for bid in win.all_block_ids() {
+                    if live_set.contains(bid.as_str()) && !seen_blocks.contains(&bid) {
+                        if let Some(&live_ref) = live_set.get(bid.as_str()) {
+                            allowed.insert(live_ref);
+                        }
+                    }
+                }
+                win.layout = prune_layout(&win.layout, &allowed).unwrap_or_else(empty_layout);
                 let mut kept_floating = Vec::new();
                 for mut fl in std::mem::take(&mut win.floating) {
-                    if let Some(pruned) = prune_layout(&fl.layout, &live_set) {
+                    if let Some(pruned) = prune_layout(&fl.layout, &allowed) {
                         fl.layout = pruned;
                         kept_floating.push(fl);
                     }
@@ -135,6 +146,9 @@ impl HerdrHostLayout {
                 win.floating = kept_floating;
                 let leaves = win.all_block_ids();
                 if !leaves.is_empty() {
+                    for bid in &leaves {
+                        seen_blocks.insert(bid.clone());
+                    }
                     if win
                         .focused_block_id
                         .as_deref()
@@ -152,6 +166,7 @@ impl HerdrHostLayout {
                     kept_windows.push(win);
                 }
             }
+            kept_windows.reverse();
             sess.windows = kept_windows;
             if sess
                 .active_window_id
@@ -218,6 +233,8 @@ impl HerdrHostLayout {
     }
 
     pub fn add_session(&mut self, label: Option<String>, terminal_addr: String) -> String {
+        // Remove any ghost copy that `events.subscribe` -> `reconcile` may have auto-placed in Default.
+        self.remove_block(&terminal_addr);
         let sid = format!("hc-s-{}", short_id());
         let wid = format!("hc-w-{}", short_id());
         let lbl = label
@@ -240,6 +257,7 @@ impl HerdrHostLayout {
     }
 
     pub fn add_window(&mut self, session_id: &str, terminal_addr: String) -> Option<String> {
+        self.remove_block(&terminal_addr);
         let idx = self
             .sessions
             .iter()
@@ -266,6 +284,7 @@ impl HerdrHostLayout {
         terminal_addr: String,
         bounds: [f64; 4],
     ) -> Option<String> {
+        self.remove_block(&terminal_addr);
         let sess_idx = self
             .sessions
             .iter()
@@ -383,6 +402,9 @@ impl HerdrHostLayout {
         new_block_id: String,
         direction: &str,
     ) -> bool {
+        if new_block_id != anchor_block_id {
+            self.remove_block(&new_block_id);
+        }
         let Some(sess) = self.sessions.iter_mut().find(|s| s.session_id == session_id) else {
             return false;
         };
@@ -1020,5 +1042,36 @@ mod tests {
         assert!((root_split.ratio - 0.65).abs() < 1e-6);
         let right_split = root_split.after.split.as_ref().unwrap();
         assert!((right_split.ratio - 0.30).abs() < 1e-6);
+    }
+
+    #[test]
+    fn deduplicates_raced_terminal_creation_across_sessions_and_reconcile() {
+        // Simulate event race: `terminal.created(t109)` triggers `reconcile` BEFORE `add_session` runs.
+        let mut layout = HerdrHostLayout::default();
+        layout.reconcile(&["t2".into(), "t4".into(), "t109".into()]);
+        assert_eq!(layout.sessions[0].windows.len(), 3);
+
+        let s2 = layout.add_session(Some("Session 2".into()), "t109".into());
+        // `t109` must live ONLY in Session 2, never duplicated in Default!
+        assert_eq!(layout.sessions.len(), 2);
+        assert_eq!(layout.sessions[0].windows.len(), 2);
+        assert!(!layout.sessions[0].windows.iter().any(|w| w.contains_block("t109")));
+        assert_eq!(layout.sessions[1].session_id, s2);
+        assert!(layout.sessions[1].windows[0].contains_block("t109"));
+
+        // Self-healing: if a saved layout already had a duplicate block in Default + Session 2,
+        // `reconcile` removes the stale Default copy and keeps Session 2's ownership.
+        layout.sessions[0].windows.push(HerdrWindow {
+            window_id: "hc-w-ghost".into(),
+            label: None,
+            focused_block_id: Some("t109".into()),
+            zoomed_block_id: None,
+            layout: leaf_node("t109"),
+            floating: Vec::new(),
+        });
+        layout.reconcile(&["t2".into(), "t4".into(), "t109".into()]);
+        assert_eq!(layout.sessions[0].windows.len(), 2);
+        assert!(!layout.sessions[0].windows.iter().any(|w| w.contains_block("t109")));
+        assert!(layout.sessions[1].windows[0].contains_block("t109"));
     }
 }
