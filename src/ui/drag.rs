@@ -1,6 +1,13 @@
 use crate::ui::theme::{program_badge, Theme};
 use gpui::{div, prelude::*, px, rgb, rgba, Context, IntoElement, Render, SharedString, Window};
 
+/// Drag payload when reordering configured hosts in Settings -> Hosts.
+#[derive(Clone, Debug)]
+pub struct DragHost {
+    pub host_id: String,
+    pub label: String,
+}
+
 /// Drag payload when reordering a session within the same host in the sidebar.
 #[derive(Clone, Debug)]
 pub struct DragSession {

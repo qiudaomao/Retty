@@ -1,110 +1,187 @@
-use gpui::{div, px, rgb, IntoElement, ParentElement, Styled};
+use crate::ui::theme::Theme;
+use gpui::{
+    div, prelude::*, px, rgb, svg, AnyView, App, Context, FontWeight, IntoElement, Render,
+    SharedString, Window,
+};
 
-/// Crisp geometric icons drawn directly with GPUI primitives — zero missing Unicode glyphs on macOS or Windows.
+// Crisp, uniform 16x16 Lucide-style stroke SVG icons (1.5px stroke, rounded caps & joins).
+// Rendered natively by GPUI's `resvg` SVG pipeline and cached in the GPU texture atlas,
+// ensuring identical optical weight, alignment, and Retina sharpness on macOS and Windows.
+
+const SVG_SIDEBAR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>"#;
+
+const SVG_EYE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8s-2.4 4.2-6.5 4.2S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.9"/></svg>"#;
+
+const SVG_COMMAND: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6V4.25a1.75 1.75 0 1 0-1.75 1.75H6zm0 4v1.75a1.75 1.75 0 1 1-1.75-1.75H6zm4-4V4.25a1.75 1.75 0 1 1 1.75 1.75H10zm0 4v1.75a1.75 1.75 0 1 0 1.75-1.75H10zM6 6h4v4H6V6z"/></svg>"#;
+
+const SVG_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round"><line x1="8" y1="3.2" x2="8" y2="12.8"/><line x1="3.2" y1="8" x2="12.8" y2="8"/></svg>"#;
+
+const SVG_CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round"><line x1="4.2" y1="4.2" x2="11.8" y2="11.8"/><line x1="11.8" y1="4.2" x2="4.2" y2="11.8"/></svg>"#;
+
+const SVG_SPLIT_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="8" y1="2.5" x2="8" y2="13.5"/></svg>"#;
+
+const SVG_SPLIT_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="2" y1="8" x2="14" y2="8"/></svg>"#;
+
+const SVG_MAXIMIZE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><polyline points="10 2.5 13.5 2.5 13.5 6"/><polyline points="6 13.5 2.5 13.5 2.5 10"/><line x1="13.5" y1="2.5" x2="9.3" y2="6.7"/><line x1="2.5" y1="13.5" x2="6.7" y2="9.3"/></svg>"#;
+
+const SVG_MINIMIZE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><polyline points="9.5 3 9.5 6.5 13 6.5"/><polyline points="6.5 13 6.5 9.5 3 9.5"/><line x1="13.5" y1="2.5" x2="9.5" y2="6.5"/><line x1="2.5" y1="13.5" x2="6.5" y2="9.5"/></svg>"#;
+
+const SVG_SETTINGS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M13 8a5 5 0 0 0-.08-.88l1.33-1.03-1.2-2.08-1.57.53a5 5 0 0 0-1.52-.88L9.6 2h-3.2l-.36 1.66a5 5 0 0 0-1.52.88l-1.57-.53-1.2 2.08 1.33 1.03a5 5 0 0 0 0 1.76L1.75 9.91l1.2 2.08 1.57-.53a5 5 0 0 0 1.52.88L6.4 14h3.2l.36-1.66a5 5 0 0 0 1.52-.88l1.57.53 1.2-2.08-1.33-1.03c.05-.29.08-.58.08-.88z"/></svg>"#;
+
+const SVG_REFRESH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5"/><polyline points="13.5 2.5 13.5 5.5 10.5 5.5"/></svg>"#;
+
+const SVG_GLOBE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.6"/><line x1="2.5" y1="8" x2="13.5" y2="8"/><path d="M8 2.4a8.2 8.2 0 0 1 2.2 5.6A8.2 8.2 0 0 1 8 13.6 8.2 8.2 0 0 1 5.8 8 8.2 8.2 0 0 1 8 2.4z"/></svg>"#;
+
+const SVG_LAPTOP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3.5" width="10" height="7" rx="1.2"/><line x1="1.8" y1="12.5" x2="14.2" y2="12.5"/></svg>"#;
+
+const SVG_ALERT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.6"/><line x1="8" y1="5.2" x2="8" y2="8.4"/><circle cx="8" cy="10.7" r="0.5" fill="black"/></svg>"#;
+
+const SVG_EDIT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1l-7.6 7.6-2.8.7.7-2.8 7.6-7.6z"/></svg>"#;
+
+const SVG_SEARCH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.2" cy="7.2" r="4.3"/><line x1="10.5" y1="10.5" x2="13.5" y2="13.5"/></svg>"#;
+
+const SVG_ARROW_UP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 9.8 8 6.2 11.5 9.8"/></svg>"#;
+
+const SVG_ARROW_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 6.2 8 9.8 11.5 6.2"/></svg>"#;
+
+fn svg_icon(data: &'static [u8], size_px: f32, color: u32) -> impl IntoElement {
+    svg()
+        .data(data)
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .text_color(rgb(color))
+}
 
 pub fn icon_sidebar(color: u32) -> impl IntoElement {
-    div()
-        .w(px(14.0))
-        .h(px(11.0))
-        .rounded(px(2.5))
-        .border_1()
-        .border_color(rgb(color))
-        .flex()
-        .flex_row()
-        .child(
-            div()
-                .w(px(4.5))
-                .h_full()
-                .border_r_1()
-                .border_color(rgb(color)),
-        )
+    svg_icon(SVG_SIDEBAR, 15.0, color)
+}
+
+pub fn icon_eye(color: u32) -> impl IntoElement {
+    svg_icon(SVG_EYE, 15.0, color)
+}
+
+pub fn icon_command(color: u32) -> impl IntoElement {
+    svg_icon(SVG_COMMAND, 14.5, color)
+}
+
+pub fn icon_plus(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_PLUS, size_px, color)
+}
+
+pub fn icon_close(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_CLOSE, size_px, color)
 }
 
 pub fn icon_split_right(color: u32) -> impl IntoElement {
-    div()
-        .w(px(13.0))
-        .h(px(11.0))
-        .rounded(px(2.5))
-        .border_1()
-        .border_color(rgb(color))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(div().w(px(1.0)).h_full().bg(rgb(color)))
+    svg_icon(SVG_SPLIT_RIGHT, 14.0, color)
 }
 
 pub fn icon_split_down(color: u32) -> impl IntoElement {
-    div()
-        .w(px(13.0))
-        .h(px(11.0))
-        .rounded(px(2.5))
-        .border_1()
-        .border_color(rgb(color))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(div().h(px(1.0)).w_full().bg(rgb(color)))
+    svg_icon(SVG_SPLIT_DOWN, 14.0, color)
 }
 
-/// Maximize (expand corners) / Restore (stacked squares) geometric icon.
 pub fn icon_zoom(zoomed: bool, color: u32) -> impl IntoElement {
-    if zoomed {
-        // Restore: two overlapping mini-squares
+    svg_icon(if zoomed { SVG_MINIMIZE } else { SVG_MAXIMIZE }, 13.5, color)
+}
+
+pub fn icon_settings(color: u32) -> impl IntoElement {
+    svg_icon(SVG_SETTINGS, 15.0, color)
+}
+
+pub fn icon_refresh(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_REFRESH, size_px, color)
+}
+
+pub fn icon_globe(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_GLOBE, size_px, color)
+}
+
+pub fn icon_laptop(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_LAPTOP, size_px, color)
+}
+
+pub fn icon_alert(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_ALERT, size_px, color)
+}
+
+pub fn icon_edit(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_EDIT, size_px, color)
+}
+
+pub fn icon_search(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_SEARCH, size_px, color)
+}
+
+pub fn icon_arrow_up(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_ARROW_UP, size_px, color)
+}
+
+pub fn icon_arrow_down(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_ARROW_DOWN, size_px, color)
+}
+
+/// Sleek native-styled hover tooltip showing a label and optional shortcut badge.
+pub struct TooltipView {
+    label: SharedString,
+    shortcut: Option<SharedString>,
+    theme: Theme,
+}
+
+impl Render for TooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
         div()
-            .relative()
-            .w(px(12.0))
-            .h(px(12.0))
+            .px(px(8.0))
+            .py(px(4.5))
+            .rounded(px(7.0))
+            .bg(rgb(t.sidebar_bg))
+            .border_1()
+            .border_color(rgb(t.border))
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
             .child(
                 div()
-                    .absolute()
-                    .top(px(0.5))
-                    .right(px(0.5))
-                    .w(px(7.5))
-                    .h(px(7.5))
-                    .rounded(px(1.5))
-                    .border_1()
-                    .border_color(rgb(color)),
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(t.text))
+                    .child(self.label.clone()),
             )
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(0.5))
-                    .left(px(0.5))
-                    .w(px(7.5))
-                    .h(px(7.5))
-                    .rounded(px(1.5))
-                    .border_1()
-                    .border_color(rgb(color)),
-            )
-    } else {
-        // Maximize: crisp 4-corner expand brackets
-        div()
-            .relative()
-            .w(px(11.0))
-            .h(px(11.0))
-            // Top-right corner
-            .child(
-                div()
-                    .absolute()
-                    .top(px(0.5))
-                    .right(px(0.5))
-                    .w(px(4.5))
-                    .h(px(4.5))
-                    .border_t_1()
-                    .border_r_1()
-                    .border_color(rgb(color)),
-            )
-            // Bottom-left corner
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(0.5))
-                    .left(px(0.5))
-                    .w(px(4.5))
-                    .h(px(4.5))
-                    .border_b_1()
-                    .border_l_1()
-                    .border_color(rgb(color)),
-            )
+            .when_some(self.shortcut.clone(), |el, sc| {
+                el.child(
+                    div()
+                        .px(px(4.5))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(t.pane_bg))
+                        .border_1()
+                        .border_color(rgb(t.border_subtle))
+                        .text_size(px(10.0))
+                        .text_color(rgb(t.text_dim))
+                        .child(sc),
+                )
+            })
+    }
+}
+
+/// Build a GPUI `.tooltip(...)` callback displaying a localized hover hint + optional shortcut.
+pub fn hover_tooltip(
+    label: impl Into<SharedString>,
+    shortcut: Option<String>,
+    theme: Theme,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label: SharedString = label.into();
+    let shortcut: Option<SharedString> = shortcut.filter(|s| !s.is_empty()).map(SharedString::from);
+    move |_window, cx| {
+        let label = label.clone();
+        let shortcut = shortcut.clone();
+        cx.new(move |_| TooltipView {
+            label,
+            shortcut,
+            theme,
+        })
+        .into()
     }
 }

@@ -89,6 +89,8 @@ impl HostSnapshot {
 pub enum HostCommand {
     Reconnect { host_id: String },
     AddHost { config: HostConfig },
+    UpdateHost { config: HostConfig },
+    MoveHost { host_id: String, to_index: usize },
     RemoveHost { host_id: String },
     ImportHosts { from_host_id: String },
     /// Discover remote hosts from one specific online host (Rex or herdr-core), or from all online hosts + local ~/.ssh/config when `None`.
@@ -1090,6 +1092,63 @@ impl Backend {
                 if added {
                     self.persist_hosts();
                     self.spawn_host_loop(config);
+                    self.notify_ui();
+                }
+            }
+            HostCommand::UpdateHost { config } => {
+                let mut needs_reconnect = false;
+                let mut found = false;
+                if let Ok(mut snaps) = self.snapshots.write() {
+                    if let Some(h) = snaps.iter_mut().find(|h| h.config.id == config.id) {
+                        found = true;
+                        let conn_changed = h.config.url != config.url
+                            || h.config.backend != config.backend
+                            || h.config.jump_host != config.jump_host;
+                        if conn_changed {
+                            needs_reconnect = true;
+                            *h = HostSnapshot::new(config.clone());
+                        } else {
+                            h.config = config.clone();
+                        }
+                    }
+                }
+                if found {
+                    if needs_reconnect {
+                        if let Some(rh) = self.running_hosts.lock().await.remove(&config.id) {
+                            let _ = rh.cancel.send(true);
+                        }
+                        if let Ok(mut terms) = self.terminals.lock() {
+                            let drop_keys: Vec<(String, String)> = terms
+                                .keys()
+                                .filter(|(hid, _)| hid == &config.id)
+                                .cloned()
+                                .collect();
+                            for k in drop_keys {
+                                if let Some(rt) = terms.remove(&k) {
+                                    let _ = rt.cancel.send(true);
+                                }
+                            }
+                        }
+                        self.spawn_host_loop(config);
+                    }
+                    self.persist_hosts();
+                    self.notify_ui();
+                }
+            }
+            HostCommand::MoveHost { host_id, to_index } => {
+                let mut moved = false;
+                if let Ok(mut snaps) = self.snapshots.write() {
+                    if let Some(from_idx) = snaps.iter().position(|h| h.config.id == host_id) {
+                        let dst = to_index.min(snaps.len().saturating_sub(1));
+                        if from_idx != dst {
+                            let item = snaps.remove(from_idx);
+                            snaps.insert(dst, item);
+                            moved = true;
+                        }
+                    }
+                }
+                if moved {
+                    self.persist_hosts();
                     self.notify_ui();
                 }
             }
