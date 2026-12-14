@@ -87,6 +87,7 @@ impl Lang {
             AppAction::SplitDown => self.pick("Split Pane Down", "向下分屏"),
             AppAction::ZoomPane => self.pick("Zoom / Restore Pane", "最大化 / 还原窗格"),
             AppAction::FindInTerminal => self.pick("Find in Terminal", "在终端中搜索"),
+            AppAction::CopyCurrentPath => self.pick("Copy Current Path", "复制当前路径"),
             AppAction::ClearTerminal => self.pick("Clear Terminal", "清除终端"),
             AppAction::ClosePane => self.pick("Close Pane", "关闭窗格"),
             AppAction::CloseTab => self.pick("Close Tab", "关闭标签页"),

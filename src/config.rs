@@ -440,6 +440,7 @@ pub enum AppAction {
     SplitDown,
     ZoomPane,
     FindInTerminal,
+    CopyCurrentPath,
     ClearTerminal,
     ClosePane,
     CloseTab,
@@ -476,6 +477,7 @@ impl AppAction {
         Self::SplitDown,
         Self::ZoomPane,
         Self::FindInTerminal,
+        Self::CopyCurrentPath,
         Self::ClearTerminal,
         Self::ClosePane,
         Self::CloseTab,
@@ -518,6 +520,7 @@ impl AppAction {
             Self::SplitDown => "split_down",
             Self::ZoomPane => "zoom_pane",
             Self::FindInTerminal => "find_in_terminal",
+            Self::CopyCurrentPath => "copy_current_path",
             Self::ClearTerminal => "clear_terminal",
             Self::ClosePane => "close_pane",
             Self::CloseTab => "close_tab",
@@ -558,6 +561,7 @@ impl AppAction {
             Self::SplitDown => "Split Pane Down",
             Self::ZoomPane => "Zoom / Restore Pane",
             Self::FindInTerminal => "Find in Terminal",
+            Self::CopyCurrentPath => "Copy Current Path",
             Self::ClearTerminal => "Clear Terminal",
             Self::ClosePane => "Close Pane",
             Self::CloseTab => "Close Tab",
@@ -595,6 +599,7 @@ impl AppAction {
             | Self::SplitDown
             | Self::ZoomPane
             | Self::FindInTerminal
+            | Self::CopyCurrentPath
             | Self::ClearTerminal
             | Self::RenameTab
             | Self::RenamePane
@@ -652,6 +657,7 @@ impl AppAction {
             Self::SplitDown => &["cmd+shift+d"],
             Self::ZoomPane => &["cmd+shift+z"],
             Self::FindInTerminal => &["cmd+f", "ctrl+shift+f"],
+            Self::CopyCurrentPath => &["cmd+shift+c"],
             Self::ClearTerminal => &["cmd+k"],
             Self::ClosePane => &["cmd+w"],
             Self::CloseTab => &["cmd+shift+w"],
@@ -694,6 +700,7 @@ impl AppAction {
                 Self::SplitDown => &["ctrl+alt+d"],
                 Self::ZoomPane => &["ctrl+shift+z"],
                 Self::FindInTerminal => &["ctrl+shift+f", "alt+f"],
+                Self::CopyCurrentPath => &["ctrl+alt+c"],
                 Self::ClearTerminal => &["ctrl+shift+k"],
                 Self::ClosePane => &["ctrl+shift+w"],
                 Self::CloseTab => &["ctrl+alt+w"],
@@ -731,6 +738,7 @@ impl AppAction {
                 Self::SplitDown => &["alt+shift+d"],
                 Self::ZoomPane => &["alt+shift+z"],
                 Self::FindInTerminal => &["alt+f", "ctrl+shift+f"],
+                Self::CopyCurrentPath => &["alt+shift+c"],
                 Self::ClearTerminal => &["alt+k"],
                 Self::ClosePane => &["alt+w"],
                 Self::CloseTab => &["alt+shift+w"],
