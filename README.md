@@ -5,7 +5,7 @@
 <h1 align="center">Retty</h1>
 
 <p align="center">
-  <strong>An unofficial cross-platform Rex client with its UI rewritten in GPUI and <code>libghostty-vt</code> (macOS, Windows &amp; Linux), featuring a Herdr-style 3-level layout and dual support for <code>rex</code> and <code>herdr-core</code> servers.</strong>
+  <strong>An unofficial, personal-use cross-platform client inspired by <a href="https://www.superlogical.com/updates/public-testing-beginning">Superlogical's Rex</a>, written in Rust with <a href="https://www.gpui.rs/">GPUI</a> and Ghostty's <code>libghostty-vt</code> (macOS, Windows &amp; Linux). Connects to both <code>rex</code> and <code>herdr-core</code> servers with a 3-level layout.</strong>
 </p>
 
 <p align="center">
@@ -13,11 +13,11 @@
 </p>
 
 > [!NOTE]
-> **Why Retty Exists & Scope**: Retty is primarily a **personal project** built around two practical frustrations:
-> 1. The official Rex client's flat 2-level layout crowds all tabs together, which quickly feels cluttered across many workspaces and agents — hence Retty's 3-level (`Hosts → Sessions → Tabs / Panes`) organization.
-> 2. I also run servers on `herdr-core` and hadn't found a `herdr-core` client that felt comfortable for daily use — so Retty unifies multiple `rex` and `herdr-core` servers in one cross-platform client (macOS, Windows, and Linux).
+> **About this project**: Retty is an unofficial personal project and is not affiliated with Superlogical. It exists for two simple reasons:
+> 1. I wasn't comfortable with the official Rex client's flat 2-level layout where all tabs pile up together, so Retty uses a 3-level (`Hosts → Sessions → Tabs / Panes`) structure instead.
+> 2. I also run servers on `herdr-core` and hadn't found a `herdr-core` client that felt right for daily use — so Retty connects to multiple `rex` and `herdr-core` servers in one native app.
 >
-> There are **no plans to support Rex's Lua extension system**, and UI/UX details are tuned purely to personal taste rather than strict 1:1 parity with the official Rex client.
+> **Not planned**: Rex's Lua extension system. The focus is strictly multi-server compatibility across macOS, Windows, and Linux, with UI and ergonomics tuned purely to personal taste.
 
 ---
 
@@ -107,6 +107,8 @@ cargo build --release
 ./scripts/install-linux-desktop.sh
 ```
 
-## License
+## Credits & License
 
-Apache-2.0
+UI design heavily inspired by [Superlogical's Rex](https://www.superlogical.com/updates/public-testing-beginning). Powered by [GPUI](https://www.gpui.rs/) and Ghostty's `libghostty-vt`. Third-party process/agent glyphs follow their respective licenses in [`assets/glyphs/GLYPH-LICENSES.txt`](assets/glyphs/GLYPH-LICENSES.txt).
+
+Licensed under Apache-2.0.
