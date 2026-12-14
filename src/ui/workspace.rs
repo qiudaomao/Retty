@@ -5859,12 +5859,7 @@ impl WorkspaceView {
                             ),
                     )
                     // Dedicated non-interactive drag spacer (never wraps buttons so Windows WM_NCHITTEST won't swallow clicks)
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag),
-                    )
+                    .child(window_drag_spacer())
                     .child(
                         div()
                             .flex()
@@ -7260,13 +7255,7 @@ impl WorkspaceView {
                     })
                     // Dedicated non-interactive titlebar drag spacer to the right of the tab capsule
                     // (never wraps interactive tabs or buttons so Windows WM_NCHITTEST never turns tab clicks into window drags)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(16.0))
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag),
-                    ),
+                    .child(window_drag_spacer().min_w(px(16.0))),
             )
             .child(
                 div()
@@ -15082,6 +15071,31 @@ fn pane_icon_btn(
         .child(icon)
 }
 
+/// Non-interactive titlebar drag spacer: uses `WindowControlArea::Drag` for macOS/Windows
+/// native hit-testing and explicitly triggers `window.start_window_move()` (plus double-click
+/// maximize) on Linux Wayland/X11 where `on_hit_test_window_control` is a no-op.
+fn window_drag_spacer() -> gpui::Div {
+    let d = div()
+        .flex_1()
+        .h_full()
+        .window_control_area(WindowControlArea::Drag);
+    #[cfg(target_os = "linux")]
+    {
+        d.on_mouse_down(MouseButton::Left, |ev, window, cx| {
+            cx.stop_propagation();
+            if ev.click_count >= 2 {
+                window.zoom_window();
+            } else {
+                window.start_window_move();
+            }
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        d
+    }
+}
+
 /// Native Windows 11 Minimize / Maximize-Restore / Close caption controls wired to `WindowControlArea`
 /// (enabling Windows 11 Snap Layouts on Maximize hover and native caption hit-testing).
 fn render_windows_caption_controls(is_maximized: bool, t: Theme, lang: Lang) -> impl IntoElement {
@@ -15386,12 +15400,7 @@ impl Render for WorkspaceView {
                                         )
                                     }),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h_full()
-                                    .window_control_area(WindowControlArea::Drag),
-                            )
+                            .child(window_drag_spacer())
                             .child(render_windows_caption_controls(is_maximized, t, lang)),
                     )
                 })
