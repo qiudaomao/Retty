@@ -54,7 +54,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const SIDEBAR_WIDTH: f32 = 244.0;
-const PANE_CORNER_RADIUS: f32 = if cfg!(target_os = "macos") { 12.0 } else { 15.0 };
+const PANE_CORNER_RADIUS: f32 = if cfg!(target_os = "macos") { 12.0 } else { 8.0 };
 const PANE_CORNER_ICON_SIZE: f32 = 22.0;
 const PANE_CORNER_ICON_INSET: f32 = 4.0;
 const PANE_HEADER_HEIGHT: f32 = 30.0; // midline = 15.0px == 4.0 + 22.0 / 2.0
