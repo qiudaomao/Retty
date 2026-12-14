@@ -64,6 +64,7 @@ Logos from the projects' own repositories, each under the project's license:
 
 llama.cpp: MIT License, Copyright (c) 2023-2026 The ggml authors
 Yazi: MIT License, Copyright (c) 2023 - sxyazi
+Zellij: MIT License, Copyright (c) Zellij Contributors (https://github.com/zellij-org/zellij/blob/main/assets/logo.svg)
 Hunk: MIT License, Copyright (c) Modem Labs Inc.
 proto: MIT License, Copyright (c) 2021 moonrepo, Inc.
 Homey CLI: ISC License, Copyright (c) Athom B.V.

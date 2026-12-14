@@ -16,6 +16,7 @@ pub struct GlyphSpec {
 fn lookup_spec(name: &str) -> Option<GlyphSpec> {
     match name {
         "amp" => Some(GlyphSpec { name: "amp", png: include_bytes!("../../assets/glyphs/rex_glyph_amp.png"), colored: false, card_bg: Some(0xF04838), card_fg: Some(0xFFFFFF) }),
+        "android" => Some(GlyphSpec { name: "android", png: include_bytes!("../../assets/glyphs/rex_glyph_android.png"), colored: false, card_bg: Some(0x30B866), card_fg: Some(0xFFFFFF) }),
         "antigravity" => Some(GlyphSpec { name: "antigravity", png: include_bytes!("../../assets/glyphs/rex_glyph_antigravity.png"), colored: false, card_bg: Some(0x3888F8), card_fg: Some(0xFFFFFF) }),
         "apple-container" => Some(GlyphSpec { name: "apple-container", png: include_bytes!("../../assets/glyphs/rex_glyph_apple_container.png"), colored: false, card_bg: Some(0x777B8F), card_fg: Some(0xFFFFFF) }),
         "azure" => Some(GlyphSpec { name: "azure", png: include_bytes!("../../assets/glyphs/rex_glyph_azure.png"), colored: false, card_bg: Some(0x0078D4), card_fg: Some(0xFFFFFF) }),
@@ -62,6 +63,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "gnu" => Some(GlyphSpec { name: "gnu", png: include_bytes!("../../assets/glyphs/rex_glyph_gnu.png"), colored: false, card_bg: Some(0xA42E2B), card_fg: Some(0xFFFFFF) }),
         "go" => Some(GlyphSpec { name: "go", png: include_bytes!("../../assets/glyphs/rex_glyph_go.png"), colored: false, card_bg: Some(0x00ADD8), card_fg: Some(0xFFFFFF) }),
         "grok" => Some(GlyphSpec { name: "grok", png: include_bytes!("../../assets/glyphs/rex_glyph_grok.png"), colored: false, card_bg: Some(0x000000), card_fg: Some(0xFFFFFF) }),
+        "herdr" => Some(GlyphSpec { name: "herdr", png: include_bytes!("../../assets/glyphs/rex_glyph_herdr.png"), colored: false, card_bg: Some(0xDF7334), card_fg: Some(0xFFFFFF) }),
         "hermes" => Some(GlyphSpec { name: "hermes", png: include_bytes!("../../assets/glyphs/rex_glyph_hermes.png"), colored: false, card_bg: Some(0x5B46E8), card_fg: Some(0xFFFFFF) }),
         "heroku" => Some(GlyphSpec { name: "heroku", png: include_bytes!("../../assets/glyphs/rex_glyph_heroku.png"), colored: true, card_bg: Some(0xFFFFFF), card_fg: Some(0x000000) }),
         "homey" => Some(GlyphSpec { name: "homey", png: include_bytes!("../../assets/glyphs/rex_glyph_homey.png"), colored: true, card_bg: Some(0xFFFFFF), card_fg: Some(0xFFFFFF) }),
@@ -125,6 +127,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "task" => Some(GlyphSpec { name: "task", png: include_bytes!("../../assets/glyphs/rex_glyph_task.png"), colored: false, card_bg: Some(0x29BEB0), card_fg: Some(0xFFFFFF) }),
         "terminal" => Some(GlyphSpec { name: "terminal", png: include_bytes!("../../assets/glyphs/rex_glyph_terminal.png"), colored: false, card_bg: Some(0x2B2D31), card_fg: Some(0xFFFFFF) }),
         "terraform" => Some(GlyphSpec { name: "terraform", png: include_bytes!("../../assets/glyphs/rex_glyph_terraform.png"), colored: false, card_bg: Some(0x844FBA), card_fg: Some(0xFFFFFF) }),
+        "tmux" => Some(GlyphSpec { name: "tmux", png: include_bytes!("../../assets/glyphs/rex_glyph_tmux.png"), colored: false, card_bg: Some(0x1BB91F), card_fg: Some(0xFFFFFF) }),
         "top" => Some(GlyphSpec { name: "top", png: include_bytes!("../../assets/glyphs/rex_glyph_top.png"), colored: false, card_bg: Some(0x2B2D31), card_fg: Some(0x98E491) }),
         "uv" => Some(GlyphSpec { name: "uv", png: include_bytes!("../../assets/glyphs/rex_glyph_uv.png"), colored: false, card_bg: Some(0xDE5FE9), card_fg: Some(0xFFFFFF) }),
         "vagrant" => Some(GlyphSpec { name: "vagrant", png: include_bytes!("../../assets/glyphs/rex_glyph_vagrant.png"), colored: false, card_bg: Some(0x1868F2), card_fg: Some(0xFFFFFF) }),
@@ -136,6 +139,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "vite-plus" => Some(GlyphSpec { name: "vite-plus", png: include_bytes!("../../assets/glyphs/rex_glyph_vite_plus.png"), colored: false, card_bg: Some(0x9135FF), card_fg: Some(0xFFFFFF) }),
         "waypoint" => Some(GlyphSpec { name: "waypoint", png: include_bytes!("../../assets/glyphs/rex_glyph_waypoint.png"), colored: true, card_bg: Some(0xFFFFFF), card_fg: Some(0x000000) }),
         "yazi" => Some(GlyphSpec { name: "yazi", png: include_bytes!("../../assets/glyphs/rex_glyph_yazi.png"), colored: true, card_bg: Some(0x1E1E1E), card_fg: Some(0xFFFFFF) }),
+        "zellij" => Some(GlyphSpec { name: "zellij", png: include_bytes!("../../assets/glyphs/rex_glyph_zellij.png"), colored: true, card_bg: Some(0x181924), card_fg: Some(0xFFFFFF) }),
         "zig" => Some(GlyphSpec { name: "zig", png: include_bytes!("../../assets/glyphs/rex_glyph_zig.png"), colored: false, card_bg: Some(0xF7A41D), card_fg: Some(0x000000) }),
         "zsh" => Some(GlyphSpec { name: "zsh", png: include_bytes!("../../assets/glyphs/rex_glyph_zsh.png"), colored: false, card_bg: Some(0xF15A24), card_fg: Some(0xFFFFFF) }),
         _ => None,
@@ -262,6 +266,43 @@ pub fn resolve_glyph_name(program: &str) -> Option<&'static str> {
         || p == "mosh-client"
     {
         return Some("ssh");
+    }
+    if p == "adb"
+        || p.starts_with("adb-")
+        || p.starts_with("adb_")
+        || p == "fastboot"
+        || p == "scrcpy"
+        || p == "pidcat"
+        || p == "logcat"
+        || p == "aapt"
+        || p == "aapt2"
+        || p == "apkanalyzer"
+        || p == "avdmanager"
+        || p == "sdkmanager"
+        || p == "bundletool"
+    {
+        return Some("android");
+    }
+    if p == "tmux"
+        || p.starts_with("tmux-")
+        || p.starts_with("tmux_")
+        || p == "tmuxp"
+        || p == "tmuxinator"
+    {
+        return Some("tmux");
+    }
+    if p == "herdr"
+        || p.starts_with("herdr-")
+        || p.starts_with("herdr_")
+        || p == "herdrd"
+        || p == "sheprd"
+        || p.starts_with("sheprd-")
+        || p.starts_with("sheprd_")
+    {
+        return Some("herdr");
+    }
+    if p == "zellij" || p.starts_with("zellij-") || p.starts_with("zellij_") {
+        return Some("zellij");
     }
     if p == "cargo" || p.starts_with("cargo-") {
         return lookup_spec("cargo")
@@ -512,6 +553,10 @@ pub fn program_accent_color(program: &str, dark: bool, fallback_rgb: u32) -> u32
         "openclaw" => Some(0xE04444),
         "leaf" => Some(0x26C485),
         "ssh" => Some(0x14B8A6),
+        "android" => Some(0x3DDC84),
+        "tmux" => Some(0x1BB91F),
+        "herdr" => Some(0xEA7B3C),
+        "zellij" => Some(0x7DA6C7),
         _ => None,
     };
     if let Some(c) = explicit {
@@ -1155,6 +1200,28 @@ mod tests {
         assert_eq!(resolve_glyph_name("mosh-client"), Some("ssh"));
         assert_eq!(resolve_glyph_name("sftp"), Some("ssh"));
         assert_eq!(resolve_glyph_name("scp"), Some("ssh"));
+        assert_eq!(resolve_glyph_name("adb"), Some("android"));
+        assert_eq!(resolve_glyph_name("adb.exe"), Some("android"));
+        assert_eq!(
+            resolve_glyph_name("/Users/dev/Library/Android/sdk/platform-tools/adb"),
+            Some("android")
+        );
+        assert_eq!(resolve_glyph_name("adb-sync"), Some("android"));
+        assert_eq!(resolve_glyph_name("fastboot"), Some("android"));
+        assert_eq!(resolve_glyph_name("scrcpy"), Some("android"));
+        assert_eq!(resolve_glyph_name("android"), Some("android"));
+        assert_eq!(program_accent_color("adb", true, 0x3B82F6), 0x3DDC84);
+        assert_eq!(resolve_glyph_name("tmux"), Some("tmux"));
+        assert_eq!(resolve_glyph_name("/opt/homebrew/bin/tmux"), Some("tmux"));
+        assert_eq!(resolve_glyph_name("tmuxp"), Some("tmux"));
+        assert_eq!(program_accent_color("tmux", true, 0x3B82F6), 0x1BB91F);
+        assert_eq!(resolve_glyph_name("herdr"), Some("herdr"));
+        assert_eq!(resolve_glyph_name("herdr-core"), Some("herdr"));
+        assert_eq!(resolve_glyph_name("sheprd"), Some("herdr"));
+        assert_eq!(program_accent_color("herdr", true, 0x3B82F6), 0xEA7B3C);
+        assert_eq!(resolve_glyph_name("zellij"), Some("zellij"));
+        assert_eq!(resolve_glyph_name("zellij-server"), Some("zellij"));
+        assert_eq!(program_accent_color("zellij", true, 0x3B82F6), 0x7DA6C7);
         assert_eq!(resolve_glyph_name("hermes"), Some("hermes"));
         assert_eq!(resolve_glyph_name("hermes-agent"), Some("hermes"));
         assert_eq!(resolve_glyph_name("agy"), Some("antigravity"));
@@ -1163,7 +1230,7 @@ mod tests {
         assert!(is_agent_glyph("hermes"));
         assert_eq!(resolve_glyph_name("zsh"), Some("terminal"));
         assert_eq!(resolve_glyph_name("unknown-tool-xyz"), None);
-        for name in ["claude", "antigravity", "opencode", "codex", "gemini", "hermes", "neovim", "node", "python", "cargo", "rust", "leaf", "ssh", "terminal", "btop", "docker"] {
+        for name in ["claude", "antigravity", "opencode", "codex", "gemini", "hermes", "neovim", "node", "python", "cargo", "rust", "leaf", "ssh", "android", "tmux", "herdr", "zellij", "terminal", "btop", "docker"] {
             let spec = lookup_spec(name).expect(name);
             assert!(cached_glyph_image(spec, spec.card_fg.unwrap_or(0xFFFFFF)).is_some(), "failed to decode {name}");
         }
