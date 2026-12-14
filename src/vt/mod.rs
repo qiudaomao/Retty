@@ -7,6 +7,7 @@ pub use ffi::{
     RETTY_FLAG_BG_CUSTOM, RETTY_FLAG_BOLD, RETTY_FLAG_DIM, RETTY_FLAG_FG_CUSTOM,
     RETTY_FLAG_INVERSE, RETTY_FLAG_INVISIBLE, RETTY_FLAG_ITALIC, RETTY_FLAG_SPACER_TAIL,
     RETTY_FLAG_STRIKETHROUGH, RETTY_FLAG_UNDERLINE, RettyCell, RettyImagePlacement,
+    RettySearchMatch,
 };
 
 pub const DEFAULT_SCROLLBACK: u32 = 10_000;
@@ -78,6 +79,9 @@ pub struct RenderedFrame {
     pub cells: Vec<RettyCell>,
     pub utf8: Vec<u8>,
     pub images: Vec<RettyImagePlacement>,
+    pub search_total: u32,
+    pub search_selected: Option<u32>,
+    pub search_matches: Vec<RettySearchMatch>,
 }
 
 impl Default for RenderedFrame {
@@ -97,6 +101,9 @@ impl Default for RenderedFrame {
             cells: Vec::new(),
             utf8: Vec::new(),
             images: Vec::new(),
+            search_total: 0,
+            search_selected: None,
+            search_matches: Vec::new(),
         }
     }
 }
@@ -212,6 +219,50 @@ impl VtTerminal {
         unsafe { ffi::retty_term_release_render_hold(self.ptr) };
     }
 
+    pub fn select_word_viewport(&self, col: u16, row: u16) -> Option<((u16, u16), (u16, u16))> {
+        let (mut sc, mut sr, mut ec, mut er) = (0u16, 0u16, 0u16, 0u16);
+        let ok = unsafe {
+            ffi::retty_term_select_word_viewport(
+                self.ptr, col, row, &mut sc, &mut sr, &mut ec, &mut er,
+            )
+        };
+        ok.then_some(((sc, sr), (ec, er)))
+    }
+
+    pub fn select_line_viewport(&self, col: u16, row: u16) -> Option<((u16, u16), (u16, u16))> {
+        let (mut sc, mut sr, mut ec, mut er) = (0u16, 0u16, 0u16, 0u16);
+        let ok = unsafe {
+            ffi::retty_term_select_line_viewport(
+                self.ptr, col, row, &mut sc, &mut sr, &mut ec, &mut er,
+            )
+        };
+        ok.then_some(((sc, sr), (ec, er)))
+    }
+
+    pub fn search_set(&mut self, query: &str) {
+        let bytes = query.as_bytes();
+        unsafe { ffi::retty_term_search_set(self.ptr, bytes.as_ptr(), bytes.len()) };
+    }
+
+    pub fn search_step(&mut self, next: bool) -> bool {
+        unsafe { ffi::retty_term_search_step(self.ptr, next) }
+    }
+
+    pub fn search_snapshot(&mut self) -> (u32, Option<u32>, Vec<RettySearchMatch>) {
+        let mut raw = ffi::RettySearchState::default();
+        let active = unsafe { ffi::retty_term_search_state(self.ptr, &mut raw) };
+        if !active {
+            return (0, None, Vec::new());
+        }
+        let matches = if raw.matches.is_null() || raw.match_count == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(raw.matches, raw.match_count) }.to_vec()
+        };
+        let sel = (raw.selected_index >= 0).then_some(raw.selected_index as u32);
+        (raw.total_matches, sel, matches)
+    }
+
     pub fn set_default_colors(&mut self, fg_rgb: u32, bg_rgb: u32, cursor_rgb: u32) {
         unsafe { ffi::retty_term_set_default_colors(self.ptr, fg_rgb, bg_rgb, cursor_rgb) };
     }
@@ -280,6 +331,7 @@ impl VtTerminal {
         } else {
             unsafe { std::slice::from_raw_parts(raw.images, raw.image_count) }.to_vec()
         };
+        let (search_total, search_selected, search_matches) = self.search_snapshot();
         Some(RenderedFrame {
             cols: raw.cols,
             rows: raw.rows,
@@ -295,6 +347,9 @@ impl VtTerminal {
             cells,
             utf8,
             images,
+            search_total,
+            search_selected,
+            search_matches,
         })
     }
 
@@ -508,5 +563,47 @@ mod tests {
         assert!(!term.is_render_held());
         let released = term.render().expect("released frame");
         assert!(released.plain_text().contains("STUCK"));
+    }
+
+    #[test]
+    fn native_word_line_selection_and_scrollback_search() {
+        let mut term = VtTerminal::new(40, 4).expect("create libghostty terminal");
+        term.write(b"alpha_one beta-two gamma\r\n");
+        for i in 0..8 {
+            term.write(format!("filler line {i}\r\n").as_bytes());
+        }
+        term.write(b"last alpha_one match");
+
+        // Word & line selection on visible bottom row
+        let frame = term.render().expect("render");
+        let row = (0..frame.rows)
+            .find(|&r| frame.range_text((0, r), (39, r)).contains("last alpha_one match"))
+            .expect("find bottom row");
+        let (ws, we) = term.select_word_viewport(6, row).expect("select word");
+        assert_eq!(frame.range_text(ws, we), "alpha_one");
+
+        let (ls, le) = term.select_line_viewport(6, row).expect("select line");
+        assert_eq!(frame.range_text(ls, le), "last alpha_one match");
+
+        // Search finds both scrollback and active matches, highlights, and scrolls to older match
+        term.search_set("ALPHA_ONE");
+        let f1 = term.render().expect("render search 1");
+        assert_eq!(f1.search_total, 2);
+        assert_eq!(f1.search_selected, Some(0));
+        assert!(f1.search_matches.iter().any(|m| m.is_selected != 0));
+
+        assert!(term.search_step(true));
+        let f2 = term.render().expect("render search 2");
+        assert_eq!(f2.search_selected, Some(1));
+        assert!(
+            f2.plain_text().contains("alpha_one beta-two"),
+            "stepping to older match should scroll viewport into scrollback"
+        );
+
+        // Clearing search removes matches
+        term.search_set("");
+        let f3 = term.render().expect("render cleared");
+        assert_eq!(f3.search_total, 0);
+        assert!(f3.search_matches.is_empty());
     }
 }

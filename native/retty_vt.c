@@ -50,6 +50,21 @@ typedef struct {
 } RettyImagePlacement;
 
 typedef struct {
+    uint16_t start_col;
+    uint16_t start_row;
+    uint16_t end_col;
+    uint16_t end_row;
+    uint8_t  is_selected;
+} RettySearchMatch;
+
+typedef struct {
+    uint32_t total_matches;
+    int32_t  selected_index;
+    const RettySearchMatch* matches;
+    size_t   match_count;
+} RettySearchState;
+
+typedef struct {
     uint16_t cols;
     uint16_t rows;
     uint16_t cursor_x;
@@ -80,6 +95,7 @@ typedef struct {
     GhosttyKeyEvent key_event;
     GhosttyMouseEncoder mouse_encoder;
     GhosttyMouseEvent mouse_event;
+    GhosttySearch search;
     GhosttyColorRgb palette[256];
     GhosttyColorRgb default_fg;
     GhosttyColorRgb default_bg;
@@ -93,6 +109,11 @@ typedef struct {
     RettyImagePlacement* images;
     size_t images_len;
     size_t images_cap;
+    GhosttySelection* search_sel_buf;
+    size_t search_sel_cap;
+    RettySearchMatch* search_matches;
+    size_t search_matches_len;
+    size_t search_matches_cap;
 
     bool render_held;
     bool render_hold_captured;
@@ -267,6 +288,7 @@ void retty_term_free(RettyTerm* term) {
     if (term->render_cells) ghostty_render_state_row_cells_free(term->render_cells);
     if (term->render_rows) ghostty_render_state_row_iterator_free(term->render_rows);
     if (term->render) ghostty_render_state_free(term->render);
+    if (term->search) ghostty_search_free(term->search);
     if (term->terminal) {
         ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, NULL);
         ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_USERDATA, NULL);
@@ -275,6 +297,8 @@ void retty_term_free(RettyTerm* term) {
     free(term->cells);
     free(term->utf8);
     free(term->images);
+    free(term->search_sel_buf);
+    free(term->search_matches);
     free(term);
 }
 
@@ -331,6 +355,270 @@ void retty_term_release_render_hold(RettyTerm* term) {
     }
     term->render_held = false;
     term->render_hold_captured = false;
+}
+
+static bool selection_to_viewport_range(
+    GhosttyTerminal terminal,
+    uint16_t cols,
+    uint16_t rows,
+    uint32_t vp_top_screen_y,
+    const GhosttySelection* sel,
+    uint16_t* out_sc,
+    uint16_t* out_sr,
+    uint16_t* out_ec,
+    uint16_t* out_er
+) {
+    if (!terminal || !sel || cols == 0 || rows == 0) return false;
+    GhosttyPointCoordinate s_scr = {0}, e_scr = {0};
+    if (ghostty_terminal_point_from_grid_ref(terminal, &sel->start, GHOSTTY_POINT_TAG_SCREEN, &s_scr) != GHOSTTY_SUCCESS ||
+        ghostty_terminal_point_from_grid_ref(terminal, &sel->end, GHOSTTY_POINT_TAG_SCREEN, &e_scr) != GHOSTTY_SUCCESS) {
+        return false;
+    }
+    if (s_scr.y > e_scr.y || (s_scr.y == e_scr.y && s_scr.x > e_scr.x)) {
+        GhosttyPointCoordinate tmp = s_scr;
+        s_scr = e_scr;
+        e_scr = tmp;
+    }
+    uint32_t vp_bot_screen_y = vp_top_screen_y + (uint32_t)rows - 1;
+    if (e_scr.y < vp_top_screen_y || s_scr.y > vp_bot_screen_y) {
+        return false;
+    }
+    uint16_t sc, sr, ec, er;
+    if (s_scr.y < vp_top_screen_y) {
+        sc = 0;
+        sr = 0;
+    } else {
+        sc = s_scr.x < cols ? s_scr.x : (uint16_t)(cols - 1);
+        sr = (uint16_t)(s_scr.y - vp_top_screen_y);
+    }
+    if (e_scr.y > vp_bot_screen_y) {
+        ec = (uint16_t)(cols - 1);
+        er = (uint16_t)(rows - 1);
+    } else {
+        ec = e_scr.x < cols ? e_scr.x : (uint16_t)(cols - 1);
+        er = (uint16_t)(e_scr.y - vp_top_screen_y);
+    }
+    *out_sc = sc;
+    *out_sr = sr;
+    *out_ec = ec;
+    *out_er = er;
+    return true;
+}
+
+static bool viewport_top_screen_y(GhosttyTerminal terminal, uint32_t* out_y) {
+    GhosttyPoint pt = {
+        .tag = GHOSTTY_POINT_TAG_VIEWPORT,
+        .value = {.coordinate = {.x = 0, .y = 0}},
+    };
+    GhosttyGridRef ref = {0};
+    if (ghostty_terminal_grid_ref(terminal, pt, &ref) != GHOSTTY_SUCCESS) return false;
+    GhosttyPointCoordinate scr = {0};
+    if (ghostty_terminal_point_from_grid_ref(terminal, &ref, GHOSTTY_POINT_TAG_SCREEN, &scr) != GHOSTTY_SUCCESS) {
+        return false;
+    }
+    *out_y = scr.y;
+    return true;
+}
+
+bool retty_term_select_word_viewport(
+    RettyTerm* term,
+    uint16_t col,
+    uint16_t row,
+    uint16_t* out_sc,
+    uint16_t* out_sr,
+    uint16_t* out_ec,
+    uint16_t* out_er
+) {
+    if (!term || !term->terminal || !out_sc || !out_sr || !out_ec || !out_er) return false;
+    uint16_t cols = 0, rows = 0;
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols);
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+    if (cols == 0 || rows == 0) return false;
+    if (col >= cols) col = (uint16_t)(cols - 1);
+    if (row >= rows) row = (uint16_t)(rows - 1);
+
+    GhosttyPoint pt = {
+        .tag = GHOSTTY_POINT_TAG_VIEWPORT,
+        .value = {.coordinate = {.x = col, .y = row}},
+    };
+    GhosttyGridRef ref = {0};
+    if (ghostty_terminal_grid_ref(term->terminal, pt, &ref) != GHOSTTY_SUCCESS) return false;
+
+    GhosttyTerminalSelectWordOptions opts = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectWordOptions);
+    opts.ref = ref;
+    GhosttySelection sel = GHOSTTY_INIT_SIZED(GhosttySelection);
+    if (ghostty_terminal_select_word(term->terminal, &opts, &sel) != GHOSTTY_SUCCESS) return false;
+
+    uint32_t vp_top = 0;
+    if (!viewport_top_screen_y(term->terminal, &vp_top)) return false;
+    return selection_to_viewport_range(term->terminal, cols, rows, vp_top, &sel, out_sc, out_sr, out_ec, out_er);
+}
+
+bool retty_term_select_line_viewport(
+    RettyTerm* term,
+    uint16_t col,
+    uint16_t row,
+    uint16_t* out_sc,
+    uint16_t* out_sr,
+    uint16_t* out_ec,
+    uint16_t* out_er
+) {
+    if (!term || !term->terminal || !out_sc || !out_sr || !out_ec || !out_er) return false;
+    uint16_t cols = 0, rows = 0;
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols);
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+    if (cols == 0 || rows == 0) return false;
+    if (col >= cols) col = (uint16_t)(cols - 1);
+    if (row >= rows) row = (uint16_t)(rows - 1);
+
+    GhosttyPoint pt = {
+        .tag = GHOSTTY_POINT_TAG_VIEWPORT,
+        .value = {.coordinate = {.x = col, .y = row}},
+    };
+    GhosttyGridRef ref = {0};
+    if (ghostty_terminal_grid_ref(term->terminal, pt, &ref) != GHOSTTY_SUCCESS) return false;
+
+    GhosttyTerminalSelectLineOptions opts = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectLineOptions);
+    opts.ref = ref;
+    opts.semantic_prompt_boundary = false;
+    GhosttySelection sel = GHOSTTY_INIT_SIZED(GhosttySelection);
+    if (ghostty_terminal_select_line(term->terminal, &opts, &sel) != GHOSTTY_SUCCESS) return false;
+
+    uint32_t vp_top = 0;
+    if (!viewport_top_screen_y(term->terminal, &vp_top)) return false;
+    return selection_to_viewport_range(term->terminal, cols, rows, vp_top, &sel, out_sc, out_sr, out_ec, out_er);
+}
+
+static bool append_search_match(RettyTerm* term, const RettySearchMatch* m) {
+    if (term->search_matches_len + 1 > term->search_matches_cap) {
+        size_t next = term->search_matches_cap ? term->search_matches_cap * 2 : 32;
+        RettySearchMatch* grown = (RettySearchMatch*)realloc(term->search_matches, next * sizeof(RettySearchMatch));
+        if (!grown) return false;
+        term->search_matches = grown;
+        term->search_matches_cap = next;
+    }
+    term->search_matches[term->search_matches_len++] = *m;
+    return true;
+}
+
+void retty_term_search_set(RettyTerm* term, const uint8_t* needle, size_t len) {
+    if (!term || !term->terminal) return;
+    if (!needle || len == 0) {
+        if (term->search) {
+            ghostty_search_set(term->search, GHOSTTY_SEARCH_OPT_NEEDLE, NULL);
+        }
+        term->search_matches_len = 0;
+        return;
+    }
+    if (!term->search) {
+        if (ghostty_search_new(NULL, &term->search, term->terminal) != GHOSTTY_SUCCESS || !term->search) {
+            return;
+        }
+        GhosttySearchScroll policy = GHOSTTY_SEARCH_SCROLL_IF_NEEDED;
+        ghostty_search_set(term->search, GHOSTTY_SEARCH_OPT_SELECT_SCROLL, &policy);
+    }
+    GhosttyString s = {.ptr = needle, .len = len};
+    if (ghostty_search_set(term->search, GHOSTTY_SEARCH_OPT_NEEDLE, &s) != GHOSTTY_SUCCESS) {
+        return;
+    }
+    ghostty_search_run(term->search);
+    size_t total = 0;
+    if (ghostty_search_get(term->search, GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &total) == GHOSTTY_SUCCESS && total > 0) {
+        size_t sel_idx = 0;
+        if (ghostty_search_get(term->search, GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &sel_idx) == GHOSTTY_NO_VALUE) {
+            ghostty_search_set(term->search, GHOSTTY_SEARCH_OPT_SELECT_NEXT, NULL);
+        }
+    }
+}
+
+bool retty_term_search_step(RettyTerm* term, bool next) {
+    if (!term || !term->search) return false;
+    ghostty_search_run(term->search);
+    GhosttySearchOption opt = next ? GHOSTTY_SEARCH_OPT_SELECT_NEXT : GHOSTTY_SEARCH_OPT_SELECT_PREV;
+    return ghostty_search_set(term->search, opt, NULL) == GHOSTTY_SUCCESS;
+}
+
+bool retty_term_search_state(RettyTerm* term, RettySearchState* out) {
+    if (!out) return false;
+    out->total_matches = 0;
+    out->selected_index = -1;
+    out->matches = NULL;
+    out->match_count = 0;
+    if (!term || !term->terminal || !term->search) return false;
+
+    GhosttyString cur_needle = {0};
+    if (ghostty_search_get(term->search, GHOSTTY_SEARCH_DATA_NEEDLE, &cur_needle) != GHOSTTY_SUCCESS ||
+        cur_needle.len == 0) {
+        return false;
+    }
+
+    ghostty_search_run(term->search);
+
+    size_t total = 0;
+    if (ghostty_search_get(term->search, GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &total) == GHOSTTY_SUCCESS) {
+        out->total_matches = (uint32_t)total;
+    }
+    size_t sel_idx = 0;
+    if (ghostty_search_get(term->search, GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &sel_idx) == GHOSTTY_SUCCESS) {
+        out->selected_index = (int32_t)sel_idx;
+    }
+
+    uint16_t cols = 0, rows = 0;
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols);
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+    uint32_t vp_top = 0;
+    if (cols == 0 || rows == 0 || !viewport_top_screen_y(term->terminal, &vp_top)) {
+        return true;
+    }
+
+    bool has_sel = false;
+    uint16_t sel_sc = 0, sel_sr = 0, sel_ec = 0, sel_er = 0;
+    GhosttySelection sel_match = GHOSTTY_INIT_SIZED(GhosttySelection);
+    if (ghostty_search_get(term->search, GHOSTTY_SEARCH_DATA_SELECTED_MATCH, &sel_match) == GHOSTTY_SUCCESS) {
+        has_sel = selection_to_viewport_range(
+            term->terminal, cols, rows, vp_top, &sel_match, &sel_sc, &sel_sr, &sel_ec, &sel_er
+        );
+    }
+
+    GhosttySelectionBuffer buf = {
+        .ptr = term->search_sel_buf,
+        .cap = term->search_sel_cap,
+        .len = 0,
+    };
+    GhosttyResult r = ghostty_search_get(term->search, GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &buf);
+    if (r == GHOSTTY_OUT_OF_SPACE && buf.len > 0) {
+        size_t need = buf.len;
+        GhosttySelection* grown = (GhosttySelection*)realloc(term->search_sel_buf, need * sizeof(GhosttySelection));
+        if (!grown) return true;
+        term->search_sel_buf = grown;
+        term->search_sel_cap = need;
+        buf.ptr = term->search_sel_buf;
+        buf.cap = term->search_sel_cap;
+        buf.len = 0;
+        r = ghostty_search_get(term->search, GHOSTTY_SEARCH_DATA_VIEWPORT_MATCHES, &buf);
+    }
+
+    term->search_matches_len = 0;
+    if (r == GHOSTTY_SUCCESS && buf.len > 0) {
+        for (size_t i = 0; i < buf.len; i++) {
+            uint16_t sc = 0, sr = 0, ec = 0, er = 0;
+            if (selection_to_viewport_range(
+                    term->terminal, cols, rows, vp_top, &buf.ptr[i], &sc, &sr, &ec, &er)) {
+                RettySearchMatch m = {
+                    .start_col = sc,
+                    .start_row = sr,
+                    .end_col = ec,
+                    .end_row = er,
+                    .is_selected = (has_sel && sc == sel_sc && sr == sel_sr && ec == sel_ec && er == sel_er) ? 1 : 0,
+                };
+                append_search_match(term, &m);
+            }
+        }
+    }
+
+    out->matches = term->search_matches;
+    out->match_count = term->search_matches_len;
+    return true;
 }
 
 void retty_term_set_default_colors(RettyTerm* term, uint32_t fg_rgb, uint32_t bg_rgb, uint32_t cursor_rgb) {

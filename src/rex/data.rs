@@ -177,6 +177,8 @@ pub struct LiveTerminalState {
     pub stream_gen: AtomicU64,
     /// Optional transient upload/paste progress or error banner shown inside the terminal view.
     pub upload_status: Mutex<Option<String>>,
+    /// Active search query persisted across snapshot restores.
+    pub search_query: Mutex<String>,
 }
 
 impl LiveTerminalState {
@@ -196,6 +198,7 @@ impl LiveTerminalState {
             desired_cell_px: Mutex::new((8, 16)),
             stream_gen: AtomicU64::new(0),
             upload_status: Mutex::new(None),
+            search_query: Mutex::new(String::new()),
         })
     }
 
@@ -275,6 +278,31 @@ impl LiveTerminalState {
     pub fn scroll_bottom(&self) {
         if let Ok(mut vt) = self.vt.lock() {
             vt.scroll_bottom();
+        }
+        self.rerender();
+    }
+
+    pub fn select_word_viewport(&self, col: u16, row: u16) -> Option<((u16, u16), (u16, u16))> {
+        self.vt.lock().ok()?.select_word_viewport(col, row)
+    }
+
+    pub fn select_line_viewport(&self, col: u16, row: u16) -> Option<((u16, u16), (u16, u16))> {
+        self.vt.lock().ok()?.select_line_viewport(col, row)
+    }
+
+    pub fn search_set(&self, query: &str) {
+        if let Ok(mut slot) = self.search_query.lock() {
+            *slot = query.to_string();
+        }
+        if let Ok(mut vt) = self.vt.lock() {
+            vt.search_set(query);
+        }
+        self.rerender();
+    }
+
+    pub fn search_step(&self, next: bool) {
+        if let Ok(mut vt) = self.vt.lock() {
+            let _ = vt.search_step(next);
         }
         self.rerender();
     }
@@ -622,6 +650,14 @@ fn apply_snapshot(state: &LiveTerminalState, bytes: &[u8], default_colors: (u32,
             if let Ok(mut rr) = state.remote_rows.lock() {
                 *rr = rows;
             }
+        }
+        let active_query = state
+            .search_query
+            .lock()
+            .map(|q| q.clone())
+            .unwrap_or_default();
+        if !active_query.is_empty() {
+            restored.search_set(&active_query);
         }
         if let Ok(mut vt) = state.vt.lock() {
             *vt = restored;

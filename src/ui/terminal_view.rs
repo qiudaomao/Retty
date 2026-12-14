@@ -74,6 +74,14 @@ fn resolve_effective_mono_font(preferred: &str, window: &Window) -> SharedString
     SharedString::from(crate::config::default_font_family())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SelectionGranularity {
+    #[default]
+    Char,
+    Word,
+    Line,
+}
+
 #[derive(Clone, Copy, Default)]
 struct CanvasMetrics {
     origin_x: f32,
@@ -131,6 +139,9 @@ pub struct TerminalView {
     scroll_accum: f32,
     pressed_button: Option<MouseButton>,
     selection: Option<((u16, u16), (u16, u16))>,
+    selection_granularity: SelectionGranularity,
+    selection_anchor_range: Option<((u16, u16), (u16, u16))>,
+    selection_explicit: bool,
     selecting: bool,
     /// In-progress IME composition (e.g. Chinese Pinyin preedit), drawn underlined at the cursor.
     marked_text: Option<String>,
@@ -182,9 +193,27 @@ impl TerminalView {
             scroll_accum: 0.0,
             pressed_button: None,
             selection: None,
+            selection_granularity: SelectionGranularity::Char,
+            selection_anchor_range: None,
+            selection_explicit: false,
             selecting: false,
             marked_text: None,
             kitty_cache: HashMap::new(),
+        }
+    }
+
+    pub fn selected_text_single_line(&self) -> Option<String> {
+        let (a, b) = self.selection?;
+        if a == b && !self.selection_explicit {
+            return None;
+        }
+        let frame = self.state.snapshot_frame();
+        let text = frame.range_text(a, b);
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.contains('\n') {
+            None
+        } else {
+            Some(trimmed.to_string())
         }
     }
 
@@ -412,12 +441,50 @@ impl TerminalView {
 
         if self.state.mouse_tracking() && !ev.modifiers.shift {
             self.selection = None;
+            self.selection_anchor_range = None;
+            self.selection_granularity = SelectionGranularity::Char;
+            self.selection_explicit = false;
             self.selecting = false;
             self.send_mouse_to_terminal(0, Self::ghostty_button(button), &ev.modifiers, true, ev.position);
         } else if button == MouseButton::Left {
             let (_, _, col, row) = self.metrics.hit_test(ev.position);
             let abs_row = row.saturating_add(self.metrics.row_start);
-            self.selection = Some(((col, abs_row), (col, abs_row)));
+            let click_phase = if ev.click_count <= 1 {
+                1
+            } else {
+                ((ev.click_count - 1) % 3) + 1
+            };
+            match click_phase {
+                2 => {
+                    if let Some((ws, we)) = self.state.select_word_viewport(col, abs_row) {
+                        self.selection = Some((ws, we));
+                        self.selection_anchor_range = Some((ws, we));
+                        self.selection_granularity = SelectionGranularity::Word;
+                        self.selection_explicit = true;
+                    } else {
+                        self.selection = Some(((col, abs_row), (col, abs_row)));
+                        self.selection_anchor_range = None;
+                        self.selection_granularity = SelectionGranularity::Char;
+                        self.selection_explicit = false;
+                    }
+                }
+                3 => {
+                    let range = self.state.select_line_viewport(col, abs_row).unwrap_or_else(|| {
+                        let last_col = self.metrics.fit_cols.saturating_sub(1);
+                        ((0, abs_row), (last_col, abs_row))
+                    });
+                    self.selection = Some(range);
+                    self.selection_anchor_range = Some(range);
+                    self.selection_granularity = SelectionGranularity::Line;
+                    self.selection_explicit = true;
+                }
+                _ => {
+                    self.selection = Some(((col, abs_row), (col, abs_row)));
+                    self.selection_anchor_range = None;
+                    self.selection_granularity = SelectionGranularity::Char;
+                    self.selection_explicit = false;
+                }
+            }
             self.selecting = true;
             cx.notify();
         }
@@ -426,7 +493,7 @@ impl TerminalView {
     fn finish_selection(&mut self, cx: &mut Context<Self>) {
         self.selecting = false;
         if let Some((a, b)) = self.selection {
-            if a == b {
+            if a == b && !self.selection_explicit {
                 self.selection = None;
             } else if self.copy_on_select {
                 let frame = self.state.snapshot_frame();
@@ -461,9 +528,37 @@ impl TerminalView {
             if ev.pressed_button == Some(MouseButton::Left) {
                 let (_, _, col, row) = self.metrics.hit_test(ev.position);
                 let abs_row = row.saturating_add(self.metrics.row_start);
-                if let Some((anchor, _)) = self.selection {
-                    self.selection = Some((anchor, (col, abs_row)));
-                    cx.notify();
+                match self.selection_granularity {
+                    SelectionGranularity::Char => {
+                        if let Some((anchor, _)) = self.selection {
+                            self.selection = Some((anchor, (col, abs_row)));
+                            cx.notify();
+                        }
+                    }
+                    SelectionGranularity::Word => {
+                        if let Some((a0, a1)) = self.selection_anchor_range {
+                            let (t0, t1) = self
+                                .state
+                                .select_word_viewport(col, abs_row)
+                                .unwrap_or(((col, abs_row), (col, abs_row)));
+                            let start = if (t0.1, t0.0) < (a0.1, a0.0) { t0 } else { a0 };
+                            let end = if (t1.1, t1.0) > (a1.1, a1.0) { t1 } else { a1 };
+                            self.selection = Some((start, end));
+                            cx.notify();
+                        }
+                    }
+                    SelectionGranularity::Line => {
+                        if let Some((a0, a1)) = self.selection_anchor_range {
+                            let (t0, t1) = self.state.select_line_viewport(col, abs_row).unwrap_or_else(|| {
+                                let last_col = self.metrics.fit_cols.saturating_sub(1);
+                                ((0, abs_row), (last_col, abs_row))
+                            });
+                            let start = if (t0.1, t0.0) < (a0.1, a0.0) { t0 } else { a0 };
+                            let end = if (t1.1, t1.0) > (a1.1, a1.0) { t1 } else { a1 };
+                            self.selection = Some((start, end));
+                            cx.notify();
+                        }
+                    }
                 }
             } else {
                 // Mouse button was released outside the terminal bounds — finalize & copy if enabled.
@@ -861,6 +956,7 @@ impl Render for TerminalView {
         let is_focused = window_active && (self.focus_handle.is_focused(window) || self.focused_pane);
         let scrolled_back = !frame.viewport_active && frame.scrollback_rows > 0;
         let selection = self.selection;
+        let selection_explicit = self.selection_explicit;
         let marked_text = self.marked_text.clone();
         let focus_handle_for_ime = self.focus_handle.clone();
         let entity = cx.entity().clone();
@@ -1087,10 +1183,45 @@ impl Render for TerminalView {
                             // 1b. Kitty Graphics BELOW_TEXT (layer 1)
                             paint_kitty_layer(&kitty_draw, 1, ox, oy, cell_w, cell_h, row_start, window);
 
-                            // 1c. Drag text selection highlight
+                            // 1c. Search match highlights (current match vivid amber, others soft yellow)
+                            if row_end > row_start && !frame.search_matches.is_empty() {
+                                let other_bg: Hsla = if theme.dark {
+                                    rgba(0xF59E0B_44).into()
+                                } else {
+                                    rgba(0xEAB308_55).into()
+                                };
+                                let selected_bg: Hsla = if theme.dark {
+                                    rgba(0xF59E0B_A8).into()
+                                } else {
+                                    rgba(0xF59E0B_99).into()
+                                };
+                                for m in &frame.search_matches {
+                                    let bg = if m.is_selected != 0 { selected_bg } else { other_bg };
+                                    for row in m.start_row.max(row_start)..=m.end_row.min(row_end.saturating_sub(1)) {
+                                        let c0 = if row == m.start_row { m.start_col } else { 0 };
+                                        let c1 = if row == m.end_row {
+                                            m.end_col.min(visible_cols.saturating_sub(1))
+                                        } else {
+                                            visible_cols.saturating_sub(1)
+                                        };
+                                        if c1 >= c0 {
+                                            let y = oy + (row - row_start) as f32 * cell_h;
+                                            window.paint_quad(fill(
+                                                bounds(
+                                                    point(px(ox + c0 as f32 * cell_w), px(y)),
+                                                    size(px((c1 - c0 + 1) as f32 * cell_w), px(cell_h)),
+                                                ),
+                                                bg,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 1d. Drag / multi-click text selection highlight
                             if row_end > row_start {
                                 if let Some((a, b)) = selection {
-                                    if a != b {
+                                    if a != b || selection_explicit {
                                         let ((sc, sr), (ec, er)) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
                                         let sel_color: Hsla = rgba((theme.accent << 8) | 0x44).into();
                                         for row in sr.max(row_start)..=er.min(row_end.saturating_sub(1)) {

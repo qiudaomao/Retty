@@ -434,6 +434,7 @@ pub enum AppAction {
     SplitRight,
     SplitDown,
     ZoomPane,
+    FindInTerminal,
     ClearTerminal,
     ClosePane,
     CloseTab,
@@ -469,6 +470,7 @@ impl AppAction {
         Self::SplitRight,
         Self::SplitDown,
         Self::ZoomPane,
+        Self::FindInTerminal,
         Self::ClearTerminal,
         Self::ClosePane,
         Self::CloseTab,
@@ -510,6 +512,7 @@ impl AppAction {
             Self::SplitRight => "split_right",
             Self::SplitDown => "split_down",
             Self::ZoomPane => "zoom_pane",
+            Self::FindInTerminal => "find_in_terminal",
             Self::ClearTerminal => "clear_terminal",
             Self::ClosePane => "close_pane",
             Self::CloseTab => "close_tab",
@@ -549,6 +552,7 @@ impl AppAction {
             Self::SplitRight => "Split Pane Right",
             Self::SplitDown => "Split Pane Down",
             Self::ZoomPane => "Zoom / Restore Pane",
+            Self::FindInTerminal => "Find in Terminal",
             Self::ClearTerminal => "Clear Terminal",
             Self::ClosePane => "Close Pane",
             Self::CloseTab => "Close Tab",
@@ -585,6 +589,7 @@ impl AppAction {
             | Self::SplitRight
             | Self::SplitDown
             | Self::ZoomPane
+            | Self::FindInTerminal
             | Self::ClearTerminal
             | Self::RenameTab
             | Self::RenamePane
@@ -641,6 +646,7 @@ impl AppAction {
             Self::SplitRight => &["cmd+d"],
             Self::SplitDown => &["cmd+shift+d"],
             Self::ZoomPane => &["cmd+shift+z"],
+            Self::FindInTerminal => &["cmd+f", "ctrl+shift+f"],
             Self::ClearTerminal => &["cmd+k"],
             Self::ClosePane => &["cmd+w"],
             Self::CloseTab => &["cmd+shift+w"],
@@ -677,11 +683,12 @@ impl AppAction {
                 Self::ShowWaiting => &["ctrl+shift+a"],
                 Self::ToggleSidebar => &["ctrl+shift+b"],
                 Self::NewTab => &["ctrl+shift+t"],
-                Self::NewFloatingPane => &["ctrl+shift+f"],
+                Self::NewFloatingPane => &["ctrl+alt+n"],
                 Self::ToggleFloatPane => &["ctrl+alt+f"],
                 Self::SplitRight => &["ctrl+shift+d"],
                 Self::SplitDown => &["ctrl+alt+d"],
                 Self::ZoomPane => &["ctrl+shift+z"],
+                Self::FindInTerminal => &["ctrl+shift+f", "alt+f"],
                 Self::ClearTerminal => &["ctrl+shift+k"],
                 Self::ClosePane => &["ctrl+shift+w"],
                 Self::CloseTab => &["ctrl+alt+w"],
@@ -718,6 +725,7 @@ impl AppAction {
                 Self::SplitRight => &["alt+d"],
                 Self::SplitDown => &["alt+shift+d"],
                 Self::ZoomPane => &["alt+shift+z"],
+                Self::FindInTerminal => &["alt+f", "ctrl+shift+f"],
                 Self::ClearTerminal => &["alt+k"],
                 Self::ClosePane => &["alt+w"],
                 Self::CloseTab => &["alt+shift+w"],
@@ -1584,6 +1592,18 @@ mod tests {
         assert_eq!(
             AppAction::ClearTerminal.windows_default_shortcuts(WindowsShortcutPreset::Alt),
             &["alt+k"]
+        );
+        assert_eq!(
+            AppAction::FindInTerminal.macos_default_shortcuts(),
+            &["cmd+f", "ctrl+shift+f"]
+        );
+        assert_eq!(
+            AppAction::FindInTerminal.windows_default_shortcuts(WindowsShortcutPreset::Rex),
+            &["ctrl+shift+f", "alt+f"]
+        );
+        assert_eq!(
+            AppAction::FindInTerminal.windows_default_shortcuts(WindowsShortcutPreset::Alt),
+            &["alt+f", "ctrl+shift+f"]
         );
         assert_eq!(
             AppAction::ActionMenu.windows_default_shortcuts(WindowsShortcutPreset::Alt),

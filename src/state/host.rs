@@ -1572,7 +1572,7 @@ impl Backend {
         }
     }
 
-    fn terminal_state(&self, host_id: &str, block_id: &str) -> Option<Arc<LiveTerminalState>> {
+    pub fn terminal_state(&self, host_id: &str, block_id: &str) -> Option<Arc<LiveTerminalState>> {
         self.terminals
             .lock()
             .ok()?

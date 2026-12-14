@@ -43,6 +43,36 @@ pub struct RettyImagePlacement {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RettySearchMatch {
+    pub start_col: u16,
+    pub start_row: u16,
+    pub end_col: u16,
+    pub end_row: u16,
+    pub is_selected: u8,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct RettySearchState {
+    pub total_matches: u32,
+    pub selected_index: i32,
+    pub matches: *const RettySearchMatch,
+    pub match_count: usize,
+}
+
+impl Default for RettySearchState {
+    fn default() -> Self {
+        Self {
+            total_matches: 0,
+            selected_index: -1,
+            matches: std::ptr::null(),
+            match_count: 0,
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Debug)]
 pub struct RettyFrame {
     pub cols: u16,
@@ -113,6 +143,27 @@ extern "C" {
     pub fn retty_term_is_render_held(term: *mut c_void) -> bool;
     pub fn retty_term_render_hold_gen(term: *mut c_void) -> u64;
     pub fn retty_term_release_render_hold(term: *mut c_void);
+    pub fn retty_term_select_word_viewport(
+        term: *mut c_void,
+        col: u16,
+        row: u16,
+        out_sc: *mut u16,
+        out_sr: *mut u16,
+        out_ec: *mut u16,
+        out_er: *mut u16,
+    ) -> bool;
+    pub fn retty_term_select_line_viewport(
+        term: *mut c_void,
+        col: u16,
+        row: u16,
+        out_sc: *mut u16,
+        out_sr: *mut u16,
+        out_ec: *mut u16,
+        out_er: *mut u16,
+    ) -> bool;
+    pub fn retty_term_search_set(term: *mut c_void, needle: *const u8, len: usize);
+    pub fn retty_term_search_step(term: *mut c_void, next: bool) -> bool;
+    pub fn retty_term_search_state(term: *mut c_void, out: *mut RettySearchState) -> bool;
     pub fn retty_term_set_default_colors(term: *mut c_void, fg_rgb: u32, bg_rgb: u32, cursor_rgb: u32);
     pub fn retty_term_render(term: *mut c_void, out: *mut RettyFrame) -> bool;
     pub fn retty_term_copy_kitty_rgba(

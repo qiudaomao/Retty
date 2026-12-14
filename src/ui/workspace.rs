@@ -770,6 +770,13 @@ struct RenameDialogState {
     input: Entity<TextInputView>,
 }
 
+struct TerminalSearchState {
+    host_id: String,
+    block_id: String,
+    query: String,
+    input: Entity<TextInputView>,
+}
+
 /// One row in the multi-hop SSH Jump editor (hop host address + optional per-hop password).
 struct JumpHopRowState {
     id: u64,
@@ -810,6 +817,7 @@ struct TextInputView {
     scroll_x: Cell<f32>,
     on_change: Option<Box<dyn Fn(String, &mut Window, &mut gpui::App)>>,
     on_submit: Option<Box<dyn Fn(String, &mut Window, &mut gpui::App)>>,
+    on_shift_submit: Option<Box<dyn Fn(String, &mut Window, &mut gpui::App)>>,
     on_cancel: Option<Box<dyn Fn(&mut Window, &mut gpui::App)>>,
     on_tab: Option<Box<dyn Fn(bool, &mut Window, &mut gpui::App)>>,
 }
@@ -845,6 +853,7 @@ impl TextInputView {
             scroll_x: Cell::new(0.0),
             on_change: None,
             on_submit: None,
+            on_shift_submit: None,
             on_cancel: None,
             on_tab: None,
         }
@@ -1324,7 +1333,13 @@ impl Render for TextInputView {
                             this.emit_change(window, cx);
                         }
                         let val = this.text.clone();
-                        if let Some(ref cb) = this.on_submit {
+                        if ks.modifiers.shift {
+                            if let Some(ref cb) = this.on_shift_submit {
+                                cb(val, window, cx);
+                            } else if let Some(ref cb) = this.on_submit {
+                                cb(val, window, cx);
+                            }
+                        } else if let Some(ref cb) = this.on_submit {
                             cb(val, window, cx);
                         }
                     }
@@ -1591,9 +1606,11 @@ pub struct WorkspaceView {
     collapsing_hosts: HashSet<String>,
     host_expand_gen: HashMap<String, usize>,
 
-    // Right-click context menu & Rename modal (Session / Tab / Pane)
+    // Right-click context menu, Rename modal, & Terminal Search bar
     context_menu: Option<ContextMenuState>,
     rename_dialog: Option<RenameDialogState>,
+    terminal_search: Option<TerminalSearchState>,
+    last_search_query: String,
 
     // Top-bar Eye popover (all waiting/active agents across hosts)
     waiting_open: bool,
@@ -1744,6 +1761,8 @@ impl WorkspaceView {
             host_expand_gen: HashMap::new(),
             context_menu: None,
             rename_dialog: None,
+            terminal_search: None,
+            last_search_query: String::new(),
             waiting_open: false,
             waiting_query: String::new(),
             action_menu_open: false,
@@ -3295,6 +3314,12 @@ impl WorkspaceView {
                 cx.notify();
             });
         }
+        if let Some(ref s) = self.terminal_search {
+            s.input.update(cx, |inp, cx| {
+                inp.theme = resolved;
+                cx.notify();
+            });
+        }
         if let Some(ref form) = self.host_form {
             for inp in [&form.label, &form.address, &form.password] {
                 inp.update(cx, |v, cx| {
@@ -3548,6 +3573,147 @@ impl WorkspaceView {
             }
         }
         cx.notify();
+    }
+
+    fn open_terminal_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hid) = self.selected_host_id.clone() else {
+            return;
+        };
+        let Some(bid) = self.focused_block_id.clone() else {
+            return;
+        };
+
+        // Pre-fill from current single-line terminal selection if any, else reuse last query.
+        let selected_seed = self
+            .terminals
+            .get(&(hid.clone(), bid.clone()))
+            .and_then(|tv| tv.read(cx).selected_text_single_line());
+
+        if let Some(ref mut cur) = self.terminal_search {
+            if cur.host_id == hid && cur.block_id == bid {
+                if let Some(seed) = selected_seed {
+                    cur.query = seed.clone();
+                    self.last_search_query = seed.clone();
+                    cur.input.update(cx, |inp, cx| {
+                        inp.text = seed.clone();
+                        inp.select_all();
+                        cx.notify();
+                    });
+                    if let Some(st) = self.backend.terminal_state(&hid, &bid) {
+                        st.search_set(&seed);
+                    }
+                } else {
+                    cur.input.update(cx, |inp, cx| {
+                        inp.select_all();
+                        cx.notify();
+                    });
+                }
+                let focus = cur.input.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+                cx.notify();
+                return;
+            }
+            // Clear search highlights on previous pane before switching panes
+            if let Some(prev_st) = self.backend.terminal_state(&cur.host_id, &cur.block_id) {
+                prev_st.search_set("");
+            }
+        }
+
+        let initial = selected_seed.unwrap_or_else(|| self.last_search_query.clone());
+        let lang = self.lang();
+        let placeholder = lang.pick("Find in terminal…", "在终端中搜索…");
+        let theme = self.theme;
+        let ws_weak = cx.entity().downgrade();
+        let hid_change = hid.clone();
+        let bid_change = bid.clone();
+        let ws_next = ws_weak.clone();
+        let ws_prev = ws_weak.clone();
+        let ws_cancel = ws_weak.clone();
+
+        let input_entity = cx.new(|cx| {
+            let mut inp = TextInputView::new_input(
+                "term-search-input",
+                initial.clone(),
+                placeholder,
+                theme,
+                true,
+                cx,
+            );
+            inp.height = 24.0;
+            inp.font_size = 12.0;
+            inp.on_change = Some(Box::new(move |val, _, cx| {
+                if let Some(ws) = ws_weak.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.last_search_query = val.clone();
+                        if let Some(ref mut s) = this.terminal_search {
+                            s.query = val.clone();
+                        }
+                        if let Some(st) = this.backend.terminal_state(&hid_change, &bid_change) {
+                            st.search_set(&val);
+                        }
+                        cx.notify();
+                    });
+                }
+            }));
+            inp.on_submit = Some(Box::new(move |_, _, cx| {
+                if let Some(ws) = ws_next.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.step_terminal_search(true, cx);
+                    });
+                }
+            }));
+            inp.on_shift_submit = Some(Box::new(move |_, _, cx| {
+                if let Some(ws) = ws_prev.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.step_terminal_search(false, cx);
+                    });
+                }
+            }));
+            inp.on_cancel = Some(Box::new(move |_, cx| {
+                if let Some(ws) = ws_cancel.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.close_terminal_search(cx);
+                    });
+                }
+            }));
+            inp
+        });
+
+        if !initial.is_empty() {
+            if let Some(st) = self.backend.terminal_state(&hid, &bid) {
+                st.search_set(&initial);
+            }
+        }
+        let focus = input_entity.read(cx).focus_handle.clone();
+        self.terminal_search = Some(TerminalSearchState {
+            host_id: hid,
+            block_id: bid,
+            query: initial,
+            input: input_entity,
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_terminal_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(cur) = self.terminal_search.take() {
+            if let Some(st) = self.backend.terminal_state(&cur.host_id, &cur.block_id) {
+                st.search_set("");
+            }
+            self.pending_terminal_focus = true;
+            cx.notify();
+        }
+    }
+
+    fn step_terminal_search(&mut self, next: bool, cx: &mut Context<Self>) {
+        if let Some(ref cur) = self.terminal_search {
+            if !cur.query.is_empty() {
+                if let Some(st) = self.backend.terminal_state(&cur.host_id, &cur.block_id) {
+                    st.search_step(next);
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn select_font_family(&mut self, family: &str, cx: &mut Context<Self>) {
@@ -4068,6 +4234,9 @@ impl WorkspaceView {
                     cx.notify();
                 }
             }
+            AppAction::FindInTerminal => {
+                self.open_terminal_search(window, cx);
+            }
             AppAction::ClearTerminal => {
                 if let (Some(hid), Some(sid), Some(bid)) = (
                     self.selected_host_id.clone(),
@@ -4355,6 +4524,34 @@ impl WorkspaceView {
         if self.settings_open.is_some() {
             self.handle_settings_key(ev, cx);
             return;
+        }
+        if let Some(ref search) = self.terminal_search {
+            let search_focused = search.input.read(cx).focus_handle.is_focused(window);
+            if self.config.match_action(ks) == Some(AppAction::FindInTerminal) {
+                self.open_terminal_search(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.close_terminal_search(cx);
+                cx.stop_propagation();
+                return;
+            }
+            let next_prev_mod = if cfg!(target_os = "macos") {
+                ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt
+            } else {
+                ks.modifiers.control && !ks.modifiers.alt
+            };
+            if ks.key.eq_ignore_ascii_case("f3")
+                || (next_prev_mod && ks.key.eq_ignore_ascii_case("g"))
+            {
+                self.step_terminal_search(!ks.modifiers.shift, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if search_focused {
+                return;
+            }
         }
         if let Some(action) = self.config.match_action(ks) {
             self.run_action(action, window, cx);
@@ -7364,13 +7561,142 @@ impl WorkspaceView {
             // Live libghostty-vt GPU terminal canvas (clipped to bottom rounded corners of notched card)
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
                     .pb(px(if cfg!(target_os = "macos") { 3.0 } else { 2.0 }))
                     .rounded_b(px(PANE_CORNER_RADIUS))
                     .overflow_hidden()
-                    .child(terminal_entity),
+                    .child(terminal_entity)
+                    .when_some(
+                        self.terminal_search
+                            .as_ref()
+                            .filter(|s| s.host_id == host.config.id && s.block_id == bid)
+                            .map(|s| (s.input.clone(), s.query.clone())),
+                        |el, (search_input, search_query)| {
+                            let (match_total, match_sel) = self
+                                .backend
+                                .terminal_state(&host.config.id, &bid)
+                                .map(|st| {
+                                    let f = st.snapshot_frame();
+                                    (f.search_total, f.search_selected)
+                                })
+                                .unwrap_or((0, None));
+                            let has_query = !search_query.is_empty();
+                            let count_label = if !has_query {
+                                String::new()
+                            } else if match_total == 0 {
+                                "0/0".to_string()
+                            } else {
+                                let cur = match_sel.map(|i| i + 1).unwrap_or(1);
+                                format!("{cur}/{match_total}")
+                            };
+                            let count_color = if has_query && match_total == 0 {
+                                t.error
+                            } else {
+                                t.text_dim
+                            };
+                            let bar_bg = if t.dark {
+                                rgba((t.sidebar_bg << 8) | 0xF2)
+                            } else {
+                                rgba((t.pane_bg << 8) | 0xF5)
+                            };
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("term-search-bar-{bid}")))
+                                    .absolute()
+                                    .top(px(8.0))
+                                    .right(px(12.0))
+                                    .w(px(316.0))
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(9.0))
+                                    .bg(bar_bg)
+                                    .border_1()
+                                    .border_color(rgb(t.border))
+                                    .shadow(vec![BoxShadow {
+                                        color: gpui::hsla(0.0, 0.0, 0.0, if t.dark { 0.38 } else { 0.14 }),
+                                        offset: point(px(0.0), px(4.0)),
+                                        blur_radius: px(12.0),
+                                        spread_radius: px(0.0),
+                                        inset: false,
+                                    }])
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(search_input),
+                                    )
+                                    .when(!count_label.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(4.0))
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(count_color))
+                                                .child(count_label),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("term-search-prev")
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(if match_total > 0 { t.text } else { t.text_faint }))
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.step_terminal_search(true, cx);
+                                            }))
+                                            .child("↑"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("term-search-next")
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(if match_total > 0 { t.text } else { t.text_faint }))
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.step_terminal_search(false, cx);
+                                            }))
+                                            .child("↓"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("term-search-close")
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.close_terminal_search(cx);
+                                            }))
+                                            .child(icon_close(t.text_dim, 12.0)),
+                                    ),
+                            )
+                        },
+                    ),
             )
             // 5-zone pane drop preview overlay (Left / Right / Top / Bottom split, or Center swap)
             .when_some(drop_preview_zone, |el, zone| {
@@ -12474,7 +12800,8 @@ impl Render for WorkspaceView {
             || self.action_menu_open
             || self.waiting_open
             || self.context_menu.is_some()
-            || self.rename_dialog.is_some();
+            || self.rename_dialog.is_some()
+            || self.terminal_search.is_some();
         if self.was_overlay_open && !overlay_open {
             self.pending_terminal_focus = true;
         }
@@ -12553,6 +12880,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &menu::SplitRight, w, cx| this.run_action(AppAction::SplitRight, w, cx)))
             .on_action(cx.listener(|this, _: &menu::SplitDown, w, cx| this.run_action(AppAction::SplitDown, w, cx)))
             .on_action(cx.listener(|this, _: &menu::ZoomPane, w, cx| this.run_action(AppAction::ZoomPane, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::FindInTerminal, w, cx| this.run_action(AppAction::FindInTerminal, w, cx)))
             .on_action(cx.listener(|this, _: &menu::ClearTerminal, w, cx| this.run_action(AppAction::ClearTerminal, w, cx)))
             .on_action(cx.listener(|this, _: &menu::ClosePane, w, cx| this.run_action(AppAction::ClosePane, w, cx)))
             .on_action(cx.listener(|this, _: &menu::CloseTab, w, cx| this.run_action(AppAction::CloseTab, w, cx)))
@@ -12570,6 +12898,13 @@ impl Render for WorkspaceView {
                     input.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
                     return;
                 }
+                if let Some(ref s) = this.terminal_search {
+                    if s.input.read(cx).focus_handle.is_focused(w) {
+                        let input = s.input.clone();
+                        input.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
+                        return;
+                    }
+                }
                 if let Some(input) = this.focused_host_form_input(w, cx) {
                     input.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
                     return;
@@ -12585,6 +12920,13 @@ impl Render for WorkspaceView {
                     let input = dlg.input.clone();
                     input.update(cx, |inp, cx| inp.paste_from_clipboard(w, cx));
                     return;
+                }
+                if let Some(ref s) = this.terminal_search {
+                    if s.input.read(cx).focus_handle.is_focused(w) {
+                        let input = s.input.clone();
+                        input.update(cx, |inp, cx| inp.paste_from_clipboard(w, cx));
+                        return;
+                    }
                 }
                 if let Some(input) = this.focused_host_form_input(w, cx) {
                     input.update(cx, |inp, cx| inp.paste_from_clipboard(w, cx));
