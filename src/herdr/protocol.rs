@@ -198,6 +198,16 @@ impl HcTerminal {
         self.state == "live"
     }
 
+    /// Live working directory: prefer the foreground process's `cwd` (updated on `cd`),
+    /// falling back to the terminal's initial spawn `cwd`.
+    pub fn effective_cwd(&self) -> Option<&str> {
+        self.foreground
+            .as_ref()
+            .map(|fg| fg.cwd.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!self.cwd.trim().is_empty()).then_some(self.cwd.as_str()))
+    }
+
     pub fn to_block_meta(&self, session_id: &str) -> BlockMeta {
         let mut statuses = Vec::new();
         if let Some(st) = &self.status {

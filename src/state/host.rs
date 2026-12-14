@@ -4,8 +4,8 @@ use crate::discovery::{
     discover_local_ssh_config, discovered_from_remote_ssh_config, DiscoveredRemote,
 };
 use crate::git::{
-    create_worktree, list_worktrees, match_worktree_for_cwd, normalize_path_key, remove_worktree,
-    GitRepoWorktrees, GitWorktree, HostGitTarget,
+    create_worktree, list_worktrees, list_worktrees_via_herdr_client, match_worktree_for_cwd,
+    normalize_path_key, remove_worktree, GitRepoWorktrees, GitWorktree, HostGitTarget,
 };
 use crate::herdr::client::{HerdrClient, RETTY_LAYOUT_DOC_NAME};
 use crate::herdr::layout::HerdrHostLayout;
@@ -648,7 +648,7 @@ impl Backend {
         if norm_cwd.is_empty() {
             return;
         }
-        let target = {
+        let (target, use_herdr_api) = {
             let snaps = match self.snapshots.read() {
                 Ok(s) => s,
                 Err(_) => return,
@@ -668,15 +668,18 @@ impl Backend {
                 })
                 .or_else(|| host.blocks.iter().find(|(_, m)| !m.session_id.is_empty()))
                 .map(|(bid, m)| (m.session_id.clone(), bid.clone()));
-            HostGitTarget::from_host_with_rex_anchor(&host.config, &host.active_url, rex_anchor)
+            let t = HostGitTarget::from_host_with_rex_anchor(&host.config, &host.active_url, rex_anchor);
+            let herdr_fb = matches!(t, HostGitTarget::Unsupported)
+                && host.config.backend == HostBackend::HerdrCore;
+            (t, herdr_fb)
         };
-        if matches!(target, HostGitTarget::Unsupported) {
+        if matches!(target, HostGitTarget::Unsupported) && !use_herdr_api {
             return;
         }
         let ttl = match target {
             HostGitTarget::Local => Duration::from_secs(12),
             HostGitTarget::Ssh { .. } | HostGitTarget::RexApi { .. } => Duration::from_secs(30),
-            HostGitTarget::Unsupported => return,
+            HostGitTarget::Unsupported => Duration::from_secs(30),
         };
 
         let cache_key = (host_id.to_string(), norm_cwd.clone());
@@ -704,11 +707,32 @@ impl Backend {
 
         let snapshots = self.snapshots.clone();
         let probes = self.git_probes.clone();
+        let running_hosts = self.running_hosts.clone();
         let notify = self.ui_notify_tx.clone();
         let hid = host_id.to_string();
         let cwd_owned = trimmed.to_string();
         self.rt.spawn(async move {
-            let result = list_worktrees(&target, &cwd_owned).await;
+            let result = if use_herdr_api {
+                let hc_rt = {
+                    let g = running_hosts.lock().await;
+                    g.get(&hid).and_then(|rh| match &rh.driver {
+                        HostDriver::Herdr(rt) => Some(rt.clone()),
+                        _ => None,
+                    })
+                };
+                let hc_client = if let Some(rt) = hc_rt {
+                    rt.client.lock().await.clone()
+                } else {
+                    None
+                };
+                if let Some(client) = hc_client {
+                    list_worktrees_via_herdr_client(&client, &cwd_owned).await
+                } else {
+                    Ok(None)
+                }
+            } else {
+                list_worktrees(&target, &cwd_owned).await
+            };
             if let Ok(mut map) = probes.lock() {
                 if let Some(entry) = map.get_mut(&cache_key) {
                     entry.in_flight = false;
@@ -1772,6 +1796,16 @@ impl Backend {
                             }
                         }
                     }
+                    "cwd" => {
+                        if let Some(addr) = terminal {
+                            if let Some(t) = map.get_mut(&addr) {
+                                if let Some(cwd) = data.get("cwd").and_then(|v| v.as_str()) {
+                                    t.cwd = cwd.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
                     "status" => {
                         if let Some(addr) = terminal {
                             if let Some(t) = map.get_mut(&addr) {
@@ -1923,7 +1957,7 @@ impl Backend {
         });
 
         for term in &terms_snapshot {
-            if let Some(cwd) = normalize_pwd_path(&term.cwd) {
+            if let Some(cwd) = term.effective_cwd().and_then(normalize_pwd_path) {
                 self.schedule_git_probe(host_id, &cwd, false);
             }
         }

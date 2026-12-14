@@ -877,6 +877,121 @@ async fn list_worktrees_via_rex_api(
     res
 }
 
+/// Probe Git repo & branch via `herdr-core`'s built-in `file.read` RPC for non-SSH
+/// `http(s)://` / `ws(s)://` `herdr-core` hosts (local and `ssh://` `herdr-core` hosts
+/// already use `Local` / `Ssh` `git worktree list --porcelain` directly).
+pub async fn list_worktrees_via_herdr_client(
+    client: &crate::herdr::client::HerdrClient,
+    cwd: &str,
+) -> Result<Option<GitRepoWorktrees>> {
+    let mut cur_dir = cwd.trim().to_string();
+    if cur_dir.is_empty() {
+        return Ok(None);
+    }
+
+    for depth in 0..16 {
+        if depth > 0 {
+            let Some(parent) = parent_remote_path(&cur_dir) else {
+                break;
+            };
+            cur_dir = parent;
+        }
+
+        // Case 1: main worktree (`.git/HEAD` is a regular file)
+        let head_candidate = join_remote_path(&cur_dir, ".git/HEAD");
+        if let Ok(head_txt) =
+            timeout(Duration::from_secs(5), client.read_file(&head_candidate)).await?
+        {
+            if !head_txt.trim().is_empty() {
+                let (branch, is_detached) = parse_git_head_content(&head_txt);
+                let repo_root = cur_dir.clone();
+                let repo_name = path_basename(&repo_root);
+                return Ok(Some(GitRepoWorktrees {
+                    repo_root: repo_root.clone(),
+                    repo_name,
+                    worktrees: vec![GitWorktree {
+                        path: repo_root.clone(),
+                        dir_name: path_basename(&repo_root),
+                        branch,
+                        is_main: true,
+                        is_detached,
+                    }],
+                }));
+            }
+        }
+
+        // Case 2: linked worktree (`.git` is a regular file containing `gitdir: ...`)
+        let dotgit_file = join_remote_path(&cur_dir, ".git");
+        if let Ok(dotgit_txt) =
+            timeout(Duration::from_secs(5), client.read_file(&dotgit_file)).await?
+        {
+            if let Some(gd_raw) = dotgit_txt
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("gitdir:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let wt_git_dir = resolve_remote_path(&cur_dir, gd_raw);
+                let wt_head_path = join_remote_path(&wt_git_dir, "HEAD");
+                let wt_head_txt = timeout(Duration::from_secs(5), client.read_file(&wt_head_path))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default();
+                let (wt_branch, wt_detached) = parse_git_head_content(&wt_head_txt);
+
+                let commondir_path = join_remote_path(&wt_git_dir, "commondir");
+                let common_git_dir =
+                    timeout(Duration::from_secs(5), client.read_file(&commondir_path))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|cd| resolve_remote_path(&wt_git_dir, cd.trim()))
+                        .unwrap_or_else(|| wt_git_dir.clone());
+
+                let mut worktrees = Vec::new();
+                let mut repo_root = cur_dir.clone();
+                if path_basename(&common_git_dir) == ".git" {
+                    if let Some(main_path) = parent_remote_path(&common_git_dir) {
+                        repo_root = main_path.clone();
+                        let main_head_path = join_remote_path(&common_git_dir, "HEAD");
+                        let main_head_txt =
+                            timeout(Duration::from_secs(5), client.read_file(&main_head_path))
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .unwrap_or_default();
+                        let (main_branch, main_detached) = parse_git_head_content(&main_head_txt);
+                        worktrees.push(GitWorktree {
+                            path: main_path.clone(),
+                            dir_name: path_basename(&main_path),
+                            branch: main_branch,
+                            is_main: true,
+                            is_detached: main_detached,
+                        });
+                    }
+                }
+                worktrees.push(GitWorktree {
+                    path: cur_dir.clone(),
+                    dir_name: path_basename(&cur_dir),
+                    branch: wt_branch,
+                    is_main: worktrees.is_empty(),
+                    is_detached: wt_detached,
+                });
+                let repo_name = path_basename(&repo_root);
+                return Ok(Some(GitRepoWorktrees {
+                    repo_root,
+                    repo_name,
+                    worktrees,
+                }));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 /// Query `git worktree list --porcelain` for `cwd`. Returns `Ok(None)` if `cwd` is not a git repo.
 pub async fn list_worktrees(target: &HostGitTarget, cwd: &str) -> Result<Option<GitRepoWorktrees>> {
     if cwd.trim().is_empty() || matches!(target, HostGitTarget::Unsupported) {
