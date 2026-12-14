@@ -68,6 +68,11 @@ struct LayoutStoreFile {
     hosts: HashMap<String, HerdrHostLayout>,
 }
 
+fn layout_file_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 impl HerdrHostLayout {
     fn store_path() -> PathBuf {
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -75,6 +80,7 @@ impl HerdrHostLayout {
     }
 
     pub fn load_for_host(host_id: &str) -> Self {
+        let _guard = layout_file_lock().lock().ok();
         let path = Self::store_path();
         if let Ok(text) = fs::read_to_string(&path) {
             if let Ok(file) = serde_json::from_str::<LayoutStoreFile>(&text) {
@@ -87,6 +93,7 @@ impl HerdrHostLayout {
     }
 
     pub fn save_for_host(&self, host_id: &str) {
+        let _guard = layout_file_lock().lock().ok();
         let path = Self::store_path();
         let mut file = fs::read_to_string(&path)
             .ok()
@@ -102,6 +109,7 @@ impl HerdrHostLayout {
     }
 
     pub fn remove_host(host_id: &str) {
+        let _guard = layout_file_lock().lock().ok();
         let path = Self::store_path();
         if let Ok(text) = fs::read_to_string(&path) {
             if let Ok(mut file) = serde_json::from_str::<LayoutStoreFile>(&text) {

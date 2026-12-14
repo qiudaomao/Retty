@@ -199,6 +199,25 @@ struct HerdrHostRuntime {
     layout: Arc<Mutex<HerdrHostLayout>>,
     terminals: Arc<Mutex<HashMap<String, HcTerminal>>>,
     attached_channels: Arc<Mutex<HashMap<String, u32>>>,
+    /// Number of in-flight `terminal.run` requests (`NewSession`/`NewWindow`/`NewFloatingPane`/`SplitBlock`).
+    /// While > 0, `sync_herdr_snapshot` defers `reconcile()` so `events.subscribe` `"created"` events
+    /// can never prematurely dump a brand-new Session/Split terminal into `Default` as a tab.
+    pending_creates: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct PendingCreateGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl PendingCreateGuard {
+    fn acquire(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for PendingCreateGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 enum HostDriver {
@@ -264,9 +283,9 @@ impl Backend {
             discovering: Arc::new(RwLock::new(false)),
         });
 
-        // Register SSH passwords in memory and start host connection loops
+        // Register SSH credentials (target + multi-hop jump passwords) in memory and start host loops
         for cfg in initial_config.hosts {
-            crate::ssh::set_host_password(&cfg.transport_url(), cfg.ssh_password.as_deref());
+            crate::ssh::set_host_auth(&cfg);
             backend.spawn_host_loop(cfg);
         }
 
@@ -933,6 +952,7 @@ impl Backend {
             layout: Arc::new(Mutex::new(HerdrHostLayout::load_for_host(&host_id))),
             terminals: Arc::new(Mutex::new(HashMap::new())),
             attached_channels: Arc::new(Mutex::new(HashMap::new())),
+            pending_creates: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
 
         let rh = self.running_hosts.clone();
@@ -1162,11 +1182,15 @@ impl Backend {
         };
         let live_addrs: Vec<String> = terms_snapshot.iter().map(|t| t.address.clone()).collect();
 
+        let defer_reconcile =
+            runtime.pending_creates.load(std::sync::atomic::Ordering::SeqCst) > 0;
         let (sessions, views, blocks) = {
             let mut layout = runtime.layout.lock().await;
-            layout.reconcile(&live_addrs);
-            if persist_layout {
-                layout.save_for_host(host_id);
+            if !defer_reconcile {
+                layout.reconcile(&live_addrs);
+                if persist_layout {
+                    layout.save_for_host(host_id);
+                }
             }
             let (sessions, views) = layout.to_rex_views();
             let mut blocks = HashMap::new();
@@ -1343,7 +1367,7 @@ impl Backend {
                     }
                 }
                 if added {
-                    crate::ssh::set_host_password(&config.transport_url(), config.ssh_password.as_deref());
+                    crate::ssh::set_host_auth(&config);
                     self.persist_hosts_with_dismissed(if is_local_hc { Some(false) } else { None });
                     self.spawn_host_loop(config);
                     self.notify_ui();
@@ -1359,6 +1383,7 @@ impl Backend {
                         let conn_changed = h.config.url != config.url
                             || h.config.backend != config.backend
                             || h.config.jump_host != config.jump_host
+                            || h.config.jump_hops != config.jump_hops
                             || h.config.ssh_password != config.ssh_password;
                         if conn_changed {
                             prev_transport_url = Some(h.config.transport_url());
@@ -1371,10 +1396,10 @@ impl Backend {
                 }
                 if found {
                     if let Some(old_url) = prev_transport_url {
-                        crate::ssh::set_host_password(&old_url, None);
+                        crate::ssh::clear_host_auth(&old_url);
                         crate::ssh::clear_ssh_control_sockets(&old_url);
                     }
-                    crate::ssh::set_host_password(&config.transport_url(), config.ssh_password.as_deref());
+                    crate::ssh::set_host_auth(&config);
                     if needs_reconnect {
                         crate::ssh::clear_ssh_control_sockets(&config.transport_url());
                         if let Some(rh) = self.running_hosts.lock().await.remove(&config.id) {
@@ -1429,7 +1454,7 @@ impl Backend {
                     snaps.retain(|h| h.config.id != host_id);
                 }
                 if let Some(url) = removed_transport_url {
-                    crate::ssh::set_host_password(&url, None);
+                    crate::ssh::clear_host_auth(&url);
                     crate::ssh::clear_ssh_control_sockets(&url);
                 }
                 HerdrHostLayout::remove_host(&host_id);
@@ -1658,6 +1683,19 @@ impl Backend {
                                     label: remote.label,
                                     url,
                                     backend: HostBackend::Rex,
+                                    jump_hops: jump_host
+                                        .as_deref()
+                                        .map(|j| {
+                                            j.split(',')
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(|s| crate::config::JumpHopConfig {
+                                                    host: s.to_string(),
+                                                    password: None,
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default(),
                                     jump_host,
                                     ssh_password: None,
                                     icon: remote.icon,
@@ -1673,11 +1711,23 @@ impl Backend {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         let theme = self.current_theme_spec();
-                        if let Ok(term) = c.run_shell(None, 100, 32, Some(theme)).await {
-                            let addr = term.address.clone();
-                            rt.terminals.lock().await.insert(addr.clone(), term);
-                            rt.layout.lock().await.add_session(label, addr);
-                            self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                        let guard = PendingCreateGuard::acquire(&rt.pending_creates);
+                        match c.run_shell(None, 100, 32, Some(theme)).await {
+                            Ok(mut term) => {
+                                if term.state.is_empty() {
+                                    term.state = "live".to_string();
+                                }
+                                let addr = term.address.clone();
+                                rt.terminals.lock().await.insert(addr.clone(), term);
+                                rt.layout.lock().await.add_session(label, addr);
+                                drop(guard);
+                                self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                            }
+                            Err(err) => {
+                                drop(guard);
+                                eprintln!("herdr-core NewSession run_shell failed: {err}");
+                                self.sync_herdr_snapshot(&host_id, &rt, false).await;
+                            }
                         }
                     }
                     return;
@@ -1705,15 +1755,27 @@ impl Backend {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         let theme = self.current_theme_spec();
-                        if let Ok(term) = c.run_shell(cwd.as_deref(), init_cols, init_rows, Some(theme)).await {
-                            let addr = term.address.clone();
-                            rt.terminals.lock().await.insert(addr.clone(), term);
-                            let mut layout = rt.layout.lock().await;
-                            if layout.add_window(&session_id, addr.clone()).is_none() {
-                                layout.add_session(None, addr);
+                        let guard = PendingCreateGuard::acquire(&rt.pending_creates);
+                        match c.run_shell(cwd.as_deref(), init_cols, init_rows, Some(theme)).await {
+                            Ok(mut term) => {
+                                if term.state.is_empty() {
+                                    term.state = "live".to_string();
+                                }
+                                let addr = term.address.clone();
+                                rt.terminals.lock().await.insert(addr.clone(), term);
+                                let mut layout = rt.layout.lock().await;
+                                if layout.add_window(&session_id, addr.clone()).is_none() {
+                                    layout.add_session(None, addr);
+                                }
+                                drop(layout);
+                                drop(guard);
+                                self.sync_herdr_snapshot(&host_id, &rt, true).await;
                             }
-                            drop(layout);
-                            self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                            Err(err) => {
+                                drop(guard);
+                                eprintln!("herdr-core NewWindow run_shell failed: {err}");
+                                self.sync_herdr_snapshot(&host_id, &rt, false).await;
+                            }
                         }
                     }
                     return;
@@ -1755,18 +1817,30 @@ impl Backend {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         let theme = self.current_theme_spec();
-                        if let Ok(term) = c.run_shell(cwd.as_deref(), init_cols, init_rows, Some(theme)).await {
-                            let addr = term.address.clone();
-                            rt.terminals.lock().await.insert(addr.clone(), term);
-                            let mut layout = rt.layout.lock().await;
-                            if layout
-                                .add_floating_layer(&session_id, window_id.as_deref(), addr.clone(), bounds)
-                                .is_none()
-                            {
-                                layout.add_session(None, addr);
+                        let guard = PendingCreateGuard::acquire(&rt.pending_creates);
+                        match c.run_shell(cwd.as_deref(), init_cols, init_rows, Some(theme)).await {
+                            Ok(mut term) => {
+                                if term.state.is_empty() {
+                                    term.state = "live".to_string();
+                                }
+                                let addr = term.address.clone();
+                                rt.terminals.lock().await.insert(addr.clone(), term);
+                                let mut layout = rt.layout.lock().await;
+                                if layout
+                                    .add_floating_layer(&session_id, window_id.as_deref(), addr.clone(), bounds)
+                                    .is_none()
+                                {
+                                    layout.add_session(None, addr);
+                                }
+                                drop(layout);
+                                drop(guard);
+                                self.sync_herdr_snapshot(&host_id, &rt, true).await;
                             }
-                            drop(layout);
-                            self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                            Err(err) => {
+                                drop(guard);
+                                eprintln!("herdr-core NewFloatingPane run_shell failed: {err}");
+                                self.sync_herdr_snapshot(&host_id, &rt, false).await;
+                            }
                         }
                     }
                     return;
@@ -1985,14 +2059,26 @@ impl Backend {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         let theme = self.current_theme_spec();
-                        if let Ok(term) = c.run_shell(cwd.as_deref(), init_cols, init_rows, Some(theme)).await {
-                            let addr = term.address.clone();
-                            rt.terminals.lock().await.insert(addr.clone(), term);
-                            rt.layout
-                                .lock()
-                                .await
-                                .split_block(&session_id, &anchor_block_id, addr, &direction);
-                            self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                        let guard = PendingCreateGuard::acquire(&rt.pending_creates);
+                        match c.run_shell(cwd.as_deref(), init_cols, init_rows, Some(theme)).await {
+                            Ok(mut term) => {
+                                if term.state.is_empty() {
+                                    term.state = "live".to_string();
+                                }
+                                let addr = term.address.clone();
+                                rt.terminals.lock().await.insert(addr.clone(), term);
+                                rt.layout
+                                    .lock()
+                                    .await
+                                    .split_block(&session_id, &anchor_block_id, addr, &direction);
+                                drop(guard);
+                                self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                            }
+                            Err(err) => {
+                                drop(guard);
+                                eprintln!("herdr-core SplitBlock run_shell failed: {err}");
+                                self.sync_herdr_snapshot(&host_id, &rt, false).await;
+                            }
                         }
                     }
                     return;
@@ -3729,6 +3815,7 @@ mod tests {
                 url: "local://".into(),
                 backend: HostBackend::HerdrCore,
                 jump_host: None,
+                jump_hops: Vec::new(),
                 ssh_password: None,
                 icon: None,
             }],
@@ -3927,6 +4014,7 @@ mod tests {
             url: "local://".into(),
             backend: HostBackend::Rex,
             jump_host: None,
+            jump_hops: Vec::new(),
             ssh_password: None,
             icon: None,
         }];
@@ -3937,6 +4025,7 @@ mod tests {
                 url: "local://".into(),
                 backend: HostBackend::HerdrCore,
                 jump_host: None,
+                jump_hops: Vec::new(),
                 ssh_password: None,
                 icon: None,
             });

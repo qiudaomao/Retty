@@ -86,7 +86,7 @@ impl HerdrClient {
     /// Connect to a `herdr-core` daemon at `local://`, `unix:///path`, or `ssh://[user@]host[:port]`
     /// and complete the `hello {"framed": true, "generation": 1}` handshake.
     pub async fn connect(url: &str) -> Result<Self> {
-        let mut io = open_herdr_io(url).await?;
+        let (mut io, mut stderr) = open_herdr_io(url).await?;
 
         // 1. Plain newline-delimited JSON-RPC `hello` requesting framed mode
         let hello_req = json!({
@@ -100,21 +100,57 @@ impl HerdrClient {
         });
         let mut line = serde_json::to_vec(&hello_req)?;
         line.push(b'\n');
-        io.write_all(&line).await.context("send herdr-core hello")?;
-        io.flush().await?;
+        if let Err(err) = io.write_all(&line).await {
+            let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+            if !se.is_empty() {
+                return Err(anyhow!("SSH {url}:\n{se}"));
+            }
+            return Err(err).context("send herdr-core hello");
+        }
+        if let Err(err) = io.flush().await {
+            let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+            if !se.is_empty() {
+                return Err(anyhow!("SSH {url}:\n{se}"));
+            }
+            return Err(err.into());
+        }
 
         let (read_half, mut write_half) = tokio::io::split(io);
         let mut reader = BufReader::new(read_half);
         let mut reply_line = String::new();
-        let n = reader
-            .read_line(&mut reply_line)
-            .await
-            .context("read herdr-core hello reply")?;
+        let n = match reader.read_line(&mut reply_line).await {
+            Ok(n) => n,
+            Err(err) => {
+                let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+                if !se.is_empty() {
+                    return Err(anyhow!("SSH {url}:\n{se}"));
+                }
+                return Err(err).context("read herdr-core hello reply");
+            }
+        };
         if n == 0 {
+            let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+            if !se.is_empty() {
+                return Err(anyhow!("SSH {url}:\n{se}"));
+            }
             return Err(anyhow!("herdr-core closed connection during hello"));
         }
-        let reply: Value = serde_json::from_str(reply_line.trim())
-            .with_context(|| format!("invalid herdr-core hello JSON: {}", reply_line.trim()))?;
+        let reply: Value = match serde_json::from_str(reply_line.trim()) {
+            Ok(v) => v,
+            Err(err) => {
+                let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+                if !se.is_empty() {
+                    return Err(anyhow!(
+                        "invalid herdr-core hello JSON: {}\n{se}",
+                        reply_line.trim()
+                    ));
+                }
+                return Err(err)
+                    .with_context(|| format!("invalid herdr-core hello JSON: {}", reply_line.trim()));
+            }
+        };
+        // Connected cleanly — drop stderr pipe handle (or keep it drained on background task if needed)
+        drop(stderr);
         if let Some(err) = reply.get("error") {
             return Err(anyhow!("herdr-core hello failed: {err}"));
         }
@@ -652,16 +688,16 @@ fn find_local_hc_binary() -> Option<PathBuf> {
     None
 }
 
-async fn open_herdr_io(url: &str) -> Result<BoxedHerdrIo> {
+async fn open_herdr_io(url: &str) -> Result<(BoxedHerdrIo, Option<tokio::process::ChildStderr>)> {
     if url.starts_with("local://") {
-        return open_local_herdr().await;
+        return open_local_herdr().await.map(|io| (io, None));
     }
     #[cfg(unix)]
     if let Some(sock) = url.strip_prefix("unix://") {
         let stream = tokio::net::UnixStream::connect(sock)
             .await
             .with_context(|| format!("connect herdr-core unix socket {sock}"))?;
-        return Ok(Box::pin(stream));
+        return Ok((Box::pin(stream), None));
     }
     if let Some(ssh_target) = url.strip_prefix("ssh://") {
         return open_ssh_herdr(ssh_target).await;
@@ -708,7 +744,9 @@ async fn open_local_herdr() -> Result<BoxedHerdrIo> {
     }))
 }
 
-async fn open_ssh_herdr(ssh_target_raw: &str) -> Result<BoxedHerdrIo> {
+async fn open_ssh_herdr(
+    ssh_target_raw: &str,
+) -> Result<(BoxedHerdrIo, Option<tokio::process::ChildStderr>)> {
     let (ssh_target, jump_host) = crate::config::split_ssh_authority_and_jump(ssh_target_raw);
     let (user, host, port) = parse_ssh_target(ssh_target)?;
     let mut cmd = Command::new("ssh");
@@ -762,7 +800,7 @@ async fn open_ssh_herdr(ssh_target_raw: &str) -> Result<BoxedHerdrIo> {
     );
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(target_os = "windows")]
     {
@@ -778,11 +816,15 @@ async fn open_ssh_herdr(ssh_target_raw: &str) -> Result<BoxedHerdrIo> {
         .stdout
         .take()
         .ok_or_else(|| anyhow!("missing ssh stdout"))?;
-    Ok(Box::pin(ChildStdioIo {
-        _child: child,
-        stdout,
-        stdin,
-    }))
+    let stderr = child.stderr.take();
+    Ok((
+        Box::pin(ChildStdioIo {
+            _child: child,
+            stdout,
+            stdin,
+        }),
+        stderr,
+    ))
 }
 
 fn parse_ssh_target(raw: &str) -> Result<(Option<String>, String, Option<u16>)> {

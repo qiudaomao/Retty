@@ -299,16 +299,9 @@ async fn connect_ssh_ws(ssh_authority_raw: &str, path: &str, subprotocol: &str) 
     match tokio_tungstenite::client_async(req, stream).await {
         Ok((ws, _)) => Ok(Box::pin(ws)),
         Err(err) => {
-            let mut err_text = String::new();
-            if let Some(mut se) = stderr.take() {
-                use tokio::io::AsyncReadExt;
-                let mut buf = [0u8; 2048];
-                if let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(300), se.read(&mut buf)).await {
-                    err_text = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-                }
-            }
+            let err_text = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
             if !err_text.is_empty() {
-                Err(anyhow!("SSH {target}: {err_text}"))
+                Err(anyhow!("SSH {target}:\n{err_text}"))
             } else {
                 Err(anyhow!("SSH {target}: {err}"))
             }

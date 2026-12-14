@@ -25,6 +25,16 @@ pub enum WindowsShortcutPreset {
     Alt,
 }
 
+/// One hop in an OpenSSH ProxyJump (`-J`) chain, with an optional per-hop password.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JumpHopConfig {
+    /// OpenSSH jump hop spec, e.g. `user@bastion`, `bastion:2222`, or an `~/.ssh/config` alias.
+    pub host: String,
+    /// Optional SSH password for this hop. When `None`, key / `ssh-agent` / `~/.ssh/config` is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostConfig {
     pub id: String,
@@ -34,10 +44,14 @@ pub struct HostConfig {
     #[serde(default)]
     pub backend: HostBackend,
     /// Optional OpenSSH ProxyJump (`-J`) spec, e.g. `user@bastion` or `hop1,hop2`.
+    /// Kept in sync with `jump_hops` for backward compatibility and URL transport routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jump_host: Option<String>,
-    /// Optional SSH password (for `ssh://` hosts using password / keyboard-interactive auth).
-    /// When `None`, OpenSSH uses key / `ssh-agent` / `~/.ssh/config` in `BatchMode=yes`.
+    /// Structured multi-hop jump chain with optional per-hop SSH passwords.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jump_hops: Vec<JumpHopConfig>,
+    /// Optional SSH password for the final target host (`ssh://` password / keyboard-interactive auth).
+    /// When `None` (and no jump hop has a password), OpenSSH uses key / `ssh-agent` / `~/.ssh/config` in `BatchMode=yes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_password: Option<String>,
     #[serde(default)]
@@ -82,12 +96,25 @@ impl HostConfig {
         } else {
             lbl.trim().to_string()
         };
+        let jump_hops = resolved_jump
+            .as_deref()
+            .map(|j| {
+                j.split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| JumpHopConfig {
+                        host: s.trim().to_string(),
+                        password: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             id: Uuid::new_v4().to_string(),
             label,
             url: normalized,
             backend,
             jump_host: resolved_jump,
+            jump_hops,
             ssh_password: None,
             icon: None,
         }
@@ -106,6 +133,7 @@ impl HostConfig {
             url: "local://".to_string(),
             backend: HostBackend::Rex,
             jump_host: None,
+            jump_hops: Vec::new(),
             ssh_password: None,
             icon: Some("laptop".to_string()),
         }
@@ -124,6 +152,7 @@ impl HostConfig {
             url: "local://".to_string(),
             backend: HostBackend::HerdrCore,
             jump_host: None,
+            jump_hops: Vec::new(),
             ssh_password: None,
             icon: Some("laptop".to_string()),
         }
@@ -137,9 +166,59 @@ impl HostConfig {
         self.backend == HostBackend::HerdrCore && self.url.starts_with("local://")
     }
 
-    /// Returns the transport URL, embedding `?jump=...` for `ssh://` endpoints when `jump_host` is set.
+    /// Returns the ordered list of jump hops (preferring `jump_hops`, falling back to legacy `jump_host`).
+    pub fn effective_jump_hops(&self) -> Vec<JumpHopConfig> {
+        if !self.jump_hops.is_empty() {
+            return self
+                .jump_hops
+                .iter()
+                .filter(|h| !h.host.trim().is_empty())
+                .cloned()
+                .collect();
+        }
+        self.jump_host
+            .as_deref()
+            .map(|j| {
+                j.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| JumpHopConfig {
+                        host: s.to_string(),
+                        password: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Effective comma-separated ProxyJump (`-J`) string derived from `jump_hops` or legacy `jump_host`.
+    pub fn effective_jump_host_string(&self) -> Option<String> {
+        let hops = self.effective_jump_hops();
+        if hops.is_empty() {
+            None
+        } else {
+            Some(
+                hops.iter()
+                    .map(|h| h.host.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        }
+    }
+
+    /// True if either the final target host or any jump hop has a non-empty SSH password configured.
+    pub fn has_any_ssh_password(&self) -> bool {
+        self.ssh_password.as_deref().is_some_and(|p| !p.is_empty())
+            || self
+                .jump_hops
+                .iter()
+                .any(|h| h.password.as_deref().is_some_and(|p| !p.is_empty()))
+    }
+
+    /// Returns the transport URL, embedding `?jump=...` for `ssh://` endpoints when jump hops are set.
     pub fn transport_url(&self) -> String {
-        ssh_url_with_jump(&self.url, self.jump_host.as_deref())
+        let j = self.effective_jump_host_string();
+        ssh_url_with_jump(&self.url, j.as_deref())
     }
 }
 
@@ -1075,6 +1154,36 @@ pub fn split_inline_jump(input: &str) -> (String, Option<String>) {
         }
     }
     (trimmed.to_string(), None)
+}
+
+/// Normalize a list of structured `(host, password)` jump hop inputs into validated `JumpHopConfig`s.
+/// Supports comma-separated entries inside a single row (inheriting that row's optional password only
+/// when a single hop is given, or assigning the row password to each split hop if non-empty).
+pub fn normalize_jump_hops(rows: &[(String, String)]) -> Result<Vec<JumpHopConfig>, String> {
+    let mut out = Vec::new();
+    for (raw_host, raw_pw) in rows {
+        let trimmed = raw_host.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(norm) = normalize_jump_host(trimmed)? else {
+            continue;
+        };
+        let pw = if raw_pw.is_empty() {
+            None
+        } else {
+            Some(raw_pw.clone())
+        };
+        for hop in norm.split(',') {
+            if !hop.is_empty() {
+                out.push(JumpHopConfig {
+                    host: hop.to_string(),
+                    password: pw.clone(),
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Validate and normalize an OpenSSH ProxyJump (`-J`) specification (`bastion`, `user@bastion:2222`, or `hop1,hop2`).

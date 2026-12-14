@@ -1,6 +1,6 @@
 use crate::config::{
-    normalize_host_url_for_backend, normalize_jump_host, split_inline_jump, AppAction, AppConfig,
-    HostBackend, HostConfig, Shortcut, WindowsShortcutPreset, WorkingIconEffect,
+    normalize_host_url_for_backend, normalize_jump_hops, split_inline_jump, AppAction, AppConfig,
+    HostBackend, HostConfig, JumpHopConfig, Shortcut, WindowsShortcutPreset, WorkingIconEffect,
 };
 use crate::discovery::DiscoveredRemote;
 use crate::herdr::client::local_herdr_available;
@@ -44,10 +44,10 @@ use gpui::{
     AnimationExt, AnyElement, Bounds, BoxShadow, ClipboardItem, Context, DragMoveEvent,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, Render, ScrollHandle, SharedString, UTF16Selection, Window,
-    WindowAppearance, WindowControlArea,
+    PathBuilder, Pixels, Point, Render, ScrollHandle, ShapedLine, SharedString, TextRun,
+    UTF16Selection, Window, WindowAppearance, WindowControlArea,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -759,26 +759,139 @@ struct ContextMenuState {
 
 struct RenameDialogState {
     target: RenameTarget,
-    input: Entity<RenameInputView>,
+    input: Entity<TextInputView>,
 }
 
-/// Lightweight IME-capable single-line text input with full selection & cursor support
-/// (opens with all text selected for instant overwrite; supports Chinese Pinyin IME,
-/// Left/Right/Home/End/Shift-select, Cmd/Ctrl+A/C/X/V, Backspace/Delete, Enter, and Esc).
-struct RenameInputView {
+/// One row in the multi-hop SSH Jump editor (hop host address + optional per-hop password).
+struct JumpHopRowState {
+    id: u64,
+    host: Entity<TextInputView>,
+    password: Entity<TextInputView>,
+}
+
+/// Live `TextInputView`-backed form state for Add Host and inline Edit Host.
+struct HostFormState {
+    label: Entity<TextInputView>,
+    address: Entity<TextInputView>,
+    password: Entity<TextInputView>,
+    hops: Vec<JumpHopRowState>,
+    next_hop_id: u64,
+}
+
+/// Reusable IME-capable single-line text input with full cursor, selection, click-to-position,
+/// drag-selection, horizontal caret scrolling, optional password masking with Show/Hide toggle,
+/// Word/Line navigation, Cmd/Ctrl+A/C/X/V, Tab/Shift+Tab cycling, Enter, and Esc.
+struct TextInputView {
+    id: SharedString,
     text: String,
     anchor: usize,
     cursor: usize,
     marked_text: Option<String>,
     placeholder: SharedString,
     theme: Theme,
+    height: f32,
+    font_size: f32,
+    masked: bool,
+    revealed: bool,
+    reveal_label: SharedString,
+    hide_label: SharedString,
+    mouse_selecting: bool,
     focus_handle: FocusHandle,
     bounds: Rc<Cell<Bounds<Pixels>>>,
-    on_submit: Box<dyn Fn(String, &mut Window, &mut gpui::App)>,
-    on_cancel: Box<dyn Fn(&mut Window, &mut gpui::App)>,
+    last_shaped: Rc<RefCell<Option<ShapedLine>>>,
+    scroll_x: Cell<f32>,
+    on_change: Option<Box<dyn Fn(String, &mut Window, &mut gpui::App)>>,
+    on_submit: Option<Box<dyn Fn(String, &mut Window, &mut gpui::App)>>,
+    on_cancel: Option<Box<dyn Fn(&mut Window, &mut gpui::App)>>,
+    on_tab: Option<Box<dyn Fn(bool, &mut Window, &mut gpui::App)>>,
 }
 
-impl RenameInputView {
+impl TextInputView {
+    fn new_input(
+        id: impl Into<SharedString>,
+        initial: String,
+        placeholder: impl Into<SharedString>,
+        theme: Theme,
+        select_all: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let len = initial.len();
+        Self {
+            id: id.into(),
+            text: initial,
+            anchor: if select_all { 0 } else { len },
+            cursor: len,
+            marked_text: None,
+            placeholder: placeholder.into(),
+            theme,
+            height: 30.0,
+            font_size: 12.0,
+            masked: false,
+            revealed: false,
+            reveal_label: "Show".into(),
+            hide_label: "Hide".into(),
+            mouse_selecting: false,
+            focus_handle: cx.focus_handle(),
+            bounds: Rc::new(Cell::new(Bounds::default())),
+            last_shaped: Rc::new(RefCell::new(None)),
+            scroll_x: Cell::new(0.0),
+            on_change: None,
+            on_submit: None,
+            on_cancel: None,
+            on_tab: None,
+        }
+    }
+
+    fn is_hidden_password(&self) -> bool {
+        self.masked && !self.revealed
+    }
+
+    fn display_text(&self) -> String {
+        if self.is_hidden_password() {
+            "•".repeat(self.text.chars().count())
+        } else {
+            self.text.clone()
+        }
+    }
+
+    fn text_byte_to_display_byte(&self, byte_idx: usize) -> usize {
+        let clamped = byte_idx.min(self.text.len());
+        if self.is_hidden_password() {
+            self.text[..clamped].chars().count() * "•".len()
+        } else {
+            clamped
+        }
+    }
+
+    fn display_byte_to_text_byte(&self, disp_idx: usize) -> usize {
+        if self.is_hidden_password() {
+            let bullet_len = "•".len();
+            let char_idx = disp_idx / bullet_len;
+            self.text
+                .char_indices()
+                .nth(char_idx)
+                .map(|(i, _)| i)
+                .unwrap_or(self.text.len())
+        } else {
+            let mut clamped = disp_idx.min(self.text.len());
+            while clamped > 0 && !self.text.is_char_boundary(clamped) {
+                clamped -= 1;
+            }
+            clamped
+        }
+    }
+
+    fn byte_index_for_x(&self, window_x: Pixels) -> usize {
+        let bounds = self.bounds.get();
+        let pad_l = 10.0;
+        let local_x = (f32::from(window_x - bounds.origin.x) - pad_l + self.scroll_x.get()).max(0.0);
+        if let Some(ref shaped) = *self.last_shaped.borrow() {
+            let disp_idx = shaped.closest_index_for_x(px(local_x));
+            return self.display_byte_to_text_byte(disp_idx);
+        }
+        self.text.len()
+    }
+
     fn selection_range(&self) -> std::ops::Range<usize> {
         let a = self.anchor.min(self.text.len());
         let c = self.cursor.min(self.text.len());
@@ -818,7 +931,7 @@ impl RenameInputView {
         }
         let mut pos = 0;
         for (i, c) in iter {
-            if c.is_whitespace() || c == '/' || c == '-' || c == '_' {
+            if c.is_whitespace() || matches!(c, '/' | '-' | '_' | '@' | ':' | '.') {
                 pos = i + c.len_utf8();
                 break;
             }
@@ -839,7 +952,7 @@ impl RenameInputView {
             }
         }
         for (i, c) in iter {
-            if c.is_whitespace() || c == '/' || c == '-' || c == '_' {
+            if c.is_whitespace() || matches!(c, '/' | '-' | '_' | '@' | ':' | '.') {
                 return clamped + i;
             }
         }
@@ -895,15 +1008,47 @@ impl RenameInputView {
             self.anchor = clamped;
         }
     }
+
+    fn emit_change(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ref cb) = self.on_change {
+            cb(self.text.clone(), window, cx);
+        }
+    }
+
+    fn copy_selected_to_clipboard(&self, cx: &mut gpui::App) {
+        if self.is_hidden_password() {
+            return;
+        }
+        let range = self.selection_range();
+        let copied = if range.is_empty() {
+            self.text.clone()
+        } else {
+            self.text[range].to_string()
+        };
+        if !copied.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(copied));
+        }
+    }
+
+    fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_text = None;
+        if let Some(item) = cx.read_from_clipboard() {
+            if let Some(pasted) = item.text() {
+                self.insert_text(&pasted);
+                self.emit_change(window, cx);
+                cx.notify();
+            }
+        }
+    }
 }
 
-impl Focusable for RenameInputView {
+impl Focusable for TextInputView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl EntityInputHandler for RenameInputView {
+impl EntityInputHandler for TextInputView {
     fn text_for_range(
         &mut self,
         range: std::ops::Range<usize>,
@@ -952,7 +1097,7 @@ impl EntityInputHandler for RenameInputView {
         &mut self,
         range: Option<std::ops::Range<usize>>,
         text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.marked_text = None;
@@ -968,6 +1113,7 @@ impl EntityInputHandler for RenameInputView {
         } else {
             self.insert_text(&clean);
         }
+        self.emit_change(window, cx);
         cx.notify();
     }
 
@@ -989,7 +1135,6 @@ impl EntityInputHandler for RenameInputView {
                 self.anchor = br.start;
             }
         } else if !new_text.is_empty() {
-            // Starting IME composition with selected text immediately replaces the selection.
             self.delete_selection();
         }
         self.marked_text = if new_text.is_empty() {
@@ -1012,15 +1157,16 @@ impl EntityInputHandler for RenameInputView {
 
     fn character_index_for_point(
         &mut self,
-        _point: Point<Pixels>,
+        point: Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.byte_to_utf16(self.cursor))
+        let byte_idx = self.byte_index_for_x(point.x);
+        Some(self.byte_to_utf16(byte_idx))
     }
 }
 
-impl Render for RenameInputView {
+impl Render for TextInputView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let focus = self.focus_handle.clone();
@@ -1028,28 +1174,79 @@ impl Render for RenameInputView {
         let bounds_cell = self.bounds.clone();
         let preedit = self.marked_text.clone();
         let placeholder = self.placeholder.clone();
+        let display = self.display_text();
         let sel = self.selection_range();
-        let before = self.text[..sel.start].to_string();
-        let selected = self.text[sel.start..sel.end].to_string();
-        let after = self.text[sel.end..].to_string();
+        let d_start = self.text_byte_to_display_byte(sel.start);
+        let d_end = self.text_byte_to_display_byte(sel.end);
+        let d_cursor = self.text_byte_to_display_byte(self.cursor);
+
+        let before = display[..d_start].to_string();
+        let selected = display[d_start..d_end].to_string();
+        let after = display[d_end..].to_string();
         let is_empty = self.text.is_empty() && preedit.is_none();
         let has_sel = !selected.is_empty();
         let focused = self.focus_handle.is_focused(window);
         let sel_bg = rgba((t.accent << 8) | if t.dark { 0x5A } else { 0x3D });
+        let show_toggle = self.masked && !self.text.is_empty();
+        let right_pad = if show_toggle { 48.0 } else { 10.0 };
+
+        // Shape the displayed line for accurate click-to-position and horizontal caret auto-scroll
+        let run = TextRun {
+            len: display.len(),
+            font: window.text_style().font(),
+            color: rgb(t.text).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let runs = [run];
+        let shaped = window.text_system().shape_line(
+            display.clone().into(),
+            px(self.font_size),
+            if display.is_empty() { &[] } else { &runs },
+            None,
+        );
+        let caret_x = f32::from(shaped.x_for_index(d_cursor));
+        let total_w = f32::from(shaped.width);
+        let box_w = f32::from(self.bounds.get().size.width);
+        let vis_w = (box_w - 10.0 - right_pad).max(40.0);
+        let mut sx = self.scroll_x.get();
+        if total_w <= vis_w {
+            sx = 0.0;
+        } else {
+            if caret_x - sx > vis_w - 4.0 {
+                sx = caret_x - (vis_w - 4.0);
+            } else if caret_x - sx < 2.0 {
+                sx = (caret_x - 2.0).max(0.0);
+            }
+            sx = sx.clamp(0.0, (total_w - vis_w + 6.0).max(0.0));
+        }
+        self.scroll_x.set(sx);
+        *self.last_shaped.borrow_mut() = Some(shaped);
+
+        let toggle_id = SharedString::from(format!("{}-pw-toggle", self.id));
+        let toggle_lbl = if self.revealed {
+            self.hide_label.clone()
+        } else {
+            self.reveal_label.clone()
+        };
 
         div()
-            .id("rename-input-box")
+            .id(self.id.clone())
             .relative()
             .w_full()
-            .h(px(34.0))
-            .px(px(10.0))
-            .rounded(px(8.0))
+            .min_w(px(0.0))
+            .h(px(self.height))
+            .pl(px(10.0))
+            .pr(px(if show_toggle { 6.0 } else { 10.0 }))
+            .rounded(px(7.0))
             .bg(rgb(t.pane_bg))
             .border_1()
-            .border_color(rgb(t.accent))
+            .border_color(rgb(if focused { t.accent } else { t.border }))
             .track_focus(&self.focus_handle)
             .flex()
             .items_center()
+            .gap(px(4.0))
             .overflow_hidden()
             .cursor_text()
             .on_mouse_down(
@@ -1058,12 +1255,29 @@ impl Render for RenameInputView {
                     window.focus(&this.focus_handle, cx);
                     if ev.click_count >= 2 {
                         this.select_all();
-                    } else if this.has_selection() {
-                        let end = this.text.len();
-                        this.move_cursor(end, false);
+                        this.mouse_selecting = false;
+                    } else {
+                        let idx = this.byte_index_for_x(ev.position.x);
+                        this.move_cursor(idx, ev.modifiers.shift);
+                        this.mouse_selecting = true;
                     }
                     cx.notify();
                     cx.stop_propagation();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.mouse_selecting && ev.pressed_button == Some(MouseButton::Left) {
+                    let idx = this.byte_index_for_x(ev.position.x);
+                    if idx != this.cursor {
+                        this.move_cursor(idx, true);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.mouse_selecting = false;
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -1073,7 +1287,6 @@ impl Render for RenameInputView {
                 } else {
                     ks.modifiers.control
                 };
-                // While an OS IME composition (e.g. Chinese Pinyin) is active, let the IME handle plain keys.
                 if this.marked_text.is_some()
                     && !ks.modifiers.platform
                     && !ks.modifiers.control
@@ -1085,15 +1298,27 @@ impl Render for RenameInputView {
                     "escape" => {
                         cx.stop_propagation();
                         this.marked_text = None;
-                        (this.on_cancel)(window, cx);
+                        if let Some(ref cb) = this.on_cancel {
+                            cb(window, cx);
+                        }
+                    }
+                    "tab" => {
+                        if let Some(ref cb) = this.on_tab {
+                            cx.stop_propagation();
+                            this.marked_text = None;
+                            cb(ks.modifiers.shift, window, cx);
+                        }
                     }
                     "enter" | "return" => {
                         cx.stop_propagation();
                         if let Some(m) = this.marked_text.take() {
                             this.insert_text(&m);
+                            this.emit_change(window, cx);
                         }
                         let val = this.text.clone();
-                        (this.on_submit)(val, window, cx);
+                        if let Some(ref cb) = this.on_submit {
+                            cb(val, window, cx);
+                        }
                     }
                     "a" if primary_mod => {
                         cx.stop_propagation();
@@ -1103,36 +1328,25 @@ impl Render for RenameInputView {
                     }
                     "c" if primary_mod => {
                         cx.stop_propagation();
-                        let range = this.selection_range();
-                        let copied = if range.is_empty() {
-                            this.text.clone()
-                        } else {
-                            this.text[range].to_string()
-                        };
-                        if !copied.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copied));
-                        }
+                        this.copy_selected_to_clipboard(cx);
                     }
                     "x" if primary_mod => {
                         cx.stop_propagation();
-                        let range = this.selection_range();
-                        if !range.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                this.text[range].to_string(),
-                            ));
-                            this.delete_selection();
-                            cx.notify();
+                        if !this.is_hidden_password() {
+                            let range = this.selection_range();
+                            if !range.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    this.text[range].to_string(),
+                                ));
+                                this.delete_selection();
+                                this.emit_change(window, cx);
+                                cx.notify();
+                            }
                         }
                     }
                     "v" if primary_mod || ks.modifiers.control => {
                         cx.stop_propagation();
-                        this.marked_text = None;
-                        if let Some(item) = cx.read_from_clipboard() {
-                            if let Some(pasted) = item.text() {
-                                this.insert_text(&pasted);
-                                cx.notify();
-                            }
-                        }
+                        this.paste_from_clipboard(window, cx);
                     }
                     "left" => {
                         cx.stop_propagation();
@@ -1140,7 +1354,7 @@ impl Render for RenameInputView {
                         if !shift && this.has_selection() {
                             let start = this.selection_range().start;
                             this.move_cursor(start, false);
-                        } else if primary_mod {
+                        } else if cfg!(target_os = "macos") && ks.modifiers.platform {
                             this.move_cursor(0, shift);
                         } else if ks.modifiers.alt
                             || (!cfg!(target_os = "macos") && ks.modifiers.control)
@@ -1159,7 +1373,7 @@ impl Render for RenameInputView {
                         if !shift && this.has_selection() {
                             let end = this.selection_range().end;
                             this.move_cursor(end, false);
-                        } else if primary_mod {
+                        } else if cfg!(target_os = "macos") && ks.modifiers.platform {
                             let len = this.text.len();
                             this.move_cursor(len, shift);
                         } else if ks.modifiers.alt
@@ -1186,56 +1400,72 @@ impl Render for RenameInputView {
                     }
                     "backspace" => {
                         cx.stop_propagation();
+                        let mut changed = false;
                         if this.marked_text.is_some() {
                             this.marked_text = None;
                         } else if this.delete_selection() {
-                            // Deleted active selection
+                            changed = true;
                         } else if ks.modifiers.platform {
                             let c = this.cursor;
-                            this.text.replace_range(0..c, "");
-                            this.cursor = 0;
-                            this.anchor = 0;
+                            if c > 0 {
+                                this.text.replace_range(0..c, "");
+                                this.cursor = 0;
+                                this.anchor = 0;
+                                changed = true;
+                            }
                         } else if ks.modifiers.alt
                             || (!cfg!(target_os = "macos") && ks.modifiers.control)
                         {
                             let prev = this.prev_word_boundary(this.cursor);
                             let c = this.cursor;
-                            this.text.replace_range(prev..c, "");
-                            this.cursor = prev;
-                            this.anchor = prev;
+                            if prev < c {
+                                this.text.replace_range(prev..c, "");
+                                this.cursor = prev;
+                                this.anchor = prev;
+                                changed = true;
+                            }
                         } else if this.cursor > 0 {
                             let prev = this.prev_char_boundary(this.cursor);
                             let c = this.cursor;
                             this.text.replace_range(prev..c, "");
                             this.cursor = prev;
                             this.anchor = prev;
+                            changed = true;
+                        }
+                        if changed {
+                            this.emit_change(window, cx);
                         }
                         cx.notify();
                     }
                     "delete" => {
                         cx.stop_propagation();
+                        let mut changed = false;
                         if this.marked_text.is_some() {
                             this.marked_text = None;
                         } else if this.delete_selection() {
-                            // Deleted active selection
+                            changed = true;
                         } else if this.cursor < this.text.len() {
                             let next = this.next_char_boundary(this.cursor);
                             let c = this.cursor;
                             this.text.replace_range(c..next, "");
+                            changed = true;
+                        }
+                        if changed {
+                            this.emit_change(window, cx);
                         }
                         cx.notify();
                     }
                     "u" if ks.modifiers.control => {
                         cx.stop_propagation();
-                        this.text.clear();
-                        this.cursor = 0;
-                        this.anchor = 0;
-                        this.marked_text = None;
-                        cx.notify();
+                        if !this.text.is_empty() || this.marked_text.is_some() {
+                            this.text.clear();
+                            this.cursor = 0;
+                            this.anchor = 0;
+                            this.marked_text = None;
+                            this.emit_change(window, cx);
+                            cx.notify();
+                        }
                     }
-                    // Plain printable keys flow through GPUI's `window.handle_input` ->
-                    // `EntityInputHandler::replace_text_in_range` / `replace_and_mark_text_in_range`
-                    // so both English and Chinese IME input work natively!
                     _ => {}
                 }
             }))
@@ -1253,45 +1483,73 @@ impl Render for RenameInputView {
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
                     .flex()
                     .items_center()
-                    .whitespace_nowrap()
-                    .text_size(px(13.0))
-                    .text_color(rgb(if is_empty { t.text_faint } else { t.text }))
-                    .when(is_empty, |el| {
-                        el.when(focused, |row| {
-                            row.child(div().w(px(1.5)).h(px(15.0)).mr(px(1.0)).bg(rgb(t.accent)))
-                        })
-                        .child(placeholder)
-                    })
-                    .when(!is_empty, |el| {
-                        el.when(!before.is_empty(), |row| row.child(before))
-                            .when(has_sel, |row| {
-                                row.child(
-                                    div()
-                                        .px(px(1.5))
-                                        .rounded(px(3.0))
-                                        .bg(sel_bg)
-                                        .text_color(rgb(t.text))
-                                        .child(selected),
-                                )
+                    .child(
+                        div()
+                            .ml(px(-sx))
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .text_size(px(self.font_size))
+                            .text_color(rgb(if is_empty { t.text_faint } else { t.text }))
+                            .when(is_empty, |el| {
+                                el.when(focused, |row| {
+                                    row.child(div().w(px(1.5)).h(px(self.font_size + 2.0)).mr(px(1.0)).bg(rgb(t.accent)))
+                                })
+                                .child(placeholder)
                             })
-                            .when_some(preedit, |row, m| {
-                                row.child(
-                                    div()
-                                        .bg(rgba(t.accent_soft))
-                                        .border_b_1()
-                                        .border_color(rgb(t.accent))
-                                        .text_color(rgb(t.text))
-                                        .child(m),
-                                )
-                            })
-                            .when(!has_sel && focused, |row| {
-                                row.child(div().w(px(1.5)).h(px(15.0)).bg(rgb(t.accent)))
-                            })
-                            .when(!after.is_empty(), |row| row.child(after))
-                    }),
+                            .when(!is_empty, |el| {
+                                el.when(!before.is_empty(), |row| row.child(before))
+                                    .when(has_sel, |row| {
+                                        row.child(
+                                            div()
+                                                .rounded(px(2.5))
+                                                .bg(sel_bg)
+                                                .text_color(rgb(t.text))
+                                                .child(selected),
+                                        )
+                                    })
+                                    .when_some(preedit, |row, m| {
+                                        row.child(
+                                            div()
+                                                .bg(rgba(t.accent_soft))
+                                                .border_b_1()
+                                                .border_color(rgb(t.accent))
+                                                .text_color(rgb(t.text))
+                                                .child(m),
+                                        )
+                                    })
+                                    .when(!has_sel && focused, |row| {
+                                        row.child(div().w(px(1.5)).h(px(self.font_size + 2.0)).bg(rgb(t.accent)))
+                                    })
+                                    .when(!after.is_empty(), |row| row.child(after))
+                            }),
+                    ),
             )
+            .when(show_toggle, |el| {
+                el.child(
+                    div()
+                        .id(toggle_id)
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .text_size(px(10.0))
+                        .text_color(rgb(t.text_dim))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(t.sidebar_hover)).text_color(rgb(t.text)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.revealed = !this.revealed;
+                            cx.notify();
+                        }))
+                        .child(toggle_lbl),
+                )
+            })
     }
 }
 
@@ -1385,14 +1643,10 @@ pub struct WorkspaceView {
     language_dropdown_open: bool,
     add_host_popup: Option<AddHostPopupTab>,
     editing_host_id: Option<String>,
-    add_host_address: String,
-    add_host_label: String,
-    add_host_jump: String,
-    add_host_password: String,
-    add_host_password_visible: bool,
+    host_form: Option<HostFormState>,
     add_host_backend: HostBackend,
-    add_host_focus_field: usize, // 0 = address, 1 = label, 2 = jump host, 3 = ssh password
     add_host_error: Option<String>,
+    copied_host_error_id: Option<String>,
     update_status: UpdateStatus,
     onboarding_grace_done: bool,
     local_probe: LocalDaemonProbe,
@@ -1521,14 +1775,10 @@ impl WorkspaceView {
             language_dropdown_open: false,
             add_host_popup: None,
             editing_host_id: None,
-            add_host_address: String::new(),
-            add_host_label: String::new(),
-            add_host_jump: String::new(),
-            add_host_password: String::new(),
-            add_host_password_visible: false,
+            host_form: None,
             add_host_backend: HostBackend::Rex,
-            add_host_focus_field: 0,
             add_host_error: None,
+            copied_host_error_id: None,
             update_status: UpdateStatus::Idle,
             onboarding_grace_done: false,
             local_probe: LocalDaemonProbe::default(),
@@ -1815,8 +2065,8 @@ impl WorkspaceView {
                                 .text_color(rgb(t.text))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(rgb(t.sidebar_active)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_add_host_popup(AddHostPopupTab::Discover, None, cx);
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.open_add_host_popup(AddHostPopupTab::Discover, None, w, cx);
                                 }))
                                 .child(lang.pick("Add Remote Host", "添加远程主机")),
                         ),
@@ -1933,8 +2183,8 @@ impl WorkspaceView {
                                     .text_color(rgb(0xFFFFFF))
                                     .cursor_pointer()
                                     .hover(|s| s.opacity(0.9))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_add_host_popup(AddHostPopupTab::Discover, None, cx);
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.open_add_host_popup(AddHostPopupTab::Discover, None, w, cx);
                                     }))
                                     .child(lang.pick("+ Connect Remote SSH Host", "+ 连接远程 SSH 主机")),
                             )
@@ -3017,6 +3267,30 @@ impl WorkspaceView {
             self.system_dark,
         );
         self.theme = resolved;
+        if let Some(ref dlg) = self.rename_dialog {
+            dlg.input.update(cx, |inp, cx| {
+                inp.theme = resolved;
+                cx.notify();
+            });
+        }
+        if let Some(ref form) = self.host_form {
+            for inp in [&form.label, &form.address, &form.password] {
+                inp.update(cx, |v, cx| {
+                    v.theme = resolved;
+                    cx.notify();
+                });
+            }
+            for hop in &form.hops {
+                hop.host.update(cx, |v, cx| {
+                    v.theme = resolved;
+                    cx.notify();
+                });
+                hop.password.update(cx, |v, cx| {
+                    v.theme = resolved;
+                    cx.notify();
+                });
+            }
+        }
         self.backend.set_terminal_theme(resolved.terminal_spec());
         self.own_active_window_blocks();
         self.refresh_from_backend(cx);
@@ -3186,32 +3460,34 @@ impl WorkspaceView {
         let workspace = cx.entity().downgrade();
         let ws_cancel = workspace.clone();
         let target_submit = target.clone();
-        let initial_len = initial.len();
-        let input_entity = cx.new(|cx| RenameInputView {
-            text: initial,
-            anchor: 0,
-            cursor: initial_len,
-            marked_text: None,
-            placeholder,
-            theme,
-            focus_handle: cx.focus_handle(),
-            bounds: Rc::new(Cell::new(Bounds::default())),
-            on_submit: Box::new(move |val, _w, cx| {
+        let input_entity = cx.new(|cx| {
+            let mut inp = TextInputView::new_input(
+                "rename-input-box",
+                initial,
+                placeholder,
+                theme,
+                true,
+                cx,
+            );
+            inp.height = 34.0;
+            inp.font_size = 13.0;
+            inp.on_submit = Some(Box::new(move |val, _w, cx| {
                 if let Some(ws) = workspace.upgrade() {
                     let tgt = target_submit.clone();
                     ws.update(cx, |this, cx| {
                         this.commit_rename(tgt, val, cx);
                     });
                 }
-            }),
-            on_cancel: Box::new(move |_w, cx| {
+            }));
+            inp.on_cancel = Some(Box::new(move |_w, cx| {
                 if let Some(ws) = ws_cancel.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.rename_dialog = None;
                         cx.notify();
                     });
                 }
-            }),
+            }));
+            inp
         });
         let focus = input_entity.read(cx).focus_handle.clone();
         self.rename_dialog = Some(RenameDialogState {
@@ -3374,42 +3650,269 @@ impl WorkspaceView {
         self.settings_open = Some(tab);
         self.add_host_popup = None;
         self.editing_host_id = None;
+        self.host_form = None;
         self.add_host_error = None;
-        if tab == SettingsTab::Hosts {
-            self.add_host_focus_field = 0;
-        }
         window.focus(&self.modal_focus, cx);
         cx.notify();
     }
 
-    fn open_add_host_popup(&mut self, tab: AddHostPopupTab, from_host_id: Option<String>, cx: &mut Context<Self>) {
+    fn make_host_form_input(
+        &self,
+        id: impl Into<SharedString>,
+        initial: String,
+        placeholder: impl Into<SharedString>,
+        masked: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextInputView> {
+        let theme = self.theme;
+        let lang = self.lang();
+        let ws_change = cx.entity().downgrade();
+        let ws_submit = cx.entity().downgrade();
+        let ws_cancel = cx.entity().downgrade();
+        let ws_tab = cx.entity().downgrade();
+        cx.new(|cx| {
+            let mut inp = TextInputView::new_input(id, initial, placeholder, theme, false, cx);
+            inp.masked = masked;
+            inp.reveal_label = lang.pick("Show", "显示").into();
+            inp.hide_label = lang.pick("Hide", "隐藏").into();
+            inp.on_change = Some(Box::new(move |_val, _w, cx| {
+                if let Some(ws) = ws_change.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        if this.add_host_error.is_some() {
+                            this.add_host_error = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            }));
+            inp.on_submit = Some(Box::new(move |_val, _w, cx| {
+                if let Some(ws) = ws_submit.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.submit_add_host(cx);
+                    });
+                }
+            }));
+            inp.on_cancel = Some(Box::new(move |_w, cx| {
+                if let Some(ws) = ws_cancel.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.cancel_host_form(cx);
+                    });
+                }
+            }));
+            inp.on_tab = Some(Box::new(move |shift, window, cx| {
+                if let Some(ws) = ws_tab.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.cycle_host_form_focus(shift, window, cx);
+                    });
+                }
+            }));
+            inp
+        })
+    }
+
+    fn make_jump_hop_row(
+        &self,
+        id: u64,
+        host: String,
+        password: String,
+        cx: &mut Context<Self>,
+    ) -> JumpHopRowState {
+        let lang = self.lang();
+        let host_inp = self.make_host_form_input(
+            format!("host-hop-addr-{id}"),
+            host,
+            lang.pick("user@bastion[:port] or alias", "user@跳板机[:端口] 或 SSH 别名"),
+            false,
+            cx,
+        );
+        let pw_inp = self.make_host_form_input(
+            format!("host-hop-pw-{id}"),
+            password,
+            lang.pick("Password (opt.)", "密码（可选）"),
+            true,
+            cx,
+        );
+        JumpHopRowState {
+            id,
+            host: host_inp,
+            password: pw_inp,
+        }
+    }
+
+    fn init_host_form(
+        &mut self,
+        label: String,
+        address: String,
+        password: String,
+        hops: Vec<JumpHopConfig>,
+        backend: HostBackend,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let addr_ph = if backend == HostBackend::HerdrCore {
+            lang.pick("ssh://user@host, alias, or local://", "ssh://user@host、SSH 别名或 local://")
+        } else {
+            lang.pick("ssh://user@host, Tailscale, HTTP, or local://", "ssh://user@host、Tailscale、HTTP 或 local://")
+        };
+        let label_inp = self.make_host_form_input(
+            "host-form-label",
+            label,
+            lang.pick("Name (optional)", "名称（可选）"),
+            false,
+            cx,
+        );
+        let addr_inp = self.make_host_form_input("host-form-addr", address, addr_ph, false, cx);
+        let pw_inp = self.make_host_form_input(
+            "host-form-pw",
+            password,
+            lang.pick(
+                "Target SSH Password (optional, blank = key / agent)",
+                "目标主机 SSH 密码（可选，留空使用密钥 / agent）",
+            ),
+            true,
+            cx,
+        );
+        let mut next_hop_id = 1u64;
+        let hop_rows = hops
+            .into_iter()
+            .map(|h| {
+                let rid = next_hop_id;
+                next_hop_id += 1;
+                self.make_jump_hop_row(rid, h.host, h.password.unwrap_or_default(), cx)
+            })
+            .collect();
+        self.host_form = Some(HostFormState {
+            label: label_inp,
+            address: addr_inp,
+            password: pw_inp,
+            hops: hop_rows,
+            next_hop_id,
+        });
+    }
+
+    fn add_jump_hop_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(next_id) = self.host_form.as_ref().map(|f| f.next_hop_id) else {
+            return;
+        };
+        let row = self.make_jump_hop_row(next_id, String::new(), String::new(), cx);
+        let focus = row.host.read(cx).focus_handle.clone();
+        if let Some(ref mut form) = self.host_form {
+            form.next_hop_id += 1;
+            form.hops.push(row);
+        }
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn remove_jump_hop_row(&mut self, row_id: u64, cx: &mut Context<Self>) {
+        if let Some(ref mut form) = self.host_form {
+            form.hops.retain(|r| r.id != row_id);
+        }
+        self.add_host_error = None;
+        cx.notify();
+    }
+
+    fn cancel_host_form(&mut self, cx: &mut Context<Self>) {
+        if self.editing_host_id.is_some() {
+            self.editing_host_id = None;
+        } else {
+            self.add_host_popup = None;
+        }
+        self.host_form = None;
+        self.add_host_error = None;
+        cx.notify();
+    }
+
+    fn cycle_host_form_focus(&self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref form) = self.host_form else {
+            return;
+        };
+        let mut handles: Vec<FocusHandle> = Vec::with_capacity(3 + form.hops.len() * 2);
+        handles.push(form.label.read(cx).focus_handle.clone());
+        handles.push(form.address.read(cx).focus_handle.clone());
+        handles.push(form.password.read(cx).focus_handle.clone());
+        for hop in &form.hops {
+            handles.push(hop.host.read(cx).focus_handle.clone());
+            handles.push(hop.password.read(cx).focus_handle.clone());
+        }
+        if handles.is_empty() {
+            return;
+        }
+        let cur = handles.iter().position(|h| h.is_focused(window)).unwrap_or(0);
+        let next = if shift {
+            (cur + handles.len() - 1) % handles.len()
+        } else {
+            (cur + 1) % handles.len()
+        };
+        window.focus(&handles[next], cx);
+    }
+
+    fn focused_host_form_input(&self, window: &Window, cx: &gpui::App) -> Option<Entity<TextInputView>> {
+        let form = self.host_form.as_ref()?;
+        for inp in [&form.label, &form.address, &form.password] {
+            if inp.read(cx).focus_handle.is_focused(window) {
+                return Some(inp.clone());
+            }
+        }
+        for hop in &form.hops {
+            if hop.host.read(cx).focus_handle.is_focused(window) {
+                return Some(hop.host.clone());
+            }
+            if hop.password.read(cx).focus_handle.is_focused(window) {
+                return Some(hop.password.clone());
+            }
+        }
+        None
+    }
+
+    fn open_add_host_popup(
+        &mut self,
+        tab: AddHostPopupTab,
+        from_host_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_open = Some(SettingsTab::Hosts);
         self.editing_host_id = None;
         self.add_host_error = None;
         if tab == AddHostPopupTab::Manual {
-            self.add_host_address.clear();
-            self.add_host_label.clear();
-            self.add_host_jump.clear();
-            self.add_host_password.clear();
-            self.add_host_password_visible = false;
-            self.add_host_focus_field = 0;
+            self.init_host_form(
+                String::new(),
+                String::new(),
+                String::new(),
+                Vec::new(),
+                self.add_host_backend,
+                cx,
+            );
+            if let Some(ref form) = self.host_form {
+                let focus = form.address.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+            }
         } else {
+            self.host_form = None;
             self.backend.send(HostCommand::DiscoverRemotes { from_host_id });
         }
         self.add_host_popup = Some(tab);
         cx.notify();
     }
 
-    fn start_edit_host(&mut self, cfg: &HostConfig, cx: &mut Context<Self>) {
+    fn start_edit_host(&mut self, cfg: &HostConfig, window: &mut Window, cx: &mut Context<Self>) {
         self.add_host_popup = None;
         self.editing_host_id = Some(cfg.id.clone());
-        self.add_host_address = cfg.url.clone();
-        self.add_host_label = cfg.label.clone();
-        self.add_host_jump = cfg.jump_host.clone().unwrap_or_default();
-        self.add_host_password = cfg.ssh_password.clone().unwrap_or_default();
-        self.add_host_password_visible = false;
         self.add_host_backend = cfg.backend;
-        self.add_host_focus_field = 1; // focus label first for fast rename!
         self.add_host_error = None;
+        self.init_host_form(
+            cfg.label.clone(),
+            cfg.url.clone(),
+            cfg.ssh_password.clone().unwrap_or_default(),
+            cfg.effective_jump_hops(),
+            cfg.backend,
+            cx,
+        );
+        if let Some(ref form) = self.host_form {
+            let focus = form.label.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+        }
         cx.notify();
     }
 
@@ -4100,107 +4603,75 @@ impl WorkspaceView {
                 self.language_dropdown_open = false;
             } else if self.editing_host_id.is_some() {
                 self.editing_host_id = None;
+                self.host_form = None;
                 self.add_host_error = None;
             } else if self.add_host_popup.is_some() {
                 self.add_host_popup = None;
+                self.host_form = None;
                 self.add_host_error = None;
             } else {
                 self.settings_open = None;
+                self.host_form = None;
                 self.add_host_error = None;
             }
             cx.notify();
             cx.stop_propagation();
-            return;
-        }
-        let form_active = self.settings_open == Some(SettingsTab::Hosts)
-            && (self.editing_host_id.is_some()
-                || self.add_host_popup == Some(AddHostPopupTab::Manual));
-        if !form_active {
-            return;
-        }
-        match ks.key.to_ascii_lowercase().as_str() {
-            "tab" => {
-                self.add_host_focus_field = if ks.modifiers.shift {
-                    (self.add_host_focus_field + 3) % 4
-                } else {
-                    (self.add_host_focus_field + 1) % 4
-                };
-                cx.notify();
-                cx.stop_propagation();
-            }
-            "enter" | "return" => {
-                self.submit_add_host(cx);
-                cx.stop_propagation();
-            }
-            "backspace" => {
-                let target = match self.add_host_focus_field {
-                    0 => &mut self.add_host_address,
-                    1 => &mut self.add_host_label,
-                    2 => &mut self.add_host_jump,
-                    _ => &mut self.add_host_password,
-                };
-                target.pop();
-                self.add_host_error = None;
-                cx.notify();
-                cx.stop_propagation();
-            }
-            "v" if ks.modifiers.platform || ks.modifiers.control => {
-                if let Some(item) = cx.read_from_clipboard() {
-                    if let Some(text) = item.text() {
-                        match self.add_host_focus_field {
-                            0 => self.add_host_address.push_str(text.trim()),
-                            1 => self.add_host_label.push_str(text.trim()),
-                            2 => self.add_host_jump.push_str(text.trim()),
-                            _ => self.add_host_password.push_str(text.trim_end_matches(['\r', '\n'])),
-                        }
-                        self.add_host_error = None;
-                        cx.notify();
-                    }
-                }
-                cx.stop_propagation();
-            }
-            _ => {
-                if let Some(ch) = ks.key_char.as_deref() {
-                    if !ks.modifiers.control && !ks.modifiers.platform && !ch.chars().any(|c| c.is_control()) {
-                        let target = match self.add_host_focus_field {
-                            0 => &mut self.add_host_address,
-                            1 => &mut self.add_host_label,
-                            2 => &mut self.add_host_jump,
-                            _ => &mut self.add_host_password,
-                        };
-                        target.push_str(ch);
-                        self.add_host_error = None;
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                }
-            }
         }
     }
 
     fn submit_add_host(&mut self, cx: &mut Context<Self>) {
-        let backend = self.add_host_backend;
-        let (base_addr, inline_jump) = split_inline_jump(&self.add_host_address);
-        let jump_input = if !self.add_host_jump.trim().is_empty() {
-            self.add_host_jump.clone()
-        } else {
-            inline_jump.unwrap_or_default()
+        let Some(ref form) = self.host_form else {
+            return;
         };
-        let jump_host = match normalize_jump_host(&jump_input) {
-            Ok(j) => j,
+        let backend = self.add_host_backend;
+        let raw_label = form.label.read(cx).text.clone();
+        let raw_addr = form.address.read(cx).text.clone();
+        let raw_pw = form.password.read(cx).text.clone();
+        let raw_hops: Vec<(String, String)> = form
+            .hops
+            .iter()
+            .map(|row| (row.host.read(cx).text.clone(), row.password.read(cx).text.clone()))
+            .collect();
+
+        let (base_addr, inline_jump) = split_inline_jump(&raw_addr);
+        let mut hop_inputs = raw_hops;
+        if hop_inputs.iter().all(|(h, _)| h.trim().is_empty()) {
+            if let Some(j) = inline_jump {
+                if !j.trim().is_empty() {
+                    hop_inputs.push((j, String::new()));
+                }
+            }
+        }
+        let jump_hops = match normalize_jump_hops(&hop_inputs) {
+            Ok(h) => h,
             Err(err) => {
                 self.add_host_error = Some(err);
                 cx.notify();
                 return;
             }
         };
+        let jump_host = if jump_hops.is_empty() {
+            None
+        } else {
+            Some(
+                jump_hops
+                    .iter()
+                    .map(|h| h.host.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        };
+
         match normalize_host_url_for_backend(&base_addr, backend) {
             Ok(url) => {
-                let ssh_password = if !self.add_host_password.is_empty() && url.starts_with("ssh://") {
-                    Some(self.add_host_password.clone())
+                let is_ssh = url.starts_with("ssh://");
+                let ssh_password = if !raw_pw.is_empty() && is_ssh {
+                    Some(raw_pw)
                 } else {
                     None
                 };
+                let final_hops = if is_ssh { jump_hops } else { Vec::new() };
+                let final_jump_host = if is_ssh { jump_host } else { None };
                 if let Some(edit_id) = self.editing_host_id.take() {
                     let existing_icon = self
                         .snapshots
@@ -4208,23 +4679,21 @@ impl WorkspaceView {
                         .find(|h| h.config.id == edit_id)
                         .and_then(|h| h.config.icon.clone());
                     let mut cfg =
-                        HostConfig::new_full(self.add_host_label.clone(), url, backend, jump_host);
+                        HostConfig::new_full(raw_label, url, backend, final_jump_host);
                     cfg.id = edit_id;
                     cfg.icon = existing_icon;
+                    cfg.jump_hops = final_hops;
                     cfg.ssh_password = ssh_password;
                     self.backend.send(HostCommand::UpdateHost { config: cfg });
                 } else {
                     let mut cfg =
-                        HostConfig::new_full(self.add_host_label.clone(), url, backend, jump_host);
+                        HostConfig::new_full(raw_label, url, backend, final_jump_host);
+                    cfg.jump_hops = final_hops;
                     cfg.ssh_password = ssh_password;
                     self.backend.send(HostCommand::AddHost { config: cfg });
                     self.add_host_popup = None;
                 }
-                self.add_host_address.clear();
-                self.add_host_label.clear();
-                self.add_host_jump.clear();
-                self.add_host_password.clear();
-                self.add_host_password_visible = false;
+                self.host_form = None;
                 self.add_host_error = None;
                 cx.notify();
             }
@@ -4328,10 +4797,8 @@ impl WorkspaceView {
                         10.0
                     }))
                     .pr(px(0.0))
-                    .window_control_area(WindowControlArea::Drag)
                     .flex()
                     .items_center()
-                    .justify_between()
                     .child(
                         div()
                             .flex()
@@ -4359,6 +4826,13 @@ impl WorkspaceView {
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
                                     .child(icon_sidebar(t.text_dim)),
                             ),
+                    )
+                    // Dedicated non-interactive drag spacer (never wraps buttons so Windows WM_NCHITTEST won't swallow clicks)
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
                     )
                     .child(
                         div()
@@ -5255,7 +5729,6 @@ impl WorkspaceView {
             .w_full()
             .pl(px(if need_left_traffic_pad { 78.0 } else { 10.0 }))
             .pr(px(if is_windows { 0.0 } else { 10.0 }))
-            .window_control_area(WindowControlArea::Drag)
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -5533,9 +6006,12 @@ impl WorkspaceView {
                                                         }
                                                     }
                                                 }))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.select_window(wid_sel.clone(), cx);
-                                                }))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.select_window(wid_sel.clone(), cx);
+                                                    }),
+                                                )
                                                 .child(stacked_program_badges(
                                                     &pane_programs,
                                                     17.5,
@@ -5716,7 +6192,16 @@ impl WorkspaceView {
                                         })),
                                 ),
                         )
-                    }),
+                    })
+                    // Dedicated non-interactive titlebar drag spacer to the right of the tab capsule
+                    // (never wraps interactive tabs or buttons so Windows WM_NCHITTEST never turns tab clicks into window drags)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(16.0))
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    ),
             )
             .child(
                 div()
@@ -6818,7 +7303,7 @@ impl WorkspaceView {
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .pb(px(4.0))
+                    .pb(px(2.0))
                     .rounded_b(px(PANE_CORNER_RADIUS))
                     .overflow_hidden()
                     .child(terminal_entity),
@@ -7558,7 +8043,9 @@ impl WorkspaceView {
                 div()
                     .id("settings-appearance-scroll")
                     .flex_1()
+                    .h_full()
                     .min_w(px(0.0))
+                    .min_h(px(0.0))
                     .overflow_y_scroll()
                     .overflow_x_hidden()
                     .p(px(20.0))
@@ -8431,22 +8918,28 @@ impl WorkspaceView {
                 let host_count = snaps.len();
                 let editing_id = self.editing_host_id.clone();
                 let popup_open = self.add_host_popup.is_some();
+                let copied_err_id = self.copied_host_error_id.clone();
+                let mono_font = self.config.font_family.clone();
 
                 div()
-                    .id("settings-hosts-scroll")
                     .flex_1()
                     .min_w(px(0.0))
-                    .overflow_y_scroll()
-                    .overflow_x_hidden()
-                    .p(px(20.0))
+                    .h_full()
+                    .min_h(px(0.0))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
-                    // Dedicated Connected / Configured Hosts header with single "+ Add ▾" popup trigger
+                    .overflow_hidden()
+                    // Fixed top Hosts header with "+ Add ▾" popup trigger
                     .child(
                         div()
+                            .flex_shrink_0()
                             .w_full()
                             .min_w(px(0.0))
+                            .px(px(20.0))
+                            .pt(px(16.0))
+                            .pb(px(11.0))
+                            .border_b_1()
+                            .border_color(rgb(t.border_subtle))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -8497,12 +8990,13 @@ impl WorkspaceView {
                                         None,
                                         t,
                                     ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, w, cx| {
                                         if this.add_host_popup.is_some() {
                                             this.add_host_popup = None;
+                                            this.host_form = None;
                                             cx.notify();
                                         } else {
-                                            this.open_add_host_popup(AddHostPopupTab::Manual, None, cx);
+                                            this.open_add_host_popup(AddHostPopupTab::Manual, None, w, cx);
                                         }
                                     }))
                                     .child(icon_plus(
@@ -8512,19 +9006,41 @@ impl WorkspaceView {
                                     .child(lang.pick("Add ▾", "添加 ▾")),
                             ),
                     )
-                    // Dedicated Configured Hosts section card
+                    // Full-height bottom-aligned Configured Hosts card with internal smooth vertical scroll
                     .child(
                         div()
+                            .flex_1()
                             .w_full()
                             .min_w(px(0.0))
-                            .overflow_hidden()
-                            .rounded(px(10.0))
-                            .bg(rgb(t.pane_bg))
-                            .border_1()
-                            .border_color(rgb(t.border_subtle))
+                            .min_h(px(0.0))
+                            .p(px(14.0))
                             .flex()
                             .flex_col()
-                            .children(snaps.into_iter().enumerate().map(|(i, h)| {
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .size_full()
+                                    .min_w(px(0.0))
+                                    .min_h(px(0.0))
+                                    .overflow_hidden()
+                                    .rounded(px(10.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .id("settings-hosts-scroll")
+                                            .flex_1()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .min_h(px(0.0))
+                                            .overflow_y_scroll()
+                                            .overflow_x_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .children(snaps.into_iter().enumerate().map(|(i, h)| {
                                 let hid_drag = h.config.id.clone();
                                 let hid_chk = h.config.id.clone();
                                 let hid_up = h.config.id.clone();
@@ -8532,6 +9048,7 @@ impl WorkspaceView {
                                 let hid_disc = h.config.id.clone();
                                 let hid_re = h.config.id.clone();
                                 let hid_rm = h.config.id.clone();
+                                let hid_err_copy = h.config.id.clone();
                                 let cfg_edit = h.config.clone();
                                 let is_editing = editing_id.as_deref() == Some(h.config.id.as_str());
                                 let is_hc = h.config.backend == HostBackend::HerdrCore;
@@ -8543,6 +9060,22 @@ impl WorkspaceView {
                                     ConnStatus::Connecting => t.text_faint,
                                     ConnStatus::Offline => t.blocked,
                                 };
+                                let jump_hops = h.config.effective_jump_hops();
+                                let jump_summary = if jump_hops.is_empty() {
+                                    None
+                                } else {
+                                    Some(
+                                        jump_hops
+                                            .iter()
+                                            .map(|hp| hp.host.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(" → "),
+                                    )
+                                };
+                                let has_any_pw = h.config.has_any_ssh_password();
+                                let host_err = h.error.filter(|_| h.status != ConnStatus::Online);
+                                let err_copied = copied_err_id.as_deref() == Some(h.config.id.as_str());
+                                let mono_err = mono_font.clone();
                                 let drag_payload = DragHost {
                                     host_id: hid_drag.clone(),
                                     label: h.config.label.clone(),
@@ -8550,6 +9083,7 @@ impl WorkspaceView {
                                 let subtitle_drag = lang.pick("Drop onto another host to reorder", "拖放到其他主机以调整顺序");
 
                                 div()
+                                    .flex_shrink_0()
                                     .w_full()
                                     .min_w(px(0.0))
                                     .when(i > 0, |el| el.border_t_1().border_color(rgb(t.border_subtle)))
@@ -8624,11 +9158,11 @@ impl WorkspaceView {
                                                                     .text_color(rgb(if is_hc { t.accent } else { t.text_faint }))
                                                                     .child(if is_hc { "herdr-core" } else { "rex" }),
                                                             )
-                                                            .when_some(h.config.jump_host.clone(), |el, j| {
+                                                            .when_some(jump_summary, |el, j| {
                                                                 el.child(
                                                                     div()
                                                                         .flex_shrink_0()
-                                                                        .max_w(px(120.0))
+                                                                        .max_w(px(150.0))
                                                                         .px(px(5.0))
                                                                         .py(px(1.0))
                                                                         .rounded(px(4.0))
@@ -8639,25 +9173,19 @@ impl WorkspaceView {
                                                                         .child(format!("via {j}")),
                                                                 )
                                                             })
-                                                            .when(
-                                                                h.config
-                                                                    .ssh_password
-                                                                    .as_deref()
-                                                                    .is_some_and(|p| !p.is_empty()),
-                                                                |el| {
-                                                                    el.child(
-                                                                        div()
-                                                                            .flex_shrink_0()
-                                                                            .px(px(5.0))
-                                                                            .py(px(1.0))
-                                                                            .rounded(px(4.0))
-                                                                            .bg(rgb(t.sidebar_hover))
-                                                                            .text_size(px(9.5))
-                                                                            .text_color(rgb(t.text_dim))
-                                                                            .child(lang.pick("password", "密码")),
-                                                                    )
-                                                                },
-                                                            ),
+                                                            .when(has_any_pw, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .px(px(5.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded(px(4.0))
+                                                                        .bg(rgb(t.sidebar_hover))
+                                                                        .text_size(px(9.5))
+                                                                        .text_color(rgb(t.text_dim))
+                                                                        .child(lang.pick("password", "密码")),
+                                                                )
+                                                            }),
                                                     )
                                                     .child(
                                                         div()
@@ -8666,19 +9194,6 @@ impl WorkspaceView {
                                                             .text_color(rgb(t.text_dim))
                                                             .truncate()
                                                             .child(h.config.url.clone()),
-                                                    )
-                                                    .when_some(
-                                                        h.error.filter(|_| h.status != ConnStatus::Online),
-                                                        |el, err| {
-                                                            el.child(
-                                                                div()
-                                                                    .w_full()
-                                                                    .text_size(px(10.5))
-                                                                    .text_color(rgb(t.error))
-                                                                    .truncate()
-                                                                    .child(err),
-                                                            )
-                                                        },
                                                     ),
                                             )
                                             // Reorder up/down + Edit + Discover + Reconnect + Delete (uniform SVG icons + tooltips)
@@ -8754,13 +9269,14 @@ impl WorkspaceView {
                                                                 t,
                                                             ))
                                                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                            .on_click(cx.listener(move |this, _, w, cx| {
                                                                 if this.editing_host_id.as_deref() == Some(cfg_edit.id.as_str()) {
                                                                     this.editing_host_id = None;
+                                                                    this.host_form = None;
                                                                     this.add_host_error = None;
                                                                     cx.notify();
                                                                 } else {
-                                                                    this.start_edit_host(&cfg_edit, cx);
+                                                                    this.start_edit_host(&cfg_edit, w, cx);
                                                                 }
                                                             }))
                                                             .child(icon_edit(if is_editing { t.accent } else { t.text_dim }, 13.0)),
@@ -8783,10 +9299,11 @@ impl WorkspaceView {
                                                                     t,
                                                                 ))
                                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                .on_click(cx.listener(move |this, _, w, cx| {
                                                                     this.open_add_host_popup(
                                                                         AddHostPopupTab::Discover,
                                                                         Some(hid_disc.clone()),
+                                                                        w,
                                                                         cx,
                                                                     );
                                                                 }))
@@ -8837,6 +9354,7 @@ impl WorkspaceView {
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 if this.editing_host_id.as_deref() == Some(hid_rm.as_str()) {
                                                                     this.editing_host_id = None;
+                                                                    this.host_form = None;
                                                                 }
                                                                 if this.snapshots.iter().any(|h| {
                                                                     h.config.id == hid_rm && h.config.is_local_herdr_core()
@@ -8852,6 +9370,109 @@ impl WorkspaceView {
                                                     ),
                                             ),
                                     )
+                                    // Full multi-line scrollable SSH / connection error log box
+                                    .when_some(host_err, |el, err| {
+                                        let err_for_copy = err.clone();
+                                        let lines: Vec<String> = err
+                                            .lines()
+                                            .map(|l| l.to_string())
+                                            .collect();
+                                        let err_bg = rgba((t.error << 8) | if t.dark { 0x1A } else { 0x12 });
+                                        let err_border = rgba((t.error << 8) | if t.dark { 0x4A } else { 0x3D });
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .min_w(px(0.0))
+                                                .px(px(12.0))
+                                                .pb(px(9.0))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w(px(0.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(err_bg)
+                                                        .border_1()
+                                                        .border_color(err_border)
+                                                        .overflow_hidden()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .px(px(8.0))
+                                                                .py(px(4.0))
+                                                                .border_b_1()
+                                                                .border_color(err_border)
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap(px(6.0))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.0))
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(rgb(t.error))
+                                                                        .child(lang.pick("Connection Log", "连接错误日志")),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id(SharedString::from(format!("host-err-copy-{hid_err_copy}")))
+                                                                        .px(px(6.0))
+                                                                        .py(px(1.5))
+                                                                        .rounded(px(4.0))
+                                                                        .bg(rgb(t.pane_bg))
+                                                                        .border_1()
+                                                                        .border_color(err_border)
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(rgb(if err_copied { t.online } else { t.text_dim }))
+                                                                        .cursor_pointer()
+                                                                        .hover(move |s| s.text_color(rgb(t.text)))
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            cx.write_to_clipboard(ClipboardItem::new_string(err_for_copy.clone()));
+                                                                            this.copied_host_error_id = Some(hid_err_copy.clone());
+                                                                            cx.notify();
+                                                                            let expected = hid_err_copy.clone();
+                                                                            cx.spawn(async move |weak, cx| {
+                                                                                cx.background_executor().timer(Duration::from_secs(2)).await;
+                                                                                let _ = weak.update(cx, |this, cx| {
+                                                                                    if this.copied_host_error_id.as_deref() == Some(expected.as_str()) {
+                                                                                        this.copied_host_error_id = None;
+                                                                                        cx.notify();
+                                                                                    }
+                                                                                });
+                                                                            })
+                                                                            .detach();
+                                                                        }))
+                                                                        .child(if err_copied {
+                                                                            lang.pick("Copied ✓", "已复制 ✓")
+                                                                        } else {
+                                                                            lang.pick("Copy Log", "复制日志")
+                                                                        }),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!("host-err-log-{i}")))
+                                                                .w_full()
+                                                                .max_h(px(116.0))
+                                                                .overflow_y_scroll()
+                                                                .px(px(8.0))
+                                                                .py(px(6.0))
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(2.0))
+                                                                .font_family(mono_err)
+                                                                .text_size(px(10.5))
+                                                                .line_height(px(14.5))
+                                                                .text_color(rgb(t.error))
+                                                                .children(lines.into_iter().map(|line| {
+                                                                    div().w_full().min_w(px(0.0)).child(line)
+                                                                })),
+                                                        ),
+                                                ),
+                                        )
+                                    })
                                     // Inline Edit Host panel when editing this host
                                     .when(is_editing, |el| {
                                         el.child(
@@ -8867,6 +9488,8 @@ impl WorkspaceView {
                                         )
                                     })
                             })),
+                                    ),
+                            ),
                     )
                     .into_any_element()
             }
@@ -8890,6 +9513,7 @@ impl WorkspaceView {
                     this.language_dropdown_open = false;
                     this.add_host_popup = None;
                     this.editing_host_id = None;
+                    this.host_form = None;
                     this.add_host_error = None;
                     cx.notify();
                 }),
@@ -9008,6 +9632,7 @@ impl WorkspaceView {
                                         this.settings_open = None;
                                         this.add_host_popup = None;
                                         this.editing_host_id = None;
+                                        this.host_form = None;
                                         cx.notify();
                                     }))
                                     .child(lang.pick("Done", "完成")),
@@ -9027,16 +9652,24 @@ impl WorkspaceView {
             )
     }
 
-    /// Reusable compact host editor form (used both for inline Edit Host and inside the "+ Add ▾" popup).
+    /// Reusable host editor form (used both for inline Edit Host and inside the "+ Add ▾" popup),
+    /// backed by full cursor/selection/IME `TextInputView` fields and line-by-line multi-hop jump rows.
     fn render_host_form_fields(&self, is_edit: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let lang = self.lang();
-        let addr_active = self.add_host_focus_field == 0;
-        let lbl_active = self.add_host_focus_field == 1;
-        let jump_active = self.add_host_focus_field == 2;
-        let pw_active = self.add_host_focus_field == 3;
-        let pw_visible = self.add_host_password_visible;
         let add_backend = self.add_host_backend;
+        let Some(ref form) = self.host_form else {
+            return div().into_any_element();
+        };
+        let label_inp = form.label.clone();
+        let addr_inp = form.address.clone();
+        let pw_inp = form.password.clone();
+        let hops: Vec<(usize, u64, Entity<TextInputView>, Entity<TextInputView>)> = form
+            .hops
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| (idx, r.id, r.host.clone(), r.password.clone()))
+            .collect();
 
         div()
             .w_full()
@@ -9090,6 +9723,18 @@ impl WorkspaceView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.add_host_backend = bk;
                                             this.add_host_error = None;
+                                            if let Some(ref f) = this.host_form {
+                                                let lang = this.lang();
+                                                let ph: SharedString = if bk == HostBackend::HerdrCore {
+                                                    lang.pick("ssh://user@host, alias, or local://", "ssh://user@host、SSH 别名或 local://").into()
+                                                } else {
+                                                    lang.pick("ssh://user@host, Tailscale, HTTP, or local://", "ssh://user@host、Tailscale、HTTP 或 local://").into()
+                                                };
+                                                f.address.update(cx, |inp, cx| {
+                                                    inp.placeholder = ph;
+                                                    cx.notify();
+                                                });
+                                            }
                                             cx.notify();
                                         }))
                                         .child(lbl)
@@ -9097,185 +9742,118 @@ impl WorkspaceView {
                             ),
                     ),
             )
-            // Name / Label field
+            // Name / Label input
+            .child(label_inp)
+            // Address / URL input
+            .child(addr_inp)
+            // Target SSH Password input
+            .child(pw_inp)
+            // Line-by-line Multi-hop SSH Jump section (with optional per-hop password)
             .child(
                 div()
-                    .id(SharedString::from(format!("field-label-{is_edit}")))
                     .w_full()
                     .min_w(px(0.0))
-                    .overflow_hidden()
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .rounded(px(7.0))
-                    .bg(rgb(t.pane_bg))
+                    .p(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(rgba((t.sidebar_hover << 8) | if t.dark { 0x45 } else { 0x55 }))
                     .border_1()
-                    .border_color(rgb(if lbl_active { t.accent } else { t.border }))
+                    .border_color(rgb(t.border_subtle))
                     .flex()
-                    .items_center()
-                    .text_size(px(12.0))
-                    .text_color(rgb(if self.add_host_label.is_empty() { t.text_faint } else { t.text }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.add_host_focus_field = 1;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .child(if self.add_host_label.is_empty() {
-                                let ph = lang.pick("Name (optional)", "名称（可选）");
-                                if lbl_active { format!("▎{ph}") } else { ph.to_string() }
-                            } else if lbl_active {
-                                format!("{}▎", self.add_host_label)
-                            } else {
-                                self.add_host_label.clone()
-                            }),
-                    ),
-            )
-            // Address / URL field
-            .child(
-                div()
-                    .id(SharedString::from(format!("field-addr-{is_edit}")))
-                    .w_full()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .rounded(px(7.0))
-                    .bg(rgb(t.pane_bg))
-                    .border_1()
-                    .border_color(rgb(if addr_active { t.accent } else { t.border }))
-                    .flex()
-                    .items_center()
-                    .text_size(px(12.0))
-                    .text_color(rgb(if self.add_host_address.is_empty() { t.text_faint } else { t.text }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.add_host_focus_field = 0;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .child(if self.add_host_address.is_empty() {
-                                let ph = if add_backend == HostBackend::HerdrCore {
-                                    lang.pick("ssh://user@host, alias, or local://", "ssh://user@host、SSH 别名或 local://")
-                                } else {
-                                    lang.pick("ssh://user@host, Tailscale, HTTP, or local://", "ssh://user@host、Tailscale、HTTP 或 local://")
-                                };
-                                if addr_active { format!("▎{ph}") } else { ph.to_string() }
-                            } else if addr_active {
-                                format!("{}▎", self.add_host_address)
-                            } else {
-                                self.add_host_address.clone()
-                            }),
-                    ),
-            )
-            // Optional SSH Jump host (-J) field
-            .child(
-                div()
-                    .id(SharedString::from(format!("field-jump-{is_edit}")))
-                    .w_full()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .rounded(px(7.0))
-                    .bg(rgb(t.pane_bg))
-                    .border_1()
-                    .border_color(rgb(if jump_active { t.accent } else { t.border }))
-                    .flex()
-                    .items_center()
-                    .text_size(px(12.0))
-                    .text_color(rgb(if self.add_host_jump.is_empty() { t.text_faint } else { t.text }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.add_host_focus_field = 2;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .child(if self.add_host_jump.is_empty() {
-                                let ph = lang.pick(
-                                    "SSH Jump host (optional, e.g. user@bastion or hop1,hop2)",
-                                    "SSH 跳板机（可选，如 user@bastion 或 hop1,hop2）",
-                                );
-                                if jump_active { format!("▎{ph}") } else { ph.to_string() }
-                            } else if jump_active {
-                                format!("{}▎", self.add_host_jump)
-                            } else {
-                                self.add_host_jump.clone()
-                            }),
-                    ),
-            )
-            // Optional SSH Password field (masked with Show/Hide toggle)
-            .child(
-                div()
-                    .id(SharedString::from(format!("field-password-{is_edit}")))
-                    .w_full()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .h(px(30.0))
-                    .pl(px(10.0))
-                    .pr(px(6.0))
-                    .rounded(px(7.0))
-                    .bg(rgb(t.pane_bg))
-                    .border_1()
-                    .border_color(rgb(if pw_active { t.accent } else { t.border }))
-                    .flex()
-                    .items_center()
+                    .flex_col()
                     .gap(px(6.0))
-                    .text_size(px(12.0))
-                    .text_color(rgb(if self.add_host_password.is_empty() { t.text_faint } else { t.text }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.add_host_focus_field = 3;
-                        cx.notify();
-                    }))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .child(if self.add_host_password.is_empty() {
-                                let ph = lang.pick(
-                                    "SSH Password (optional, leave blank for key / agent)",
-                                    "SSH 密码（可选，留空则使用密钥 / agent）",
-                                );
-                                if pw_active { format!("▎{ph}") } else { ph.to_string() }
-                            } else {
-                                let shown = if pw_visible {
-                                    self.add_host_password.clone()
-                                } else {
-                                    "•".repeat(self.add_host_password.chars().count())
-                                };
-                                if pw_active { format!("{shown}▎") } else { shown }
-                            }),
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.text_dim))
+                                    .child(lang.pick(
+                                        "SSH Jump Hops (multi-hop)",
+                                        "SSH 跳板机（支持多级与逐级密码）",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("form-add-hop-{is_edit}")))
+                                    .px(px(8.0))
+                                    .py(px(2.5))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.accent))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.add_jump_hop_row(w, cx);
+                                    }))
+                                    .child(lang.pick("+ Add Hop", "+ 添加跳板")),
+                            ),
                     )
-                    .when(!self.add_host_password.is_empty(), |el| {
+                    .when(hops.is_empty(), |el| {
                         el.child(
                             div()
-                                .id(SharedString::from(format!("toggle-pw-vis-{is_edit}")))
-                                .flex_shrink_0()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
                                 .text_size(px(10.5))
-                                .text_color(rgb(t.text_dim))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(rgb(t.sidebar_hover)).text_color(rgb(t.text)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.add_host_password_visible = !this.add_host_password_visible;
-                                    cx.notify();
-                                }))
-                                .child(if pw_visible {
-                                    lang.pick("Hide", "隐藏")
-                                } else {
-                                    lang.pick("Show", "显示")
-                                }),
+                                .text_color(rgb(t.text_faint))
+                                .child(lang.pick(
+                                    "Direct connection — click \"+ Add Hop\" to chain bastion hosts",
+                                    "直连目标主机 — 点击「+ 添加跳板」按顺序添加一级或多级跳板机",
+                                )),
                         )
-                    }),
+                    })
+                    .children(hops.into_iter().map(|(idx, row_id, host_inp, pw_inp)| {
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(99.0))
+                                    .bg(rgba(t.accent_soft))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.accent))
+                                    .child(format!("{}", idx + 1)),
+                            )
+                            .child(div().flex_1().min_w(px(0.0)).child(host_inp))
+                            .child(div().w(px(148.0)).flex_shrink_0().child(pw_inp))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("hop-rm-{is_edit}-{row_id}")))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .tooltip(hover_tooltip(lang.pick("Remove Hop", "移除跳板"), None, t))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_jump_hop_row(row_id, cx);
+                                    }))
+                                    .child(icon_close(t.text_dim, 12.0)),
+                            )
+                    })),
             )
             .when_some(self.add_host_error.clone(), |el, err| {
                 el.child(div().w_full().text_size(px(11.0)).text_color(rgb(t.error)).child(err))
@@ -9302,13 +9880,7 @@ impl WorkspaceView {
                             .text_color(rgb(t.text_dim))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_edit {
-                                    this.editing_host_id = None;
-                                } else {
-                                    this.add_host_popup = None;
-                                }
-                                this.add_host_error = None;
-                                cx.notify();
+                                this.cancel_host_form(cx);
                             }))
                             .child(lang.pick("Cancel", "取消")),
                     )
@@ -9334,6 +9906,7 @@ impl WorkspaceView {
                             }),
                     ),
             )
+            .into_any_element()
     }
 
     /// Floating "+ Add ▾" popup menu inside Settings -> Hosts (Manual Add + Quick Actions + Discover Remotes).
@@ -9361,6 +9934,7 @@ impl WorkspaceView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.add_host_popup = None;
+                    this.host_form = None;
                     this.add_host_error = None;
                     cx.notify();
                 }),
@@ -9368,10 +9942,10 @@ impl WorkspaceView {
             .child(
                 div()
                     .absolute()
-                    .top(px(54.0))
-                    .right(px(20.0))
-                    .w(px(444.0))
-                    .max_h(px(430.0))
+                    .top(px(46.0))
+                    .right(px(18.0))
+                    .w(px(476.0))
+                    .max_h(px(456.0))
                     .rounded(px(12.0))
                     .bg(rgb(t.sidebar_bg))
                     .border_1()
@@ -9384,6 +9958,7 @@ impl WorkspaceView {
                     // Popup header tabs: Manual Add | Discover Remotes
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px(px(12.0))
                             .py(px(10.0))
                             .border_b_1()
@@ -9425,10 +10000,8 @@ impl WorkspaceView {
                                                 t.text_dim
                                             }))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.add_host_popup = Some(AddHostPopupTab::Manual);
-                                                this.add_host_focus_field = 0;
-                                                cx.notify();
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.open_add_host_popup(AddHostPopupTab::Manual, None, w, cx);
                                             }))
                                             .child(lang.pick("Manual Add", "手动添加")),
                                     )
@@ -9455,8 +10028,8 @@ impl WorkspaceView {
                                                 t.text_dim
                                             }))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open_add_host_popup(AddHostPopupTab::Discover, None, cx);
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.open_add_host_popup(AddHostPopupTab::Discover, None, w, cx);
                                             }))
                                             .child(lang.pick("Discover Remotes", "发现远端")),
                                     ),
@@ -9475,6 +10048,7 @@ impl WorkspaceView {
                                     .tooltip(hover_tooltip(lang.pick("Close", "关闭"), Some("Esc".into()), t))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.add_host_popup = None;
+                                        this.host_form = None;
                                         this.add_host_error = None;
                                         cx.notify();
                                     }))
@@ -9484,10 +10058,16 @@ impl WorkspaceView {
                     // Popup body
                     .child(match popup_tab {
                         AddHostPopupTab::Manual => div()
+                            .id("popup-manual-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .max_h(px(400.0))
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
                             .p(px(14.0))
                             .flex()
                             .flex_col()
-                            .gap(px(12.0))
+                            .gap(px(10.0))
                             // Quick add chips (Local herdr-core / Sync rex hosts)
                             .when(show_add_local_herdr || first_online_rex_host.is_some(), |el| {
                                 el.child(
@@ -11734,9 +12314,9 @@ impl Render for WorkspaceView {
                     div()
                         .flex_1()
                         .w_full()
-                        .px(px(10.0))
-                        .pb(px(10.0))
-                        .pt(px(6.0))
+                        .px(px(5.0))
+                        .pb(px(5.0))
+                        .pt(px(3.0))
                         .child(animated_body),
                 )
                 .into_any_element()
@@ -11752,10 +12332,8 @@ impl Render for WorkspaceView {
                             .h(px(42.0))
                             .w_full()
                             .pl(px(10.0))
-                            .window_control_area(WindowControlArea::Drag)
                             .flex()
                             .items_center()
-                            .justify_between()
                             .child(
                                 div()
                                     .flex()
@@ -11783,6 +12361,12 @@ impl Render for WorkspaceView {
                                                 .child(icon_sidebar(t.text_dim)),
                                         )
                                     }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .window_control_area(WindowControlArea::Drag),
                             )
                             .child(render_windows_caption_controls(is_maximized, t, lang)),
                     )
@@ -11894,20 +12478,14 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_, _: &menu::Minimize, w, _| w.minimize_window()))
             .on_action(cx.listener(|_, _: &menu::ZoomWindow, w, _| w.zoom_window()))
             .on_action(cx.listener(|_, _: &menu::ToggleFullscreen, w, _| w.toggle_fullscreen()))
-            .on_action(cx.listener(|this, _: &menu::CopyText, _, cx| {
+            .on_action(cx.listener(|this, _: &menu::CopyText, w, cx| {
                 if let Some(ref dlg) = this.rename_dialog {
                     let input = dlg.input.clone();
-                    input.update(cx, |inp, cx| {
-                        let range = inp.selection_range();
-                        let copied = if range.is_empty() {
-                            inp.text.clone()
-                        } else {
-                            inp.text[range].to_string()
-                        };
-                        if !copied.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copied));
-                        }
-                    });
+                    input.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
+                    return;
+                }
+                if let Some(input) = this.focused_host_form_input(w, cx) {
+                    input.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
                     return;
                 }
                 if let (Some(hid), Some(bid)) = (this.selected_host_id.clone(), this.focused_block_id.clone()) {
@@ -11916,18 +12494,14 @@ impl Render for WorkspaceView {
                     }
                 }
             }))
-            .on_action(cx.listener(|this, _: &menu::PasteText, _, cx| {
+            .on_action(cx.listener(|this, _: &menu::PasteText, w, cx| {
                 if let Some(ref dlg) = this.rename_dialog {
                     let input = dlg.input.clone();
-                    if let Some(item) = cx.read_from_clipboard() {
-                        if let Some(pasted) = item.text() {
-                            input.update(cx, |inp, cx| {
-                                inp.marked_text = None;
-                                inp.insert_text(&pasted);
-                                cx.notify();
-                            });
-                        }
-                    }
+                    input.update(cx, |inp, cx| inp.paste_from_clipboard(w, cx));
+                    return;
+                }
+                if let Some(input) = this.focused_host_form_input(w, cx) {
+                    input.update(cx, |inp, cx| inp.paste_from_clipboard(w, cx));
                     return;
                 }
                 if let (Some(hid), Some(bid)) = (this.selected_host_id.clone(), this.focused_block_id.clone()) {

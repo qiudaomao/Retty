@@ -590,7 +590,17 @@ impl TerminalView {
         }
         self.scroll_accum -= whole as f32;
 
-        if self.state.mouse_tracking() || self.state.is_alt_screen() {
+        if self.state.mouse_tracking() {
+            // Encode genuine mouse wheel events (button 4 = wheel up, button 5 = wheel down)
+            // directly via libghostty-vt so both Rex and herdr-core TUIs (Claude Code, OpenCode,
+            // Codex, tmux, vim, htop, terminal-browser) receive native SGR/X10/pixel wheel sequences
+            // instead of synthesized arrow keys.
+            let btn = if whole < 0 { 4 } else { 5 };
+            let count = whole.unsigned_abs().min(8);
+            for _ in 0..count {
+                self.send_mouse_to_terminal(0, btn, &event.modifiers, false, event.position);
+            }
+        } else if self.state.is_alt_screen() {
             let (_, _, col, row) = self.metrics.hit_test(event.position);
             let step = if whole < 0 { -1 } else { 1 };
             let count = whole.unsigned_abs().min(8);
@@ -967,8 +977,8 @@ impl Render for TerminalView {
                         );
                         let cell_w = (f32::from(sample.width) / 16.0).max(6.0);
                         let cell_h = (f32::from(font_size) * 1.40).ceil().max(12.0);
-                        let pad_x = 12.0f32;
-                        let pad_y = 4.0f32;
+                        let pad_x = 6.0f32;
+                        let pad_y = 2.0f32;
                         let avail_w = (f32::from(canvas_bounds.size.width) - pad_x * 2.0).max(cell_w);
                         let avail_h = (f32::from(canvas_bounds.size.height) - pad_y * 2.0).max(cell_h);
                         let fit_cols = (avail_w / cell_w).floor().clamp(4.0, 400.0) as u16;
