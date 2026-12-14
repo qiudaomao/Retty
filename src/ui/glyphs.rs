@@ -118,6 +118,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "shopify" => Some(GlyphSpec { name: "shopify", png: include_bytes!("../../assets/glyphs/rex_glyph_shopify.png"), colored: false, card_bg: Some(0x7AB55C), card_fg: Some(0xFFFFFF) }),
         "sleep" => Some(GlyphSpec { name: "sleep", png: include_bytes!("../../assets/glyphs/rex_glyph_sleep.png"), colored: false, card_bg: Some(0x3C3F8F), card_fg: Some(0xFFFFFF) }),
         "sqlite" => Some(GlyphSpec { name: "sqlite", png: include_bytes!("../../assets/glyphs/rex_glyph_sqlite.png"), colored: false, card_bg: Some(0x003B57), card_fg: Some(0xFFFFFF) }),
+        "ssh" => Some(GlyphSpec { name: "ssh", png: include_bytes!("../../assets/glyphs/rex_glyph_ssh.png"), colored: false, card_bg: Some(0x0D9488), card_fg: Some(0xFFFFFF) }),
         "stripe" => Some(GlyphSpec { name: "stripe", png: include_bytes!("../../assets/glyphs/rex_glyph_stripe.png"), colored: false, card_bg: Some(0x635BFF), card_fg: Some(0xFFFFFF) }),
         "swift" => Some(GlyphSpec { name: "swift", png: include_bytes!("../../assets/glyphs/rex_glyph_swift.png"), colored: false, card_bg: Some(0xF05138), card_fg: Some(0xFFFFFF) }),
         "tailscale" => Some(GlyphSpec { name: "tailscale", png: include_bytes!("../../assets/glyphs/rex_glyph_tailscale.png"), colored: false, card_bg: Some(0x242424), card_fg: Some(0xFFFFFF) }),
@@ -251,6 +252,16 @@ pub fn resolve_glyph_name(program: &str) -> Option<&'static str> {
     }
     if p == "leaf" || p.starts_with("leaf-") || p.starts_with("leafmc") {
         return Some("leaf");
+    }
+    if p == "ssh"
+        || p.starts_with("ssh-")
+        || p == "autossh"
+        || p == "sftp"
+        || p == "scp"
+        || p == "mosh"
+        || p == "mosh-client"
+    {
+        return Some("ssh");
     }
     if p == "cargo" || p.starts_with("cargo-") {
         return lookup_spec("cargo")
@@ -500,6 +511,7 @@ pub fn program_accent_color(program: &str, dark: bool, fallback_rgb: u32) -> u32
         "mistral" => Some(0xFA520F),
         "openclaw" => Some(0xE04444),
         "leaf" => Some(0x26C485),
+        "ssh" => Some(0x14B8A6),
         _ => None,
     };
     if let Some(c) = explicit {
@@ -1136,6 +1148,13 @@ mod tests {
         assert_eq!(resolve_glyph_name("leaf.exe"), Some("leaf"));
         assert_eq!(resolve_glyph_name("leaf-1.21.4"), Some("leaf"));
         assert_eq!(resolve_glyph_name("leafmc"), Some("leaf"));
+        assert_eq!(resolve_glyph_name("ssh"), Some("ssh"));
+        assert_eq!(resolve_glyph_name("ssh.exe"), Some("ssh"));
+        assert_eq!(resolve_glyph_name("/usr/bin/ssh"), Some("ssh"));
+        assert_eq!(resolve_glyph_name("autossh"), Some("ssh"));
+        assert_eq!(resolve_glyph_name("mosh-client"), Some("ssh"));
+        assert_eq!(resolve_glyph_name("sftp"), Some("ssh"));
+        assert_eq!(resolve_glyph_name("scp"), Some("ssh"));
         assert_eq!(resolve_glyph_name("hermes"), Some("hermes"));
         assert_eq!(resolve_glyph_name("hermes-agent"), Some("hermes"));
         assert_eq!(resolve_glyph_name("agy"), Some("antigravity"));
@@ -1144,7 +1163,7 @@ mod tests {
         assert!(is_agent_glyph("hermes"));
         assert_eq!(resolve_glyph_name("zsh"), Some("terminal"));
         assert_eq!(resolve_glyph_name("unknown-tool-xyz"), None);
-        for name in ["claude", "antigravity", "opencode", "codex", "gemini", "hermes", "neovim", "node", "python", "cargo", "rust", "leaf", "terminal", "btop", "docker"] {
+        for name in ["claude", "antigravity", "opencode", "codex", "gemini", "hermes", "neovim", "node", "python", "cargo", "rust", "leaf", "ssh", "terminal", "btop", "docker"] {
             let spec = lookup_spec(name).expect(name);
             assert!(cached_glyph_image(spec, spec.card_fg.unwrap_or(0xFFFFFF)).is_some(), "failed to decode {name}");
         }
