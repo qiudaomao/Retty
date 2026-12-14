@@ -369,6 +369,8 @@ pub enum HostCommand {
     CloseWindow { host_id: String, session_id: String, window_id: String },
     CloseSession { host_id: String, session_id: String },
     ZoomBlock { host_id: String, session_id: String, block_id: String },
+    FocusWindow { host_id: String, session_id: String, window_id: String },
+    FocusBlock { host_id: String, session_id: String, block_id: String },
     OwnBlock { host_id: String, session_id: String, block_id: String },
     TakeOverBlock { host_id: String, session_id: String, block_id: String, cols: u16, rows: u16, cell_w: u32, cell_h: u32 },
     ResizeBlock { host_id: String, session_id: String, block_id: String, cols: u16, rows: u16, cell_w: u32, cell_h: u32 },
@@ -2943,6 +2945,43 @@ impl Backend {
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call("session.zoom_block", Some(json!({ "session_id": session_id, "block_id": block_id })))
+                        .await;
+                }
+            }
+            HostCommand::FocusWindow { host_id, session_id, window_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    {
+                        let mut layout = rt.layout.lock().await;
+                        if let Some(sess) = layout.sessions.iter_mut().find(|s| s.session_id == session_id) {
+                            if sess.windows.iter().any(|w| w.window_id == window_id) {
+                                sess.active_window_id = Some(window_id);
+                            }
+                        }
+                    }
+                    self.sync_herdr_snapshot_ext(&host_id, &rt, true, false).await;
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let _ = c
+                        .call(
+                            "session.focus_window",
+                            Some(json!({ "session_id": session_id, "window_id": window_id })),
+                        )
+                        .await;
+                }
+            }
+            HostCommand::FocusBlock { host_id, session_id, block_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    rt.layout.lock().await.focus_block(&session_id, &block_id);
+                    self.sync_herdr_snapshot_ext(&host_id, &rt, true, false).await;
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let _ = c
+                        .call(
+                            "session.focus_block",
+                            Some(json!({ "session_id": session_id, "block_id": block_id })),
+                        )
                         .await;
                 }
             }

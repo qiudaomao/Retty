@@ -1641,6 +1641,10 @@ pub struct WorkspaceView {
     selected_window_id: Option<String>,
     hovered_tab_id: Option<String>,
     focused_block_id: Option<String>,
+    /// Per-session last selected tab `(host_id, session_id) -> window_id`.
+    session_selected_window: HashMap<(String, String), String>,
+    /// Per-tab last focused pane `(host_id, session_id, window_id) -> block_id`.
+    window_focused_block: HashMap<(String, String, String), String>,
 
     sidebar_open: bool,
     sidebar_anim_gen: usize,
@@ -1798,6 +1802,8 @@ impl WorkspaceView {
             selected_window_id: None,
             hovered_tab_id: None,
             focused_block_id: None,
+            session_selected_window: HashMap::new(),
+            window_focused_block: HashMap::new(),
             sidebar_open,
             sidebar_anim_gen: 0,
             collapsed_hosts: HashSet::new(),
@@ -3034,7 +3040,22 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn record_selection_memory(&mut self) {
+        if let (Some(hid), Some(sid), Some(wid)) = (
+            self.selected_host_id.clone(),
+            self.selected_session_id.clone(),
+            self.selected_window_id.clone(),
+        ) {
+            self.session_selected_window
+                .insert((hid.clone(), sid.clone()), wid.clone());
+            if let Some(bid) = self.focused_block_id.clone() {
+                self.window_focused_block.insert((hid, sid, wid), bid);
+            }
+        }
+    }
+
     fn persist_last_selection(&mut self) {
+        self.record_selection_memory();
         if self.config.last_host_id == self.selected_host_id
             && self.config.last_session_id == self.selected_session_id
             && self.config.last_window_id == self.selected_window_id
@@ -3170,6 +3191,7 @@ impl WorkspaceView {
         });
 
         if let Some((host, sid)) = valid {
+            let hid = host.config.id.clone();
             if let Some(v) = host.views.get(&sid) {
                 let win_valid = self
                     .selected_window_id
@@ -3177,13 +3199,36 @@ impl WorkspaceView {
                     .map(|wid| v.windows.iter().any(|w| w.window_id == wid))
                     .unwrap_or(false);
                 if !win_valid {
-                    let active_win = v
-                        .active_window_id
-                        .as_deref()
-                        .and_then(|aid| v.windows.iter().find(|w| w.window_id == aid))
+                    let remembered_wid = self
+                        .session_selected_window
+                        .get(&(hid.clone(), sid.clone()))
+                        .map(String::as_str);
+                    let active_win = remembered_wid
+                        .and_then(|rwid| v.windows.iter().find(|w| w.window_id == rwid))
+                        .or_else(|| {
+                            v.active_window_id
+                                .as_deref()
+                                .and_then(|aid| v.windows.iter().find(|w| w.window_id == aid))
+                        })
                         .or_else(|| v.windows.first());
-                    self.selected_window_id = active_win.map(|w| w.window_id.clone());
-                    self.focused_block_id = active_win.and_then(|w| representative_block(w, &host.blocks));
+                    let chosen_wid = active_win.map(|w| w.window_id.clone());
+                    let chosen_bid = active_win.and_then(|w| {
+                        let rbid = self
+                            .window_focused_block
+                            .get(&(hid.clone(), sid.clone(), w.window_id.clone()))
+                            .map(String::as_str);
+                        rbid.filter(|b| w.terminal_blocks().iter().any(|tb| tb.block_id == *b))
+                            .map(String::from)
+                            .or_else(|| {
+                                w.focused_block_id
+                                    .as_deref()
+                                    .filter(|b| w.terminal_blocks().iter().any(|tb| tb.block_id == *b))
+                                    .map(String::from)
+                            })
+                            .or_else(|| representative_block(w, &host.blocks))
+                    });
+                    self.selected_window_id = chosen_wid;
+                    self.focused_block_id = chosen_bid;
                     self.pending_terminal_focus = true;
                 } else if let Some(wid) = self.selected_window_id.as_deref() {
                     if let Some(w) = v.windows.iter().find(|w| w.window_id == wid) {
@@ -3193,12 +3238,26 @@ impl WorkspaceView {
                             .map(|bid| w.terminal_blocks().iter().any(|b| b.block_id == bid))
                             .unwrap_or(false);
                         if !block_valid {
-                            self.focused_block_id = representative_block(w, &host.blocks);
+                            let rbid = self
+                                .window_focused_block
+                                .get(&(hid.clone(), sid.clone(), wid.to_string()))
+                                .map(String::as_str);
+                            self.focused_block_id = rbid
+                                .filter(|b| w.terminal_blocks().iter().any(|tb| tb.block_id == *b))
+                                .map(String::from)
+                                .or_else(|| {
+                                    w.focused_block_id
+                                        .as_deref()
+                                        .filter(|b| w.terminal_blocks().iter().any(|tb| tb.block_id == *b))
+                                        .map(String::from)
+                                })
+                                .or_else(|| representative_block(w, &host.blocks));
                             self.pending_terminal_focus = true;
                         }
                     }
                 }
             }
+            self.record_selection_memory();
             return;
         }
 
@@ -3217,20 +3276,43 @@ impl WorkspaceView {
             if let Some(s) = h.sessions.first() {
                 let hid = h.config.id.clone();
                 let sid = s.session_id.clone();
+                let remembered_wid = self
+                    .session_selected_window
+                    .get(&(hid.clone(), sid.clone()))
+                    .map(String::as_str);
                 let view = h.views.get(&sid);
                 let active_win = view.and_then(|v| {
-                    v.active_window_id
-                        .as_deref()
-                        .and_then(|aid| v.windows.iter().find(|w| w.window_id == aid))
+                    remembered_wid
+                        .and_then(|rwid| v.windows.iter().find(|w| w.window_id == rwid))
+                        .or_else(|| {
+                            v.active_window_id
+                                .as_deref()
+                                .and_then(|aid| v.windows.iter().find(|w| w.window_id == aid))
+                        })
                         .or_else(|| v.windows.first())
                 });
                 let wid = active_win.map(|w| w.window_id.clone());
-                let bid = active_win.and_then(|w| representative_block(w, &h.blocks));
+                let bid = active_win.and_then(|w| {
+                    let rbid = self
+                        .window_focused_block
+                        .get(&(hid.clone(), sid.clone(), w.window_id.clone()))
+                        .map(String::as_str);
+                    rbid.filter(|b| w.terminal_blocks().iter().any(|tb| tb.block_id == *b))
+                        .map(String::from)
+                        .or_else(|| {
+                            w.focused_block_id
+                                .as_deref()
+                                .filter(|b| w.terminal_blocks().iter().any(|tb| tb.block_id == *b))
+                                .map(String::from)
+                        })
+                        .or_else(|| representative_block(w, &h.blocks))
+                });
                 self.selected_host_id = Some(hid);
                 self.selected_session_id = Some(sid);
                 self.selected_window_id = wid;
                 self.focused_block_id = bid;
                 self.pending_terminal_focus = true;
+                self.record_selection_memory();
                 self.own_active_window_blocks();
                 return;
             }
@@ -3275,21 +3357,48 @@ impl WorkspaceView {
     }
 
     fn select_session(&mut self, host_id: String, session_id: String, cx: &mut Context<Self>) {
+        self.record_selection_memory();
         self.pending_restore = None;
         self.selected_host_id = Some(host_id.clone());
         self.selected_session_id = Some(session_id.clone());
         let mut target_wid = None;
+        let mut target_bid = None;
+        let mut target_win_idx = None;
+        let remembered_wid = self
+            .session_selected_window
+            .get(&(host_id.clone(), session_id.clone()))
+            .cloned();
         if let Some(h) = self.snapshots.iter().find(|h| h.config.id == host_id) {
             let active_win = h.views.get(&session_id).and_then(|v| {
-                v.active_window_id
+                remembered_wid
                     .as_deref()
-                    .and_then(|aid| v.windows.iter().find(|w| w.window_id == aid))
-                    .or_else(|| v.windows.first())
+                    .and_then(|rwid| v.windows.iter().enumerate().find(|(_, w)| w.window_id == rwid))
+                    .or_else(|| {
+                        v.active_window_id
+                            .as_deref()
+                            .and_then(|aid| v.windows.iter().enumerate().find(|(_, w)| w.window_id == aid))
+                    })
+                    .or_else(|| v.windows.first().map(|w| (0, w)))
             });
-            target_wid = active_win.map(|w| w.window_id.clone());
-            self.selected_window_id = target_wid.clone();
-            self.focused_block_id = active_win.and_then(|w| representative_block(w, &h.blocks));
-            if let Some(win) = active_win {
+            if let Some((idx, win)) = active_win {
+                let wid = win.window_id.clone();
+                let remembered_bid = self
+                    .window_focused_block
+                    .get(&(host_id.clone(), session_id.clone(), wid.clone()))
+                    .map(String::as_str);
+                let bid = remembered_bid
+                    .filter(|b| win.terminal_blocks().iter().any(|tb| tb.block_id == *b))
+                    .map(String::from)
+                    .or_else(|| {
+                        win.focused_block_id
+                            .as_deref()
+                            .filter(|b| win.terminal_blocks().iter().any(|tb| tb.block_id == *b))
+                            .map(String::from)
+                    })
+                    .or_else(|| representative_block(win, &h.blocks));
+                target_win_idx = Some(idx);
+                target_wid = Some(wid);
+                target_bid = bid;
                 for blk in win.terminal_blocks() {
                     self.backend.mark_seen(&host_id, &blk.block_id);
                     self.backend.send(HostCommand::OwnBlock {
@@ -3300,6 +3409,24 @@ impl WorkspaceView {
                 }
             }
         }
+        self.selected_window_id = target_wid.clone();
+        self.focused_block_id = target_bid.clone();
+        if let Some(idx) = target_win_idx {
+            self.tab_scroll_handle.scroll_to_item(idx);
+        }
+        if let Some(ref bid) = target_bid {
+            self.backend.send(HostCommand::FocusBlock {
+                host_id: host_id.clone(),
+                session_id: session_id.clone(),
+                block_id: bid.clone(),
+            });
+        } else if let Some(ref wid) = target_wid {
+            self.backend.send(HostCommand::FocusWindow {
+                host_id: host_id.clone(),
+                session_id: session_id.clone(),
+                window_id: wid.clone(),
+            });
+        }
         self.pending_terminal_focus = true;
         self.persist_last_selection();
         self.invalidate_window_terminal_sizes(&host_id, &session_id, target_wid.as_deref(), cx);
@@ -3307,10 +3434,16 @@ impl WorkspaceView {
     }
 
     fn select_window(&mut self, window_id: String, cx: &mut Context<Self>) {
+        self.record_selection_memory();
         self.pending_restore = None;
         self.selected_window_id = Some(window_id.clone());
         self.pending_terminal_focus = true;
         if let (Some(hid), Some(sid)) = (self.selected_host_id.clone(), self.selected_session_id.clone()) {
+            let remembered_bid = self
+                .window_focused_block
+                .get(&(hid.clone(), sid.clone(), window_id.clone()))
+                .cloned();
+            let mut chosen_bid = None;
             if let Some(h) = self.snapshots.iter().find(|h| h.config.id == hid) {
                 if let Some(v) = h.views.get(&sid) {
                     if let Some((idx, win)) = v
@@ -3320,7 +3453,18 @@ impl WorkspaceView {
                         .find(|(_, w)| w.window_id == window_id)
                     {
                         self.tab_scroll_handle.scroll_to_item(idx);
-                        let bid = representative_block(win, &h.blocks);
+                        let bid = remembered_bid
+                            .as_deref()
+                            .filter(|b| win.terminal_blocks().iter().any(|tb| tb.block_id == *b))
+                            .map(String::from)
+                            .or_else(|| {
+                                win.focused_block_id
+                                    .as_deref()
+                                    .filter(|b| win.terminal_blocks().iter().any(|tb| tb.block_id == *b))
+                                    .map(String::from)
+                            })
+                            .or_else(|| representative_block(win, &h.blocks));
+                        chosen_bid = bid.clone();
                         self.focused_block_id = bid;
                         for blk in win.terminal_blocks() {
                             self.backend.mark_seen(&hid, &blk.block_id);
@@ -3332,6 +3476,19 @@ impl WorkspaceView {
                         }
                     }
                 }
+            }
+            if let Some(ref bid) = chosen_bid {
+                self.backend.send(HostCommand::FocusBlock {
+                    host_id: hid.clone(),
+                    session_id: sid.clone(),
+                    block_id: bid.clone(),
+                });
+            } else {
+                self.backend.send(HostCommand::FocusWindow {
+                    host_id: hid.clone(),
+                    session_id: sid.clone(),
+                    window_id: window_id.clone(),
+                });
             }
             self.persist_last_selection();
             self.invalidate_window_terminal_sizes(&hid, &sid, Some(&window_id), cx);
@@ -3348,6 +3505,11 @@ impl WorkspaceView {
         self.pending_terminal_focus = true;
         self.persist_last_selection();
         self.backend.mark_seen(&host_id, &block_id);
+        self.backend.send(HostCommand::FocusBlock {
+            host_id: host_id.clone(),
+            session_id: session_id.clone(),
+            block_id: block_id.clone(),
+        });
         self.backend.send(HostCommand::OwnBlock {
             host_id: host_id.clone(),
             session_id,
