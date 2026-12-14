@@ -39,10 +39,14 @@
   - **Local (`local://`)**: Auto-connects to the local Rex Unix socket (`~/Library/Application Support/rex/server.sock`) or `rex __internal dial-stdio` on Windows, and local `herdr-core` daemons.
   - **SSH (`ssh://user@host[:port]` or `~/.ssh/config` alias)**: Tunnels cleanly over OpenSSH with key / `ssh-agent` or optional password authentication, `ProxyJump`, Tailscale SSH, and `ControlMaster=auto` on macOS/Linux.
   - **HTTP / HTTPS / Tailscale**: Direct connection to `https://…` (with automatic `:7297` fallback) or `http://host:port`, plus one-click host sync from `rex hosts`.
+- **Git Worktree Management**:
+  - Lightweight right-aligned pane header badge displaying the current Git branch and worktree count across `local://`, `ssh://`, and `http(s)://` / `ws(s)://` (`rex` & `herdr-core`) hosts.
+  - Hovering the badge expands a compact worktree list that groups multiple panes sharing the same worktree for one-click switching, alongside quick **New Tab**, **Create Worktree**, and **Delete Worktree** actions.
+  - Top-bar Git Branches popover summarizes all detected Git repositories and worktrees across connected hosts with instant keyword filtering.
 - **Agent-First Ergonomics**:
   - Dedicated agent & toolchain icons (Claude, Codex, Gemini, Antigravity, OpenCode, Cargo/Rust, Python, Node, etc.) stacked cleanly on sessions and tabs.
   - Waiting / Activity (`Eye`) popover to jump straight to agents waiting for input across all hosts.
-  - Clipboard image & file paste (and drag-and-drop) with automatic local/remote upload so you can send screenshots and files directly to terminal agents.
+  - Native full-scrollback search (`⌘F` / `Ctrl+Shift+F` / `Alt+F`), double/triple-click word & line selection, clickable pane paths (`Copy Current Path`), and clipboard image/file drag-and-drop upload.
 - **Customizable & Cross-Platform**:
   - Built-in Action Menu (`⌘⇧P`) and Settings (`⌘,`) with **General** (language switcher: English / 中文, copy on select, GitHub Releases OTA updates with SHA-256 verification), **Appearance** (separate Light & Dark themes synced to terminal palette), **Shortcuts** (inline rebinding with conflict detection), and **Hosts** management.
   - Right-click context menus to rename sessions, tabs, and panes (with native IME support).
@@ -58,6 +62,8 @@
 | Switch to Tab 1–8 / Last | `⌘1`–`⌘9` | `Ctrl+1`–`Ctrl+9` | `Alt+1`–`Alt+9` |
 | Previous / Next Tab | `⌘⇧[` / `⌘⇧]` | `Ctrl+Shift+Tab` / `Ctrl+Tab` | `Alt+Shift+[` / `Alt+Shift+]` |
 | Split Pane Right / Down | `⌘D` / `⌘⇧D` | `Ctrl+Shift+D` / `Ctrl+Alt+D` | `Alt+D` / `Alt+Shift+D` |
+| Find in Terminal | `⌘F` | `Ctrl+Shift+F` / `Alt+F` | `Alt+F` / `Ctrl+Shift+F` |
+| Copy Current Path | `⌘⇧C` | `Ctrl+Alt+C` | `Alt+Shift+C` |
 | Clear Terminal & Scrollback | `⌘K` | `Ctrl+Shift+K` | `Alt+K` |
 | Close Pane / Close Tab | `⌘W` / `⌘⇧W` | `Ctrl+Shift+W` / `Ctrl+Alt+W` | `Alt+W` / `Alt+Shift+W` |
 | Copy / Paste | `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `Alt+C` / `Alt+V` (or `Ctrl+Shift+C/V`) |
