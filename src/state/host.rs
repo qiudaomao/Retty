@@ -1169,6 +1169,7 @@ impl Backend {
         let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let data = p.get("payload").cloned().unwrap_or_else(|| json!({}));
         let now = now_epoch_ms();
+        let mut probed_pwd: Option<String> = None;
         self.update_host(host_id, |h| {
             let meta = h.blocks.entry(bid.to_string()).or_insert_with(|| BlockMeta {
                 session_id: sid.to_string(),
@@ -1188,9 +1189,7 @@ impl Backend {
                         meta.last_activity_ms = meta.last_activity_ms.max(now);
                     }
                     if let Some(ref p) = next_pwd {
-                        if let Some(clean) = normalize_pwd_path(p) {
-                            self.schedule_git_probe(host_id, &clean, false);
-                        }
+                        probed_pwd = normalize_pwd_path(p);
                     }
                     meta.pwd = next_pwd;
                 }
@@ -1241,6 +1240,9 @@ impl Backend {
                 _ => {}
             }
         });
+        if let Some(cwd) = probed_pwd {
+            self.schedule_git_probe(host_id, &cwd, false);
+        }
     }
 
     fn spawn_refresh_clients(self: &Arc<Self>, host_id: String, client: ControlClient) {

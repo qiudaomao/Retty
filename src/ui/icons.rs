@@ -12,6 +12,8 @@ const SVG_SIDEBAR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16
 
 const SVG_EYE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8s2.4-4.2 6.5-4.2S14.5 8 14.5 8s-2.4 4.2-6.5 4.2S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.9"/></svg>"#;
 
+const SVG_GIT_BRANCH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><line x1="4.5" y1="3" x2="4.5" y2="10.7"/><circle cx="11.5" cy="4.5" r="1.8"/><circle cx="4.5" cy="12.5" r="1.8"/><path d="M11.5 6.3a5.2 5.2 0 0 1-7 4.4"/></svg>"#;
+
 const SVG_COMMAND: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6V4.25a1.75 1.75 0 1 0-1.75 1.75H6zm0 4v1.75a1.75 1.75 0 1 1-1.75-1.75H6zm4-4V4.25a1.75 1.75 0 1 1 1.75 1.75H10zm0 4v1.75a1.75 1.75 0 1 0 1.75-1.75H10zM6 6h4v4H6V6z"/></svg>"#;
 
 const SVG_PLUS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.6" stroke-linecap="round"><line x1="8" y1="3.2" x2="8" y2="12.8"/><line x1="3.2" y1="8" x2="12.8" y2="8"/></svg>"#;
@@ -73,6 +75,10 @@ pub fn icon_sidebar(color: u32) -> impl IntoElement {
 
 pub fn icon_eye(color: u32) -> impl IntoElement {
     svg_icon(SVG_EYE, 15.0, color)
+}
+
+pub fn icon_git_branch(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_GIT_BRANCH, size_px, color)
 }
 
 pub fn icon_command(color: u32) -> impl IntoElement {
