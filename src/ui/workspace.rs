@@ -3113,7 +3113,18 @@ impl WorkspaceView {
             return;
         }
 
-        for h in &self.snapshots {
+        // Prefer another session on the same host before jumping to a different host.
+        let preferred_host = self.selected_host_id.clone();
+        let host_iter = self
+            .snapshots
+            .iter()
+            .filter(|h| preferred_host.as_deref() == Some(h.config.id.as_str()))
+            .chain(
+                self.snapshots
+                    .iter()
+                    .filter(|h| preferred_host.as_deref() != Some(h.config.id.as_str())),
+            );
+        for h in host_iter {
             if let Some(s) = h.sessions.first() {
                 let hid = h.config.id.clone();
                 let sid = s.session_id.clone();
@@ -3135,6 +3146,9 @@ impl WorkspaceView {
                 return;
             }
         }
+        self.selected_session_id = None;
+        self.selected_window_id = None;
+        self.focused_block_id = None;
     }
 
     fn invalidate_window_terminal_sizes(
@@ -11493,6 +11507,7 @@ impl WorkspaceView {
         let est_h = match &menu.kind {
             ContextMenuKind::Pane { .. } => 210.0f32,
             ContextMenuKind::AppMenu => 154.0f32,
+            ContextMenuKind::Session { .. } => 124.0f32,
             _ => 84.0f32,
         };
         let x = f32::from(menu.position.x)
@@ -11644,8 +11659,8 @@ impl WorkspaceView {
             } => {
                 let hid_r = host_id.clone();
                 let sid_r = session_id.clone();
-                let hid_n = host_id;
-                let sid_n = session_id;
+                let hid_n = host_id.clone();
+                let sid_n = session_id.clone();
                 vec![
                     ctx_item(
                         "ctx-rename-sess",
@@ -11677,6 +11692,27 @@ impl WorkspaceView {
                                 host_id: hid_n.clone(),
                                 session_id: sid_n.clone(),
                                 anchor_block_id: this.focused_block_id.clone(),
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element(),
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(3.0))
+                        .bg(rgb(t.border_subtle))
+                        .into_any_element(),
+                    ctx_item(
+                        "ctx-close-sess",
+                        lang.pick("Close Session", "关闭会话"),
+                        true,
+                        t,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.backend.send(HostCommand::CloseSession {
+                                host_id: host_id.clone(),
+                                session_id: session_id.clone(),
                             });
                             cx.notify();
                         })),

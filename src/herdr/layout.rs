@@ -481,6 +481,20 @@ impl HerdrHostLayout {
         removed_blocks
     }
 
+    pub fn remove_session(&mut self, session_id: &str) -> Vec<String> {
+        let mut removed_blocks = Vec::new();
+        if let Some(pos) = self.sessions.iter().position(|s| s.session_id == session_id) {
+            let sess = self.sessions.remove(pos);
+            for win in sess.windows {
+                removed_blocks.extend(win.all_block_ids());
+            }
+        }
+        for bid in &removed_blocks {
+            self.block_owners.remove(bid);
+        }
+        removed_blocks
+    }
+
     pub fn toggle_zoom(&mut self, session_id: &str, block_id: &str) {
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.session_id == session_id) {
             for win in &mut sess.windows {
@@ -1098,5 +1112,32 @@ mod tests {
         assert_eq!(layout.sessions[0].windows.len(), 2);
         assert!(!layout.sessions[0].windows.iter().any(|w| w.contains_block("t109")));
         assert!(layout.sessions[1].windows[0].contains_block("t109"));
+    }
+
+    #[test]
+    fn remove_session_collects_all_blocks_and_cleans_owners() {
+        let mut layout = HerdrHostLayout::default();
+        let s1 = layout.add_session(Some("Work".into()), "t1".into());
+        let _w2 = layout.add_window(&s1, "t2".into()).unwrap();
+        let _fl = layout.add_floating_layer(&s1, None, "t3".into(), [0.1, 0.1, 0.5, 0.5]);
+        let s2 = layout.add_session(Some("Other".into()), "t4".into());
+        layout.set_block_owner("t1", "Retty (Mac · macOS)".into());
+        layout.set_block_owner("t4", "Retty (Win · Windows)".into());
+
+        let removed = layout.remove_session(&s1);
+        assert_eq!(removed.len(), 3);
+        assert!(removed.contains(&"t1".to_string()));
+        assert!(removed.contains(&"t2".to_string()));
+        assert!(removed.contains(&"t3".to_string()));
+        assert!(!layout.block_owners.contains_key("t1"));
+        assert!(layout.block_owners.contains_key("t4"));
+        assert_eq!(layout.sessions.len(), 1);
+        assert_eq!(layout.sessions[0].session_id, s2);
+
+        // Closing the last window in s2 also automatically removes s2
+        let w_last = layout.sessions[0].windows[0].window_id.clone();
+        let removed_last = layout.remove_window(&s2, &w_last);
+        assert_eq!(removed_last, vec!["t4".to_string()]);
+        assert!(layout.sessions.is_empty());
     }
 }

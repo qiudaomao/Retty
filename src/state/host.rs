@@ -247,6 +247,7 @@ pub enum HostCommand {
     SplitBlock { host_id: String, session_id: String, anchor_block_id: String, direction: String },
     CloseBlock { host_id: String, session_id: String, block_id: String },
     CloseWindow { host_id: String, session_id: String, window_id: String },
+    CloseSession { host_id: String, session_id: String },
     ZoomBlock { host_id: String, session_id: String, block_id: String },
     OwnBlock { host_id: String, session_id: String, block_id: String },
     TakeOverBlock { host_id: String, session_id: String, block_id: String, cols: u16, rows: u16, cell_w: u32, cell_h: u32 },
@@ -831,8 +832,15 @@ impl Backend {
                             {
                                 let v_clone = view.clone();
                                 let mut need_client_refresh = false;
+                                let mut became_empty = false;
                                 self.update_host(host_id, |h| {
-                                    if h.views.get(sid).map(|v| v.revision).unwrap_or(-1) < view.revision {
+                                    let prev = h.views.get(sid);
+                                    let prev_rev = prev.map(|v| v.revision).unwrap_or(-1);
+                                    let prev_had_windows = prev.is_some_and(|v| !v.windows.is_empty());
+                                    if prev_rev < view.revision {
+                                        if prev_had_windows && view.windows.is_empty() {
+                                            became_empty = true;
+                                        }
                                         for w in &view.windows {
                                             for b in w.blocks() {
                                                 if let Some(ref own) = b.owner {
@@ -847,10 +855,20 @@ impl Backend {
                                         h.views.insert(sid.to_string(), view);
                                     }
                                 });
-                                if need_client_refresh {
-                                    self.spawn_refresh_clients(host_id.to_string(), client.clone());
+                                if became_empty {
+                                    let c = client.clone();
+                                    let sid_owned = sid.to_string();
+                                    tokio::spawn(async move {
+                                        let _ = c
+                                            .call("session.destroy", Some(json!({ "session_id": sid_owned })))
+                                            .await;
+                                    });
+                                } else {
+                                    if need_client_refresh {
+                                        self.spawn_refresh_clients(host_id.to_string(), client.clone());
+                                    }
+                                    self.spawn_refresh_meta(host_id.to_string(), client.clone(), v_clone, false);
                                 }
-                                self.spawn_refresh_meta(host_id.to_string(), client.clone(), v_clone, false);
                             }
                         }
                     }
@@ -2472,6 +2490,31 @@ impl Backend {
                 if let Some(c) = self.client_for(&host_id).await {
                     let _ = c
                         .call("session.close_window", Some(json!({ "session_id": session_id, "window_id": window_id })))
+                        .await;
+                }
+            }
+            HostCommand::CloseSession { host_id, session_id } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    let blocks = rt.layout.lock().await.remove_session(&session_id);
+                    {
+                        let mut terms = rt.terminals.lock().await;
+                        for bid in &blocks {
+                            self.drop_terminal(&host_id, bid);
+                            terms.remove(bid);
+                        }
+                    }
+                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let client = rt.client.lock().await.clone();
+                    if let Some(c) = client {
+                        for bid in blocks {
+                            let _ = c.kill_and_rm(&bid).await;
+                        }
+                    }
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let _ = c
+                        .call("session.destroy", Some(json!({ "session_id": session_id })))
                         .await;
                 }
             }
