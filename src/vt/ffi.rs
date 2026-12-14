@@ -110,6 +110,9 @@ extern "C" {
     pub fn retty_term_reset(term: *mut c_void);
     pub fn retty_term_scroll_delta(term: *mut c_void, delta_lines: i32);
     pub fn retty_term_scroll_bottom(term: *mut c_void);
+    pub fn retty_term_is_render_held(term: *mut c_void) -> bool;
+    pub fn retty_term_render_hold_gen(term: *mut c_void) -> u64;
+    pub fn retty_term_release_render_hold(term: *mut c_void);
     pub fn retty_term_set_default_colors(term: *mut c_void, fg_rgb: u32, bg_rgb: u32, cursor_rgb: u32);
     pub fn retty_term_render(term: *mut c_void, out: *mut RettyFrame) -> bool;
     pub fn retty_term_copy_kitty_rgba(

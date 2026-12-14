@@ -687,7 +687,7 @@ impl TerminalView {
         }
         self.pending_resize = Some((cols, rows, cell_w, cell_h));
         self.resize_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(60)).await;
+            cx.background_executor().timer(Duration::from_millis(160)).await;
             let _ = this.update(cx, |view, _| {
                 if let Some((c, r, cw, ch)) = view.pending_resize.take() {
                     view.resize_task = None;

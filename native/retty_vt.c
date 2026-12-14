@@ -93,6 +93,10 @@ typedef struct {
     RettyImagePlacement* images;
     size_t images_len;
     size_t images_cap;
+
+    bool render_held;
+    bool render_hold_captured;
+    uint64_t render_hold_gen;
 } RettyTerm;
 
 // Rust-supplied PNG decoder callback for Kitty Graphics Protocol (f=100).
@@ -201,6 +205,21 @@ static bool append_image_placement(RettyTerm* term, const RettyImagePlacement* p
     return true;
 }
 
+static void on_render_hold(GhosttyTerminal terminal, void* userdata, bool held) {
+    RettyTerm* term = (RettyTerm*)userdata;
+    if (!term) return;
+    if (held) {
+        if (term->render && ghostty_render_state_update(term->render, terminal) == GHOSTTY_SUCCESS) {
+            term->render_hold_captured = true;
+            term->render_hold_gen++;
+        }
+        term->render_held = true;
+    } else {
+        term->render_held = false;
+        term->render_hold_captured = false;
+    }
+}
+
 static RettyTerm* wrap_terminal(GhosttyTerminal t, uint32_t scrollback_lines) {
     RettyTerm* term = (RettyTerm*)calloc(1, sizeof(RettyTerm));
     if (!term) return NULL;
@@ -214,6 +233,15 @@ static RettyTerm* wrap_terminal(GhosttyTerminal t, uint32_t scrollback_lines) {
     if (ghostty_render_state_row_iterator_new(NULL, &term->render_rows) != GHOSTTY_SUCCESS) term->render_rows = NULL;
     if (ghostty_render_state_row_cells_new(NULL, &term->render_cells) != GHOSTTY_SUCCESS) term->render_cells = NULL;
     if (ghostty_render_state_image_iterator_new(NULL, &term->render_images) != GHOSTTY_SUCCESS) term->render_images = NULL;
+    ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_USERDATA, term);
+    ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, (const void*)on_render_hold);
+    GhosttyTerminalModeConfig sync_cfg = {
+        .mode = GHOSTTY_MODE_SYNC_OUTPUT,
+        .value = false,
+    };
+    if (ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_MODE, &sync_cfg) == GHOSTTY_SUCCESS && sync_cfg.value) {
+        term->render_held = true;
+    }
     term->default_fg = (GhosttyColorRgb){230, 232, 238};
     term->default_bg = (GhosttyColorRgb){23, 24, 27};
     term->default_cursor = (GhosttyColorRgb){91, 155, 248};
@@ -239,7 +267,11 @@ void retty_term_free(RettyTerm* term) {
     if (term->render_cells) ghostty_render_state_row_cells_free(term->render_cells);
     if (term->render_rows) ghostty_render_state_row_iterator_free(term->render_rows);
     if (term->render) ghostty_render_state_free(term->render);
-    if (term->terminal) ghostty_terminal_free(term->terminal);
+    if (term->terminal) {
+        ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, NULL);
+        ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_USERDATA, NULL);
+        ghostty_terminal_free(term->terminal);
+    }
     free(term->cells);
     free(term->utf8);
     free(term->images);
@@ -263,6 +295,7 @@ void retty_term_reset(RettyTerm* term) {
 
 void retty_term_scroll_delta(RettyTerm* term, int32_t delta_lines) {
     if (!term || delta_lines == 0) return;
+    term->render_hold_captured = false;
     GhosttyTerminalScrollViewport sv = {
         .tag = GHOSTTY_SCROLL_VIEWPORT_DELTA,
         .value = {.delta = (intptr_t)delta_lines},
@@ -272,8 +305,32 @@ void retty_term_scroll_delta(RettyTerm* term, int32_t delta_lines) {
 
 void retty_term_scroll_bottom(RettyTerm* term) {
     if (!term) return;
+    term->render_hold_captured = false;
     GhosttyTerminalScrollViewport sv = {.tag = GHOSTTY_SCROLL_VIEWPORT_BOTTOM};
     ghostty_terminal_scroll_viewport(term->terminal, sv);
+}
+
+bool retty_term_is_render_held(RettyTerm* term) {
+    if (!term) return false;
+    return term->render_held;
+}
+
+uint64_t retty_term_render_hold_gen(RettyTerm* term) {
+    if (!term) return 0;
+    return term->render_hold_gen;
+}
+
+void retty_term_release_render_hold(RettyTerm* term) {
+    if (!term) return;
+    if (term->terminal) {
+        GhosttyTerminalModeConfig sync_cfg = {
+            .mode = GHOSTTY_MODE_SYNC_OUTPUT,
+            .value = false,
+        };
+        ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_MODE, &sync_cfg);
+    }
+    term->render_held = false;
+    term->render_hold_captured = false;
 }
 
 void retty_term_set_default_colors(RettyTerm* term, uint32_t fg_rgb, uint32_t bg_rgb, uint32_t cursor_rgb) {
@@ -301,7 +358,9 @@ static bool resolve_style_color(const RettyTerm* term, GhosttyStyleColor color, 
 
 bool retty_term_render(RettyTerm* term, RettyFrame* out) {
     if (!term || !out || !term->render || !term->render_rows || !term->render_cells) return false;
-    if (ghostty_render_state_update(term->render, term->terminal) != GHOSTTY_SUCCESS) return false;
+    if (!term->render_held || !term->render_hold_captured) {
+        if (ghostty_render_state_update(term->render, term->terminal) != GHOSTTY_SUCCESS) return false;
+    }
 
     uint16_t cols = 0, rows = 0;
     ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_COLS, &cols);

@@ -7,7 +7,10 @@ use crate::herdr::client::{HerdrClient, RETTY_LAYOUT_DOC_NAME};
 use crate::herdr::layout::HerdrHostLayout;
 use crate::herdr::protocol::{ChannelPacket, HcEventMsg, HcForeground, HcStatus, HcTerminal};
 use crate::rex::control::{local_peer_summary, ControlClient};
-use crate::rex::data::{run_block_stream, LiveTerminalState, StreamStatus};
+use crate::rex::data::{
+    run_block_stream, LiveTerminalState, RenderPacer, StreamStatus, STREAM_DRAIN_MAX_BYTES,
+    STREAM_DRAIN_MAX_PACKETS,
+};
 use crate::rex::upload::{
     sanitize_upload_filename, upload_to_rex_terminal, upload_via_ssh_fallback, UploadFile,
 };
@@ -4118,20 +4121,74 @@ async fn run_herdr_terminal_stream(
                 state.set_status(StreamStatus::Live);
 
                 let mut ended_cleanly = false;
+                let mut pacer = RenderPacer::new();
                 loop {
+                    let flush_deadline = pacer.next_deadline();
                     tokio::select! {
                         _ = cancel_rx.changed() => {
                             client.send_close(ch);
                             rt.attached_channels.lock().await.remove(&block_id);
                             return;
                         }
+                        _ = async {
+                            if let Some(dl) = flush_deadline {
+                                tokio::time::sleep_until(dl).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            pacer.on_tick(&state);
+                        }
                         pkt = attached.rx.recv() => {
                             match pkt {
                                 Some(ChannelPacket::Data(bytes)) => {
+                                    let mut drained_packets = 1usize;
+                                    let mut drained_bytes = bytes.len();
+                                    let mut pending_resize: Option<(u16, u16)> = None;
+                                    let mut stream_closed = false;
+
                                     if let Ok(mut vt) = state.vt.lock() {
                                         vt.write(&bytes);
+                                        while drained_packets < STREAM_DRAIN_MAX_PACKETS
+                                            && drained_bytes < STREAM_DRAIN_MAX_BYTES
+                                        {
+                                            match attached.rx.try_recv() {
+                                                Ok(ChannelPacket::Data(more)) => {
+                                                    drained_packets += 1;
+                                                    drained_bytes += more.len();
+                                                    vt.write(&more);
+                                                }
+                                                Ok(ChannelPacket::Resize { cols: c, rows: r }) => {
+                                                    pending_resize = Some((c, r));
+                                                    break;
+                                                }
+                                                Ok(ChannelPacket::Close(_)) => {
+                                                    stream_closed = true;
+                                                    break;
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                        if let Some((c, r)) = pending_resize {
+                                            let c = c.max(2);
+                                            let r = r.max(2);
+                                            if let Ok(mut rc) = state.remote_cols.lock() {
+                                                *rc = c;
+                                            }
+                                            if let Ok(mut rr) = state.remote_rows.lock() {
+                                                *rr = r;
+                                            }
+                                            let (cw, ch) = state.desired_cell_px();
+                                            vt.resize(c, r, cw, ch);
+                                        }
                                     }
-                                    state.rerender();
+
+                                    let force_flush = pending_resize.is_some() || stream_closed;
+                                    pacer.on_output(&state, force_flush);
+                                    if stream_closed {
+                                        ended_cleanly = true;
+                                        break;
+                                    }
                                 }
                                 Some(ChannelPacket::Resize { cols: c, rows: r }) => {
                                     let c = c.max(2);
@@ -4146,9 +4203,10 @@ async fn run_herdr_terminal_stream(
                                         let (cw, ch) = state.desired_cell_px();
                                         vt.resize(c, r, cw, ch);
                                     }
-                                    state.rerender();
+                                    pacer.on_output(&state, true);
                                 }
                                 Some(ChannelPacket::Close(_)) => {
+                                    pacer.on_output(&state, true);
                                     ended_cleanly = true;
                                     break;
                                 }

@@ -200,6 +200,18 @@ impl VtTerminal {
         unsafe { ffi::retty_term_scroll_bottom(self.ptr) };
     }
 
+    pub fn is_render_held(&self) -> bool {
+        unsafe { ffi::retty_term_is_render_held(self.ptr) }
+    }
+
+    pub fn render_hold_gen(&self) -> u64 {
+        unsafe { ffi::retty_term_render_hold_gen(self.ptr) }
+    }
+
+    pub fn release_render_hold(&mut self) {
+        unsafe { ffi::retty_term_release_render_hold(self.ptr) };
+    }
+
     pub fn set_default_colors(&mut self, fg_rgb: u32, bg_rgb: u32, cursor_rgb: u32) {
         unsafe { ffi::retty_term_set_default_colors(self.ptr, fg_rgb, bg_rgb, cursor_rgb) };
     }
@@ -465,5 +477,36 @@ mod tests {
         let after = term.render().expect("render after clear");
         assert_eq!(after.scrollback_rows, 0, "scrollback history should be cleared");
         assert!(after.plain_text().trim().is_empty(), "active screen should be cleared");
+    }
+
+    #[test]
+    fn synchronized_output_mode_2026_holds_pre_frame_until_release() {
+        let mut term = VtTerminal::new(40, 6).expect("create libghostty terminal");
+        term.write(b"BEFORE");
+        let f0 = term.render().expect("initial frame");
+        assert!(f0.plain_text().contains("BEFORE"));
+        assert!(!term.is_render_held());
+
+        // Enter DEC Mode 2026 and rewrite the screen: render() must keep the captured pre-hold frame
+        term.write(b"\x1b[?2026h\x1b[2J\x1b[HMIDDLE");
+        assert!(term.is_render_held());
+        assert_eq!(term.render_hold_gen(), 1);
+        let held = term.render().expect("held frame");
+        assert!(held.plain_text().contains("BEFORE"));
+        assert!(!held.plain_text().contains("MIDDLE"));
+
+        // Exit DEC Mode 2026: render() immediately shows the completed update
+        term.write(b"AFTER\x1b[?2026l");
+        assert!(!term.is_render_held());
+        let done = term.render().expect("post-hold frame");
+        assert!(done.plain_text().contains("MIDDLEAFTER"));
+
+        // Safety timeout release clears stuck Mode 2026
+        term.write(b"\x1b[?2026h\x1b[2J\x1b[HSTUCK");
+        assert!(term.is_render_held());
+        term.release_render_hold();
+        assert!(!term.is_render_held());
+        let released = term.render().expect("released frame");
+        assert!(released.plain_text().contains("STUCK"));
     }
 }
