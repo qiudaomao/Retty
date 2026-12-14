@@ -3890,8 +3890,8 @@ impl WorkspaceView {
         };
         let meta = host.blocks.get(&bid);
         let raw_path = meta
-            .and_then(|m| m.pwd.clone())
-            .filter(|s| !s.trim().is_empty())
+            .and_then(|m| m.pwd.as_deref())
+            .and_then(crate::state::host::normalize_pwd_path)
             .or_else(|| split_block_title_parts(None, meta).1);
         if let Some(path) = raw_path {
             self.copy_pane_path(&hid, &bid, path, cx);
@@ -8267,8 +8267,8 @@ impl WorkspaceView {
                                     )
                                     .when_some(subtitle_path, |el, p| {
                                         let copy_path = meta
-                                            .and_then(|m| m.pwd.clone())
-                                            .filter(|s| !s.trim().is_empty())
+                                            .and_then(|m| m.pwd.as_deref())
+                                            .and_then(crate::state::host::normalize_pwd_path)
                                             .unwrap_or_else(|| p.clone());
                                         let is_copied = self
                                             .copied_pane_path

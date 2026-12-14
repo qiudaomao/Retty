@@ -298,6 +298,8 @@ pub struct ProcessRef {
 pub struct ProcessResult {
     #[serde(default)]
     pub foreground: Option<ProcessRef>,
+    #[serde(default)]
+    pub child: Option<ProcessRef>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

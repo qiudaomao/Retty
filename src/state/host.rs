@@ -656,14 +656,26 @@ impl Backend {
             let Some(host) = snaps.iter().find(|h| h.config.id == host_id) else {
                 return;
             };
-            HostGitTarget::from_host(&host.config)
+            let rex_anchor = host
+                .blocks
+                .iter()
+                .find(|(_, m)| {
+                    m.pwd
+                        .as_deref()
+                        .and_then(normalize_pwd_path)
+                        .is_some_and(|p| normalize_path_key(&p) == norm_cwd)
+                        && !m.session_id.is_empty()
+                })
+                .or_else(|| host.blocks.iter().find(|(_, m)| !m.session_id.is_empty()))
+                .map(|(bid, m)| (m.session_id.clone(), bid.clone()));
+            HostGitTarget::from_host_with_rex_anchor(&host.config, &host.active_url, rex_anchor)
         };
         if matches!(target, HostGitTarget::Unsupported) {
             return;
         }
         let ttl = match target {
             HostGitTarget::Local => Duration::from_secs(12),
-            HostGitTarget::Ssh { .. } => Duration::from_secs(30),
+            HostGitTarget::Ssh { .. } | HostGitTarget::RexApi { .. } => Duration::from_secs(30),
             HostGitTarget::Unsupported => return,
         };
 
@@ -1401,6 +1413,20 @@ impl Backend {
                         meta.pwd = p.pwd;
                     }
                     if let Ok(pr) = proc_r {
+                        let proc_cwd = pr
+                            .foreground
+                            .as_ref()
+                            .and_then(|f| f.cwd.as_deref())
+                            .or_else(|| pr.child.as_ref().and_then(|c| c.cwd.as_deref()))
+                            .and_then(normalize_pwd_path);
+                        if probed_pwd.is_none() {
+                            if let Some(ref c) = proc_cwd {
+                                probed_pwd = Some(c.clone());
+                                if meta.pwd.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                                    meta.pwd = Some(c.clone());
+                                }
+                            }
+                        }
                         meta.process = pr.foreground.as_ref().map(|f| f.name.clone());
                         meta.invoked_path = pr.foreground.as_ref().and_then(|f| f.invoked_path.clone());
                         meta.argv0 = pr.foreground.as_ref().and_then(|f| f.argv0.clone());

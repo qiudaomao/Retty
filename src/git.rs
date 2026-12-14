@@ -1,8 +1,17 @@
-use crate::config::HostConfig;
+use crate::config::{HostBackend, HostConfig};
+use crate::rex::control::ControlClient;
+use crate::rex::protocol::{TicketResult, TERMINAL_CREATOR};
+use crate::rex::stream::{decode_reply, encode_hello, reject_reason_text, DataReply};
+use crate::rex::transport::connect_ws;
+use crate::rex::upload::BYTES_SUBPROTOCOL;
 use anyhow::{anyhow, Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::json;
 use std::process::Stdio;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
+use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitWorktree {
@@ -31,6 +40,11 @@ pub struct GitRepoWorktrees {
 pub enum HostGitTarget {
     Local,
     Ssh { authority_raw: String },
+    RexApi {
+        base_url: String,
+        session_id: String,
+        block_id: String,
+    },
     Unsupported,
 }
 
@@ -54,6 +68,32 @@ impl HostGitTarget {
                 return Self::Ssh {
                     authority_raw: rest.to_string(),
                 };
+            }
+        }
+        Self::Unsupported
+    }
+
+    /// Resolve a Git target for a host, falling back to Rex's built-in terminal filesystem RPC
+    /// (`list_dir` + `download_begin`) for `http(s)://` / `ws(s)://` Rex hosts where SSH isn't configured.
+    pub fn from_host_with_rex_anchor(
+        cfg: &HostConfig,
+        active_url: &str,
+        rex_anchor: Option<(String, String)>,
+    ) -> Self {
+        let base = Self::from_host(cfg);
+        if !matches!(base, Self::Unsupported) {
+            return base;
+        }
+        if cfg.backend == HostBackend::Rex {
+            let url = active_url.trim();
+            if !url.is_empty() {
+                if let Some((session_id, block_id)) = rex_anchor {
+                    return Self::RexApi {
+                        base_url: url.to_string(),
+                        session_id,
+                        block_id,
+                    };
+                }
             }
         }
         Self::Unsupported
@@ -300,6 +340,9 @@ fn shell_quote_windows(s: &str) -> String {
 async fn run_git_command(target: &HostGitTarget, cwd: &str, args: &[&str]) -> Result<(bool, String, String)> {
     match target {
         HostGitTarget::Unsupported => Err(anyhow!("Git worktree commands are not supported for this host type")),
+        HostGitTarget::RexApi { .. } => Err(anyhow!(
+            "Creating or deleting worktrees requires a local:// or ssh:// host connection"
+        )),
         HostGitTarget::Local => {
             let expanded = expand_local_cwd(cwd);
             let mut cmd = Command::new("git");
@@ -407,10 +450,445 @@ async fn run_git_command(target: &HostGitTarget, cwd: &str, args: &[&str]) -> Re
     }
 }
 
+/// Parse `.git/HEAD` content into `(branch_or_short_sha, is_detached)`.
+pub fn parse_git_head_content(content: &str) -> (String, bool) {
+    let trimmed = content.trim();
+    if let Some(ref_target) = trimmed.strip_prefix("ref:") {
+        let r = ref_target.trim();
+        let short = r.strip_prefix("refs/heads/").unwrap_or(r).to_string();
+        if !short.is_empty() {
+            return (short, false);
+        }
+    }
+    let short_sha: String = trimmed.chars().take(7).collect();
+    if short_sha.is_empty() {
+        ("HEAD".to_string(), true)
+    } else {
+        (short_sha, true)
+    }
+}
+
+fn join_remote_path(base: &str, child: &str) -> String {
+    let sep = if is_windows_path(base) && base.contains('\\') {
+        '\\'
+    } else {
+        '/'
+    };
+    let trimmed = base.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        format!("/{child}")
+    } else {
+        format!("{trimmed}{sep}{child}")
+    }
+}
+
+fn parent_remote_path(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return None;
+    }
+    let is_win = is_windows_path(trimmed);
+    let sep = if is_win && trimmed.contains('\\') { '\\' } else { '/' };
+    let mut cleaned = trimmed;
+    while cleaned.len() > 1 && cleaned.ends_with(['/', '\\']) {
+        if is_win && cleaned.len() == 3 && cleaned.as_bytes()[1] == b':' {
+            return None;
+        }
+        cleaned = &cleaned[..cleaned.len() - 1];
+    }
+    if is_win && cleaned.len() <= 2 {
+        return None;
+    }
+    let idx = cleaned.rfind(['/', '\\'])?;
+    if idx == 0 {
+        return Some("/".to_string());
+    }
+    if is_win && idx == 2 && cleaned.as_bytes()[1] == b':' {
+        return Some(format!("{}{sep}", &cleaned[..2]));
+    }
+    Some(cleaned[..idx].to_string())
+}
+
+fn resolve_remote_path(base: &str, rel_or_abs: &str) -> String {
+    let rel = rel_or_abs.trim();
+    if rel.starts_with('/') || is_windows_path(rel) {
+        return rel.to_string();
+    }
+    let is_win = is_windows_path(base);
+    let sep = if is_win && base.contains('\\') { '\\' } else { '/' };
+    let norm_base = base.replace('\\', "/");
+    let norm_rel = rel.replace('\\', "/");
+    let mut parts: Vec<String> = Vec::new();
+    let mut prefix = String::new();
+    let base_rest = if is_win && norm_base.len() >= 2 {
+        prefix = norm_base[..2].to_string();
+        norm_base[2..].trim_start_matches('/')
+    } else if norm_base.starts_with('/') {
+        prefix = "/".to_string();
+        norm_base.trim_start_matches('/')
+    } else {
+        norm_base.as_str()
+    };
+    for seg in base_rest.split('/').chain(norm_rel.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    let joined = parts.join(&sep.to_string());
+    if prefix == "/" {
+        format!("/{joined}")
+    } else if !prefix.is_empty() {
+        format!("{prefix}{sep}{joined}")
+    } else {
+        joined
+    }
+}
+
+#[derive(Deserialize)]
+struct RexListDirEntry {
+    name: String,
+    #[serde(default)]
+    file: bool,
+}
+
+#[derive(Deserialize)]
+struct RexListDirResult {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    entries: Vec<RexListDirEntry>,
+}
+
+async fn rex_list_dir(
+    client: &ControlClient,
+    session_id: &str,
+    block_id: &str,
+    path: &str,
+    files: bool,
+    prefix: Option<&str>,
+) -> Result<RexListDirResult> {
+    let method = format!("{TERMINAL_CREATOR}.list_dir");
+    let mut args = json!({
+        "path": path,
+        "files": files,
+    });
+    if let Some(p) = prefix {
+        args["prefix"] = json!(p);
+    }
+    timeout(
+        Duration::from_secs(8),
+        client.call_as::<RexListDirResult>(
+            &method,
+            Some(json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "args": args,
+            })),
+        ),
+    )
+    .await
+    .map_err(|_| anyhow!("rex list_dir timed out"))?
+}
+
+async fn rex_download_small_text(
+    client: &ControlClient,
+    base_url: &str,
+    session_id: &str,
+    block_id: &str,
+    path: &str,
+) -> Result<String> {
+    const MAX_GIT_META_BYTES: usize = 64 * 1024;
+    let method = format!("{TERMINAL_CREATOR}.download_begin");
+    let res: TicketResult = timeout(
+        Duration::from_secs(8),
+        client.call_as(
+            &method,
+            Some(json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "args": {
+                    "ref": format!("download:{}", uuid::Uuid::new_v4()),
+                    "path": path,
+                },
+            })),
+        ),
+    )
+    .await
+    .map_err(|_| anyhow!("rex download_begin timed out"))??;
+
+    let hello = encode_hello(&res.ticket)?;
+    let ws = timeout(
+        Duration::from_secs(8),
+        connect_ws(base_url, "/api/data", BYTES_SUBPROTOCOL),
+    )
+    .await
+    .map_err(|_| anyhow!("rex download ws connect timed out"))??;
+    let (mut sink, mut stream) = ws.split();
+    sink.send(Message::Binary(hello.into()))
+        .await
+        .context("send download HELLO")?;
+
+    let bytes = timeout(Duration::from_secs(8), async {
+        let mut welcomed = false;
+        let mut out = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item? {
+                Message::Binary(data) => {
+                    if !welcomed {
+                        match decode_reply(&data) {
+                            Some(DataReply::Welcome { .. }) => {
+                                welcomed = true;
+                                continue;
+                            }
+                            Some(DataReply::Reject { reason }) => {
+                                return Err(anyhow!(
+                                    "download rejected: {}",
+                                    reject_reason_text(reason)
+                                ));
+                            }
+                            None => continue,
+                        }
+                    }
+                    if data.is_empty() {
+                        break;
+                    }
+                    let take = (MAX_GIT_META_BYTES.saturating_sub(out.len())).min(data.len());
+                    out.extend_from_slice(&data[..take]);
+                    if out.len() >= MAX_GIT_META_BYTES {
+                        break;
+                    }
+                }
+                Message::Ping(d) => {
+                    let _ = sink.send(Message::Pong(d)).await;
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        let _ = sink.close().await;
+        Ok::<Vec<u8>, anyhow::Error>(out)
+    })
+    .await
+    .map_err(|_| anyhow!("rex download stream timed out"))??;
+
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Probe Git repo & worktrees directly via Rex API revision 13 (`list_dir` + `download_begin`),
+/// enabling branch/worktree discovery on `http(s)://` and `ws(s)://` Rex servers without SSH.
+async fn list_worktrees_via_rex_api(
+    base_url: &str,
+    session_id: &str,
+    block_id: &str,
+    cwd: &str,
+) -> Result<Option<GitRepoWorktrees>> {
+    const REX_GIT_API_REVISION: u32 = 13;
+    let (client, _ev_rx, _closed_rx) = timeout(
+        Duration::from_secs(8),
+        ControlClient::connect_with_revision(base_url, None, REX_GIT_API_REVISION),
+    )
+    .await
+    .map_err(|_| anyhow!("connect Rex rev-11 control timed out"))??;
+
+    let res = async {
+        timeout(
+            Duration::from_secs(8),
+            client.call("session.attach", Some(json!({ "session_id": session_id }))),
+        )
+        .await
+        .map_err(|_| anyhow!("session.attach timed out"))??;
+
+        let first = rex_list_dir(&client, session_id, block_id, cwd, true, Some(".git")).await?;
+        if first.status != "ok" {
+            return Ok(None);
+        }
+        let mut cur_dir = if first.path.trim().is_empty() {
+            cwd.trim().to_string()
+        } else {
+            first.path
+        };
+        let mut entries = first.entries;
+
+        let mut common_git_dir: Option<String> = None;
+        let mut main_wt_path: Option<String> = None;
+
+        for depth in 0..16 {
+            if depth > 0 {
+                let Some(parent) = parent_remote_path(&cur_dir) else {
+                    break;
+                };
+                cur_dir = parent;
+                let listed =
+                    rex_list_dir(&client, session_id, block_id, &cur_dir, true, Some(".git")).await;
+                match listed {
+                    Ok(r) if r.status == "ok" => {
+                        if !r.path.trim().is_empty() {
+                            cur_dir = r.path;
+                        }
+                        entries = r.entries;
+                    }
+                    _ => break,
+                }
+            }
+
+            if let Some(git_entry) = entries.iter().find(|e| e.name == ".git") {
+                if !git_entry.file {
+                    main_wt_path = Some(cur_dir.clone());
+                    common_git_dir = Some(join_remote_path(&cur_dir, ".git"));
+                    break;
+                } else {
+                    // Linked worktree (`.git` file pointing to `gitdir: ...`)
+                    let dotgit_path = join_remote_path(&cur_dir, ".git");
+                    if let Ok(content) =
+                        rex_download_small_text(&client, base_url, session_id, block_id, &dotgit_path)
+                            .await
+                    {
+                        if let Some(gd_raw) = content
+                            .lines()
+                            .find_map(|l| l.trim().strip_prefix("gitdir:"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let wt_git_dir = resolve_remote_path(&cur_dir, gd_raw);
+                            let commondir_path = join_remote_path(&wt_git_dir, "commondir");
+                            let common = match rex_download_small_text(
+                                &client,
+                                base_url,
+                                session_id,
+                                block_id,
+                                &commondir_path,
+                            )
+                            .await
+                            {
+                                Ok(cd) if !cd.trim().is_empty() => {
+                                    resolve_remote_path(&wt_git_dir, cd.trim())
+                                }
+                                _ => wt_git_dir.clone(),
+                            };
+                            if path_basename(&common) == ".git" {
+                                main_wt_path = parent_remote_path(&common);
+                            }
+                            common_git_dir = Some(common);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(common_git_dir) = common_git_dir else {
+            return Ok(None);
+        };
+
+        let mut worktrees: Vec<GitWorktree> = Vec::new();
+        if let Some(ref main_path) = main_wt_path {
+            let head_path = join_remote_path(&common_git_dir, "HEAD");
+            let head_txt =
+                rex_download_small_text(&client, base_url, session_id, block_id, &head_path)
+                    .await
+                    .unwrap_or_default();
+            let (branch, is_detached) = parse_git_head_content(&head_txt);
+            worktrees.push(GitWorktree {
+                path: main_path.clone(),
+                dir_name: path_basename(main_path),
+                branch,
+                is_main: true,
+                is_detached,
+            });
+        }
+
+        let wt_meta_root = join_remote_path(&common_git_dir, "worktrees");
+        if let Ok(wt_list) =
+            rex_list_dir(&client, session_id, block_id, &wt_meta_root, false, None).await
+        {
+            if wt_list.status == "ok" {
+                let mut subdirs: Vec<String> = wt_list
+                    .entries
+                    .into_iter()
+                    .filter(|e| !e.file && !e.name.is_empty())
+                    .map(|e| e.name)
+                    .collect();
+                subdirs.sort();
+                for name in subdirs {
+                    let meta_dir = join_remote_path(&wt_meta_root, &name);
+                    let gitdir_file = join_remote_path(&meta_dir, "gitdir");
+                    let Ok(gitdir_txt) = rex_download_small_text(
+                        &client,
+                        base_url,
+                        session_id,
+                        block_id,
+                        &gitdir_file,
+                    )
+                    .await
+                    else {
+                        continue;
+                    };
+                    let gd = gitdir_txt.trim();
+                    let wt_path = gd
+                        .strip_suffix("/.git")
+                        .or_else(|| gd.strip_suffix("\\.git"))
+                        .unwrap_or(gd)
+                        .trim();
+                    if wt_path.is_empty() {
+                        continue;
+                    }
+                    let head_file = join_remote_path(&meta_dir, "HEAD");
+                    let head_txt = rex_download_small_text(
+                        &client,
+                        base_url,
+                        session_id,
+                        block_id,
+                        &head_file,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    let (branch, is_detached) = parse_git_head_content(&head_txt);
+                    worktrees.push(GitWorktree {
+                        path: wt_path.to_string(),
+                        dir_name: path_basename(wt_path),
+                        branch,
+                        is_main: false,
+                        is_detached,
+                    });
+                }
+            }
+        }
+
+        if worktrees.is_empty() {
+            return Ok(None);
+        }
+        let repo_root = main_wt_path.unwrap_or_else(|| common_git_dir.clone());
+        let repo_name = path_basename(&repo_root);
+        Ok(Some(GitRepoWorktrees {
+            repo_root,
+            repo_name,
+            worktrees,
+        }))
+    }
+    .await;
+
+    client.close();
+    res
+}
+
 /// Query `git worktree list --porcelain` for `cwd`. Returns `Ok(None)` if `cwd` is not a git repo.
 pub async fn list_worktrees(target: &HostGitTarget, cwd: &str) -> Result<Option<GitRepoWorktrees>> {
     if cwd.trim().is_empty() || matches!(target, HostGitTarget::Unsupported) {
         return Ok(None);
+    }
+    if let HostGitTarget::RexApi {
+        base_url,
+        session_id,
+        block_id,
+    } = target
+    {
+        return list_worktrees_via_rex_api(base_url, session_id, block_id, cwd).await;
     }
     let (ok, stdout, _stderr) = run_git_command(target, cwd, &["worktree", "list", "--porcelain"]).await?;
     if !ok {
@@ -552,6 +1030,45 @@ detached
     }
 
     #[test]
+    fn parses_git_head_and_resolves_remote_paths() {
+        assert_eq!(
+            parse_git_head_content("ref: refs/heads/main\n"),
+            ("main".to_string(), false)
+        );
+        assert_eq!(
+            parse_git_head_content("ref: refs/heads/feat/worktree\r\n"),
+            ("feat/worktree".to_string(), false)
+        );
+        assert_eq!(
+            parse_git_head_content("865e90e01234567890abcdef\n"),
+            ("865e90e".to_string(), true)
+        );
+        assert_eq!(
+            parent_remote_path("/local/mnt/workspace2/sources/repo"),
+            Some("/local/mnt/workspace2/sources".to_string())
+        );
+        assert_eq!(parent_remote_path("/local"), Some("/".to_string()));
+        assert_eq!(parent_remote_path("/"), None);
+        assert_eq!(
+            parent_remote_path("D:\\dev\\Retty"),
+            Some("D:\\dev".to_string())
+        );
+        assert_eq!(
+            parent_remote_path("D:\\dev"),
+            Some("D:\\".to_string())
+        );
+        assert_eq!(parent_remote_path("D:\\"), None);
+        assert_eq!(
+            resolve_remote_path("/repo/.git/worktrees/wt1", "../.."),
+            "/repo/.git"
+        );
+        assert_eq!(
+            resolve_remote_path("D:\\dev\\Retty\\.git\\worktrees\\wt1", "../.."),
+            "D:\\dev\\Retty\\.git"
+        );
+    }
+
+    #[test]
     fn live_local_git_lists_current_repo_worktree() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let cwd = env!("CARGO_MANIFEST_DIR");
@@ -562,5 +1079,26 @@ detached
         assert_eq!(repo.repo_name, "Retty");
         assert!(!repo.worktrees.is_empty());
         assert!(match_worktree_for_cwd(&repo, cwd).is_some());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_rex_api_git_probe_env() {
+        let url = std::env::var("RETTY_TEST_REX_URL").expect("RETTY_TEST_REX_URL");
+        let sid = std::env::var("RETTY_TEST_REX_SESSION").expect("RETTY_TEST_REX_SESSION");
+        let bid = std::env::var("RETTY_TEST_REX_BLOCK").expect("RETTY_TEST_REX_BLOCK");
+        let cwd = std::env::var("RETTY_TEST_REX_CWD").expect("RETTY_TEST_REX_CWD");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let target = HostGitTarget::RexApi {
+            base_url: url,
+            session_id: sid,
+            block_id: bid,
+        };
+        let repo = rt
+            .block_on(list_worktrees(&target, &cwd))
+            .expect("list_worktrees RexApi ok")
+            .expect("git repo detected via RexApi");
+        println!("REX_API_REPO: {repo:?}");
+        assert!(!repo.worktrees.is_empty());
     }
 }
