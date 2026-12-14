@@ -3871,7 +3871,7 @@ impl WorkspaceView {
     fn schedule_close_pane_wt_menu(&self, expected_gen: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(180))
+                .timer(Duration::from_millis(240))
                 .await;
             let _ = this.update(cx, |v, cx| {
                 if let Some(ref st) = v.hovered_pane_wt_menu {
@@ -12865,7 +12865,7 @@ impl WorkspaceView {
         let x = f32::from(st.anchor.x)
             .min((f32::from(vp.width) - menu_w - 10.0).max(10.0))
             .max(10.0);
-        let y = (f32::from(st.anchor.y) - 1.0).max(8.0);
+        let y = f32::from(st.anchor.y).max(8.0);
         let max_scroll_h = (f32::from(vp.height) - y - 108.0).clamp(130.0, 380.0);
 
         let wt_total = repo.worktrees.len();
@@ -13195,17 +13195,19 @@ impl WorkspaceView {
 
         div()
             .id("pane-wt-hover-wrapper")
+            .occlude()
             .absolute()
             .left(px(x))
             .top(px(y))
             .pt(px(5.0))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.hover_pane_wt_menu(*hovered, cx);
             }))
             .child(
                 div()
                     .id("pane-wt-hover-card")
-                    .occlude()
                     .w(px(menu_w))
                     .rounded(px(11.0))
                     .bg(rgb(t.sidebar_bg))
@@ -13215,8 +13217,6 @@ impl WorkspaceView {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
                         div()
