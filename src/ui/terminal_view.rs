@@ -977,8 +977,8 @@ impl Render for TerminalView {
                         );
                         let cell_w = (f32::from(sample.width) / 16.0).max(6.0);
                         let cell_h = (f32::from(font_size) * 1.40).ceil().max(12.0);
-                        let pad_x = 6.0f32;
-                        let pad_y = 2.0f32;
+                        let pad_x = if cfg!(target_os = "macos") { 9.0f32 } else { 6.0f32 };
+                        let pad_y = if cfg!(target_os = "macos") { 3.0f32 } else { 2.0f32 };
                         let avail_w = (f32::from(canvas_bounds.size.width) - pad_x * 2.0).max(cell_w);
                         let avail_h = (f32::from(canvas_bounds.size.height) - pad_y * 2.0).max(cell_h);
                         let fit_cols = (avail_w / cell_w).floor().clamp(4.0, 400.0) as u16;

@@ -198,46 +198,54 @@ fn paint_notched_pane_surface(
     let shadow_layers: &[(f32, f32, u32)] = if is_floating {
         if is_dark {
             &[
-                (11.5, 8.5, 0x05),
-                (9.5, 7.0, 0x07),
-                (7.6, 5.6, 0x0A),
-                (5.8, 4.3, 0x0D),
-                (4.2, 3.1, 0x11),
-                (2.8, 2.2, 0x15),
-                (1.6, 1.4, 0x19),
-                (0.6, 0.9, 0x1E),
+                (8.5, 6.0, 0x05),
+                (6.8, 4.8, 0x07),
+                (5.0, 3.6, 0x0B),
+                (3.4, 2.5, 0x0F),
+                (2.0, 1.6, 0x14),
+                (0.8, 0.9, 0x1A),
             ]
         } else {
             &[
-                (11.5, 8.5, 0x02),
-                (9.5, 7.0, 0x03),
-                (7.6, 5.6, 0x04),
-                (5.8, 4.3, 0x06),
-                (4.2, 3.1, 0x07),
-                (2.8, 2.2, 0x09),
-                (1.6, 1.4, 0x0B),
-                (0.6, 0.9, 0x0E),
+                (8.5, 6.0, 0x02),
+                (6.8, 4.8, 0x03),
+                (5.0, 3.6, 0x04),
+                (3.4, 2.5, 0x06),
+                (2.0, 1.6, 0x08),
+                (0.8, 0.9, 0x0A),
+            ]
+        }
+    } else if cfg!(target_os = "macos") {
+        if is_dark {
+            &[
+                (4.2, 1.8, 0x03),
+                (3.0, 1.4, 0x05),
+                (2.0, 1.0, 0x07),
+                (1.1, 0.7, 0x0A),
+                (0.4, 0.5, 0x0D),
+            ]
+        } else {
+            &[
+                (4.2, 1.8, 0x02),
+                (3.0, 1.4, 0x03),
+                (2.0, 1.0, 0x04),
+                (1.1, 0.7, 0x05),
+                (0.4, 0.5, 0x07),
             ]
         }
     } else if is_dark {
         &[
-            (7.5, 3.4, 0x04),
-            (6.0, 2.8, 0x06),
-            (4.6, 2.2, 0x08),
-            (3.4, 1.8, 0x0B),
-            (2.3, 1.4, 0x0E),
-            (1.3, 1.1, 0x12),
-            (0.5, 0.8, 0x16),
+            (2.6, 1.2, 0x03),
+            (1.8, 0.9, 0x05),
+            (1.1, 0.6, 0x08),
+            (0.4, 0.4, 0x0B),
         ]
     } else {
         &[
-            (7.5, 3.6, 0x02),
-            (6.0, 2.9, 0x03),
-            (4.6, 2.3, 0x04),
-            (3.4, 1.8, 0x05),
-            (2.3, 1.4, 0x06),
-            (1.3, 1.1, 0x08),
-            (0.4, 0.8, 0x0B),
+            (2.6, 1.2, 0x02),
+            (1.8, 0.9, 0x03),
+            (1.1, 0.6, 0x04),
+            (0.4, 0.4, 0x06),
         ]
     };
 
@@ -6788,19 +6796,55 @@ impl WorkspaceView {
                     inset: false,
                 },
             ]
+        } else if cfg!(target_os = "macos") {
+            if t.dark {
+                vec![
+                    BoxShadow {
+                        color: rgba(0x00000020).into(),
+                        offset: point(px(0.0), px(1.5)),
+                        blur_radius: px(4.5),
+                        spread_radius: px(-1.0),
+                        inset: false,
+                    },
+                    BoxShadow {
+                        color: rgba(0x00000022).into(),
+                        offset: point(px(0.0), px(0.5)),
+                        blur_radius: px(1.5),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    },
+                ]
+            } else {
+                vec![
+                    BoxShadow {
+                        color: rgba(0x0000000C).into(),
+                        offset: point(px(0.0), px(1.5)),
+                        blur_radius: px(5.0),
+                        spread_radius: px(-1.0),
+                        inset: false,
+                    },
+                    BoxShadow {
+                        color: rgba(0x0000000A).into(),
+                        offset: point(px(0.0), px(0.5)),
+                        blur_radius: px(1.5),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    },
+                ]
+            }
         } else if t.dark {
             vec![
                 BoxShadow {
-                    color: rgba(0x00000032).into(),
-                    offset: point(px(0.0), px(2.0)),
-                    blur_radius: px(7.0),
+                    color: rgba(0x0000001C).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(3.0),
                     spread_radius: px(-1.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: rgba(0x00000036).into(),
-                    offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(2.0),
+                    color: rgba(0x0000001E).into(),
+                    offset: point(px(0.0), px(0.5)),
+                    blur_radius: px(1.0),
                     spread_radius: px(0.0),
                     inset: false,
                 },
@@ -6808,16 +6852,16 @@ impl WorkspaceView {
         } else {
             vec![
                 BoxShadow {
-                    color: rgba(0x00000012).into(),
-                    offset: point(px(0.0), px(2.5)),
-                    blur_radius: px(8.0),
+                    color: rgba(0x0000000A).into(),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(3.0),
                     spread_radius: px(-1.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: rgba(0x00000010).into(),
-                    offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(2.0),
+                    color: rgba(0x00000008).into(),
+                    offset: point(px(0.0), px(0.5)),
+                    blur_radius: px(1.0),
                     spread_radius: px(0.0),
                     inset: false,
                 },
@@ -7303,7 +7347,7 @@ impl WorkspaceView {
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .pb(px(2.0))
+                    .pb(px(if cfg!(target_os = "macos") { 3.0 } else { 2.0 }))
                     .rounded_b(px(PANE_CORNER_RADIUS))
                     .overflow_hidden()
                     .child(terminal_entity),
@@ -12314,9 +12358,9 @@ impl Render for WorkspaceView {
                     div()
                         .flex_1()
                         .w_full()
-                        .px(px(5.0))
-                        .pb(px(5.0))
-                        .pt(px(3.0))
+                        .px(px(if cfg!(target_os = "macos") { 8.0 } else { 5.0 }))
+                        .pb(px(if cfg!(target_os = "macos") { 8.0 } else { 5.0 }))
+                        .pt(px(if cfg!(target_os = "macos") { 5.0 } else { 3.0 }))
                         .child(animated_body),
                 )
                 .into_any_element()

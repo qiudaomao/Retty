@@ -541,7 +541,10 @@ pub fn maybe_run_askpass_helper() -> bool {
                     if let Some(ref p) = state_path {
                         let _ = std::fs::write(p, cursor.to_string());
                     }
-                    println!("{reply}");
+                    use std::io::Write;
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "{reply}");
+                    let _ = out.flush();
                     return true;
                 }
                 None => {
@@ -557,7 +560,10 @@ pub fn maybe_run_askpass_helper() -> bool {
         return false;
     };
     let reply = askpass_response_for_prompt(&prompt, &secret);
-    println!("{reply}");
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{reply}");
+    let _ = out.flush();
     true
 }
 
