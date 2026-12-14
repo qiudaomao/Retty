@@ -82,6 +82,10 @@ pub struct AttachedHerdrTerminal {
     pub rx: mpsc::UnboundedReceiver<ChannelPacket>,
 }
 
+/// Dedicated `herdr-core` document name used by Retty to sync Sessions, Tabs, Splits,
+/// Floating Layers, and custom labels across all connected Retty clients (macOS, Windows, Linux).
+pub const RETTY_LAYOUT_DOC_NAME: &str = "retty-layout";
+
 impl HerdrClient {
     /// Connect to a `herdr-core` daemon at `local://`, `unix:///path`, or `ssh://[user@]host[:port]`
     /// and complete the `hello {"framed": true, "generation": 1}` handshake.
@@ -486,6 +490,34 @@ impl HerdrClient {
 
     pub fn send_close(&self, channel: u32) {
         let _ = self.writer_tx.send(Frame::close(channel));
+    }
+
+    /// Read an opaque JSON document (`doc.get`) and its monotonic version (`0` if never written).
+    pub async fn doc_get(&self, name: &str) -> Result<(u64, Option<Value>)> {
+        let val = self.call("doc.get", json!({ "name": name })).await?;
+        let version = val.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+        let value = val.get("value").cloned().filter(|v| !v.is_null());
+        Ok((version, value))
+    }
+
+    /// Atomically write an opaque JSON document (`doc.set`) using optimistic concurrency on `version`.
+    /// Passing `Value::Null` deletes the document while retaining its version.
+    /// Returns the new document version on success.
+    pub async fn doc_set(&self, name: &str, version: u64, value: Value) -> Result<u64> {
+        let val = self
+            .call(
+                "doc.set",
+                json!({
+                    "name": name,
+                    "version": version,
+                    "value": value,
+                }),
+            )
+            .await?;
+        Ok(val
+            .get("version")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(version.saturating_add(1)))
     }
 }
 
@@ -947,6 +979,68 @@ mod tests {
 
         assert!(saw_marker, "expected libghostty-vt to render RETTY_HERDR_LOCAL_TEST_OK from herdr-core");
         assert!(saw_event, "expected live events for {addr} on herdr-core events.subscribe");
+    }
+
+    #[tokio::test]
+    async fn live_local_herdr_core_doc_set_broadcasts_doc_event_to_second_client() {
+        if !local_herdr_available() {
+            return;
+        }
+        let client_a = HerdrClient::connect("local://")
+            .await
+            .expect("connect client A");
+        let client_b = HerdrClient::connect("local://")
+            .await
+            .expect("connect client B");
+        let (_sub_b, mut ev_rx_b) = client_b.subscribe().await.expect("subscribe client B");
+
+        let doc_name = format!(
+            "retty-test-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let (v0, initial) = client_a.doc_get(&doc_name).await.expect("doc_get initial");
+        assert!(initial.is_none());
+
+        let payload = json!({
+            "sessions": [{ "session_id": "hc-s-sync", "label": "Synced Session" }]
+        });
+        let v1 = client_a
+            .doc_set(&doc_name, v0, payload.clone())
+            .await
+            .expect("doc_set from A");
+        assert!(v1 > v0);
+
+        // Client B should receive a live `"doc"` event on `events.subscribe`
+        let mut saw_doc_event = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(250), ev_rx_b.recv()).await {
+                Ok(Some(HcEventMsg::Event {
+                    event_type, data, ..
+                })) if event_type == "doc" => {
+                    let name_matches = data
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|n| n == doc_name)
+                        .unwrap_or(true);
+                    if name_matches {
+                        saw_doc_event = true;
+                        break;
+                    }
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+
+        // Client B reads back the exact synced payload via `doc.get`
+        let (vb, val_b) = client_b.doc_get(&doc_name).await.expect("doc_get from B");
+        // Clean up temporary test doc
+        let _ = client_a.doc_set(&doc_name, v1, Value::Null).await;
+
+        assert!(saw_doc_event, "expected Client B to receive live `doc` event");
+        assert_eq!(vb, v1);
+        assert_eq!(val_b, Some(payload));
     }
 
     #[cfg(unix)]

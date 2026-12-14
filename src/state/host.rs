@@ -3,7 +3,7 @@ use crate::config::{chain_jump_hosts, urls_to_try, AppConfig, HostBackend, HostC
 use crate::discovery::{
     discover_local_ssh_config, discovered_from_remote_ssh_config, DiscoveredRemote,
 };
-use crate::herdr::client::HerdrClient;
+use crate::herdr::client::{HerdrClient, RETTY_LAYOUT_DOC_NAME};
 use crate::herdr::layout::HerdrHostLayout;
 use crate::herdr::protocol::{ChannelPacket, HcEventMsg, HcForeground, HcStatus, HcTerminal};
 use crate::rex::control::ControlClient;
@@ -203,6 +203,11 @@ struct HerdrHostRuntime {
     /// While > 0, `sync_herdr_snapshot` defers `reconcile()` so `events.subscribe` `"created"` events
     /// can never prematurely dump a brand-new Session/Split terminal into `Default` as a tab.
     pending_creates: Arc<std::sync::atomic::AtomicUsize>,
+    /// Server-side `retty-layout` document sync state (via `herdr-core` `doc.get` / `doc.set`).
+    doc_name: String,
+    doc_version: Arc<Mutex<u64>>,
+    doc_supported: Arc<std::sync::atomic::AtomicBool>,
+    doc_lock: Arc<Mutex<()>>,
 }
 
 struct PendingCreateGuard(Arc<std::sync::atomic::AtomicUsize>);
@@ -947,12 +952,17 @@ impl Backend {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (reconnect_tx, mut reconnect_rx) = mpsc::unbounded_channel();
 
+        let enable_remote_doc = !host_id.starts_with("test-");
         let runtime = Arc::new(HerdrHostRuntime {
             client: Arc::new(Mutex::new(None)),
             layout: Arc::new(Mutex::new(HerdrHostLayout::load_for_host(&host_id))),
             terminals: Arc::new(Mutex::new(HashMap::new())),
             attached_channels: Arc::new(Mutex::new(HashMap::new())),
             pending_creates: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            doc_name: RETTY_LAYOUT_DOC_NAME.to_string(),
+            doc_version: Arc::new(Mutex::new(0)),
+            doc_supported: Arc::new(std::sync::atomic::AtomicBool::new(enable_remote_doc)),
+            doc_lock: Arc::new(Mutex::new(())),
         });
 
         let rh = self.running_hosts.clone();
@@ -993,7 +1003,10 @@ impl Backend {
                                         }
                                     }
                                 }
-                                b.sync_herdr_snapshot(&host_id, &runtime, true).await;
+                                let seeded_needed =
+                                    b.init_herdr_layout_from_server(&host_id, &client, &runtime).await;
+                                b.sync_herdr_snapshot_ext(&host_id, &runtime, true, seeded_needed)
+                                    .await;
 
                                 loop {
                                     tokio::select! {
@@ -1045,20 +1058,144 @@ impl Backend {
         });
     }
 
-    async fn apply_herdr_event(&self, host_id: &str, runtime: &HerdrHostRuntime, msg: HcEventMsg) {
+    /// Fetch the shared `retty-layout` document from `herdr-core` on initial connect.
+    /// Returns `true` if the server has no layout document yet (`version == 0, value == None`)
+    /// so the caller should seed the server with our reconciled local layout.
+    async fn init_herdr_layout_from_server(
+        &self,
+        host_id: &str,
+        client: &HerdrClient,
+        runtime: &Arc<HerdrHostRuntime>,
+    ) -> bool {
+        if !runtime.doc_supported.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let _guard = runtime.doc_lock.lock().await;
+        match client.doc_get(&runtime.doc_name).await {
+            Ok((ver, Some(val))) => {
+                *runtime.doc_version.lock().await = ver;
+                if let Ok(remote_layout) = serde_json::from_value::<HerdrHostLayout>(val) {
+                    *runtime.layout.lock().await = remote_layout.clone();
+                    remote_layout.save_for_host(host_id);
+                }
+                false
+            }
+            Ok((ver, None)) => {
+                *runtime.doc_version.lock().await = ver;
+                true
+            }
+            Err(_) => {
+                // Older herdr-core without `doc.get` support: fall back to local layout file only.
+                runtime
+                    .doc_supported
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Pull the latest shared `retty-layout` document from `herdr-core` (triggered by a remote `"doc"`
+    /// event or `"missed"` resync) and update our in-memory layout if the server version advanced.
+    async fn pull_herdr_layout_from_server(
+        &self,
+        host_id: &str,
+        runtime: &Arc<HerdrHostRuntime>,
+        event_version: Option<u64>,
+    ) -> bool {
+        if !runtime.doc_supported.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let client = match runtime.client.lock().await.clone() {
+            Some(c) => c,
+            None => return false,
+        };
+        let _guard = runtime.doc_lock.lock().await;
+        let cur_ver = *runtime.doc_version.lock().await;
+        if let Some(ev) = event_version {
+            if ev <= cur_ver {
+                return false;
+            }
+        }
+        match client.doc_get(&runtime.doc_name).await {
+            Ok((ver, Some(val))) => {
+                if ver > cur_ver {
+                    *runtime.doc_version.lock().await = ver;
+                    if let Ok(remote_layout) = serde_json::from_value::<HerdrHostLayout>(val) {
+                        *runtime.layout.lock().await = remote_layout.clone();
+                        remote_layout.save_for_host(host_id);
+                        return true;
+                    }
+                }
+            }
+            Ok((ver, None)) => {
+                if ver > cur_ver {
+                    *runtime.doc_version.lock().await = ver;
+                }
+            }
+            Err(_) => {}
+        }
+        false
+    }
+
+    /// Push our updated `HerdrHostLayout` to `herdr-core`'s `retty-layout` document so every other
+    /// connected Retty client immediately mirrors Sessions, Tabs, Splits, Floating Layers, and names.
+    async fn push_herdr_layout_to_server(
+        &self,
+        runtime: &Arc<HerdrHostRuntime>,
+        layout: &HerdrHostLayout,
+    ) {
+        if !runtime.doc_supported.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let client = match runtime.client.lock().await.clone() {
+            Some(c) => c,
+            None => return,
+        };
+        let Ok(val) = serde_json::to_value(layout) else {
+            return;
+        };
+        let _guard = runtime.doc_lock.lock().await;
+        let cur_ver = *runtime.doc_version.lock().await;
+        match client.doc_set(&runtime.doc_name, cur_ver, val.clone()).await {
+            Ok(new_ver) => {
+                *runtime.doc_version.lock().await = new_ver;
+            }
+            Err(err) => {
+                // Optimistic-concurrency conflict: refresh current server version and retry once.
+                if err.to_string().to_ascii_lowercase().contains("conflict") {
+                    if let Ok((latest_ver, _)) = client.doc_get(&runtime.doc_name).await {
+                        if let Ok(new_ver) = client.doc_set(&runtime.doc_name, latest_ver, val).await {
+                            *runtime.doc_version.lock().await = new_ver;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn apply_herdr_event(
+        self: &Arc<Self>,
+        host_id: &str,
+        runtime: &Arc<HerdrHostRuntime>,
+        msg: HcEventMsg,
+    ) {
         let mut dirty = false;
         let mut layout_changed = false;
+        let mut defer_created_sync = false;
         let mut newly_unseen: Option<String> = None;
         match msg {
             HcEventMsg::Heartbeat => return,
             HcEventMsg::Missed { terminals, .. } => {
-                let mut map = runtime.terminals.lock().await;
-                map.clear();
-                for t in terminals {
-                    if t.is_live() {
-                        map.insert(t.address.clone(), t);
+                {
+                    let mut map = runtime.terminals.lock().await;
+                    map.clear();
+                    for t in terminals {
+                        if t.is_live() {
+                            map.insert(t.address.clone(), t);
+                        }
                     }
                 }
+                let _ = self.pull_herdr_layout_from_server(host_id, runtime, None).await;
                 dirty = true;
                 layout_changed = true;
             }
@@ -1068,14 +1205,41 @@ impl Backend {
                 data,
                 ..
             } => {
+                if event_type == "doc" {
+                    let doc_name_matches = data
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|n| n == runtime.doc_name)
+                        .unwrap_or(true);
+                    if doc_name_matches {
+                        let ev_ver = data.get("version").and_then(|v| v.as_u64());
+                        if self.pull_herdr_layout_from_server(host_id, runtime, ev_ver).await {
+                            self.sync_herdr_snapshot_ext(host_id, runtime, true, false).await;
+                        }
+                    }
+                    return;
+                }
                 let mut map = runtime.terminals.lock().await;
                 match event_type.as_str() {
                     "created" => {
                         if let Ok(t) = serde_json::from_value::<HcTerminal>(data) {
                             if t.is_live() {
                                 map.insert(t.address.clone(), t);
-                                dirty = true;
-                                layout_changed = true;
+                                if runtime.doc_supported.load(std::sync::atomic::Ordering::Relaxed)
+                                    && runtime
+                                        .pending_creates
+                                        .load(std::sync::atomic::Ordering::SeqCst)
+                                        == 0
+                                {
+                                    // Another Retty client may have just created this terminal for a new
+                                    // Session / Tab / Split and is about to emit its `"doc"` layout update
+                                    // milliseconds later. Defer fallback reconcile briefly so we never
+                                    // flash a ghost tab in `Default` before adopting the real Session!
+                                    defer_created_sync = true;
+                                } else {
+                                    dirty = true;
+                                    layout_changed = true;
+                                }
                             }
                         }
                     }
@@ -1161,8 +1325,21 @@ impl Backend {
                 }
             }
         }
+        if defer_created_sync {
+            let b = self.clone();
+            let hid = host_id.to_string();
+            let rt = runtime.clone();
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(160)).await;
+                let _ = b.pull_herdr_layout_from_server(&hid, &rt, None).await;
+                b.sync_herdr_snapshot_ext(&hid, &rt, true, false).await;
+            });
+            return;
+        }
         if dirty {
-            self.sync_herdr_snapshot(host_id, runtime, layout_changed).await;
+            // Remote events update our local cache and UI, but NEVER overwrite the shared server doc.
+            self.sync_herdr_snapshot_ext(host_id, runtime, layout_changed, false)
+                .await;
             if let Some(addr) = newly_unseen {
                 self.update_host(host_id, |h| {
                     if let Some(meta) = h.blocks.get_mut(&addr) {
@@ -1173,7 +1350,23 @@ impl Backend {
         }
     }
 
-    async fn sync_herdr_snapshot(&self, host_id: &str, runtime: &HerdrHostRuntime, persist_layout: bool) {
+    async fn sync_herdr_snapshot(
+        &self,
+        host_id: &str,
+        runtime: &Arc<HerdrHostRuntime>,
+        persist_layout: bool,
+    ) {
+        self.sync_herdr_snapshot_ext(host_id, runtime, persist_layout, persist_layout)
+            .await;
+    }
+
+    async fn sync_herdr_snapshot_ext(
+        &self,
+        host_id: &str,
+        runtime: &Arc<HerdrHostRuntime>,
+        persist_local: bool,
+        push_remote_doc: bool,
+    ) {
         let terms_snapshot: Vec<HcTerminal> = {
             let map = runtime.terminals.lock().await;
             let mut list: Vec<HcTerminal> = map.values().filter(|t| t.is_live()).cloned().collect();
@@ -1184,12 +1377,16 @@ impl Backend {
 
         let defer_reconcile =
             runtime.pending_creates.load(std::sync::atomic::Ordering::SeqCst) > 0;
-        let (sessions, views, blocks) = {
+        let (sessions, views, blocks, layout_to_push) = {
             let mut layout = runtime.layout.lock().await;
+            let mut to_push = None;
             if !defer_reconcile {
                 layout.reconcile(&live_addrs);
-                if persist_layout {
+                if persist_local {
                     layout.save_for_host(host_id);
+                }
+                if push_remote_doc {
+                    to_push = Some(layout.clone());
                 }
             }
             let (sessions, views) = layout.to_rex_views();
@@ -1200,7 +1397,7 @@ impl Backend {
                     .unwrap_or_else(|| "hc-default".to_string());
                 blocks.insert(term.address.clone(), term.to_block_meta(&sid));
             }
-            (sessions, views, blocks)
+            (sessions, views, blocks, to_push)
         };
 
         self.update_host(host_id, |h| {
@@ -1216,6 +1413,10 @@ impl Backend {
             h.views = views;
             h.blocks = merged_blocks;
         });
+
+        if let Some(layout_snap) = layout_to_push {
+            self.push_herdr_layout_to_server(runtime, &layout_snap).await;
+        }
     }
 
     fn bump_host_terminals_gen(&self, host_id: &str) {
