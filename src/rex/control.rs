@@ -6,10 +6,68 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::{timeout, Duration};
 use tokio_tungstenite::tungstenite::Message;
+
+/// Short human-readable hostname of this machine (cached once, strips `.local`), reported in
+/// Rex `hello.client.label` and `herdr-core` peer ownership labels.
+pub fn local_machine_label() -> String {
+    static LABEL: OnceLock<String> = OnceLock::new();
+    LABEL
+        .get_or_init(|| {
+            let env_name = std::env::var("COMPUTERNAME")
+                .ok()
+                .or_else(|| std::env::var("HOSTNAME").ok())
+                .filter(|s| !s.trim().is_empty());
+            let raw = env_name.or_else(|| {
+                let mut cmd = std::process::Command::new("hostname");
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                cmd.output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+            let cleaned = raw
+                .unwrap_or_else(|| {
+                    if cfg!(target_os = "macos") {
+                        "Mac".into()
+                    } else if cfg!(target_os = "windows") {
+                        "Windows".into()
+                    } else {
+                        "Linux".into()
+                    }
+                })
+                .trim()
+                .trim_end_matches(".local")
+                .to_string();
+            cleaned
+        })
+        .clone()
+}
+
+/// Human-readable peer identity for this Retty instance (e.g. `Retty (zfu-PC · Windows)`).
+pub fn local_peer_summary() -> String {
+    let os = if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "windows") {
+        "Windows"
+    } else {
+        "Linux"
+    };
+    let host = local_machine_label();
+    if host.eq_ignore_ascii_case(os) || host.is_empty() {
+        format!("Retty ({os})")
+    } else {
+        format!("Retty ({host} · {os})")
+    }
+}
 
 type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>;
 
@@ -48,6 +106,7 @@ impl ControlClient {
                 "platform": if cfg!(target_os = "macos") { "macos" } else if cfg!(target_os = "windows") { "windows" } else { "linux" },
                 "name": "Retty",
                 "version": env!("CARGO_PKG_VERSION"),
+                "label": local_machine_label(),
             }
         });
         if let Some(tok) = reconnect_token {

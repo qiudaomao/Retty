@@ -16,6 +16,33 @@ pub struct SessionSummary {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+pub struct ClientInfo {
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ClientRecord {
+    pub client_id: String,
+    #[serde(default)]
+    pub info: Option<ClientInfo>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ClientListResult {
+    #[serde(default)]
+    pub clients: Vec<ClientRecord>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct SessionList {
     #[serde(default)]
     pub sessions: Vec<SessionSummary>,

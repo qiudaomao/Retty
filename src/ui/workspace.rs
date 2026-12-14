@@ -6661,7 +6661,13 @@ impl WorkspaceView {
         let title = block_title_with_label(raw_block_label.as_deref(), meta);
         let (pane_primary, subtitle_path) = split_block_title_parts(raw_block_label.as_deref(), meta);
 
+        let peer_owner = host.block_peer_owner_label(&sid, &bid);
         let terminal_entity = self.get_or_create_terminal(&hid, &sid, &bid, cx);
+        if terminal_entity.read(cx).peer_owner != peer_owner {
+            terminal_entity.update(cx, |tv, _| {
+                tv.peer_owner = peer_owner;
+            });
+        }
         let drag_pane = DragPane {
             host_id: hid.clone(),
             session_id: sid.clone(),

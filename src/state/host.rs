@@ -6,16 +6,17 @@ use crate::discovery::{
 use crate::herdr::client::{HerdrClient, RETTY_LAYOUT_DOC_NAME};
 use crate::herdr::layout::HerdrHostLayout;
 use crate::herdr::protocol::{ChannelPacket, HcEventMsg, HcForeground, HcStatus, HcTerminal};
-use crate::rex::control::ControlClient;
+use crate::rex::control::{local_peer_summary, ControlClient};
 use crate::rex::data::{run_block_stream, LiveTerminalState, StreamStatus};
 use crate::rex::upload::{
     sanitize_upload_filename, upload_to_rex_terminal, upload_via_ssh_fallback, UploadFile,
 };
 use crate::ui::theme::TerminalThemeSpec;
 use crate::rex::protocol::{
-    status_rank, AttachResult, BootstrapResult, ProcessResult, ProgramStatus, ProgramStatusList,
-    PwdResult, RemoteHostList, SessionList, SessionSummary, SessionView, TicketResult, TitleResult,
-    WindowView, SHELL_FLAVOR, TERMINAL_CREATOR, TERMINAL_SUBPROTOCOL,
+    status_rank, AttachResult, BootstrapResult, ClientListResult, ClientRecord, ProcessResult,
+    ProgramStatus, ProgramStatusList, PwdResult, RemoteHostList, SessionList, SessionSummary,
+    SessionView, TicketResult, TitleResult, WindowView, SHELL_FLAVOR, TERMINAL_CREATOR,
+    TERMINAL_SUBPROTOCOL,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -96,6 +97,54 @@ impl BlockMeta {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerClientInfo {
+    pub client_id: String,
+    pub name: Option<String>,
+    pub label: Option<String>,
+    pub platform: Option<String>,
+    pub kind: Option<String>,
+}
+
+impl PeerClientInfo {
+    pub fn from_record(rec: ClientRecord) -> Self {
+        let info = rec.info.unwrap_or_default();
+        Self {
+            client_id: rec.client_id,
+            name: info.name.filter(|s| !s.trim().is_empty()),
+            label: info.label.filter(|s| !s.trim().is_empty()),
+            platform: info.platform.filter(|s| !s.trim().is_empty()),
+            kind: info.kind.filter(|s| !s.trim().is_empty()),
+        }
+    }
+
+    /// Format a compact, human-readable peer label, e.g. `Retty (zfu-PC · Windows)` or `Rex (zfu-macbook-pro · macOS)`.
+    pub fn display_summary(&self) -> String {
+        let platform_pretty = self.platform.as_deref().map(|p| match p.to_ascii_lowercase().as_str() {
+            "macos" | "darwin" => "macOS",
+            "windows" | "win32" => "Windows",
+            "linux" => "Linux",
+            "ios" => "iOS",
+            "android" => "Android",
+            _ => p,
+        });
+        let app = self
+            .name
+            .as_deref()
+            .or_else(|| self.kind.as_deref().filter(|k| *k != "app"))
+            .unwrap_or("Client");
+        let label = self.label.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        match (label, platform_pretty) {
+            (Some(l), Some(p)) if !l.eq_ignore_ascii_case(p) && !l.eq_ignore_ascii_case(app) => {
+                format!("{app} ({l} · {p})")
+            }
+            (Some(l), _) if !l.eq_ignore_ascii_case(app) => format!("{app} ({l})"),
+            (_, Some(p)) => format!("{app} ({p})"),
+            _ => app.to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HostSnapshot {
     pub config: HostConfig,
@@ -105,6 +154,10 @@ pub struct HostSnapshot {
     pub sessions: Vec<SessionSummary>,
     pub views: HashMap<String, SessionView>,
     pub blocks: HashMap<String, BlockMeta>,
+    /// This Retty client's own ID on the host (Rex `client_id` or `herdr-core` peer summary).
+    pub self_client_id: Option<String>,
+    /// Connected peer clients reported by Rex `client.list` (`client_id -> PeerClientInfo`).
+    pub clients: HashMap<String, PeerClientInfo>,
 }
 
 impl HostSnapshot {
@@ -118,7 +171,35 @@ impl HostSnapshot {
             sessions: Vec::new(),
             views: HashMap::new(),
             blocks: HashMap::new(),
+            self_client_id: None,
+            clients: HashMap::new(),
         }
+    }
+
+    /// Resolve a human-readable label for the OTHER client that currently owns `block_id`'s size.
+    /// Returns `None` if this client owns it or no owner is recorded.
+    pub fn block_peer_owner_label(&self, session_id: &str, block_id: &str) -> Option<String> {
+        let view = self.views.get(session_id)?;
+        let owner = view
+            .windows
+            .iter()
+            .flat_map(|w| w.blocks())
+            .find(|b| b.block_id == block_id)
+            .and_then(|b| b.owner.as_deref())?;
+        if owner.is_empty() {
+            return None;
+        }
+        if self.self_client_id.as_deref() == Some(owner) {
+            return None;
+        }
+        if let Some(peer) = self.clients.get(owner) {
+            return Some(peer.display_summary());
+        }
+        if !owner.starts_with("client:") {
+            // `herdr-core` stores human-readable peer labels directly in `block_owners`.
+            return Some(owner.to_string());
+        }
+        None
     }
 }
 
@@ -583,12 +664,15 @@ impl Backend {
                                     .map(|a| (a.session.session_id.clone(), a.view.clone()))
                                     .collect();
                                 let view_list: Vec<SessionView> = views.values().cloned().collect();
+                                let self_cid = client.welcome.client_id.clone();
                                 b.update_host(&host_id, |h| {
                                     h.status = ConnStatus::Online;
                                     h.error = None;
+                                    h.self_client_id = self_cid;
                                     h.sessions = sessions;
                                     h.views = views;
                                 });
+                                b.spawn_refresh_clients(host_id.clone(), client.clone());
                                 b.bump_host_terminals_gen(&host_id);
                                 for v in view_list {
                                     b.spawn_refresh_meta(host_id.clone(), client.clone(), v, true);
@@ -723,6 +807,9 @@ impl Backend {
                     });
                 }
             }
+            "client_connected" | "client_disconnected" | "client_updated" | "client_label_changed" => {
+                self.spawn_refresh_clients(host_id.to_string(), client.clone());
+            }
             "session_event" => {
                 let Some(sid) = payload.get("session_id").and_then(|v| v.as_str()) else { return };
                 let Some(inner) = payload.get("event") else { return };
@@ -743,11 +830,26 @@ impl Backend {
                                 .await
                             {
                                 let v_clone = view.clone();
+                                let mut need_client_refresh = false;
                                 self.update_host(host_id, |h| {
                                     if h.views.get(sid).map(|v| v.revision).unwrap_or(-1) < view.revision {
+                                        for w in &view.windows {
+                                            for b in w.blocks() {
+                                                if let Some(ref own) = b.owner {
+                                                    if h.self_client_id.as_deref() != Some(own.as_str())
+                                                        && !h.clients.contains_key(own)
+                                                    {
+                                                        need_client_refresh = true;
+                                                    }
+                                                }
+                                            }
+                                        }
                                         h.views.insert(sid.to_string(), view);
                                     }
                                 });
+                                if need_client_refresh {
+                                    self.spawn_refresh_clients(host_id.to_string(), client.clone());
+                                }
                                 self.spawn_refresh_meta(host_id.to_string(), client.clone(), v_clone, false);
                             }
                         }
@@ -854,6 +956,25 @@ impl Backend {
                     }
                 }
                 _ => {}
+            }
+        });
+    }
+
+    fn spawn_refresh_clients(self: &Arc<Self>, host_id: String, client: ControlClient) {
+        let b = self.clone();
+        self.rt.spawn(async move {
+            if let Ok(list) = client.call_as::<ClientListResult>("client.list", None).await {
+                let map: HashMap<String, PeerClientInfo> = list
+                    .clients
+                    .into_iter()
+                    .map(|rec| {
+                        let id = rec.client_id.clone();
+                        (id, PeerClientInfo::from_record(rec))
+                    })
+                    .collect();
+                b.update_host(&host_id, |h| {
+                    h.clients = map;
+                });
             }
         });
     }
@@ -1409,6 +1530,7 @@ impl Backend {
             }
             h.status = ConnStatus::Online;
             h.error = None;
+            h.self_client_id = Some(local_peer_summary());
             h.sessions = sessions;
             h.views = views;
             h.blocks = merged_blocks;
@@ -1920,7 +2042,11 @@ impl Backend {
                                 }
                                 let addr = term.address.clone();
                                 rt.terminals.lock().await.insert(addr.clone(), term);
-                                rt.layout.lock().await.add_session(label, addr);
+                                {
+                                    let mut layout = rt.layout.lock().await;
+                                    layout.add_session(label, addr.clone());
+                                    layout.set_block_owner(&addr, local_peer_summary());
+                                }
                                 drop(guard);
                                 self.sync_herdr_snapshot(&host_id, &rt, true).await;
                             }
@@ -1966,8 +2092,9 @@ impl Backend {
                                 rt.terminals.lock().await.insert(addr.clone(), term);
                                 let mut layout = rt.layout.lock().await;
                                 if layout.add_window(&session_id, addr.clone()).is_none() {
-                                    layout.add_session(None, addr);
+                                    layout.add_session(None, addr.clone());
                                 }
+                                layout.set_block_owner(&addr, local_peer_summary());
                                 drop(layout);
                                 drop(guard);
                                 self.sync_herdr_snapshot(&host_id, &rt, true).await;
@@ -2031,8 +2158,9 @@ impl Backend {
                                     .add_floating_layer(&session_id, window_id.as_deref(), addr.clone(), bounds)
                                     .is_none()
                                 {
-                                    layout.add_session(None, addr);
+                                    layout.add_session(None, addr.clone());
                                 }
+                                layout.set_block_owner(&addr, local_peer_summary());
                                 drop(layout);
                                 drop(guard);
                                 self.sync_herdr_snapshot(&host_id, &rt, true).await;
@@ -2268,10 +2396,11 @@ impl Backend {
                                 }
                                 let addr = term.address.clone();
                                 rt.terminals.lock().await.insert(addr.clone(), term);
-                                rt.layout
-                                    .lock()
-                                    .await
-                                    .split_block(&session_id, &anchor_block_id, addr, &direction);
+                                {
+                                    let mut layout = rt.layout.lock().await;
+                                    layout.split_block(&session_id, &anchor_block_id, addr.clone(), &direction);
+                                    layout.set_block_owner(&addr, local_peer_summary());
+                                }
                                 drop(guard);
                                 self.sync_herdr_snapshot(&host_id, &rt, true).await;
                             }
@@ -2403,6 +2532,14 @@ impl Backend {
                     state.set_desired_cell_px(cell_w, cell_h);
                 }
                 if let Some(rt) = self.herdr_for(&host_id).await {
+                    let owner_changed = rt
+                        .layout
+                        .lock()
+                        .await
+                        .set_block_owner(&block_id, local_peer_summary());
+                    if owner_changed {
+                        self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    }
                     let client = rt.client.lock().await.clone();
                     let ch = rt.attached_channels.lock().await.get(&block_id).copied();
                     if let (Some(c), Some(ch)) = (client, ch) {
@@ -2472,6 +2609,14 @@ impl Backend {
                     let ch = rt.attached_channels.lock().await.get(&block_id).copied();
                     if let (Some(c), Some(ch)) = (client, ch) {
                         c.send_resize(ch, cols, rows);
+                        let owner_changed = rt
+                            .layout
+                            .lock()
+                            .await
+                            .set_block_owner(&block_id, local_peer_summary());
+                        if owner_changed {
+                            self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                        }
                     }
                     // Resize local libghostty-vt immediately so rendering matches without lag
                     if let Some(state) = self.terminal_state(&host_id, &block_id) {
@@ -4424,6 +4569,68 @@ mod tests {
         assert_eq!(
             split_block_title_parts(None, Some(&oc)),
             ("OC | SSH support for rex".into(), None)
+        );
+    }
+
+    #[test]
+    fn peer_client_summary_and_block_owner_resolution() {
+        let rex_peer = PeerClientInfo {
+            client_id: "client:abc".into(),
+            name: Some("Rex".into()),
+            label: Some("zfu-macbook-pro".into()),
+            platform: Some("macos".into()),
+            kind: Some("app".into()),
+        };
+        assert_eq!(rex_peer.display_summary(), "Rex (zfu-macbook-pro · macOS)");
+
+        let retty_win = PeerClientInfo {
+            client_id: "client:win".into(),
+            name: Some("Retty".into()),
+            label: Some("zfu-PC".into()),
+            platform: Some("windows".into()),
+            kind: Some("app".into()),
+        };
+        assert_eq!(retty_win.display_summary(), "Retty (zfu-PC · Windows)");
+
+        let mut snap = HostSnapshot::new(HostConfig::local_default());
+        snap.self_client_id = Some("client:self".into());
+        snap.clients.insert("client:abc".into(), rex_peer);
+
+        let make_view = |owner: Option<&str>| SessionView {
+            session_id: Some("s1".into()),
+            windows: vec![crate::rex::protocol::WindowView {
+                window_id: "w1".into(),
+                layers: vec![crate::rex::protocol::Layer {
+                    layer_id: Some("l1".into()),
+                    kind: "tiled".into(),
+                    blocks: vec![crate::rex::protocol::BlockInfo {
+                        block_id: "b1".into(),
+                        flavor: Some("terminal".into()),
+                        owner: owner.map(str::to_string),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        snap.views.insert("s1".into(), make_view(Some("client:abc")));
+        assert_eq!(
+            snap.block_peer_owner_label("s1", "b1").as_deref(),
+            Some("Rex (zfu-macbook-pro · macOS)")
+        );
+
+        // Self-owned block returns None
+        snap.views.insert("s1".into(), make_view(Some("client:self")));
+        assert_eq!(snap.block_peer_owner_label("s1", "b1"), None);
+
+        // herdr-core human-readable peer string passes through directly
+        snap.views.insert("s1".into(), make_view(Some("Retty (zfu-PC · Windows)")));
+        assert_eq!(
+            snap.block_peer_owner_label("s1", "b1").as_deref(),
+            Some("Retty (zfu-PC · Windows)")
         );
     }
 }

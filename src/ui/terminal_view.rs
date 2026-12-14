@@ -118,6 +118,8 @@ pub struct TerminalView {
     pub copy_on_select: bool,
     pub windows_shortcut_preset: WindowsShortcutPreset,
     pub focused_pane: bool,
+    /// Human-readable label of the peer client currently owning this terminal's size (if another client).
+    pub peer_owner: Option<String>,
 
     last_sent_size: Option<(u16, u16, u32, u32)>,
     pending_resize: Option<(u16, u16, u32, u32)>,
@@ -169,6 +171,7 @@ impl TerminalView {
             copy_on_select,
             windows_shortcut_preset,
             focused_pane,
+            peer_owner: None,
             last_sent_size: None,
             pending_resize: None,
             resize_task: None,
@@ -1352,14 +1355,36 @@ impl Render for TerminalView {
                                 .gap(px(5.0))
                                 .text_size(px(11.5))
                                 .text_color(rgb(theme.text_dim))
-                                .child(lang.pick("Sized by another client", "由其他客户端调整大小"))
+                                .when_some(self.peer_owner.clone(), |row, peer| {
+                                    if lang == Lang::Zh {
+                                        row.child("由")
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme.text))
+                                                    .child(peer),
+                                            )
+                                            .child("接管大小")
+                                    } else {
+                                        row.child("Sized by")
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme.text))
+                                                    .child(peer),
+                                            )
+                                    }
+                                })
+                                .when(self.peer_owner.is_none(), |row| {
+                                    row.child(lang.pick("Sized by another client", "由其他客户端调整大小"))
+                                })
                                 .child("·")
                                 .child(format!("{mismatch_cols}×{mismatch_rows}"))
                                 .child("·")
                                 .child(
                                     div()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(theme.text))
+                                        .text_color(rgb(theme.accent))
                                         .child(lang.pick("Take over", "接管")),
                                 ),
                         ),

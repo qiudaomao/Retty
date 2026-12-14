@@ -17,6 +17,9 @@ pub struct HerdrHostLayout {
     pub sessions: Vec<HerdrSession>,
     #[serde(default)]
     pub block_labels: HashMap<String, String>,
+    /// Last Retty client that claimed/resized each terminal (`block_id -> "Retty (host · OS)"`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub block_owners: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -185,6 +188,7 @@ impl HerdrHostLayout {
             }
         }
         self.sessions.retain(|s| !s.windows.is_empty());
+        self.block_owners.retain(|bid, _| live_set.contains(bid.as_str()));
 
         // 2. Collect already-mapped addresses
         let mut mapped: HashSet<String> = HashSet::new();
@@ -226,6 +230,16 @@ impl HerdrHostLayout {
                 }
             }
         }
+    }
+
+    /// Record which Retty peer client currently owns sizing for `block_id`.
+    /// Returns `true` only when the recorded owner actually changed (avoids redundant `doc.set` writes).
+    pub fn set_block_owner(&mut self, block_id: &str, owner: String) -> bool {
+        if self.block_owners.get(block_id).map(String::as_str) == Some(owner.as_str()) {
+            return false;
+        }
+        self.block_owners.insert(block_id.to_string(), owner);
+        true
     }
 
     /// Return the session_id owning `block_id`, if any.
@@ -461,6 +475,9 @@ impl HerdrHostLayout {
             }
         }
         self.sessions.retain(|s| !s.windows.is_empty());
+        for bid in &removed_blocks {
+            self.block_owners.remove(bid);
+        }
         removed_blocks
     }
 
@@ -710,11 +727,11 @@ impl HerdrHostLayout {
                         .into_iter()
                         .map(|(bid, _)| BlockInfo {
                             label: self.block_labels.get(&bid).cloned(),
+                            owner: self.block_owners.get(&bid).cloned(),
                             block_id: bid,
                             creator_name: Some(TERMINAL_CREATOR.to_string()),
                             flavor: Some(SHELL_FLAVOR.to_string()),
                             host_id: None,
-                            owner: None,
                         })
                         .collect();
                     let mut layers = vec![Layer {
@@ -731,12 +748,12 @@ impl HerdrHostLayout {
                             .leaves()
                             .into_iter()
                             .map(|(bid, _)| BlockInfo {
+                                label: self.block_labels.get(&bid).cloned(),
+                                owner: self.block_owners.get(&bid).cloned(),
                                 block_id: bid,
-                                label: None,
                                 creator_name: Some(TERMINAL_CREATOR.to_string()),
                                 flavor: Some(SHELL_FLAVOR.to_string()),
                                 host_id: None,
-                                owner: None,
                             })
                             .collect();
                         layers.push(Layer {
