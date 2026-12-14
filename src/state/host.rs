@@ -152,6 +152,18 @@ impl PeerClientInfo {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreePaneRef {
+    pub session_id: String,
+    pub session_label: String,
+    pub window_id: String,
+    pub block_id: String,
+    pub tab_title: String,
+    pub pane_title: String,
+    pub program: String,
+    pub state: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct HostSnapshot {
     pub config: HostConfig,
@@ -274,6 +286,64 @@ impl HostSnapshot {
             }
         }
         win_ids
+    }
+
+    /// Collect all live terminal panes on this host whose `cwd` belongs to `wt_path`,
+    /// ordering panes from `prefer_session_id` first.
+    pub fn panes_in_worktree(
+        &self,
+        wt_path: &str,
+        prefer_session_id: Option<&str>,
+    ) -> Vec<WorktreePaneRef> {
+        let wt_norm = normalize_path_key(wt_path);
+        let mut out = Vec::new();
+        let ordered_sessions = self
+            .sessions
+            .iter()
+            .filter(|s| prefer_session_id == Some(s.session_id.as_str()))
+            .chain(
+                self.sessions
+                    .iter()
+                    .filter(|s| prefer_session_id != Some(s.session_id.as_str())),
+            );
+        for sess in ordered_sessions {
+            let Some(view) = self.views.get(&sess.session_id) else {
+                continue;
+            };
+            let s_label = if sess.label.trim().is_empty() {
+                "Default".to_string()
+            } else {
+                sess.label.clone()
+            };
+            for win in &view.windows {
+                let rep_meta = representative_block(win, &self.blocks)
+                    .and_then(|id| self.blocks.get(&id));
+                let tab_title = window_title(win, rep_meta);
+                for blk in win.terminal_blocks() {
+                    let meta = self.blocks.get(&blk.block_id);
+                    let Some(pwd) = meta.and_then(|m| m.pwd.as_deref()) else {
+                        continue;
+                    };
+                    if let Some((_, wt)) = self.worktree_for_cwd(pwd) {
+                        if normalize_path_key(&wt.path) == wt_norm {
+                            out.push(WorktreePaneRef {
+                                session_id: sess.session_id.clone(),
+                                session_label: s_label.clone(),
+                                window_id: win.window_id.clone(),
+                                block_id: blk.block_id.clone(),
+                                tab_title: tab_title.clone(),
+                                pane_title: block_title(meta),
+                                program: program_name(meta),
+                                state: meta
+                                    .and_then(|m| m.top_status())
+                                    .map(|st| st.state.clone()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Resolve a human-readable label for the OTHER client that currently owns `block_id`'s size.

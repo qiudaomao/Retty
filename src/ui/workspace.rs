@@ -1618,6 +1618,43 @@ impl Render for TextInputView {
     }
 }
 
+const MAX_PANE_WORKTREE_CHIPS: usize = 3;
+
+/// Pick up to `max_chips` worktree indices to display horizontally in the pane header,
+/// preserving order while guaranteeing `active_idx` (when present) stays visible.
+fn select_visible_worktree_indices(
+    total: usize,
+    active_idx: Option<usize>,
+    max_chips: usize,
+) -> Vec<usize> {
+    if total == 0 || max_chips == 0 {
+        return Vec::new();
+    }
+    if total <= max_chips {
+        return (0..total).collect();
+    }
+    let mut indices: Vec<usize> = (0..max_chips).collect();
+    if let Some(active) = active_idx {
+        if active < total && !indices.contains(&active) {
+            indices[max_chips - 1] = active;
+        }
+    }
+    indices
+}
+
+#[derive(Clone, Debug)]
+struct PaneWorktreeHoverState {
+    host_id: String,
+    session_id: String,
+    block_id: String,
+    repo_root: String,
+    active_wt_norm: String,
+    anchor: Point<Pixels>,
+    over_trigger: bool,
+    over_menu: bool,
+    close_gen: u64,
+}
+
 #[derive(Clone, Debug)]
 struct SavedSelection {
     host_id: String,
@@ -1666,6 +1703,9 @@ pub struct WorkspaceView {
     // Top-bar Git Branch popover (all detected Git repos & worktrees across hosts)
     git_popover_open: bool,
     git_popover_query: String,
+    // Hover dropdown anchored below a pane header's worktree chips
+    hovered_pane_wt_menu: Option<PaneWorktreeHoverState>,
+    pane_wt_hover_seq: u64,
 
     // Top-bar ⌘ Action Menu (command palette with multi-shortcut editing & conflict prompt)
     action_menu_open: bool,
@@ -1822,6 +1862,8 @@ impl WorkspaceView {
             waiting_query: String::new(),
             git_popover_open: false,
             git_popover_query: String::new(),
+            hovered_pane_wt_menu: None,
+            pane_wt_hover_seq: 0,
             action_menu_open: false,
             action_query: String::new(),
             action_selected_idx: 0,
@@ -3362,6 +3404,7 @@ impl WorkspaceView {
     }
 
     fn select_session(&mut self, host_id: String, session_id: String, cx: &mut Context<Self>) {
+        self.hovered_pane_wt_menu = None;
         self.record_selection_memory();
         self.pending_restore = None;
         self.selected_host_id = Some(host_id.clone());
@@ -3502,12 +3545,22 @@ impl WorkspaceView {
     }
 
     fn focus_pane(&mut self, host_id: String, session_id: String, window_id: String, block_id: String, cx: &mut Context<Self>) {
+        self.hovered_pane_wt_menu = None;
         self.pending_restore = None;
         self.selected_host_id = Some(host_id.clone());
         self.selected_session_id = Some(session_id.clone());
-        self.selected_window_id = Some(window_id);
+        self.selected_window_id = Some(window_id.clone());
         self.focused_block_id = Some(block_id.clone());
         self.pending_terminal_focus = true;
+        if let Some(idx) = self
+            .snapshots
+            .iter()
+            .find(|h| h.config.id == host_id)
+            .and_then(|h| h.views.get(&session_id))
+            .and_then(|v| v.windows.iter().position(|w| w.window_id == window_id))
+        {
+            self.tab_scroll_handle.scroll_to_item(idx);
+        }
         self.persist_last_selection();
         self.backend.mark_seen(&host_id, &block_id);
         self.backend.send(HostCommand::FocusBlock {
@@ -3732,11 +3785,104 @@ impl WorkspaceView {
     }
 
     fn open_context_menu(&mut self, position: Point<Pixels>, kind: ContextMenuKind, cx: &mut Context<Self>) {
+        self.hovered_pane_wt_menu = None;
         self.waiting_open = false;
         self.git_popover_open = false;
         self.action_menu_open = false;
         self.context_menu = Some(ContextMenuState { position, kind });
         cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hover_pane_wt_trigger(
+        &mut self,
+        host_id: String,
+        session_id: String,
+        block_id: String,
+        repo_root: String,
+        active_wt_norm: String,
+        anchor: Point<Pixels>,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context_menu.is_some()
+            || self.worktree_modal.is_some()
+            || self.rename_dialog.is_some()
+            || self.settings_open.is_some()
+            || self.about_open
+            || self.action_menu_open
+            || self.waiting_open
+            || self.git_popover_open
+            || self.floating_drag.is_some()
+            || self.split_drag.is_some()
+        {
+            return;
+        }
+        if hovered {
+            self.pane_wt_hover_seq = self.pane_wt_hover_seq.wrapping_add(1);
+            let gen = self.pane_wt_hover_seq;
+            if let Some(ref mut st) = self.hovered_pane_wt_menu {
+                if st.host_id == host_id && st.block_id == block_id && st.repo_root == repo_root {
+                    st.over_trigger = true;
+                    st.active_wt_norm = active_wt_norm;
+                    st.anchor = anchor;
+                    st.close_gen = gen;
+                    cx.notify();
+                    return;
+                }
+            }
+            self.hovered_pane_wt_menu = Some(PaneWorktreeHoverState {
+                host_id,
+                session_id,
+                block_id,
+                repo_root,
+                active_wt_norm,
+                anchor,
+                over_trigger: true,
+                over_menu: false,
+                close_gen: gen,
+            });
+            cx.notify();
+        } else if let Some(ref mut st) = self.hovered_pane_wt_menu {
+            if st.host_id == host_id && st.block_id == block_id && st.repo_root == repo_root {
+                st.over_trigger = false;
+                if !st.over_menu {
+                    self.pane_wt_hover_seq = self.pane_wt_hover_seq.wrapping_add(1);
+                    let gen = self.pane_wt_hover_seq;
+                    st.close_gen = gen;
+                    self.schedule_close_pane_wt_menu(gen, cx);
+                }
+            }
+        }
+    }
+
+    fn hover_pane_wt_menu(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if let Some(ref mut st) = self.hovered_pane_wt_menu {
+            st.over_menu = hovered;
+            self.pane_wt_hover_seq = self.pane_wt_hover_seq.wrapping_add(1);
+            let gen = self.pane_wt_hover_seq;
+            st.close_gen = gen;
+            if !hovered && !st.over_trigger {
+                self.schedule_close_pane_wt_menu(gen, cx);
+            }
+        }
+    }
+
+    fn schedule_close_pane_wt_menu(&self, expected_gen: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(ref st) = v.hovered_pane_wt_menu {
+                    if !st.over_trigger && !st.over_menu && st.close_gen == expected_gen {
+                        v.hovered_pane_wt_menu = None;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_rename_dialog(
@@ -3978,6 +4124,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.hovered_pane_wt_menu = None;
         self.context_menu = None;
         let lang = self.lang();
         let theme = self.theme;
@@ -4130,6 +4277,7 @@ impl WorkspaceView {
         tab_count: usize,
         cx: &mut Context<Self>,
     ) {
+        self.hovered_pane_wt_menu = None;
         self.context_menu = None;
         self.worktree_modal = Some(WorktreeModalState::Delete {
             host_id,
@@ -4350,6 +4498,7 @@ impl WorkspaceView {
     }
 
     fn open_settings(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.hovered_pane_wt_menu = None;
         self.waiting_open = false;
         self.git_popover_open = false;
         self.action_menu_open = false;
@@ -4625,6 +4774,7 @@ impl WorkspaceView {
     }
 
     fn toggle_waiting_popover(&mut self, cx: &mut Context<Self>) {
+        self.hovered_pane_wt_menu = None;
         self.waiting_open = !self.waiting_open;
         if self.waiting_open {
             self.waiting_query.clear();
@@ -4638,6 +4788,7 @@ impl WorkspaceView {
     }
 
     fn toggle_git_popover(&mut self, cx: &mut Context<Self>) {
+        self.hovered_pane_wt_menu = None;
         self.git_popover_open = !self.git_popover_open;
         if self.git_popover_open {
             self.git_popover_query.clear();
@@ -4669,6 +4820,7 @@ impl WorkspaceView {
     }
 
     fn open_action_menu(&mut self, cx: &mut Context<Self>) {
+        self.hovered_pane_wt_menu = None;
         self.action_menu_open = !self.action_menu_open;
         if self.action_menu_open {
             self.waiting_open = false;
@@ -5077,6 +5229,12 @@ impl WorkspaceView {
                 cx.notify();
                 cx.stop_propagation();
             }
+            return;
+        }
+        if self.hovered_pane_wt_menu.is_some() && ks.key.eq_ignore_ascii_case("escape") {
+            self.hovered_pane_wt_menu = None;
+            cx.notify();
+            cx.stop_propagation();
             return;
         }
         if self.action_menu_open {
@@ -8089,16 +8247,30 @@ impl WorkspaceView {
                                         )
                                     })
                                     .when_some(pane_git_repo, |el, (repo, active_wt_norm)| {
-                                        let wt_chips: Vec<AnyElement> = repo
-                                            .worktrees
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(w_idx, wt)| {
+                                        let active_idx = repo.worktrees.iter().position(|wt| {
+                                            crate::git::normalize_path_key(&wt.path) == active_wt_norm
+                                        });
+                                        let visible_indices = select_visible_worktree_indices(
+                                            repo.worktrees.len(),
+                                            active_idx,
+                                            MAX_PANE_WORKTREE_CHIPS,
+                                        );
+                                        let overflow_count =
+                                            repo.worktrees.len().saturating_sub(visible_indices.len());
+
+                                        let wt_chips: Vec<AnyElement> = visible_indices
+                                            .into_iter()
+                                            .map(|w_idx| {
+                                                let wt = &repo.worktrees[w_idx];
                                                 let wt_norm = crate::git::normalize_path_key(&wt.path);
                                                 let is_current = wt_norm == active_wt_norm;
-                                                let tabs_in_wt = host.session_tabs_in_worktree(session_id, &wt.path);
-                                                let tab_count = tabs_in_wt.len();
-                                                let first_tab_id = tabs_in_wt.first().cloned();
+                                                let panes_in_wt =
+                                                    host.panes_in_worktree(&wt.path, Some(session_id));
+                                                let pane_cnt = panes_in_wt.len();
+                                                let first_pane = panes_in_wt.first().cloned();
+                                                let tab_count = host
+                                                    .session_tabs_in_worktree(session_id, &wt.path)
+                                                    .len();
                                                 let hid_c = host.config.id.clone();
                                                 let sid_c = session_id.to_string();
                                                 let path_c = wt.path.clone();
@@ -8129,31 +8301,11 @@ impl WorkspaceView {
                                                 } else {
                                                     format!("{} · {}", wt.dir_name, wt.branch)
                                                 };
-                                                let tip_title = format!("{} ({})", wt.dir_name, wt.branch);
-                                                let tip_sub = if is_current {
-                                                    format!(
-                                                        "{} · {}",
-                                                        wt.path,
-                                                        lang.pick("Current worktree (right-click for actions)", "当前 Worktree（右键可新建/删除）")
-                                                    )
-                                                } else if tab_count > 0 {
-                                                    format!(
-                                                        "{} · {}",
-                                                        wt.path,
-                                                        lang.pick("Click to focus tab · Right-click for actions", "点击切换标签页 · 右键更多操作")
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "{} · {}",
-                                                        wt.path,
-                                                        lang.pick("Click to open tab · Right-click for actions", "点击新建标签页 · 右键更多操作")
-                                                    )
-                                                };
 
                                                 div()
                                                     .id(SharedString::from(format!("pane-git-{bid}-{w_idx}")))
                                                     .flex_shrink_0()
-                                                    .max_w(px(180.0))
+                                                    .max_w(px(164.0))
                                                     .px(px(6.0))
                                                     .py(px(1.5))
                                                     .rounded(px(5.0))
@@ -8168,7 +8320,6 @@ impl WorkspaceView {
                                                             s.bg(rgb(t.sidebar_hover))
                                                         }
                                                     })
-                                                    .tooltip(hover_tooltip(tip_title, Some(tip_sub), t))
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(3.5))
@@ -8181,13 +8332,21 @@ impl WorkspaceView {
                                                     .text_color(rgb(chip_fg))
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.hovered_pane_wt_menu = None;
                                                         if is_current {
+                                                            cx.notify();
                                                             return;
                                                         }
-                                                        this.select_session(hid_c.clone(), sid_c.clone(), cx);
-                                                        if let Some(ref wid) = first_tab_id {
-                                                            this.select_window(wid.clone(), cx);
+                                                        if let Some(ref p) = first_pane {
+                                                            this.focus_pane(
+                                                                hid_c.clone(),
+                                                                p.session_id.clone(),
+                                                                p.window_id.clone(),
+                                                                p.block_id.clone(),
+                                                                cx,
+                                                            );
                                                         } else {
+                                                            this.select_session(hid_c.clone(), sid_c.clone(), cx);
                                                             this.pending_focus_new_window =
                                                                 Some((hid_c.clone(), sid_c.clone()));
                                                             this.backend.send(HostCommand::NewWindowAtCwd {
@@ -8226,19 +8385,95 @@ impl WorkspaceView {
                                                             .truncate()
                                                             .child(chip_label),
                                                     )
+                                                    .when(pane_cnt > 1, |c| {
+                                                        c.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px(px(3.5))
+                                                                .rounded(px(3.5))
+                                                                .bg(rgba(if is_current {
+                                                                    (t.accent << 8) | if t.dark { 0x38 } else { 0x26 }
+                                                                } else if t.dark {
+                                                                    0xFFFFFF18
+                                                                } else {
+                                                                    0x00000012
+                                                                }))
+                                                                .text_size(px(9.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(chip_fg))
+                                                                .child(format!("{pane_cnt}")),
+                                                        )
+                                                    })
                                                     .into_any_element()
                                             })
                                             .collect();
+
+                                        let strip_bounds_cell = Rc::new(Cell::new(Bounds::default()));
+                                        let strip_bounds_canvas = strip_bounds_cell.clone();
+                                        let strip_bounds_hover = strip_bounds_cell;
+                                        let hid_h = host.config.id.clone();
+                                        let sid_h = session_id.to_string();
+                                        let bid_h = bid.clone();
+                                        let root_h = repo.repo_root.clone();
+                                        let active_h = active_wt_norm;
+
                                         el.child(
                                             div()
-                                                .flex_1()
+                                                .id(SharedString::from(format!("pane-git-strip-{bid}")))
+                                                .relative()
                                                 .min_w(px(0.0))
                                                 .overflow_hidden()
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(4.0))
                                                 .ml(px(2.0))
-                                                .children(wt_chips),
+                                                .on_hover(cx.listener(
+                                                    move |this, hovered: &bool, window, cx| {
+                                                        let b = strip_bounds_hover.get();
+                                                        let anchor = if f32::from(b.size.width) > 0.0 {
+                                                            point(b.origin.x, b.bottom())
+                                                        } else {
+                                                            let mp = window.mouse_position();
+                                                            point(mp.x, mp.y + px(12.0))
+                                                        };
+                                                        this.hover_pane_wt_trigger(
+                                                            hid_h.clone(),
+                                                            sid_h.clone(),
+                                                            bid_h.clone(),
+                                                            root_h.clone(),
+                                                            active_h.clone(),
+                                                            anchor,
+                                                            *hovered,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    canvas(
+                                                        move |bounds, _, _| {
+                                                            strip_bounds_canvas.set(bounds);
+                                                        },
+                                                        |_, _, _, _| {},
+                                                    )
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .size_full(),
+                                                )
+                                                .children(wt_chips)
+                                                .when(overflow_count > 0, |s| {
+                                                    s.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(5.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(5.0))
+                                                            .bg(rgba(if t.dark { 0xFFFFFF12 } else { 0x0000000D }))
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(t.text_dim))
+                                                            .child(format!("+{overflow_count}")),
+                                                    )
+                                                }),
                                         )
                                     }),
                             ),
@@ -12608,6 +12843,508 @@ impl WorkspaceView {
             )
     }
 
+    // ---- Pane Header Worktree Hover Dropdown (All Worktrees + Grouped Panes + Create) ----
+
+    fn render_pane_wt_hover_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ref st) = self.hovered_pane_wt_menu else {
+            return div().into_any_element();
+        };
+        let Some(host) = self.snapshots.iter().find(|h| h.config.id == st.host_id) else {
+            return div().into_any_element();
+        };
+        let repo_key = crate::git::normalize_path_key(&st.repo_root);
+        let Some(repo) = host.git_repos.get(&repo_key) else {
+            return div().into_any_element();
+        };
+
+        let t = self.theme;
+        let lang = self.lang();
+        let zh = lang == Lang::Zh;
+        let vp = window.viewport_size();
+        let menu_w = 344.0f32;
+        let x = f32::from(st.anchor.x)
+            .min((f32::from(vp.width) - menu_w - 10.0).max(10.0))
+            .max(10.0);
+        let y = (f32::from(st.anchor.y) - 1.0).max(8.0);
+        let max_scroll_h = (f32::from(vp.height) - y - 108.0).clamp(130.0, 380.0);
+
+        let wt_total = repo.worktrees.len();
+        let hid_ref = st.host_id.clone();
+        let root_ref = repo.repo_root.clone();
+        let hid_create = st.host_id.clone();
+        let sid_create = st.session_id.clone();
+        let root_create = repo.repo_root.clone();
+        let name_create = repo.repo_name.clone();
+
+        let wt_rows: Vec<AnyElement> = repo
+            .worktrees
+            .iter()
+            .enumerate()
+            .map(|(w_idx, wt)| {
+                let wt_norm = crate::git::normalize_path_key(&wt.path);
+                let is_current = wt_norm == st.active_wt_norm;
+                let panes = host.panes_in_worktree(&wt.path, Some(&st.session_id));
+                let pane_count = panes.len();
+                let first_pane = panes.first().cloned();
+                let tab_count = host.session_tabs_in_worktree(&st.session_id, &wt.path).len();
+
+                let pill_bg: Hsla = if is_current {
+                    rgba((t.accent << 8) | if t.dark { 0x30 } else { 0x20 }).into()
+                } else if t.dark {
+                    rgba(0xFFFFFF10).into()
+                } else {
+                    rgba(0x0000000A).into()
+                };
+                let pill_fg = if is_current { t.accent } else { t.text_dim };
+                let row_bg: Hsla = if is_current {
+                    rgba((t.accent << 8) | if t.dark { 0x1A } else { 0x12 }).into()
+                } else {
+                    rgba(0x00000000).into()
+                };
+
+                let hid_wt = st.host_id.clone();
+                let sid_wt = st.session_id.clone();
+                let path_wt = wt.path.clone();
+
+                let hid_new_tab = st.host_id.clone();
+                let sid_new_tab = st.session_id.clone();
+                let path_new_tab = wt.path.clone();
+
+                let hid_del = st.host_id.clone();
+                let sid_del = st.session_id.clone();
+                let root_del = repo.repo_root.clone();
+                let path_del = wt.path.clone();
+                let dir_del = wt.dir_name.clone();
+                let branch_del = wt.branch.clone();
+
+                let pane_els: Vec<AnyElement> = panes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(p_idx, p)| {
+                        let is_this_pane =
+                            p.block_id == st.block_id && p.session_id == st.session_id;
+                        let is_other_session = p.session_id != st.session_id;
+                        let hid_p = st.host_id.clone();
+                        let sid_p = p.session_id.clone();
+                        let wid_p = p.window_id.clone();
+                        let bid_p = p.block_id.clone();
+                        let status_kind = resolve_icon_status_kind(p.state.as_deref(), false);
+                        let subtitle_hint: Option<String> = if is_other_session {
+                            Some(p.session_label.clone())
+                        } else if !p.tab_title.is_empty() && p.tab_title != p.pane_title {
+                            Some(p.tab_title.clone())
+                        } else {
+                            None
+                        };
+
+                        div()
+                            .id(SharedString::from(format!("pwt-pane-{w_idx}-{p_idx}")))
+                            .w_full()
+                            .px(px(7.0))
+                            .py(px(4.5))
+                            .rounded(px(6.0))
+                            .bg(if is_this_pane {
+                                rgba((t.accent << 8) | if t.dark { 0x22 } else { 0x16 })
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focus_pane(
+                                    hid_p.clone(),
+                                    sid_p.clone(),
+                                    wid_p.clone(),
+                                    bid_p.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .child(pane_corner_badge(&p.program, 16.0, &t, status_kind)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(if is_this_pane {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if is_this_pane { t.text } else { t.text_dim }))
+                                    .truncate()
+                                    .child(p.pane_title),
+                            )
+                            .when_some(subtitle_hint, |el, sub| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(px(96.0))
+                                        .px(px(4.5))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgba(if t.dark { 0xFFFFFF0D } else { 0x00000008 }))
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(t.text_faint))
+                                        .truncate()
+                                        .child(sub),
+                                )
+                            })
+                            .when(is_this_pane, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.accent))
+                                        .child(lang.pick("Current", "当前")),
+                                )
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .when(w_idx > 0, |el| {
+                        el.mt(px(3.0))
+                            .pt(px(4.0))
+                            .border_t_1()
+                            .border_color(rgb(t.border_subtle))
+                    })
+                    // Worktree header row
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pwt-row-{w_idx}")))
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(5.5))
+                            .rounded(px(7.0))
+                            .bg(row_bg)
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.hovered_pane_wt_menu = None;
+                                if let Some(ref p) = first_pane {
+                                    this.focus_pane(
+                                        hid_wt.clone(),
+                                        p.session_id.clone(),
+                                        p.window_id.clone(),
+                                        p.block_id.clone(),
+                                        cx,
+                                    );
+                                } else {
+                                    this.select_session(hid_wt.clone(), sid_wt.clone(), cx);
+                                    this.pending_focus_new_window =
+                                        Some((hid_wt.clone(), sid_wt.clone()));
+                                    this.backend.send(HostCommand::NewWindowAtCwd {
+                                        host_id: hid_wt.clone(),
+                                        session_id: sid_wt.clone(),
+                                        cwd: path_wt.clone(),
+                                    });
+                                    cx.notify();
+                                }
+                            }))
+                            .child(icon_git_branch(pill_fg, 12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(if is_current {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(rgb(t.text))
+                                            .truncate()
+                                            .child(wt.dir_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .max_w(px(116.0))
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(pill_bg)
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(pill_fg))
+                                            .truncate()
+                                            .child(wt.branch.clone()),
+                                    )
+                                    .when(pane_count > 1, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(4.5))
+                                                .py(px(0.5))
+                                                .rounded(px(4.0))
+                                                .bg(rgba(if t.dark { 0xFFFFFF12 } else { 0x0000000B }))
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(t.text_dim))
+                                                .child(if zh {
+                                                    format!("{pane_count} 窗格")
+                                                } else {
+                                                    format!("{pane_count} panes")
+                                                }),
+                                        )
+                                    }),
+                            )
+                            // Inline "+ New Tab in Worktree" button
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("pwt-newtab-{w_idx}")))
+                                    .flex_shrink_0()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.hovered_pane_wt_menu = None;
+                                        this.select_session(hid_new_tab.clone(), sid_new_tab.clone(), cx);
+                                        this.pending_focus_new_window =
+                                            Some((hid_new_tab.clone(), sid_new_tab.clone()));
+                                        this.backend.send(HostCommand::NewWindowAtCwd {
+                                            host_id: hid_new_tab.clone(),
+                                            session_id: sid_new_tab.clone(),
+                                            cwd: path_new_tab.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(icon_plus(t.text_dim, 11.0)),
+                            )
+                            // Inline "Delete Worktree" button for linked worktrees
+                            .when(!wt.is_main, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("pwt-del-{w_idx}")))
+                                        .flex_shrink_0()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgba((t.error << 8) | 0x24)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_delete_worktree_modal(
+                                                hid_del.clone(),
+                                                sid_del.clone(),
+                                                root_del.clone(),
+                                                path_del.clone(),
+                                                dir_del.clone(),
+                                                branch_del.clone(),
+                                                tab_count,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(icon_close(t.text_faint, 10.5)),
+                                )
+                            }),
+                    )
+                    // Grouped panes belonging to this worktree
+                    .when(!pane_els.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .ml(px(14.0))
+                                .pl(px(8.0))
+                                .border_l_1()
+                                .border_color(rgb(t.border_subtle))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.5))
+                                .children(pane_els),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("pane-wt-hover-wrapper")
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .pt(px(5.0))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.hover_pane_wt_menu(*hovered, cx);
+            }))
+            .child(
+                div()
+                    .id("pane-wt-hover-card")
+                    .occlude()
+                    .w(px(menu_w))
+                    .rounded(px(11.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        div()
+                            .px(px(11.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icon_git_branch(t.accent, 12.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text))
+                                            .truncate()
+                                            .child(repo.repo_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(t.sidebar_hover))
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(if zh {
+                                                format!("{wt_total} 个 worktree")
+                                            } else if wt_total == 1 {
+                                                "1 worktree".to_string()
+                                            } else {
+                                                format!("{wt_total} worktrees")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("pwt-refresh-btn")
+                                    .flex_shrink_0()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.backend.send(HostCommand::RefreshWorktrees {
+                                            host_id: hid_ref.clone(),
+                                            cwd: root_ref.clone(),
+                                        });
+                                    }))
+                                    .child(icon_refresh(t.text_dim, 12.0)),
+                            ),
+                    )
+                    // Scrollable list of all worktrees & grouped panes
+                    .child(
+                        div()
+                            .id("pane-wt-hover-scroll")
+                            .max_h(px(max_scroll_h))
+                            .overflow_y_scroll()
+                            .p(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(wt_rows),
+                    )
+                    // Footer: Create Worktree
+                    .child(
+                        div()
+                            .p(px(6.0))
+                            .border_t_1()
+                            .border_color(rgb(t.border_subtle))
+                            .child(
+                                div()
+                                    .id("pwt-create-btn")
+                                    .w_full()
+                                    .px(px(9.0))
+                                    .py(px(6.5))
+                                    .rounded(px(7.0))
+                                    .bg(rgba((t.accent << 8) | if t.dark { 0x1E } else { 0x14 }))
+                                    .hover(move |s| {
+                                        s.bg(rgba((t.accent << 8) | if t.dark { 0x30 } else { 0x22 }))
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.accent))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_create_worktree_modal(
+                                            hid_create.clone(),
+                                            sid_create.clone(),
+                                            root_create.clone(),
+                                            name_create.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon_plus(t.accent, 11.5))
+                                    .child(lang.pick("New Worktree…", "新建 Worktree…")),
+                            ),
+                    )
+                    .with_animation(
+                        "pane-wt-hover-in",
+                        Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
+                        |el, d| el.mt(px(-4.0 * (1.0 - d))).opacity(d),
+                    ),
+            )
+            .into_any_element()
+    }
+
     // ---- Top-Left ⌘ Action Menu (Multi-Shortcut Editing + Conflict Confirmation) ----
 
     fn render_action_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -14909,6 +15646,9 @@ impl Render for WorkspaceView {
             .overflow_hidden()
             .child(self.render_sidebar(is_fullscreen, cx))
             .child(right_pane)
+            .when(self.hovered_pane_wt_menu.is_some(), |el| {
+                el.child(self.render_pane_wt_hover_menu(window, cx))
+            })
             .when(self.waiting_open, |el| el.child(self.render_waiting_popover(cx)))
             .when(self.git_popover_open, |el| el.child(self.render_git_popover(cx)))
             .when(self.action_menu_open, |el| el.child(self.render_action_menu(cx)))
@@ -15085,5 +15825,16 @@ mod tests {
         assert!(action_matches_query(AppAction::NewTab, &cfg, Lang::Zh, "alt t"));
         assert!(!action_matches_query(AppAction::ActionMenu, &cfg, Lang::Zh, "cmd t"));
         assert!(action_matches_query(AppAction::ActionMenu, &cfg, Lang::Zh, "cmd shift p"));
+    }
+
+    #[test]
+    fn visible_pane_worktree_chips_cap_at_three_and_keep_active() {
+        assert_eq!(select_visible_worktree_indices(0, None, 3), Vec::<usize>::new());
+        assert_eq!(select_visible_worktree_indices(2, Some(1), 3), vec![0, 1]);
+        assert_eq!(select_visible_worktree_indices(3, Some(2), 3), vec![0, 1, 2]);
+        assert_eq!(select_visible_worktree_indices(5, Some(0), 3), vec![0, 1, 2]);
+        assert_eq!(select_visible_worktree_indices(5, Some(2), 3), vec![0, 1, 2]);
+        assert_eq!(select_visible_worktree_indices(5, Some(4), 3), vec![0, 1, 4]);
+        assert_eq!(select_visible_worktree_indices(5, None, 3), vec![0, 1, 2]);
     }
 }
