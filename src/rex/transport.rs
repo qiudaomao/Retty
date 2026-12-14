@@ -310,7 +310,7 @@ async fn connect_ssh_ws(ssh_authority_raw: &str, path: &str, subprotocol: &str) 
 }
 
 #[cfg(unix)]
-fn ssh_control_path(authority: &str) -> Option<PathBuf> {
+pub(crate) fn ssh_control_path(authority: &str) -> Option<PathBuf> {
     let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("retty-ssh");
     let _ = std::fs::create_dir_all(&dir);
     // Keep socket path short (macOS sun_path max is 104 bytes) by hashing authority.

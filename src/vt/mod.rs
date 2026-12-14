@@ -585,20 +585,31 @@ mod tests {
         let (ls, le) = term.select_line_viewport(6, row).expect("select line");
         assert_eq!(frame.range_text(ls, le), "last alpha_one match");
 
-        // Search finds both scrollback and active matches, highlights, and scrolls to older match
+        // Search finds both scrollback and active matches, numbered top-to-bottom (0 = topmost, 1 = bottommost)
         term.search_set("ALPHA_ONE");
         let f1 = term.render().expect("render search 1");
         assert_eq!(f1.search_total, 2);
         assert_eq!(f1.search_selected, Some(0));
+        assert!(
+            f1.plain_text().contains("alpha_one beta-two"),
+            "initial match 1/2 should be the topmost match in scrollback"
+        );
         assert!(f1.search_matches.iter().any(|m| m.is_selected != 0));
 
+        // Stepping forward (Enter / down) moves downward to match 2/2 at the bottom
         assert!(term.search_step(true));
         let f2 = term.render().expect("render search 2");
         assert_eq!(f2.search_selected, Some(1));
         assert!(
-            f2.plain_text().contains("alpha_one beta-two"),
-            "stepping to older match should scroll viewport into scrollback"
+            f2.plain_text().contains("last alpha_one match"),
+            "stepping forward (Enter) should move downward to bottom match"
         );
+
+        // Stepping backward (Shift+Enter / up) moves back upward to match 1/2
+        assert!(term.search_step(false));
+        let f2_back = term.render().expect("render search back");
+        assert_eq!(f2_back.search_selected, Some(0));
+        assert!(f2_back.plain_text().contains("alpha_one beta-two"));
 
         // Clearing search removes matches
         term.search_set("");

@@ -738,6 +738,18 @@ enum ContextMenuKind {
         host_id: String,
         session_id: String,
         current_label: String,
+        git_repo: Option<(String, String)>,
+    },
+    Worktree {
+        host_id: String,
+        session_id: String,
+        repo_root: String,
+        repo_name: String,
+        worktree_path: String,
+        dir_name: String,
+        branch: String,
+        is_main: bool,
+        tab_count: usize,
     },
     Tab {
         host_id: String,
@@ -775,6 +787,36 @@ struct TerminalSearchState {
     block_id: String,
     query: String,
     input: Entity<TextInputView>,
+}
+
+enum WorktreeModalState {
+    Create {
+        host_id: String,
+        session_id: String,
+        repo_root: String,
+        repo_name: String,
+        branch_input: Entity<TextInputView>,
+        path_input: Entity<TextInputView>,
+        path_edited_manually: bool,
+        open_in_new_tab: bool,
+        submitting: bool,
+        request_id: Option<u64>,
+        error: Option<String>,
+    },
+    Delete {
+        host_id: String,
+        session_id: String,
+        repo_root: String,
+        worktree_path: String,
+        dir_name: String,
+        branch: String,
+        tab_count: usize,
+        force: bool,
+        close_tabs: bool,
+        submitting: bool,
+        request_id: Option<u64>,
+        error: Option<String>,
+    },
 }
 
 /// One row in the multi-hop SSH Jump editor (hop host address + optional per-hop password).
@@ -1606,11 +1648,13 @@ pub struct WorkspaceView {
     collapsing_hosts: HashSet<String>,
     host_expand_gen: HashMap<String, usize>,
 
-    // Right-click context menu, Rename modal, & Terminal Search bar
+    // Right-click context menu, Rename modal, Terminal Search bar, & Git Worktree modal
     context_menu: Option<ContextMenuState>,
     rename_dialog: Option<RenameDialogState>,
     terminal_search: Option<TerminalSearchState>,
     last_search_query: String,
+    worktree_modal: Option<WorktreeModalState>,
+    next_worktree_req_id: u64,
 
     // Top-bar Eye popover (all waiting/active agents across hosts)
     waiting_open: bool,
@@ -1763,6 +1807,8 @@ impl WorkspaceView {
             rename_dialog: None,
             terminal_search: None,
             last_search_query: String::new(),
+            worktree_modal: None,
+            next_worktree_req_id: 1,
             waiting_open: false,
             waiting_query: String::new(),
             action_menu_open: false,
@@ -2625,6 +2671,30 @@ impl WorkspaceView {
         self.try_restore_last_selection(cx);
         self.ensure_valid_selection();
 
+        // Check completion of any in-flight Git worktree create/delete operation
+        let pending_wt_req = match self.worktree_modal.as_ref() {
+            Some(WorktreeModalState::Create { request_id, .. }) => *request_id,
+            Some(WorktreeModalState::Delete { request_id, .. }) => *request_id,
+            None => None,
+        };
+        if let Some(req_id) = pending_wt_req {
+            if let Some(res) = self.backend.take_worktree_op(req_id) {
+                if res.ok {
+                    self.worktree_modal = None;
+                    self.pending_terminal_focus = true;
+                } else if let Some(ref mut modal) = self.worktree_modal {
+                    match modal {
+                        WorktreeModalState::Create { submitting, request_id, error, .. }
+                        | WorktreeModalState::Delete { submitting, request_id, error, .. } => {
+                            *submitting = false;
+                            *request_id = None;
+                            *error = res.message;
+                        }
+                    }
+                }
+            }
+        }
+
         let font_size = self.config.font_size;
         let font_family = self.config.font_family.clone();
         let theme = self.theme;
@@ -3320,6 +3390,19 @@ impl WorkspaceView {
                 cx.notify();
             });
         }
+        if let Some(WorktreeModalState::Create {
+            ref branch_input,
+            ref path_input,
+            ..
+        }) = self.worktree_modal
+        {
+            for inp in [branch_input, path_input] {
+                inp.update(cx, |v, cx| {
+                    v.theme = resolved;
+                    cx.notify();
+                });
+            }
+        }
         if let Some(ref form) = self.host_form {
             for inp in [&form.label, &form.address, &form.password] {
                 inp.update(cx, |v, cx| {
@@ -3713,6 +3796,272 @@ impl WorkspaceView {
                     cx.notify();
                 }
             }
+        }
+    }
+
+    fn open_create_worktree_modal(
+        &mut self,
+        host_id: String,
+        session_id: String,
+        repo_root: String,
+        repo_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        let lang = self.lang();
+        let theme = self.theme;
+        let initial_path = crate::git::suggest_worktree_path(&repo_root, "");
+        let ws_weak = cx.entity().downgrade();
+        let root_for_suggest = repo_root.clone();
+
+        let ws_path_change = ws_weak.clone();
+        let ws_path_submit = ws_weak.clone();
+        let ws_path_cancel = ws_weak.clone();
+        let ws_path_tab = ws_weak.clone();
+        let path_input = cx.new(|cx| {
+            let mut inp = TextInputView::new_input(
+                "wt-create-path",
+                initial_path,
+                lang.pick("Target directory path", "目标目录路径"),
+                theme,
+                false,
+                cx,
+            );
+            inp.on_change = Some(Box::new(move |_, _, cx| {
+                if let Some(ws) = ws_path_change.upgrade() {
+                    ws.update(cx, |this, _| {
+                        if let Some(WorktreeModalState::Create {
+                            ref mut path_edited_manually,
+                            ref mut error,
+                            ..
+                        }) = this.worktree_modal
+                        {
+                            *path_edited_manually = true;
+                            *error = None;
+                        }
+                    });
+                }
+            }));
+            inp.on_submit = Some(Box::new(move |_, _, cx| {
+                if let Some(ws) = ws_path_submit.upgrade() {
+                    ws.update(cx, |this, cx| this.submit_worktree_modal(cx));
+                }
+            }));
+            inp.on_cancel = Some(Box::new(move |_, cx| {
+                if let Some(ws) = ws_path_cancel.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.worktree_modal = None;
+                        cx.notify();
+                    });
+                }
+            }));
+            inp.on_tab = Some(Box::new(move |_, window, cx| {
+                if let Some(ws) = ws_path_tab.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        if let Some(WorktreeModalState::Create { ref branch_input, .. }) =
+                            this.worktree_modal
+                        {
+                            let fh = branch_input.read(cx).focus_handle.clone();
+                            window.focus(&fh, cx);
+                        }
+                    });
+                }
+            }));
+            inp
+        });
+
+        let ws_branch_change = ws_weak.clone();
+        let ws_branch_submit = ws_weak.clone();
+        let ws_branch_cancel = ws_weak.clone();
+        let path_for_tab = path_input.clone();
+        let path_for_sync = path_input.clone();
+        let branch_input = cx.new(|cx| {
+            let mut inp = TextInputView::new_input(
+                "wt-create-branch",
+                String::new(),
+                lang.pick("e.g. feat/my-feature", "例如 feat/my-feature"),
+                theme,
+                false,
+                cx,
+            );
+            inp.on_change = Some(Box::new(move |val, _, cx| {
+                if let Some(ws) = ws_branch_change.upgrade() {
+                    let root_c = root_for_suggest.clone();
+                    let p_ent = path_for_sync.clone();
+                    ws.update(cx, |this, cx| {
+                        if let Some(WorktreeModalState::Create {
+                            path_edited_manually,
+                            ref mut error,
+                            ..
+                        }) = this.worktree_modal
+                        {
+                            *error = None;
+                            if !path_edited_manually {
+                                let suggested = crate::git::suggest_worktree_path(&root_c, &val);
+                                p_ent.update(cx, |p, cx| {
+                                    p.text = suggested;
+                                    p.cursor = p.text.len();
+                                    p.anchor = p.cursor;
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    });
+                }
+            }));
+            inp.on_submit = Some(Box::new(move |_, _, cx| {
+                if let Some(ws) = ws_branch_submit.upgrade() {
+                    ws.update(cx, |this, cx| this.submit_worktree_modal(cx));
+                }
+            }));
+            inp.on_cancel = Some(Box::new(move |_, cx| {
+                if let Some(ws) = ws_branch_cancel.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.worktree_modal = None;
+                        cx.notify();
+                    });
+                }
+            }));
+            inp.on_tab = Some(Box::new(move |_, window, cx| {
+                let fh = path_for_tab.read(cx).focus_handle.clone();
+                window.focus(&fh, cx);
+            }));
+            inp
+        });
+
+        let focus = branch_input.read(cx).focus_handle.clone();
+        self.worktree_modal = Some(WorktreeModalState::Create {
+            host_id,
+            session_id,
+            repo_root,
+            repo_name,
+            branch_input,
+            path_input,
+            path_edited_manually: false,
+            open_in_new_tab: true,
+            submitting: false,
+            request_id: None,
+            error: None,
+        });
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_delete_worktree_modal(
+        &mut self,
+        host_id: String,
+        session_id: String,
+        repo_root: String,
+        worktree_path: String,
+        dir_name: String,
+        branch: String,
+        tab_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.worktree_modal = Some(WorktreeModalState::Delete {
+            host_id,
+            session_id,
+            repo_root,
+            worktree_path,
+            dir_name,
+            branch,
+            tab_count,
+            force: false,
+            close_tabs: tab_count > 0,
+            submitting: false,
+            request_id: None,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn submit_worktree_modal(&mut self, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        let req_id = self.next_worktree_req_id;
+        self.next_worktree_req_id = self.next_worktree_req_id.wrapping_add(1).max(1);
+
+        match self.worktree_modal.as_mut() {
+            Some(WorktreeModalState::Create {
+                host_id,
+                session_id,
+                repo_root,
+                branch_input,
+                path_input,
+                open_in_new_tab,
+                submitting,
+                request_id,
+                error,
+                ..
+            }) => {
+                if *submitting {
+                    return;
+                }
+                let branch = branch_input.read(cx).text.trim().to_string();
+                let target_path = path_input.read(cx).text.trim().to_string();
+                if branch.is_empty() {
+                    *error = Some(lang.pick("Please enter a branch name.", "请输入分支名称。").to_string());
+                    cx.notify();
+                    return;
+                }
+                if target_path.is_empty() {
+                    *error = Some(lang.pick("Please enter a target path.", "请输入目标目录路径。").to_string());
+                    cx.notify();
+                    return;
+                }
+                *submitting = true;
+                *request_id = Some(req_id);
+                *error = None;
+                let hid = host_id.clone();
+                let sid = session_id.clone();
+                let root = repo_root.clone();
+                let open_tab = *open_in_new_tab;
+                if open_tab {
+                    self.pending_focus_new_window = Some((hid.clone(), sid.clone()));
+                }
+                self.backend.send(HostCommand::CreateWorktree {
+                    request_id: req_id,
+                    host_id: hid,
+                    session_id: sid,
+                    repo_root: root,
+                    branch,
+                    target_path,
+                    open_in_new_tab: open_tab,
+                });
+                cx.notify();
+            }
+            Some(WorktreeModalState::Delete {
+                host_id,
+                session_id,
+                repo_root,
+                worktree_path,
+                force,
+                close_tabs,
+                submitting,
+                request_id,
+                error,
+                ..
+            }) => {
+                if *submitting {
+                    return;
+                }
+                *submitting = true;
+                *request_id = Some(req_id);
+                *error = None;
+                self.backend.send(HostCommand::RemoveWorktree {
+                    request_id: req_id,
+                    host_id: host_id.clone(),
+                    session_id: session_id.clone(),
+                    repo_root: repo_root.clone(),
+                    worktree_path: worktree_path.clone(),
+                    force: *force,
+                    close_tabs: *close_tabs,
+                });
+                cx.notify();
+            }
+            None => {}
         }
     }
 
@@ -4497,6 +4846,19 @@ impl WorkspaceView {
             }
             return;
         }
+        if self.worktree_modal.is_some() {
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.worktree_modal = None;
+                cx.notify();
+                cx.stop_propagation();
+            } else if matches!(self.worktree_modal, Some(WorktreeModalState::Delete { .. }))
+                && (ks.key.eq_ignore_ascii_case("enter") || ks.key.eq_ignore_ascii_case("return"))
+            {
+                self.submit_worktree_modal(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.about_open {
             if ks.key.eq_ignore_ascii_case("escape") {
                 self.about_open = false;
@@ -5216,7 +5578,24 @@ impl WorkspaceView {
                         let hid_toggle = hid.clone();
                         let hid_end_chk = hid.clone();
                         let hid_end_drop = hid.clone();
-                        let est_list_h = ((host.sessions.len().max(1) as f32) * 38.0 + 12.0).max(44.0);
+                        let show_session_worktrees = self.config.show_session_worktrees;
+                        let total_wt_rows: usize = if show_session_worktrees {
+                            host.sessions
+                                .iter()
+                                .map(|s| {
+                                    host.session_git_repos(&s.session_id)
+                                        .iter()
+                                        .map(|r| r.worktrees.len())
+                                        .sum::<usize>()
+                                })
+                                .sum()
+                        } else {
+                            0
+                        };
+                        let est_list_h = ((host.sessions.len().max(1) as f32) * 38.0
+                            + (total_wt_rows as f32) * 26.0
+                            + 12.0)
+                            .max(44.0);
                         let session_rows_el = div()
                             .flex()
                             .flex_col()
@@ -5357,6 +5736,24 @@ impl WorkspaceView {
                                 let sids_chk = session_ids.clone();
                                 let hid_check = hid.clone();
                                 let sid_check = sid.clone();
+                                let session_repos: Vec<crate::git::GitRepoWorktrees> = host
+                                    .session_git_repos(&sid)
+                                    .into_iter()
+                                    .cloned()
+                                    .collect();
+                                let ctx_git_repo: Option<(String, String)> = session_repos
+                                    .first()
+                                    .map(|r| (r.repo_root.clone(), r.repo_name.clone()));
+                                let active_wt_path: Option<String> = if is_sel {
+                                    self.focused_block_id
+                                        .as_deref()
+                                        .and_then(|bid| host.blocks.get(bid))
+                                        .and_then(|m| m.pwd.as_deref())
+                                        .and_then(|p| host.worktree_for_cwd(p))
+                                        .map(|(_, wt)| crate::git::normalize_path_key(&wt.path))
+                                } else {
+                                    None
+                                };
                                 let is_entering = self.entering_sessions.contains(&(hid.clone(), sid.clone()));
                                 let drag_sub = lang.pick("Drop to reorder session", "拖动以调整会话顺序");
 
@@ -5424,6 +5821,7 @@ impl WorkspaceView {
                                                     host_id: hid_ctx.clone(),
                                                     session_id: sid_ctx.clone(),
                                                     current_label: lbl_ctx.clone(),
+                                                    git_repo: ctx_git_repo.clone(),
                                                 },
                                                 cx,
                                             );
@@ -5488,10 +5886,216 @@ impl WorkspaceView {
                                         )
                                     });
 
+                                let wt_rows_el: Option<AnyElement> =
+                                    if show_session_worktrees && !session_repos.is_empty() {
+                                        let mut wt_items: Vec<AnyElement> = Vec::new();
+                                        let multi_repo = session_repos.len() > 1;
+                                        for (r_idx, repo) in session_repos.iter().enumerate() {
+                                            if multi_repo {
+                                                wt_items.push(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .pt(px(if r_idx == 0 { 1.0 } else { 4.0 }))
+                                                        .pb(px(1.0))
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(t.text_faint))
+                                                        .truncate()
+                                                        .child(repo.repo_name.clone())
+                                                        .into_any_element(),
+                                                );
+                                            }
+                                            for (w_idx, wt) in repo.worktrees.iter().enumerate() {
+                                                let wt_norm = crate::git::normalize_path_key(&wt.path);
+                                                let wt_is_active = active_wt_path.as_deref() == Some(wt_norm.as_str());
+                                                let tabs_in_wt = host.session_tabs_in_worktree(&sid, &wt.path);
+                                                let tab_count = tabs_in_wt.len();
+                                                let first_tab_id = tabs_in_wt.first().cloned();
+                                                let hid_wt_click = hid.clone();
+                                                let sid_wt_click = sid.clone();
+                                                let wt_path_click = wt.path.clone();
+                                                let hid_wt_ctx = hid.clone();
+                                                let sid_wt_ctx = sid.clone();
+                                                let repo_root_ctx = repo.repo_root.clone();
+                                                let repo_name_ctx = repo.repo_name.clone();
+                                                let wt_path_ctx = wt.path.clone();
+                                                let wt_dir_ctx = wt.dir_name.clone();
+                                                let wt_branch_ctx = wt.branch.clone();
+                                                let wt_is_main = wt.is_main;
+                                                let tip_title = format!("{} ({})", wt.dir_name, wt.branch);
+                                                let tip_sub = format!(
+                                                    "{} · {}",
+                                                    wt.path,
+                                                    if tab_count > 0 {
+                                                        lang.pick("Click to focus tab", "点击跳转到标签页")
+                                                    } else {
+                                                        lang.pick("Click to open tab", "点击新建标签页")
+                                                    }
+                                                );
+                                                let branch_pill_bg = if wt_is_active || !wt.is_main {
+                                                    rgba((t.accent << 8) | if t.dark { 0x26 } else { 0x1A })
+                                                } else {
+                                                    rgb(t.sidebar_hover).into()
+                                                };
+                                                let branch_pill_fg = if wt_is_active || !wt.is_main {
+                                                    t.accent
+                                                } else {
+                                                    t.text_dim
+                                                };
+                                                wt_items.push(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "wt-{hid}-{sid}-{r_idx}-{w_idx}"
+                                                        )))
+                                                        .h(px(24.0))
+                                                        .px(px(7.0))
+                                                        .rounded(px(6.0))
+                                                        .when(wt_is_active, |el| el.bg(rgb(t.sidebar_hover)))
+                                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                        .tooltip(hover_tooltip(tip_title, Some(tip_sub), t))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if let Some(ref wid) = first_tab_id {
+                                                                this.select_session(
+                                                                    hid_wt_click.clone(),
+                                                                    sid_wt_click.clone(),
+                                                                    cx,
+                                                                );
+                                                                this.select_window(wid.clone(), cx);
+                                                            } else {
+                                                                this.select_session(
+                                                                    hid_wt_click.clone(),
+                                                                    sid_wt_click.clone(),
+                                                                    cx,
+                                                                );
+                                                                this.pending_focus_new_window = Some((
+                                                                    hid_wt_click.clone(),
+                                                                    sid_wt_click.clone(),
+                                                                ));
+                                                                this.backend.send(HostCommand::NewWindowAtCwd {
+                                                                    host_id: hid_wt_click.clone(),
+                                                                    session_id: sid_wt_click.clone(),
+                                                                    cwd: wt_path_click.clone(),
+                                                                });
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                        .on_mouse_down(
+                                                            MouseButton::Right,
+                                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_context_menu(
+                                                                    ev.position,
+                                                                    ContextMenuKind::Worktree {
+                                                                        host_id: hid_wt_ctx.clone(),
+                                                                        session_id: sid_wt_ctx.clone(),
+                                                                        repo_root: repo_root_ctx.clone(),
+                                                                        repo_name: repo_name_ctx.clone(),
+                                                                        worktree_path: wt_path_ctx.clone(),
+                                                                        dir_name: wt_dir_ctx.clone(),
+                                                                        branch: wt_branch_ctx.clone(),
+                                                                        is_main: wt_is_main,
+                                                                        tab_count,
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(px(11.0))
+                                                                .text_color(rgb(if wt_is_active || !wt.is_main {
+                                                                    t.accent
+                                                                } else {
+                                                                    t.text_faint
+                                                                }))
+                                                                .child("⎇"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .text_size(px(11.5))
+                                                                .font_weight(if wt_is_active {
+                                                                    FontWeight::MEDIUM
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(rgb(if wt_is_active {
+                                                                    t.text
+                                                                } else {
+                                                                    t.text_dim
+                                                                }))
+                                                                .truncate()
+                                                                .child(wt.dir_name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .max_w(px(82.0))
+                                                                .px(px(5.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(branch_pill_bg)
+                                                                .text_size(px(10.0))
+                                                                .text_color(rgb(branch_pill_fg))
+                                                                .truncate()
+                                                                .child(wt.branch.clone()),
+                                                        )
+                                                        .when(tab_count > 0, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .min_w(px(15.0))
+                                                                    .h(px(15.0))
+                                                                    .px(px(3.0))
+                                                                    .rounded(px(99.0))
+                                                                    .bg(rgb(t.sidebar_bg))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_size(px(9.5))
+                                                                    .text_color(rgb(t.text_faint))
+                                                                    .child(format!("{tab_count}")),
+                                                            )
+                                                        })
+                                                        .into_any_element(),
+                                                );
+                                            }
+                                        }
+                                        if wt_items.is_empty() {
+                                            None
+                                        } else {
+                                            Some(
+                                                div()
+                                                    .pl(px(22.0))
+                                                    .pr(px(4.0))
+                                                    .pb(px(3.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.0))
+                                                    .children(wt_items)
+                                                    .into_any_element(),
+                                            )
+                                        }
+                                    } else {
+                                        None
+                                    };
+
+                                let wrapped = div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(row)
+                                    .when_some(wt_rows_el, |el, sub| el.child(sub));
+
                                 if is_entering {
                                     div()
                                         .overflow_hidden()
-                                        .child(row)
+                                        .child(wrapped)
                                         .with_animation(
                                             SharedString::from(format!("sess-in-{hid}-{sid}")),
                                             Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
@@ -5499,7 +6103,7 @@ impl WorkspaceView {
                                         )
                                         .into_any_element()
                                 } else {
-                                    row.into_any_element()
+                                    wrapped.into_any_element()
                                 }
                             }))
                             // Smoothly collapsing ghost rows for recently removed sessions
@@ -6967,6 +7571,17 @@ impl WorkspaceView {
         let can_zoom = pane_count > 1 || is_zoomed;
         let can_float = pane_count > 1 || is_floating;
 
+        let pane_git_info: Option<(String, String, String, bool)> = meta
+            .and_then(|m| m.pwd.as_deref())
+            .and_then(|p| host.worktree_for_cwd(p))
+            .map(|(repo, wt)| {
+                (
+                    repo.repo_name.clone(),
+                    wt.path.clone(),
+                    wt.branch.clone(),
+                    wt.is_main,
+                )
+            });
         let pane_state = meta.and_then(|m| m.top_status()).map(|st| st.state.as_str());
         let pane_is_working = pane_state == Some("working");
         let pane_has_unseen = meta.is_some_and(|m| m.unseen && !is_focused);
@@ -7428,6 +8043,41 @@ impl WorkspaceView {
                                                 .truncate()
                                                 .child(p),
                                         )
+                                    })
+                                    .when_some(pane_git_info, |el, (repo_name, wt_path, branch, is_main)| {
+                                        let badge_bg: Hsla = if !is_main {
+                                            rgba((t.accent << 8) | if t.dark { 0x2A } else { 0x1E }).into()
+                                        } else if t.dark {
+                                            rgba(0xFFFFFF12).into()
+                                        } else {
+                                            rgba(0x0000000D).into()
+                                        };
+                                        let badge_fg = if !is_main { t.accent } else { t.text_dim };
+                                        let tip_title = format!("{repo_name} · {branch}");
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!("pane-git-{bid}")))
+                                                .flex_shrink_0()
+                                                .max_w(px(150.0))
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(5.0))
+                                                .bg(badge_bg)
+                                                .tooltip(hover_tooltip(tip_title, Some(wt_path), t))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(badge_fg))
+                                                .child("⎇")
+                                                .child(
+                                                    div()
+                                                        .min_w(px(0.0))
+                                                        .truncate()
+                                                        .child(branch),
+                                                ),
+                                        )
                                     }),
                             ),
                     )
@@ -7656,7 +8306,7 @@ impl WorkspaceView {
                                             .text_color(rgb(if match_total > 0 { t.text } else { t.text_faint }))
                                             .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.step_terminal_search(true, cx);
+                                                this.step_terminal_search(false, cx);
                                             }))
                                             .child("↑"),
                                     )
@@ -7674,7 +8324,7 @@ impl WorkspaceView {
                                             .text_color(rgb(if match_total > 0 { t.text } else { t.text_faint }))
                                             .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.step_terminal_search(false, cx);
+                                                this.step_terminal_search(true, cx);
                                             }))
                                             .child("↓"),
                                     )
@@ -8355,6 +9005,7 @@ impl WorkspaceView {
                 let current_font = self.config.font_family.clone();
                 let pane_icon_cutout = self.config.pane_icon_cutout;
                 let working_effect = self.config.working_icon_effect;
+                let show_session_worktrees = self.config.show_session_worktrees;
 
                 let render_theme_card =
                     |th: Theme, active: bool, is_dark_slot: bool, t: Theme, cx: &mut Context<Self>| {
@@ -8631,6 +9282,77 @@ impl WorkspaceView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.config.pane_icon_cutout =
                                             !this.config.pane_icon_cutout;
+                                        let _ = this.config.save();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(18.0))
+                                            .h(px(18.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(0xFFFFFF))
+                                            .shadow_xs(),
+                                    ),
+                            ),
+                    )
+                    // Sidebar Git worktree visualization toggle (pane header branch badges stay visible)
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(t.pane_bg))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.text))
+                                            .child(lang.pick(
+                                                "Show Git worktrees in sidebar",
+                                                "侧边栏显示 Git Worktree",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(lang.pick(
+                                                "List repository worktrees under each session (pane branch badges stay visible)",
+                                                "在会话下方显示当前仓库的 Worktree 列表（窗格标题栏分支标记始终显示）",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("toggle-session-worktrees")
+                                    .w(px(38.0))
+                                    .h(px(22.0))
+                                    .p(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgb(if show_session_worktrees {
+                                        t.accent
+                                    } else {
+                                        t.sidebar_hover
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .when(show_session_worktrees, |el| el.justify_end())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.show_session_worktrees =
+                                            !this.config.show_session_worktrees;
                                         let _ = this.config.save();
                                         cx.notify();
                                     }))
@@ -11833,7 +12555,8 @@ impl WorkspaceView {
         let est_h = match &menu.kind {
             ContextMenuKind::Pane { .. } => 210.0f32,
             ContextMenuKind::AppMenu => 154.0f32,
-            ContextMenuKind::Session { .. } => 124.0f32,
+            ContextMenuKind::Session { git_repo, .. } => if git_repo.is_some() { 156.0f32 } else { 124.0f32 },
+            ContextMenuKind::Worktree { is_main, .. } => if *is_main { 114.0f32 } else { 152.0f32 },
             _ => 84.0f32,
         };
         let x = f32::from(menu.position.x)
@@ -11982,12 +12705,13 @@ impl WorkspaceView {
                 host_id,
                 session_id,
                 current_label,
+                git_repo,
             } => {
                 let hid_r = host_id.clone();
                 let sid_r = session_id.clone();
                 let hid_n = host_id.clone();
                 let sid_n = session_id.clone();
-                vec![
+                let mut rows = vec![
                     ctx_item(
                         "ctx-rename-sess",
                         lang.pick("Rename Session…", "重命名会话…"),
@@ -12023,12 +12747,39 @@ impl WorkspaceView {
                         })),
                     )
                     .into_any_element(),
+                ];
+                if let Some((repo_root, repo_name)) = git_repo {
+                    let hid_wt = host_id.clone();
+                    let sid_wt = session_id.clone();
+                    rows.push(
+                        ctx_item(
+                            "ctx-sess-new-wt",
+                            lang.pick("New Worktree…", "新建 Worktree…"),
+                            false,
+                            t,
+                            Box::new(cx.listener(move |this, _, window, cx| {
+                                this.open_create_worktree_modal(
+                                    hid_wt.clone(),
+                                    sid_wt.clone(),
+                                    repo_root.clone(),
+                                    repo_name.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                rows.push(
                     div()
                         .w_full()
                         .h(px(1.0))
                         .my(px(3.0))
                         .bg(rgb(t.border_subtle))
                         .into_any_element(),
+                );
+                rows.push(
                     ctx_item(
                         "ctx-close-sess",
                         lang.pick("Close Session", "关闭会话"),
@@ -12044,7 +12795,113 @@ impl WorkspaceView {
                         })),
                     )
                     .into_any_element(),
-                ]
+                );
+                rows
+            }
+            ContextMenuKind::Worktree {
+                host_id,
+                session_id,
+                repo_root,
+                repo_name,
+                worktree_path,
+                dir_name,
+                branch,
+                is_main,
+                tab_count,
+            } => {
+                let hid_open = host_id.clone();
+                let sid_open = session_id.clone();
+                let path_open = worktree_path.clone();
+                let hid_new = host_id.clone();
+                let sid_new = session_id.clone();
+                let root_new = repo_root.clone();
+                let name_new = repo_name.clone();
+                let hid_ref = host_id.clone();
+                let root_ref = repo_root.clone();
+                let mut rows = vec![
+                    ctx_item(
+                        "ctx-wt-open-tab",
+                        lang.pick("New Tab in Worktree", "在此 Worktree 新建标签页"),
+                        false,
+                        t,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.select_session(hid_open.clone(), sid_open.clone(), cx);
+                            this.pending_focus_new_window = Some((hid_open.clone(), sid_open.clone()));
+                            this.backend.send(HostCommand::NewWindowAtCwd {
+                                host_id: hid_open.clone(),
+                                session_id: sid_open.clone(),
+                                cwd: path_open.clone(),
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element(),
+                    ctx_item(
+                        "ctx-wt-create",
+                        lang.pick("New Worktree…", "新建 Worktree…"),
+                        false,
+                        t,
+                        Box::new(cx.listener(move |this, _, window, cx| {
+                            this.open_create_worktree_modal(
+                                hid_new.clone(),
+                                sid_new.clone(),
+                                root_new.clone(),
+                                name_new.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                    )
+                    .into_any_element(),
+                    ctx_item(
+                        "ctx-wt-refresh",
+                        lang.pick("Refresh Worktrees", "刷新 Worktree"),
+                        false,
+                        t,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.backend.send(HostCommand::RefreshWorktrees {
+                                host_id: hid_ref.clone(),
+                                cwd: root_ref.clone(),
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .into_any_element(),
+                ];
+                if !is_main {
+                    rows.push(
+                        div()
+                            .w_full()
+                            .h(px(1.0))
+                            .my(px(3.0))
+                            .bg(rgb(t.border_subtle))
+                            .into_any_element(),
+                    );
+                    rows.push(
+                        ctx_item(
+                            "ctx-wt-delete",
+                            lang.pick("Delete Worktree…", "删除 Worktree…"),
+                            true,
+                            t,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.open_delete_worktree_modal(
+                                    host_id.clone(),
+                                    session_id.clone(),
+                                    repo_root.clone(),
+                                    worktree_path.clone(),
+                                    dir_name.clone(),
+                                    branch.clone(),
+                                    tab_count,
+                                    cx,
+                                );
+                            })),
+                        )
+                        .into_any_element(),
+                    );
+                }
+                rows
             }
             ContextMenuKind::Tab {
                 host_id,
@@ -12399,6 +13256,406 @@ impl WorkspaceView {
                             ),
                     ),
             )
+            .into_any_element()
+    }
+
+    fn render_worktree_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let Some(ref modal) = self.worktree_modal else {
+            return div().into_any_element();
+        };
+
+        let checkbox_row = |id: &'static str,
+                            checked: bool,
+                            label: String,
+                            t: Theme,
+                            on_toggle: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .on_click(move |ev, w, cx| {
+                    cx.stop_propagation();
+                    on_toggle(ev, w, cx);
+                })
+                .child(
+                    div()
+                        .w(px(15.0))
+                        .h(px(15.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(rgb(if checked { t.accent } else { t.border }))
+                        .when(checked, |el| el.bg(rgb(t.accent)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.0))
+                        .text_color(rgb(0xFFFFFF))
+                        .child(if checked { "✓" } else { "" }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(t.text_dim))
+                        .child(label),
+                )
+        };
+
+        let card: AnyElement = match modal {
+            WorktreeModalState::Create {
+                repo_root,
+                repo_name,
+                branch_input,
+                path_input,
+                open_in_new_tab,
+                submitting,
+                error,
+                ..
+            } => {
+                let submitting = *submitting;
+                let open_in_new_tab = *open_in_new_tab;
+                div()
+                    .w(px(420.0))
+                    .p(px(18.0))
+                    .rounded(px(14.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .child(format!(
+                                        "{} · {}",
+                                        lang.pick("New Git Worktree", "新建 Git Worktree"),
+                                        repo_name
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(t.text_faint))
+                                    .truncate()
+                                    .child(repo_root.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.text_dim))
+                                    .child(lang.pick(
+                                        "Branch name (new or existing)",
+                                        "分支名（新分支或已有分支）",
+                                    )),
+                            )
+                            .child(branch_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.text_dim))
+                                    .child(lang.pick("Worktree directory path", "Worktree 目录路径")),
+                            )
+                            .child(path_input.clone()),
+                    )
+                    .child(checkbox_row(
+                        "wt-create-open-tab",
+                        open_in_new_tab,
+                        lang.pick("Open a new tab in this worktree", "创建后在新标签页中打开")
+                            .to_string(),
+                        t,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            if let Some(WorktreeModalState::Create {
+                                ref mut open_in_new_tab,
+                                ..
+                            }) = this.worktree_modal
+                            {
+                                *open_in_new_tab = !*open_in_new_tab;
+                                cx.notify();
+                            }
+                        })),
+                    ))
+                    .when_some(error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(7.0))
+                                .bg(rgba((t.error << 8) | 0x1E))
+                                .border_1()
+                                .border_color(rgba((t.error << 8) | 0x66))
+                                .text_size(px(11.5))
+                                .text_color(rgb(t.error))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("wt-create-cancel")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(rgb(t.border))
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(t.text_dim))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.worktree_modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child(lang.pick("Cancel", "取消")),
+                            )
+                            .child(
+                                div()
+                                    .id("wt-create-submit")
+                                    .px(px(14.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.accent))
+                                    .when(submitting, |el| el.opacity(0.6))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_worktree_modal(cx);
+                                    }))
+                                    .child(if submitting {
+                                        lang.pick("Creating…", "正在创建…")
+                                    } else {
+                                        lang.pick("Create Worktree", "创建 Worktree")
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            WorktreeModalState::Delete {
+                worktree_path,
+                dir_name,
+                branch,
+                tab_count,
+                force,
+                close_tabs,
+                submitting,
+                error,
+                ..
+            } => {
+                let submitting = *submitting;
+                let force = *force;
+                let close_tabs = *close_tabs;
+                let tab_count = *tab_count;
+                div()
+                    .w(px(410.0))
+                    .p(px(18.0))
+                    .rounded(px(14.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text))
+                            .child(lang.pick("Delete Git Worktree", "删除 Git Worktree")),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(t.pane_bg))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.text))
+                                            .child(dir_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgba((t.accent << 8) | 0x22))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(t.accent))
+                                            .child(format!("⎇ {branch}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(t.text_dim))
+                                    .child(worktree_path.clone()),
+                            ),
+                    )
+                    .when(tab_count > 0, |el| {
+                        let lbl = match lang {
+                            Lang::En => format!("Also close {tab_count} open tab(s) in this worktree"),
+                            Lang::Zh => format!("同时关闭该 Worktree 下的 {tab_count} 个已打开标签页"),
+                        };
+                        el.child(checkbox_row(
+                            "wt-del-close-tabs",
+                            close_tabs,
+                            lbl,
+                            t,
+                            Box::new(cx.listener(|this, _, _, cx| {
+                                if let Some(WorktreeModalState::Delete {
+                                    ref mut close_tabs,
+                                    ..
+                                }) = this.worktree_modal
+                                {
+                                    *close_tabs = !*close_tabs;
+                                    cx.notify();
+                                }
+                            })),
+                        ))
+                    })
+                    .child(checkbox_row(
+                        "wt-del-force",
+                        force,
+                        lang.pick(
+                            "Force remove (--force, discard uncommitted changes)",
+                            "强制删除（--force，丢弃未提交的本地修改）",
+                        )
+                        .to_string(),
+                        t,
+                        Box::new(cx.listener(|this, _, _, cx| {
+                            if let Some(WorktreeModalState::Delete {
+                                ref mut force,
+                                ..
+                            }) = this.worktree_modal
+                            {
+                                *force = !*force;
+                                cx.notify();
+                            }
+                        })),
+                    ))
+                    .when_some(error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(7.0))
+                                .bg(rgba((t.error << 8) | 0x1E))
+                                .border_1()
+                                .border_color(rgba((t.error << 8) | 0x66))
+                                .text_size(px(11.5))
+                                .text_color(rgb(t.error))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("wt-del-cancel")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(rgb(t.border))
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(t.text_dim))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.worktree_modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child(lang.pick("Cancel", "取消")),
+                            )
+                            .child(
+                                div()
+                                    .id("wt-del-submit")
+                                    .px(px(14.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.error))
+                                    .when(submitting, |el| el.opacity(0.6))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_worktree_modal(cx);
+                                    }))
+                                    .child(if submitting {
+                                        lang.pick("Deleting…", "正在删除…")
+                                    } else {
+                                        lang.pick("Delete Worktree", "删除 Worktree")
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .id("worktree-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x00000066))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.worktree_modal = None;
+                    cx.notify();
+                }),
+            )
+            .child(card)
             .into_any_element()
     }
 }
@@ -12801,6 +14058,7 @@ impl Render for WorkspaceView {
             || self.waiting_open
             || self.context_menu.is_some()
             || self.rename_dialog.is_some()
+            || self.worktree_modal.is_some()
             || self.terminal_search.is_some();
         if self.was_overlay_open && !overlay_open {
             self.pending_terminal_focus = true;
@@ -12898,6 +14156,20 @@ impl Render for WorkspaceView {
                     input.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
                     return;
                 }
+                if let Some(WorktreeModalState::Create {
+                    ref branch_input,
+                    ref path_input,
+                    ..
+                }) = this.worktree_modal
+                {
+                    for inp in [branch_input, path_input] {
+                        if inp.read(cx).focus_handle.is_focused(w) {
+                            let c = inp.clone();
+                            c.update(cx, |v, cx| v.copy_selected_to_clipboard(cx));
+                            return;
+                        }
+                    }
+                }
                 if let Some(ref s) = this.terminal_search {
                     if s.input.read(cx).focus_handle.is_focused(w) {
                         let input = s.input.clone();
@@ -12920,6 +14192,20 @@ impl Render for WorkspaceView {
                     let input = dlg.input.clone();
                     input.update(cx, |inp, cx| inp.paste_from_clipboard(w, cx));
                     return;
+                }
+                if let Some(WorktreeModalState::Create {
+                    ref branch_input,
+                    ref path_input,
+                    ..
+                }) = this.worktree_modal
+                {
+                    for inp in [branch_input, path_input] {
+                        if inp.read(cx).focus_handle.is_focused(w) {
+                            let c = inp.clone();
+                            c.update(cx, |v, cx| v.paste_from_clipboard(w, cx));
+                            return;
+                        }
+                    }
                 }
                 if let Some(ref s) = this.terminal_search {
                     if s.input.read(cx).focus_handle.is_focused(w) {
@@ -12949,6 +14235,7 @@ impl Render for WorkspaceView {
             .when(self.about_open, |el| el.child(self.render_about_modal(cx)))
             .when_some(self.context_menu.clone(), |el, menu| el.child(self.render_context_menu(menu, window, cx)))
             .when(self.rename_dialog.is_some(), |el| el.child(self.render_rename_dialog(cx)))
+            .when(self.worktree_modal.is_some(), |el| el.child(self.render_worktree_modal(cx)))
             // Topmost drag-capture shield for smooth 60fps floating move/resize & split divider drag.
             // Because GPUI's `.occlude()` blocks hitboxes underneath from reporting `is_hovered`,
             // mouse_move / mouse_up / mouse_up_out MUST be bound directly on this topmost shield!

@@ -526,15 +526,17 @@ void retty_term_search_set(RettyTerm* term, const uint8_t* needle, size_t len) {
     if (ghostty_search_get(term->search, GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &total) == GHOSTTY_SUCCESS && total > 0) {
         size_t sel_idx = 0;
         if (ghostty_search_get(term->search, GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &sel_idx) == GHOSTTY_NO_VALUE) {
-            ghostty_search_set(term->search, GHOSTTY_SEARCH_OPT_SELECT_NEXT, NULL);
+            // Ghostty orders matches newest-to-oldest; SELECT_PREV lands on the topmost (1/N) match.
+            ghostty_search_set(term->search, GHOSTTY_SEARCH_OPT_SELECT_PREV, NULL);
         }
     }
 }
 
-bool retty_term_search_step(RettyTerm* term, bool next) {
+bool retty_term_search_step(RettyTerm* term, bool forward) {
     if (!term || !term->search) return false;
     ghostty_search_run(term->search);
-    GhosttySearchOption opt = next ? GHOSTTY_SEARCH_OPT_SELECT_NEXT : GHOSTTY_SEARCH_OPT_SELECT_PREV;
+    // Ghostty's SELECT_PREV moves downward (top -> bottom, 1 -> N); SELECT_NEXT moves upward (N -> 1).
+    GhosttySearchOption opt = forward ? GHOSTTY_SEARCH_OPT_SELECT_PREV : GHOSTTY_SEARCH_OPT_SELECT_NEXT;
     return ghostty_search_set(term->search, opt, NULL) == GHOSTTY_SUCCESS;
 }
 
@@ -559,8 +561,10 @@ bool retty_term_search_state(RettyTerm* term, RettySearchState* out) {
         out->total_matches = (uint32_t)total;
     }
     size_t sel_idx = 0;
-    if (ghostty_search_get(term->search, GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &sel_idx) == GHOSTTY_SUCCESS) {
-        out->selected_index = (int32_t)sel_idx;
+    if (ghostty_search_get(term->search, GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &sel_idx) == GHOSTTY_SUCCESS &&
+        total > 0 && sel_idx < total) {
+        // Expose natural top-to-bottom 0-based index (0 = topmost/oldest, total-1 = bottommost/newest).
+        out->selected_index = (int32_t)(total - 1 - sel_idx);
     }
 
     uint16_t cols = 0, rows = 0;

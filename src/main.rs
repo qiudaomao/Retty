@@ -2,6 +2,7 @@
 
 mod config;
 mod discovery;
+mod git;
 mod herdr;
 mod menu;
 mod onboarding;

@@ -266,6 +266,10 @@ pub struct AppConfig {
     /// Animated light effect around a pane's icon while its process/agent is `working`.
     #[serde(default)]
     pub working_icon_effect: WorkingIconEffect,
+    /// Show detected Git worktrees as collapsible sub-items under each session in the sidebar.
+    /// (Pane header branch/worktree badges are always shown.)
+    #[serde(default = "default_true")]
+    pub show_session_worktrees: bool,
     /// Shortcut preset on Windows/Linux (`"rex"` default or `"alt"` Mac-like).
     #[serde(default)]
     pub windows_shortcut_preset: WindowsShortcutPreset,
@@ -408,6 +412,7 @@ impl Default for AppConfig {
             copy_on_select: true,
             pane_icon_cutout: true,
             working_icon_effect: WorkingIconEffect::default(),
+            show_session_worktrees: true,
             windows_shortcut_preset: WindowsShortcutPreset::default(),
             last_host_id: None,
             last_session_id: None,

@@ -3,6 +3,10 @@ use crate::config::{chain_jump_hosts, urls_to_try, AppConfig, HostBackend, HostC
 use crate::discovery::{
     discover_local_ssh_config, discovered_from_remote_ssh_config, DiscoveredRemote,
 };
+use crate::git::{
+    create_worktree, list_worktrees, match_worktree_for_cwd, normalize_path_key, remove_worktree,
+    GitRepoWorktrees, GitWorktree, HostGitTarget,
+};
 use crate::herdr::client::{HerdrClient, RETTY_LAYOUT_DOC_NAME};
 use crate::herdr::layout::HerdrHostLayout;
 use crate::herdr::protocol::{ChannelPacket, HcEventMsg, HcForeground, HcStatus, HcTerminal};
@@ -161,6 +165,10 @@ pub struct HostSnapshot {
     pub self_client_id: Option<String>,
     /// Connected peer clients reported by Rex `client.list` (`client_id -> PeerClientInfo`).
     pub clients: HashMap<String, PeerClientInfo>,
+    /// Discovered Git repositories and their worktrees on this host, keyed by `normalize_path_key(repo_root)`.
+    pub git_repos: HashMap<String, GitRepoWorktrees>,
+    /// Normalized `cwd` -> `Some(repo_key)` (or `None` for non-git dirs) for fast UI lookup.
+    pub cwd_to_repo: HashMap<String, Option<String>>,
 }
 
 impl HostSnapshot {
@@ -176,7 +184,96 @@ impl HostSnapshot {
             blocks: HashMap::new(),
             self_client_id: None,
             clients: HashMap::new(),
+            git_repos: HashMap::new(),
+            cwd_to_repo: HashMap::new(),
         }
+    }
+
+    /// Resolve the Git repository and specific worktree for a block's `cwd`.
+    pub fn worktree_for_cwd(&self, cwd: &str) -> Option<(&GitRepoWorktrees, &GitWorktree)> {
+        let mut clean = normalize_pwd_path(cwd)?;
+        if (self.config.is_local_rex() || self.config.is_local_herdr_core())
+            && (clean == "~" || clean.starts_with("~/"))
+        {
+            if let Some(home) = dirs::home_dir() {
+                clean = if clean == "~" {
+                    home.to_string_lossy().to_string()
+                } else {
+                    home.join(&clean[2..]).to_string_lossy().to_string()
+                };
+            }
+        }
+        let norm = normalize_path_key(&clean);
+        if norm.is_empty() {
+            return None;
+        }
+        if let Some(Some(repo_key)) = self.cwd_to_repo.get(&norm) {
+            if let Some(repo) = self.git_repos.get(repo_key) {
+                if let Some(wt) = match_worktree_for_cwd(repo, &clean) {
+                    return Some((repo, wt));
+                }
+            }
+        }
+        // Fallback: prefix match against any known repo on this host (covers subdirectories
+        // before their own probe completes).
+        let mut best: Option<(&GitRepoWorktrees, &GitWorktree, usize)> = None;
+        for repo in self.git_repos.values() {
+            if let Some(wt) = match_worktree_for_cwd(repo, &clean) {
+                let len = normalize_path_key(&wt.path).len();
+                if best.is_none_or(|(_, _, prev)| len > prev) {
+                    best = Some((repo, wt, len));
+                }
+            }
+        }
+        best.map(|(r, w, _)| (r, w))
+    }
+
+    /// Collect all distinct Git repositories active across the blocks in `session_id`,
+    /// preserving the order they first appear in the session's windows.
+    pub fn session_git_repos(&self, session_id: &str) -> Vec<&GitRepoWorktrees> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        if let Some(view) = self.views.get(session_id) {
+            for win in &view.windows {
+                for blk in win.terminal_blocks() {
+                    if let Some(pwd) = self.blocks.get(&blk.block_id).and_then(|m| m.pwd.as_deref()) {
+                        if let Some((repo, _)) = self.worktree_for_cwd(pwd) {
+                            let key = normalize_path_key(&repo.repo_root);
+                            if seen.insert(key) {
+                                out.push(repo);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Count how many tabs (windows) in `session_id` currently have at least one pane inside `wt_path`.
+    pub fn session_tabs_in_worktree(&self, session_id: &str, wt_path: &str) -> Vec<String> {
+        let wt_norm = normalize_path_key(wt_path);
+        let mut win_ids = Vec::new();
+        let Some(view) = self.views.get(session_id) else {
+            return win_ids;
+        };
+        for win in &view.windows {
+            let mut matched = false;
+            for blk in win.terminal_blocks() {
+                if let Some(pwd) = self.blocks.get(&blk.block_id).and_then(|m| m.pwd.as_deref()) {
+                    if let Some((_, wt)) = self.worktree_for_cwd(pwd) {
+                        if normalize_path_key(&wt.path) == wt_norm {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched {
+                win_ids.push(win.window_id.clone());
+            }
+        }
+        win_ids
     }
 
     /// Resolve a human-readable label for the OTHER client that currently owns `block_id`'s size.
@@ -227,6 +324,26 @@ pub enum HostCommand {
     ApplyTerminalTheme { theme: TerminalThemeSpec },
     NewSession { host_id: String, label: Option<String> },
     NewWindow { host_id: String, session_id: String, anchor_block_id: Option<String> },
+    NewWindowAtCwd { host_id: String, session_id: String, cwd: String },
+    CreateWorktree {
+        request_id: u64,
+        host_id: String,
+        session_id: String,
+        repo_root: String,
+        branch: String,
+        target_path: String,
+        open_in_new_tab: bool,
+    },
+    RemoveWorktree {
+        request_id: u64,
+        host_id: String,
+        session_id: String,
+        repo_root: String,
+        worktree_path: String,
+        force: bool,
+        close_tabs: bool,
+    },
+    RefreshWorktrees { host_id: String, cwd: String },
     NewFloatingPane {
         host_id: String,
         session_id: String,
@@ -277,6 +394,18 @@ pub enum HostCommand {
     BreakPaneToNewWindow { host_id: String, session_id: String, block_id: String },
     MoveWindow { host_id: String, session_id: String, window_id: String, before_window_id: Option<String> },
     MoveSession { host_id: String, session_id: String, before_session_id: Option<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeOpResult {
+    pub request_id: u64,
+    pub ok: bool,
+    pub message: Option<String>,
+}
+
+struct GitProbeEntry {
+    checked_at: std::time::Instant,
+    in_flight: bool,
 }
 
 struct HerdrHostRuntime {
@@ -339,6 +468,8 @@ pub struct Backend {
     default_theme: Arc<RwLock<TerminalThemeSpec>>,
     discovered: Arc<RwLock<Vec<DiscoveredRemote>>>,
     discovering: Arc<RwLock<bool>>,
+    git_probes: Arc<std::sync::Mutex<HashMap<(String, String), GitProbeEntry>>>,
+    last_worktree_op: Arc<std::sync::Mutex<Option<WorktreeOpResult>>>,
 }
 
 impl Backend {
@@ -371,6 +502,8 @@ impl Backend {
             default_theme: Arc::new(RwLock::new(default_theme)),
             discovered: Arc::new(RwLock::new(Vec::new())),
             discovering: Arc::new(RwLock::new(false)),
+            git_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            last_worktree_op: Arc::new(std::sync::Mutex::new(None)),
         });
 
         // Register SSH credentials (target + multi-hop jump passwords) in memory and start host loops
@@ -414,6 +547,128 @@ impl Backend {
 
     pub fn snapshots(&self) -> Vec<HostSnapshot> {
         self.snapshots.read().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub fn take_worktree_op(&self, request_id: u64) -> Option<WorktreeOpResult> {
+        let mut slot = self.last_worktree_op.lock().ok()?;
+        if slot.as_ref().is_some_and(|r| r.request_id == request_id) {
+            slot.take()
+        } else {
+            None
+        }
+    }
+
+    fn set_worktree_op(&self, res: WorktreeOpResult) {
+        if let Ok(mut slot) = self.last_worktree_op.lock() {
+            *slot = Some(res);
+        }
+        self.notify_ui();
+    }
+
+    /// Schedule a deduplicated, TTL-cached background `git worktree list --porcelain` probe
+    /// for `(host_id, raw_cwd)`. Works for both local hosts and SSH remote hosts.
+    pub fn schedule_git_probe(&self, host_id: &str, raw_cwd: &str, force: bool) {
+        let trimmed = raw_cwd.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let norm_cwd = normalize_path_key(trimmed);
+        if norm_cwd.is_empty() {
+            return;
+        }
+        let target = {
+            let snaps = match self.snapshots.read() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let Some(host) = snaps.iter().find(|h| h.config.id == host_id) else {
+                return;
+            };
+            HostGitTarget::from_host(&host.config)
+        };
+        if matches!(target, HostGitTarget::Unsupported) {
+            return;
+        }
+        let ttl = match target {
+            HostGitTarget::Local => Duration::from_secs(12),
+            HostGitTarget::Ssh { .. } => Duration::from_secs(30),
+            HostGitTarget::Unsupported => return,
+        };
+
+        let cache_key = (host_id.to_string(), norm_cwd.clone());
+        {
+            let Ok(mut map) = self.git_probes.lock() else {
+                return;
+            };
+            let now = std::time::Instant::now();
+            if let Some(entry) = map.get_mut(&cache_key) {
+                if entry.in_flight || (!force && now.saturating_duration_since(entry.checked_at) < ttl) {
+                    return;
+                }
+                entry.in_flight = true;
+                entry.checked_at = now;
+            } else {
+                map.insert(
+                    cache_key.clone(),
+                    GitProbeEntry {
+                        checked_at: now,
+                        in_flight: true,
+                    },
+                );
+            }
+        }
+
+        let snapshots = self.snapshots.clone();
+        let probes = self.git_probes.clone();
+        let notify = self.ui_notify_tx.clone();
+        let hid = host_id.to_string();
+        let cwd_owned = trimmed.to_string();
+        self.rt.spawn(async move {
+            let result = list_worktrees(&target, &cwd_owned).await;
+            if let Ok(mut map) = probes.lock() {
+                if let Some(entry) = map.get_mut(&cache_key) {
+                    entry.in_flight = false;
+                    entry.checked_at = std::time::Instant::now();
+                }
+            }
+            if let Ok(maybe_repo) = result {
+                let mut changed = false;
+                if let Ok(mut snaps) = snapshots.write() {
+                    if let Some(host) = snaps.iter_mut().find(|h| h.config.id == hid) {
+                        match maybe_repo {
+                            Some(repo) => {
+                                let repo_key = normalize_path_key(&repo.repo_root);
+                                let wt_keys: Vec<String> = repo
+                                    .worktrees
+                                    .iter()
+                                    .map(|w| normalize_path_key(&w.path))
+                                    .collect();
+                                if host.git_repos.get(&repo_key) != Some(&repo) {
+                                    host.git_repos.insert(repo_key.clone(), repo);
+                                    changed = true;
+                                }
+                                if host.cwd_to_repo.get(&norm_cwd) != Some(&Some(repo_key.clone())) {
+                                    host.cwd_to_repo.insert(norm_cwd.clone(), Some(repo_key.clone()));
+                                    changed = true;
+                                }
+                                for wk in wt_keys {
+                                    host.cwd_to_repo.insert(wk, Some(repo_key.clone()));
+                                }
+                            }
+                            None => {
+                                if host.cwd_to_repo.get(&norm_cwd) != Some(&None) {
+                                    host.cwd_to_repo.insert(norm_cwd.clone(), None);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    let _ = notify.try_send(());
+                }
+            }
+        });
     }
 
     pub fn discovered_remotes(&self) -> Vec<DiscoveredRemote> {
@@ -930,6 +1185,11 @@ impl Backend {
                     if next_pwd.is_some() && next_pwd != meta.pwd {
                         meta.last_activity_ms = meta.last_activity_ms.max(now);
                     }
+                    if let Some(ref p) = next_pwd {
+                        if let Some(clean) = normalize_pwd_path(p) {
+                            self.schedule_git_probe(host_id, &clean, false);
+                        }
+                    }
                     meta.pwd = next_pwd;
                 }
                 "process_changed" => {
@@ -1053,6 +1313,7 @@ impl Backend {
                     client.call_as::<ProgramStatusList>(&m_status, Some(payload)),
                     client.call(&m_theme, Some(theme_payload)),
                 );
+                let mut probed_pwd: Option<String> = None;
                 b.update_host(&host_id, |h| {
                     let meta = h.blocks.entry(bid.clone()).or_insert_with(|| BlockMeta {
                         session_id: sid.clone(),
@@ -1062,6 +1323,7 @@ impl Backend {
                         meta.title = t.title;
                     }
                     if let Ok(p) = pwd_r {
+                        probed_pwd = p.pwd.as_deref().and_then(normalize_pwd_path);
                         meta.pwd = p.pwd;
                     }
                     if let Ok(pr) = proc_r {
@@ -1083,6 +1345,9 @@ impl Backend {
                         meta.statuses = st.records;
                     }
                 });
+                if let Some(cwd) = probed_pwd {
+                    b.schedule_git_probe(&host_id, &cwd, false);
+                }
             }
         });
     }
@@ -1556,6 +1821,12 @@ impl Backend {
             h.views = views;
             h.blocks = merged_blocks;
         });
+
+        for term in &terms_snapshot {
+            if let Some(cwd) = normalize_pwd_path(&term.cwd) {
+                self.schedule_git_probe(host_id, &cwd, false);
+            }
+        }
 
         if let Some(layout_snap) = layout_to_push {
             self.push_herdr_layout_to_server(runtime, &layout_snap).await;
@@ -2145,6 +2416,148 @@ impl Backend {
                         )
                         .await;
                 }
+            }
+            HostCommand::NewWindowAtCwd { host_id, session_id, cwd } => {
+                if let Some(rt) = self.herdr_for(&host_id).await {
+                    let client = rt.client.lock().await.clone();
+                    if let Some(c) = client {
+                        let theme = self.current_theme_spec();
+                        let guard = PendingCreateGuard::acquire(&rt.pending_creates);
+                        let dir = (!cwd.trim().is_empty()).then_some(cwd.as_str());
+                        match c.run_shell(dir, 100, 32, Some(theme)).await {
+                            Ok(mut term) => {
+                                if term.state.is_empty() {
+                                    term.state = "live".to_string();
+                                }
+                                let addr = term.address.clone();
+                                rt.terminals.lock().await.insert(addr.clone(), term);
+                                let mut layout = rt.layout.lock().await;
+                                if layout.add_window(&session_id, addr.clone()).is_none() {
+                                    layout.add_session(None, addr.clone());
+                                }
+                                layout.set_block_owner(&addr, local_peer_summary());
+                                drop(layout);
+                                drop(guard);
+                                self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                            }
+                            Err(err) => {
+                                drop(guard);
+                                eprintln!("herdr-core NewWindowAtCwd run_shell failed: {err}");
+                                self.sync_herdr_snapshot(&host_id, &rt, false).await;
+                            }
+                        }
+                    }
+                    return;
+                }
+                if let Some(c) = self.client_for(&host_id).await {
+                    let mut block_obj = json!({ "flavor": SHELL_FLAVOR });
+                    if !cwd.trim().is_empty() {
+                        block_obj["options"] = json!({ "cwd": cwd });
+                    }
+                    let _ = c
+                        .call(
+                            "session.new_window",
+                            Some(json!({
+                                "session_id": session_id,
+                                "focus": true,
+                                "layout": { "block": block_obj }
+                            })),
+                        )
+                        .await;
+                }
+            }
+            HostCommand::CreateWorktree {
+                request_id,
+                host_id,
+                session_id,
+                repo_root,
+                branch,
+                target_path,
+                open_in_new_tab,
+            } => {
+                let target = self
+                    .snapshots()
+                    .into_iter()
+                    .find(|h| h.config.id == host_id)
+                    .map(|h| HostGitTarget::from_host(&h.config))
+                    .unwrap_or(HostGitTarget::Unsupported);
+                match create_worktree(&target, &repo_root, &branch, &target_path).await {
+                    Ok(()) => {
+                        self.schedule_git_probe(&host_id, &repo_root, true);
+                        self.schedule_git_probe(&host_id, &target_path, true);
+                        if open_in_new_tab {
+                            self.send(HostCommand::NewWindowAtCwd {
+                                host_id: host_id.clone(),
+                                session_id,
+                                cwd: target_path,
+                            });
+                        }
+                        self.set_worktree_op(WorktreeOpResult {
+                            request_id,
+                            ok: true,
+                            message: None,
+                        });
+                    }
+                    Err(e) => {
+                        self.set_worktree_op(WorktreeOpResult {
+                            request_id,
+                            ok: false,
+                            message: Some(e.to_string()),
+                        });
+                    }
+                }
+            }
+            HostCommand::RemoveWorktree {
+                request_id,
+                host_id,
+                session_id,
+                repo_root,
+                worktree_path,
+                force,
+                close_tabs,
+            } => {
+                let target = self
+                    .snapshots()
+                    .into_iter()
+                    .find(|h| h.config.id == host_id)
+                    .map(|h| HostGitTarget::from_host(&h.config))
+                    .unwrap_or(HostGitTarget::Unsupported);
+                match remove_worktree(&target, &repo_root, &worktree_path, force).await {
+                    Ok(()) => {
+                        if close_tabs {
+                            let win_ids = self
+                                .snapshots()
+                                .into_iter()
+                                .find(|h| h.config.id == host_id)
+                                .map(|h| h.session_tabs_in_worktree(&session_id, &worktree_path))
+                                .unwrap_or_default();
+                            for wid in win_ids {
+                                self.send(HostCommand::CloseWindow {
+                                    host_id: host_id.clone(),
+                                    session_id: session_id.clone(),
+                                    window_id: wid,
+                                });
+                            }
+                        }
+                        // Refresh repo worktrees immediately so removed worktree disappears from sidebar
+                        self.schedule_git_probe(&host_id, &repo_root, true);
+                        self.set_worktree_op(WorktreeOpResult {
+                            request_id,
+                            ok: true,
+                            message: None,
+                        });
+                    }
+                    Err(e) => {
+                        self.set_worktree_op(WorktreeOpResult {
+                            request_id,
+                            ok: false,
+                            message: Some(e.to_string()),
+                        });
+                    }
+                }
+            }
+            HostCommand::RefreshWorktrees { host_id, cwd } => {
+                self.schedule_git_probe(&host_id, &cwd, true);
             }
             HostCommand::NewFloatingPane {
                 host_id,
