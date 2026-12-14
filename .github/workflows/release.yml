@@ -22,6 +22,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-03
       - uses: Swatinem/rust-cache@v2
       - name: Build & bundle Retty.app
         run: ./scripts/bundle-macos.sh
@@ -41,6 +43,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-03
       - uses: Swatinem/rust-cache@v2
       - name: Install Zig (if ghostty-vt.dll missing)
         if: ${{ !hashFiles('native/windows-x86_64/ghostty-vt.dll') }}
@@ -99,6 +103,8 @@ jobs:
             libssl-dev libvulkan-dev libasound2-dev \
             libsqlite3-dev libdbus-1-dev
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-03
       - uses: Swatinem/rust-cache@v2
       - name: Install Zig
         uses: mlugg/setup-zig@v2
