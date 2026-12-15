@@ -218,12 +218,39 @@ impl HcTerminal {
     }
 
     pub fn to_block_meta(&self, session_id: &str) -> BlockMeta {
+        let seen_turn = self.herdr_seen_turn();
+        let mut unseen = seen_turn.is_some_and(|seen| self.turn > seen);
+
         let mut statuses = Vec::new();
         if let Some(st) = &self.status {
-            statuses.push(st.to_program_status(None));
+            let mut ps = st.to_program_status(None);
+            if let Some(seen) = seen_turn {
+                if !matches!(ps.state.as_str(), "blocked" | "error" | "working") {
+                    if self.turn > seen {
+                        ps.state = "done".to_string();
+                        unseen = true;
+                    } else {
+                        ps.state = "idle".to_string();
+                        unseen = false;
+                    }
+                }
+            }
+            statuses.push(ps);
         }
         for (id, st) in &self.records {
-            statuses.push(st.to_program_status(Some(id.clone())));
+            let mut ps = st.to_program_status(Some(id.clone()));
+            if let Some(seen) = seen_turn {
+                if !matches!(ps.state.as_str(), "blocked" | "error" | "working") {
+                    if self.turn > seen {
+                        ps.state = "done".to_string();
+                        unseen = true;
+                    } else {
+                        ps.state = "idle".to_string();
+                        unseen = false;
+                    }
+                }
+            }
+            statuses.push(ps);
         }
 
         let (process, argv0, script, pwd) = if let Some(fg) = &self.foreground {
@@ -287,10 +314,6 @@ impl HcTerminal {
         } else {
             String::new()
         };
-
-        let unseen = self
-            .herdr_seen_turn()
-            .is_some_and(|seen| self.turn > seen);
 
         BlockMeta {
             session_id: session_id.to_string(),
@@ -431,5 +454,47 @@ mod tests {
         assert_eq!(meta.app(), Some("claude"));
         assert_eq!(meta.top_status().map(|s| s.state.as_str()), Some("blocked"));
         assert!(!meta.exited);
+    }
+
+    #[test]
+    fn honors_herdr_seen_label_to_clear_done_to_idle_and_preserve_blocked() {
+        let mut term = HcTerminal {
+            address: "t7".into(),
+            state: "live".into(),
+            turn: 3,
+            status: Some(HcStatus {
+                state: "done".into(),
+                app: Some("claude-code".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        term.labels.insert("herdr.seen".into(), "0".into());
+
+        // turn (3) > herdr.seen (0) => done + unseen
+        let m1 = term.to_block_meta("s1");
+        assert_eq!(m1.top_status().map(|s| s.state.as_str()), Some("done"));
+        assert!(m1.unseen);
+
+        // Once herdr.seen catches up to turn (3) => cleared to idle (top_status is None, badge disappears!) + !unseen
+        term.labels.insert("herdr.seen".into(), "3".into());
+        let m2 = term.to_block_meta("s1");
+        assert_eq!(m2.top_status(), None);
+        assert_eq!(m2.primary_status().map(|s| s.state.as_str()), Some("idle"));
+        assert!(!m2.unseen);
+
+        // Next turn (4) while status reported idle => promoted back to done + unseen
+        term.turn = 4;
+        term.status.as_mut().unwrap().state = "idle".into();
+        let m3 = term.to_block_meta("s1");
+        assert_eq!(m3.top_status().map(|s| s.state.as_str()), Some("done"));
+        assert!(m3.unseen);
+
+        // Blocked/working are never suppressed by herdr.seen
+        term.labels.insert("herdr.seen".into(), "4".into());
+        term.status.as_mut().unwrap().state = "blocked".into();
+        let m4 = term.to_block_meta("s1");
+        assert_eq!(m4.top_status().map(|s| s.state.as_str()), Some("blocked"));
+        assert!(!m4.unseen);
     }
 }

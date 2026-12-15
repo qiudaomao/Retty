@@ -354,6 +354,7 @@ impl TerminalView {
         if bytes.is_empty() {
             return;
         }
+        self.backend.mark_seen(&self.host_id, &self.block_id);
         let text = String::from_utf8_lossy(bytes).into_owned();
         self.backend.send(HostCommand::WriteBlock {
             host_id: self.host_id.clone(),

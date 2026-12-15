@@ -1032,11 +1032,16 @@ impl Backend {
                 return;
             };
             let current_seen = t.herdr_seen_turn();
+            let has_done = t
+                .status
+                .as_ref()
+                .is_some_and(|s| s.state == "done")
+                || t.records.values().any(|s| s.state == "done");
             // Follow `herdr-app` `docs/labels.md`: raise `herdr.seen=<turn>` only when turn > seen
-            // (or when missing and turn > 0) so we don't clobber a peer's "mark unread".
+            // (or when missing and turn > 0 or status is `done`) so we don't clobber a peer's "mark unread".
             let should_write = match current_seen {
                 Some(seen) => t.turn > seen,
-                None => t.turn > 0,
+                None => t.turn > 0 || has_done,
             };
             if should_write {
                 t.labels.insert("herdr.seen".to_string(), t.turn.to_string());
@@ -1046,6 +1051,15 @@ impl Backend {
             }
         };
         if let Some(turn) = turn_to_write {
+            // Immediately refresh UI snapshot so `done` transitions to `idle` without waiting for RPC round-trip
+            self.sync_herdr_snapshot_with_targets(
+                host_id,
+                &rt,
+                false,
+                HerdrSyncTargets::none(),
+                &HashSet::new(),
+            )
+            .await;
             if let Some(client) = rt.client.lock().await.clone() {
                 let mut labels = HashMap::new();
                 labels.insert("herdr.seen".to_string(), turn.to_string());

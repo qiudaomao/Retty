@@ -1861,12 +1861,14 @@ impl WorkspaceView {
         // Keep keyboard input focus on the active terminal pane whenever the window
         // regains activation or finishes a titlebar drag/move/resize without an overlay open.
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active()
-                && !this.has_blocking_overlay()
-                && !this.is_sidebar_filter_focused(window, cx)
-            {
-                this.pending_terminal_focus = true;
-                this.focus_active_terminal_if_idle(window, cx);
+            if window.is_window_active() {
+                this.mark_active_window_seen();
+                if !this.has_blocking_overlay()
+                    && !this.is_sidebar_filter_focused(window, cx)
+                {
+                    this.pending_terminal_focus = true;
+                    this.focus_active_terminal_if_idle(window, cx);
+                }
             }
         })
         .detach();
@@ -16607,6 +16609,33 @@ impl WorkspaceView {
 
     fn is_sidebar_filter_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
         self.sidebar_filter_input.read(cx).focus_handle.is_focused(window)
+    }
+
+    fn mark_active_window_seen(&self) {
+        let (Some(hid), Some(sid)) = (
+            self.selected_host_id.as_deref(),
+            self.selected_session_id.as_deref(),
+        ) else {
+            return;
+        };
+        let Some(host) = self.snapshots.iter().find(|h| h.config.id == hid) else {
+            return;
+        };
+        let Some(view) = host.views.get(sid) else {
+            return;
+        };
+        let active_wid = self
+            .selected_window_id
+            .as_deref()
+            .or(view.active_window_id.as_deref());
+        let active_win = active_wid
+            .and_then(|wid| view.windows.iter().find(|w| w.window_id == wid))
+            .or_else(|| view.windows.first());
+        if let Some(win) = active_win {
+            for blk in win.terminal_blocks() {
+                self.backend.mark_seen(hid, &blk.block_id);
+            }
+        }
     }
 
     fn focus_active_terminal_if_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
