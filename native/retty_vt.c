@@ -278,18 +278,25 @@ static bool kitty_header_has_more(const uint8_t* hdr, size_t len) {
 }
 
 static void scan_kitty_transfer(RettyTerm* term, const uint8_t* data, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        uint8_t b = data[i];
+    size_t i = 0;
+    while (i < len) {
         switch (term->kitty_scan_state) {
-            case 0: // ground
-                if (b == 0x1B) term->kitty_scan_state = 1;
+            case 0: { // ground — fast SIMD scan for next ESC
+                const uint8_t* esc = (const uint8_t*)memchr(data + i, 0x1B, len - i);
+                if (!esc) return;
+                i = (size_t)(esc - data) + 1;
+                term->kitty_scan_state = 1;
                 break;
-            case 1: // saw ESC
+            }
+            case 1: { // saw ESC
+                uint8_t b = data[i++];
                 if (b == '_') term->kitty_scan_state = 2;
                 else if (b == 0x1B) term->kitty_scan_state = 1;
                 else term->kitty_scan_state = 0;
                 break;
-            case 2: // saw ESC _
+            }
+            case 2: { // saw ESC _
+                uint8_t b = data[i++];
                 if (b == 'G') {
                     term->kitty_scan_state = 3;
                     term->kitty_hdr_len = 0;
@@ -300,7 +307,9 @@ static void scan_kitty_transfer(RettyTerm* term, const uint8_t* data, size_t len
                     term->kitty_scan_state = 0;
                 }
                 break;
-            case 3: // inside Kitty header
+            }
+            case 3: { // inside Kitty header
+                uint8_t b = data[i++];
                 if (b == 0x1B) {
                     term->kitty_scan_state = 5;
                 } else if (b == ';') {
@@ -311,10 +320,16 @@ static void scan_kitty_transfer(RettyTerm* term, const uint8_t* data, size_t len
                     term->kitty_hdr_buf[term->kitty_hdr_len++] = b;
                 }
                 break;
-            case 4: // inside Kitty payload
-                if (b == 0x1B) term->kitty_scan_state = 6;
+            }
+            case 4: { // inside Kitty payload — fast SIMD scan for ESC (ST terminator)
+                const uint8_t* esc = (const uint8_t*)memchr(data + i, 0x1B, len - i);
+                if (!esc) return;
+                i = (size_t)(esc - data) + 1;
+                term->kitty_scan_state = 6;
                 break;
-            case 5: // saw ESC inside Kitty header
+            }
+            case 5: { // saw ESC inside Kitty header
+                uint8_t b = data[i++];
                 if (b == '\\') {
                     bool more = kitty_header_has_more(term->kitty_hdr_buf, term->kitty_hdr_len);
                     term->kitty_transfer_active = more;
@@ -325,7 +340,9 @@ static void scan_kitty_transfer(RettyTerm* term, const uint8_t* data, size_t len
                     term->kitty_scan_state = 3;
                 }
                 break;
-            case 6: // saw ESC inside Kitty payload
+            }
+            case 6: { // saw ESC inside Kitty payload
+                uint8_t b = data[i++];
                 if (b == '\\') {
                     term->kitty_transfer_active = term->kitty_cur_more;
                     term->kitty_scan_state = 0;
@@ -335,6 +352,7 @@ static void scan_kitty_transfer(RettyTerm* term, const uint8_t* data, size_t len
                     term->kitty_scan_state = 4;
                 }
                 break;
+            }
             default:
                 term->kitty_scan_state = 0;
                 break;
@@ -1420,6 +1438,105 @@ bool retty_term_copy_kitty_rgba(
 
 void retty_free_bytes(uint8_t* ptr) {
     free(ptr);
+}
+
+bool retty_term_kitty_image_dims(RettyTerm* term, uint32_t image_id, uint32_t* out_w, uint32_t* out_h) {
+    if (!term || !out_w || !out_h) return false;
+    GhosttyKittyGraphics storage = NULL;
+    if (ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &storage) != GHOSTTY_SUCCESS || !storage) {
+        return false;
+    }
+    GhosttyKittyGraphicsImage img = ghostty_kitty_graphics_image(storage, image_id);
+    if (!img) return false;
+    uint32_t w = 0, h = 0;
+    GhosttyKittyGraphicsImageData keys[] = {
+        GHOSTTY_KITTY_IMAGE_DATA_WIDTH,
+        GHOSTTY_KITTY_IMAGE_DATA_HEIGHT,
+    };
+    void* vals[] = {&w, &h};
+    if (ghostty_kitty_graphics_image_get_multi(img, 2, keys, vals, NULL) != GHOSTTY_SUCCESS || w == 0 || h == 0) {
+        return false;
+    }
+    *out_w = w;
+    *out_h = h;
+    return true;
+}
+
+// Single-pass RGBA/RGB/Gray -> packed BGRA8 copy directly into caller-allocated memory (for GPUI RenderImage).
+bool retty_term_copy_kitty_bgra_into(
+    RettyTerm* term,
+    uint32_t image_id,
+    uint8_t* dst,
+    size_t dst_len
+) {
+    if (!term || !dst || dst_len == 0) return false;
+    GhosttyKittyGraphics storage = NULL;
+    if (ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &storage) != GHOSTTY_SUCCESS || !storage) {
+        return false;
+    }
+    GhosttyKittyGraphicsImage img = ghostty_kitty_graphics_image(storage, image_id);
+    if (!img) return false;
+
+    uint32_t w = 0, h = 0;
+    GhosttyKittyImageFormat fmt = GHOSTTY_KITTY_IMAGE_FORMAT_RGBA;
+    const uint8_t* ptr = NULL;
+    size_t len = 0;
+    GhosttyKittyGraphicsImageData keys[] = {
+        GHOSTTY_KITTY_IMAGE_DATA_WIDTH,
+        GHOSTTY_KITTY_IMAGE_DATA_HEIGHT,
+        GHOSTTY_KITTY_IMAGE_DATA_FORMAT,
+        GHOSTTY_KITTY_IMAGE_DATA_DATA_PTR,
+        GHOSTTY_KITTY_IMAGE_DATA_DATA_LEN,
+    };
+    void* vals[] = {&w, &h, &fmt, &ptr, &len};
+    if (ghostty_kitty_graphics_image_get_multi(img, 5, keys, vals, NULL) != GHOSTTY_SUCCESS || !ptr || w == 0 || h == 0) {
+        return false;
+    }
+
+    size_t px_count = (size_t)w * (size_t)h;
+    size_t bgra_len = px_count * 4;
+    if (dst_len < bgra_len) return false;
+
+    if (fmt == GHOSTTY_KITTY_IMAGE_FORMAT_RGBA && len >= bgra_len) {
+        for (size_t i = 0; i < px_count; i++) {
+            const uint8_t* s = ptr + i * 4;
+            uint8_t* d = dst + i * 4;
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    } else if (fmt == GHOSTTY_KITTY_IMAGE_FORMAT_RGB && len >= px_count * 3) {
+        for (size_t i = 0; i < px_count; i++) {
+            const uint8_t* s = ptr + i * 3;
+            uint8_t* d = dst + i * 4;
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+    } else if (fmt == GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA && len >= px_count * 2) {
+        for (size_t i = 0; i < px_count; i++) {
+            uint8_t g = ptr[i * 2 + 0];
+            uint8_t* d = dst + i * 4;
+            d[0] = g;
+            d[1] = g;
+            d[2] = g;
+            d[3] = ptr[i * 2 + 1];
+        }
+    } else if (fmt == GHOSTTY_KITTY_IMAGE_FORMAT_GRAY && len >= px_count) {
+        for (size_t i = 0; i < px_count; i++) {
+            uint8_t g = ptr[i];
+            uint8_t* d = dst + i * 4;
+            d[0] = g;
+            d[1] = g;
+            d[2] = g;
+            d[3] = 255;
+        }
+    } else {
+        return false;
+    }
+    return true;
 }
 
 bool retty_term_is_alt_screen(RettyTerm* term) {

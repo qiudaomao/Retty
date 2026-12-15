@@ -74,6 +74,7 @@ pub enum StreamChunk<'a> {
 pub struct TerminalStreamParser {
     marker: Vec<u8>,
     carry: Vec<u8>,
+    scratch: Vec<u8>,
     pub past_snapshot: bool,
 }
 
@@ -82,17 +83,19 @@ impl TerminalStreamParser {
         Self {
             marker: format!("\x1b_rex1;{nonce};").into_bytes(),
             carry: Vec::new(),
+            scratch: Vec::new(),
             past_snapshot: false,
         }
     }
 
     pub fn push(&mut self, chunk: &[u8], mut emit: impl FnMut(StreamChunk<'_>)) {
-        let owned;
+        let mut scratch = std::mem::take(&mut self.scratch);
         let data: &[u8] = if !self.carry.is_empty() {
-            let mut buf = std::mem::take(&mut self.carry);
-            buf.extend_from_slice(chunk);
-            owned = buf;
-            &owned
+            scratch.clear();
+            scratch.extend_from_slice(&self.carry);
+            scratch.extend_from_slice(chunk);
+            self.carry.clear();
+            &scratch
         } else {
             chunk
         };
@@ -108,6 +111,7 @@ impl TerminalStreamParser {
                 MarkerMatch::Partial => {
                     self.emit_slice(&data[start..esc], &mut emit);
                     self.carry.extend_from_slice(&data[esc..]);
+                    self.scratch = scratch;
                     return;
                 }
                 MarkerMatch::No => {
@@ -125,6 +129,7 @@ impl TerminalStreamParser {
                 }
                 self.emit_slice(&data[start..esc], &mut emit);
                 self.carry.extend_from_slice(&data[esc..]);
+                self.scratch = scratch;
                 return;
             };
 
@@ -139,6 +144,7 @@ impl TerminalStreamParser {
             start = i;
         }
         self.emit_slice(&data[start..], &mut emit);
+        self.scratch = scratch;
     }
 
     fn emit_slice(&self, slice: &[u8], emit: &mut impl FnMut(StreamChunk<'_>)) {

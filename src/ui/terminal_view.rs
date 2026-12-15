@@ -914,10 +914,10 @@ impl TerminalView {
             return;
         }
 
-        let became_live = is_live && !self.was_live;
-        let stream_reset = stream_gen != self.last_stream_gen && (frame_cols, frame_rows) != (cols, rows);
-        let window_activated =
-            is_window_active && !self.was_window_active && (frame_cols, frame_rows) != (cols, rows);
+        let size_differs = (frame_cols, frame_rows) != (cols, rows);
+        let became_live = is_live && !self.was_live && (size_differs || self.last_sent_size.is_none());
+        let stream_reset = stream_gen != self.last_stream_gen && size_differs;
+        let window_activated = is_window_active && !self.was_window_active && size_differs;
         if became_live || stream_reset || window_activated {
             self.invalidate_size();
         }
@@ -1016,12 +1016,8 @@ impl TerminalView {
             let key = (p.image_id, p.generation);
             let img = if let Some(cached) = self.kitty_cache.get(&key) {
                 cached.clone()
-            } else if let Some((w, h, mut rgba_bytes)) = self.state.copy_kitty_rgba(p.image_id) {
-                // GPUI RenderImage expects premultiplied BGRA8 bytes
-                for px in rgba_bytes.chunks_exact_mut(4) {
-                    px.swap(0, 2);
-                }
-                if let Some(buf) = image::RgbaImage::from_raw(w, h, rgba_bytes) {
+            } else if let Some((w, h, bgra_bytes)) = self.state.copy_kitty_bgra(p.image_id) {
+                if let Some(buf) = image::RgbaImage::from_raw(w, h, bgra_bytes) {
                     let frame = image::Frame::new(buf);
                     let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
                     self.kitty_cache.insert(key, ri.clone());
@@ -1156,7 +1152,7 @@ impl Render for TerminalView {
         let window_active = window.is_window_active();
         let is_focused = window_active && (self.focus_handle.is_focused(window) || self.focused_pane);
         let scrolled_back = !frame.viewport_active && frame.scrollback_rows > 0;
-        let show_scrollbar = frame.scrollback_rows > 0 && !self.state.is_alt_screen();
+        let show_scrollbar = frame.scrollback_rows > 0 && !frame.is_alt_screen;
         let frame_sb_rows = frame.scrollback_rows;
         let frame_vp_offset = frame.viewport_offset;
         let frame_rows = frame.rows;

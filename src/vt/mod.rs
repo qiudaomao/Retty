@@ -76,6 +76,8 @@ pub struct RenderedFrame {
     pub viewport_offset: u32,
     pub cell_width_px: u32,
     pub cell_height_px: u32,
+    pub is_alt_screen: bool,
+    pub mouse_tracking: bool,
     pub default_fg: u32,
     pub default_bg: u32,
     pub cursor_rgb: u32,
@@ -103,6 +105,8 @@ impl Default for RenderedFrame {
             viewport_offset: 0,
             cell_width_px: 8,
             cell_height_px: 16,
+            is_alt_screen: false,
+            mouse_tracking: false,
             default_fg: 0xE6E8EC,
             default_bg: 0x17181B,
             cursor_rgb: 0x5B9BF8,
@@ -396,6 +400,29 @@ impl VtTerminal {
         Some((w, h, bytes))
     }
 
+    /// Copy a Kitty image's pixels directly into a newly allocated BGRA8 buffer in a single pass
+    /// (avoiding an intermediate C malloc/memcpy + separate R/B swap pass for GPUI RenderImage).
+    pub fn copy_kitty_bgra(&self, image_id: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        if !unsafe { ffi::retty_term_kitty_image_dims(self.ptr, image_id, &mut w, &mut h) } {
+            return None;
+        }
+        let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        if byte_len == 0 {
+            return None;
+        }
+        let mut buf: Vec<u8> = Vec::with_capacity(byte_len);
+        let ok = unsafe {
+            ffi::retty_term_copy_kitty_bgra_into(self.ptr, image_id, buf.as_mut_ptr(), byte_len)
+        };
+        if !ok {
+            return None;
+        }
+        unsafe { buf.set_len(byte_len) };
+        Some((w, h, buf))
+    }
+
     pub fn render(&mut self) -> Option<RenderedFrame> {
         let mut raw = ffi::RettyFrame::default();
         let ok = unsafe { ffi::retty_term_render(self.ptr, &mut raw) };
@@ -419,6 +446,8 @@ impl VtTerminal {
         };
         let (search_total, search_selected, search_matches) = self.search_snapshot();
         let selection = self.selection_viewport_range();
+        let is_alt_screen = self.is_alt_screen();
+        let mouse_tracking = self.mouse_tracking();
         Some(RenderedFrame {
             cols: raw.cols,
             rows: raw.rows,
@@ -431,6 +460,8 @@ impl VtTerminal {
             viewport_offset: raw.viewport_offset,
             cell_width_px: raw.cell_width_px,
             cell_height_px: raw.cell_height_px,
+            is_alt_screen,
+            mouse_tracking,
             default_fg: raw.default_fg_rgb,
             default_bg: raw.default_bg_rgb,
             cursor_rgb: raw.cursor_rgb,

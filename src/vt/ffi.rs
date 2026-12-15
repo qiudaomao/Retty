@@ -212,6 +212,18 @@ extern "C" {
         out_rgba: *mut *mut u8,
         out_len: *mut usize,
     ) -> bool;
+    pub fn retty_term_kitty_image_dims(
+        term: *mut c_void,
+        image_id: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+    ) -> bool;
+    pub fn retty_term_copy_kitty_bgra_into(
+        term: *mut c_void,
+        image_id: u32,
+        dst: *mut u8,
+        dst_len: usize,
+    ) -> bool;
     pub fn retty_free_bytes(ptr: *mut u8);
     pub fn retty_term_is_alt_screen(term: *mut c_void) -> bool;
     pub fn retty_term_mouse_tracking(term: *mut c_void) -> bool;

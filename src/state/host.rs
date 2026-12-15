@@ -4145,7 +4145,6 @@ impl Backend {
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
-                    let theme = self.current_theme_spec();
                     let _ = c
                         .call(
                             &format!("{TERMINAL_CREATOR}.resize"),
@@ -4157,21 +4156,6 @@ impl Backend {
                                     "rows": rows,
                                     "cell_width_px": cell_w,
                                     "cell_height_px": cell_h,
-                                }
-                            })),
-                        )
-                        .await;
-                    let _ = c
-                        .call(
-                            &format!("{TERMINAL_CREATOR}.set_theme"),
-                            Some(json!({
-                                "session_id": session_id,
-                                "block_id": block_id,
-                                "args": {
-                                    "foreground": theme.fg_hex(),
-                                    "background": theme.bg_hex(),
-                                    "cursor": theme.cursor_hex(),
-                                    "scheme": theme.scheme(),
                                 }
                             })),
                         )

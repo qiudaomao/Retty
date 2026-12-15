@@ -3,13 +3,13 @@ use crate::rex::stream::{decode_reply, encode_hello, encode_resume, reject_reaso
 use crate::rex::transport::connect_ws;
 use crate::vt::{RenderedFrame, VtTerminal};
 use anyhow::Result;
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, sleep_until, Duration, Instant};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{protocol::CloseFrame, Bytes, Message};
 
 /// Target frame pacing interval (~60 fps) when coalescing high-throughput terminal bursts.
 /// Idle output still renders with 0 ms latency.
@@ -17,8 +17,9 @@ pub(crate) const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// Safety timeout (matching Ghostty/Kitty) in case a program forgets to clear DEC Mode 2026.
 pub(crate) const SYNC_OUTPUT_HOLD_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Upper bound on immediately queued packets drained before checking timers/control messages.
-pub(crate) const STREAM_DRAIN_MAX_PACKETS: usize = 256;
-pub(crate) const STREAM_DRAIN_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Sized to absorb a full 15 MB HiDPI Kitty Graphics frame (`terminal-browser`) in a single batch.
+pub(crate) const STREAM_DRAIN_MAX_PACKETS: usize = 512;
+pub(crate) const STREAM_DRAIN_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Safety timeout while holding rendering across multi-chunk Kitty Graphics uploads (`m=1`..`m=0`).
 pub(crate) const KITTY_TRANSFER_HOLD_TIMEOUT: Duration = Duration::from_millis(250);
 /// Grace window on alt-screen to bridge `a=d` -> `a=T` frame swaps (e.g. `terminal-browser`)
@@ -83,6 +84,7 @@ impl RenderPacer {
         let Some(candidate) = candidate else {
             return true;
         };
+        state.sync_mode_flags(&candidate);
         if let Ok(mut dst) = state.frame.lock() {
             let had_images = !dst.images.is_empty();
             if had_images && candidate.images.is_empty() {
@@ -252,6 +254,9 @@ pub struct LiveTerminalState {
     pub desired_cell_px: Mutex<(u32, u32)>,
     /// Incremented whenever a fresh snapshot is restored, a stream reconnects, or a remote resize arrives.
     pub stream_gen: AtomicU64,
+    /// Lock-free cached terminal mode flags updated on every rendered frame / snapshot restore.
+    pub alt_screen_cached: AtomicBool,
+    pub mouse_tracking_cached: AtomicBool,
     /// Optional transient upload/paste progress or error banner shown inside the terminal view.
     pub upload_status: Mutex<Option<String>>,
     /// Active search query persisted across snapshot restores.
@@ -263,6 +268,8 @@ impl LiveTerminalState {
         let mut vt = VtTerminal::new(cols, rows).expect("libghostty terminal");
         vt.set_default_colors(fg, bg, cursor);
         let frame = vt.render().unwrap_or_default();
+        let alt_init = frame.is_alt_screen;
+        let mouse_init = frame.mouse_tracking;
         let (dirty, _) = watch::channel(0u64);
         Arc::new(Self {
             vt: Mutex::new(vt),
@@ -274,9 +281,17 @@ impl LiveTerminalState {
             desired_size: Mutex::new(None),
             desired_cell_px: Mutex::new((8, 16)),
             stream_gen: AtomicU64::new(0),
+            alt_screen_cached: AtomicBool::new(alt_init),
+            mouse_tracking_cached: AtomicBool::new(mouse_init),
             upload_status: Mutex::new(None),
             search_query: Mutex::new(String::new()),
         })
+    }
+
+    #[inline]
+    pub fn sync_mode_flags(&self, frame: &RenderedFrame) {
+        self.alt_screen_cached.store(frame.is_alt_screen, Ordering::Relaxed);
+        self.mouse_tracking_cached.store(frame.mouse_tracking, Ordering::Relaxed);
     }
 
     pub fn stream_gen(&self) -> u64 {
@@ -330,6 +345,7 @@ impl LiveTerminalState {
     pub fn rerender(&self) {
         if let Ok(mut vt) = self.vt.lock() {
             if let Some(frame) = vt.render() {
+                self.sync_mode_flags(&frame);
                 if let Ok(mut dst) = self.frame.lock() {
                     *dst = frame;
                 }
@@ -433,11 +449,11 @@ impl LiveTerminalState {
     }
 
     pub fn is_alt_screen(&self) -> bool {
-        self.vt.lock().map(|v| v.is_alt_screen()).unwrap_or(false)
+        self.alt_screen_cached.load(Ordering::Relaxed)
     }
 
     pub fn mouse_tracking(&self) -> bool {
-        self.vt.lock().map(|v| v.mouse_tracking()).unwrap_or(false)
+        self.mouse_tracking_cached.load(Ordering::Relaxed)
     }
 
     pub fn bracketed_paste(&self) -> bool {
@@ -476,8 +492,8 @@ impl LiveTerminalState {
         )
     }
 
-    pub fn copy_kitty_rgba(&self, image_id: u32) -> Option<(u32, u32, Vec<u8>)> {
-        self.vt.lock().ok()?.copy_kitty_rgba(image_id)
+    pub fn copy_kitty_bgra(&self, image_id: u32) -> Option<(u32, u32, Vec<u8>)> {
+        self.vt.lock().ok()?.copy_kitty_bgra(image_id)
     }
 
     pub fn snapshot_frame(&self) -> RenderedFrame {
@@ -489,8 +505,19 @@ impl LiveTerminalState {
     }
 }
 
+enum WsReadEvent {
+    Binary(Bytes),
+    Close(Option<CloseFrame>),
+    Error(String),
+    Eof,
+}
+
 /// Runs a resumable Rex `/api/data` WebSocket stream for one terminal block, restoring its `GHOSTSNP`
 /// snapshot into `libghostty-vt` and streaming live output until cancelled or ended.
+///
+/// WebSocket reading & ping/pong keepalive run on a dedicated lock-free I/O task decoupled from VT
+/// parsing/rendering so high-bandwidth Kitty Graphics bursts (up to 1 GB/s from `terminal-browser`)
+/// never backpressure the server's spool and trigger `1013: data reconnect required`.
 pub async fn run_block_stream<F, Fut>(
     base_url: String,
     state: Arc<LiveTerminalState>,
@@ -566,19 +593,85 @@ pub async fn run_block_stream<F, Fut>(
             continue;
         }
 
+        // Dedicated lock-free WebSocket reader + Ping/Pong task so `stream.next()` never stalls
+        // behind `state.vt.lock()`, `apply_snapshot()`, or GPUI texture uploads.
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WsReadEvent>();
+        let (keepalive_tx, mut keepalive_rx) = watch::channel::<Option<Duration>>(None);
+        let (reader_stop_tx, mut reader_stop_rx) = watch::channel(false);
+        let mut reader_cancel = cancel_rx.clone();
+        let reader_handle = tokio::spawn(async move {
+            let mut keepalive_interval: Option<Duration> = None;
+            let mut next_ping: Option<Instant> = None;
+            let mut remote_closed = false;
+            loop {
+                let ping_dl = next_ping;
+                tokio::select! {
+                    biased;
+                    _ = reader_cancel.changed() => break,
+                    _ = reader_stop_rx.changed() => break,
+                    res = keepalive_rx.changed() => {
+                        if res.is_ok() {
+                            keepalive_interval = *keepalive_rx.borrow();
+                            next_ping = keepalive_interval.map(|d| Instant::now() + d);
+                        }
+                    }
+                    item = stream.next() => {
+                        match item {
+                            Some(Ok(Message::Binary(data))) => {
+                                if ev_tx.send(WsReadEvent::Binary(data)).is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Ping(d))) => {
+                                let _ = sink.send(Message::Pong(d)).await;
+                            }
+                            Some(Ok(Message::Close(frame))) => {
+                                remote_closed = true;
+                                let _ = ev_tx.send(WsReadEvent::Close(frame));
+                                break;
+                            }
+                            Some(Err(e)) => {
+                                let _ = ev_tx.send(WsReadEvent::Error(e.to_string()));
+                                break;
+                            }
+                            None => {
+                                let _ = ev_tx.send(WsReadEvent::Eof);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ = async {
+                        if let Some(dl) = ping_dl {
+                            sleep_until(dl).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        next_ping = keepalive_interval.map(|d| Instant::now() + d);
+                        if let Err(e) = sink.send(Message::Ping(Vec::new().into())).await {
+                            let _ = ev_tx.send(WsReadEvent::Error(format!("keepalive ping failed: {e}")));
+                            break;
+                        }
+                    }
+                }
+            }
+            if !remote_closed {
+                let _ = tokio::time::timeout(Duration::from_millis(200), sink.close()).await;
+            }
+        });
+
         let mut welcomed = false;
         let mut ended_cleanly = false;
         let mut fatal = false;
         let mut pacer = RenderPacer::new();
-        let mut keepalive_interval: Option<Duration> = None;
-        let mut next_ping: Option<Instant> = None;
 
         loop {
             let flush_deadline = pacer.next_deadline();
-            let ping_deadline = next_ping;
             tokio::select! {
                 _ = cancel_rx.changed() => {
-                    let _ = tokio::time::timeout(Duration::from_millis(200), sink.close()).await;
+                    let _ = reader_stop_tx.send(true);
+                    let _ = reader_handle.await;
                     return;
                 }
                 _ = async {
@@ -590,21 +683,7 @@ pub async fn run_block_stream<F, Fut>(
                 } => {
                     pacer.on_tick(&state);
                 }
-                _ = async {
-                    if let Some(dl) = ping_deadline {
-                        sleep_until(dl).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
-                    next_ping = keepalive_interval.map(|d| Instant::now() + d);
-                    if let Err(e) = sink.send(Message::Ping(Vec::new().into())).await {
-                        log::warn!("rex data stream keepalive ping failed on {base_url}: {e}");
-                        state.set_status(StreamStatus::Reconnecting(e.to_string()));
-                        break;
-                    }
-                }
-                item = stream.next() => {
+                item = ev_rx.recv() => {
                     let mut pending_item = item;
                     let mut drained_packets = 0usize;
                     let mut drained_bytes = 0usize;
@@ -615,9 +694,14 @@ pub async fn run_block_stream<F, Fut>(
                         state.set_status(StreamStatus::Reconnecting("connection closed".into()));
                     }
 
+                    // Batch consecutive binary chunks so we can lock `state.vt` ONCE across
+                    // an entire Kitty Graphics burst (up to 16 MB) instead of thousands of micro-locks.
+                    let mut output_batch: Vec<Bytes> = Vec::new();
+                    let mut trailing_ctrl: Option<WsReadEvent> = None;
+
                     while let Some(ev) = pending_item.take() {
                         match ev {
-                            Ok(Message::Binary(data)) => {
+                            WsReadEvent::Binary(data) => {
                                 if !welcomed {
                                     match decode_reply(&data) {
                                         Some(DataReply::Welcome { token, keep_ms, nonce }) => {
@@ -626,8 +710,7 @@ pub async fn run_block_stream<F, Fut>(
                                             let interval = Duration::from_millis(
                                                 (keep_ms / 3).clamp(5_000, 20_000),
                                             );
-                                            keepalive_interval = Some(interval);
-                                            next_ping = Some(Instant::now() + interval);
+                                            let _ = keepalive_tx.send(Some(interval));
                                             if is_fresh {
                                                 received_bytes = 0;
                                                 snapshot_buf.clear();
@@ -641,10 +724,6 @@ pub async fn run_block_stream<F, Fut>(
                                         }
                                         Some(DataReply::Reject { reason }) => {
                                             let detail = reject_reason_text(reason).to_string();
-                                            // Reason 2 ("stream already open"): retry once with the resume
-                                            // token in case the old socket is still tearing down; after
-                                            // that, drop the token so we open a fresh stream instead of
-                                            // looping for 60s waiting for server keepalive expiry.
                                             if reason != 2 || attempts >= 1 {
                                                 resume_token = None;
                                             }
@@ -659,77 +738,99 @@ pub async fn run_block_stream<F, Fut>(
                                         }
                                         None => {}
                                     }
+                                    // Immediately check if stream data followed WELCOME in the channel.
+                                    if let Ok(next_ev) = ev_rx.try_recv() {
+                                        pending_item = Some(next_ev);
+                                    }
                                     continue;
                                 }
 
                                 received_bytes += data.len() as u64;
                                 drained_packets += 1;
                                 drained_bytes += data.len();
-                                if let Some(p) = parser.as_mut() {
-                                    let was_past = p.past_snapshot;
-                                    p.push(&data, |chunk| match chunk {
-                                        StreamChunk::Snapshot(bytes) => {
-                                            snapshot_buf.extend_from_slice(bytes);
-                                        }
-                                        StreamChunk::Output(bytes) => {
-                                            if !snapshot_applied && !snapshot_buf.is_empty() {
-                                                apply_snapshot(&state, &snapshot_buf, default_colors);
-                                                snapshot_buf.clear();
-                                                snapshot_applied = true;
-                                                force_flush = true;
-                                            }
-                                            if let Ok(mut vt) = state.vt.lock() {
-                                                vt.write(bytes);
-                                            }
-                                            changed = true;
-                                        }
-                                        StreamChunk::Message(msg) => {
-                                            if !snapshot_applied && !snapshot_buf.is_empty() {
-                                                apply_snapshot(&state, &snapshot_buf, default_colors);
-                                                snapshot_buf.clear();
-                                                snapshot_applied = true;
-                                            }
-                                            handle_stream_message(&state, &msg);
-                                            changed = true;
-                                            force_flush = true;
-                                        }
-                                    });
-                                    if !was_past && p.past_snapshot {
-                                        attempts = 0;
-                                        if !snapshot_applied && !snapshot_buf.is_empty() {
-                                            apply_snapshot(&state, &snapshot_buf, default_colors);
-                                            snapshot_buf.clear();
-                                            snapshot_applied = true;
-                                        }
-                                        state.bump_stream_gen();
-                                        changed = true;
-                                        force_flush = true;
-                                    }
-                                }
+                                output_batch.push(data);
 
-                                // Non-blockingly drain any additional queued binary frames so large bursts
-                                // (such as long history redraws or multi-chunk Kitty Graphics frames) feed
-                                // libghostty-vt without stalling the socket reader on per-packet renders.
-                                if welcomed
-                                    && !force_flush
-                                    && drained_packets < STREAM_DRAIN_MAX_PACKETS
+                                if drained_packets < STREAM_DRAIN_MAX_PACKETS
                                     && drained_bytes < STREAM_DRAIN_MAX_BYTES
                                 {
-                                    if let Some(next_ev) = stream.next().now_or_never() {
-                                        pending_item = next_ev;
-                                        if pending_item.is_none() {
+                                    match ev_rx.try_recv() {
+                                        Ok(next_ev) => pending_item = Some(next_ev),
+                                        Err(mpsc::error::TryRecvError::Disconnected) => {
                                             state.set_status(StreamStatus::Reconnecting(
                                                 "connection closed".into(),
                                             ));
                                             should_break = true;
                                         }
+                                        Err(mpsc::error::TryRecvError::Empty) => {}
                                     }
                                 }
                             }
-                            Ok(Message::Ping(d)) => {
-                                let _ = sink.send(Message::Pong(d)).await;
+                            other => {
+                                trailing_ctrl = Some(other);
+                                break;
                             }
-                            Ok(Message::Close(frame)) => {
+                        }
+                    }
+
+                    // Process the drained binary batch with minimal `state.vt` lock acquisitions.
+                    if !output_batch.is_empty() {
+                        if let Some(p) = parser.as_mut() {
+                            let mut vt_guard = state.vt.lock().ok();
+                            for data in &output_batch {
+                                let was_past = p.past_snapshot;
+                                p.push(data, |chunk| match chunk {
+                                    StreamChunk::Snapshot(bytes) => {
+                                        snapshot_buf.extend_from_slice(bytes);
+                                    }
+                                    StreamChunk::Output(bytes) => {
+                                        if !snapshot_applied && !snapshot_buf.is_empty() {
+                                            drop(vt_guard.take());
+                                            apply_snapshot(&state, &snapshot_buf, default_colors);
+                                            snapshot_buf.clear();
+                                            snapshot_applied = true;
+                                            force_flush = true;
+                                            vt_guard = state.vt.lock().ok();
+                                        }
+                                        if let Some(vt) = vt_guard.as_mut() {
+                                            vt.write(bytes);
+                                        }
+                                        changed = true;
+                                    }
+                                    StreamChunk::Message(msg) => {
+                                        if !snapshot_applied && !snapshot_buf.is_empty() {
+                                            drop(vt_guard.take());
+                                            apply_snapshot(&state, &snapshot_buf, default_colors);
+                                            snapshot_buf.clear();
+                                            snapshot_applied = true;
+                                        } else {
+                                            drop(vt_guard.take());
+                                        }
+                                        handle_stream_message(&state, &msg);
+                                        vt_guard = state.vt.lock().ok();
+                                        changed = true;
+                                        force_flush = true;
+                                    }
+                                });
+                                if !was_past && p.past_snapshot {
+                                    attempts = 0;
+                                    if !snapshot_applied && !snapshot_buf.is_empty() {
+                                        drop(vt_guard.take());
+                                        apply_snapshot(&state, &snapshot_buf, default_colors);
+                                        snapshot_buf.clear();
+                                        snapshot_applied = true;
+                                        vt_guard = state.vt.lock().ok();
+                                    }
+                                    state.bump_stream_gen();
+                                    changed = true;
+                                    force_flush = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(ctrl) = trailing_ctrl {
+                        match ctrl {
+                            WsReadEvent::Close(frame) => {
                                 let code = frame.as_ref().map(|f| u16::from(f.code)).unwrap_or(1006);
                                 if code == 1000 || code == 4000 {
                                     if changed {
@@ -750,16 +851,17 @@ pub async fn run_block_stream<F, Fut>(
                                     state.set_status(StreamStatus::Reconnecting(reason));
                                 }
                                 should_break = true;
-                                break;
                             }
-                            Err(e) => {
-                                let msg = e.to_string();
+                            WsReadEvent::Error(msg) => {
                                 log::warn!("rex data stream error on {base_url}: {msg}");
                                 state.set_status(StreamStatus::Reconnecting(msg));
                                 should_break = true;
-                                break;
                             }
-                            _ => {}
+                            WsReadEvent::Eof => {
+                                state.set_status(StreamStatus::Reconnecting("connection closed".into()));
+                                should_break = true;
+                            }
+                            WsReadEvent::Binary(_) => {}
                         }
                     }
 
@@ -773,13 +875,12 @@ pub async fn run_block_stream<F, Fut>(
             }
         }
 
+        let _ = reader_stop_tx.send(true);
+        let _ = reader_handle.await;
+
         if ended_cleanly || fatal || *cancel_rx.borrow() {
             return;
         }
-        // Gracefully close the WebSocket before dropping the underlying transport (e.g. Windows
-        // `ssh.exe`) so the remote Rex server immediately frees the stream slot instead of keeping
-        // the old session alive for 60s and rejecting reconnects with `stream already open`.
-        let _ = tokio::time::timeout(Duration::from_millis(200), sink.close()).await;
         if attempts >= 2 {
             resume_token = None;
         }
@@ -817,6 +918,12 @@ fn apply_snapshot(state: &LiveTerminalState, bytes: &[u8], default_colors: (u32,
         if !active_query.is_empty() {
             restored.search_set(&active_query);
         }
+        state
+            .alt_screen_cached
+            .store(restored.is_alt_screen(), Ordering::Relaxed);
+        state
+            .mouse_tracking_cached
+            .store(restored.mouse_tracking(), Ordering::Relaxed);
         if let Ok(mut vt) = state.vt.lock() {
             *vt = restored;
         }
@@ -979,5 +1086,143 @@ mod tests {
         pacer.last_render = None;
         pacer.on_output(&state, false);
         assert!(state.snapshot_frame().images.is_empty());
+    }
+
+    /// Manual live stress test against local Rex + `terminal-browser` verifying zero `1013` drops.
+    #[test]
+    #[ignore]
+    fn live_terminal_browser_stream_no_1013_reconnect() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let out = std::process::Command::new("rex")
+                .args(["new", "--json", "retty-kitty-stress"])
+                .output()
+                .expect("rex new");
+            assert!(out.status.success());
+            let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let sid = v["session_id"].as_str().unwrap().to_string();
+
+            let res = async {
+                let (client, _ev, _closed) =
+                    crate::rex::control::ControlClient::connect("local://", None)
+                        .await
+                        .expect("control connect");
+                let att = client
+                    .call("session.attach", Some(json!({ "session_id": sid })))
+                    .await
+                    .expect("attach");
+                let att_s = att.to_string();
+                let start = att_s.find("block:").expect("block_id");
+                let bid: String = att_s[start..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == ':' || *c == '-')
+                    .collect();
+                let _ = client
+                    .call(
+                        "session.own_block",
+                        Some(json!({ "session_id": sid, "block_ids": [bid], "mode": "take" })),
+                    )
+                    .await;
+                let _ = client
+                    .call(
+                        "com.superlogical.terminal.resize",
+                        Some(json!({
+                            "session_id": sid,
+                            "block_id": bid,
+                            "args": { "columns": 120, "rows": 40, "cell_width_px": 16, "cell_height_px": 38 }
+                        })),
+                    )
+                    .await;
+
+                let state = LiveTerminalState::new(120, 40, 0xE6E8EC, 0x17181B, 0x5B9BF8);
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let c_ticket = client.clone();
+                let sid_t = sid.clone();
+                let bid_t = bid.clone();
+                let st_task = state.clone();
+                let handle = tokio::spawn(run_block_stream(
+                    "local://".into(),
+                    st_task,
+                    (0xE6E8EC, 0x17181B, 0x5B9BF8),
+                    move || {
+                        let c = c_ticket.clone();
+                        let s = sid_t.clone();
+                        let b = bid_t.clone();
+                        async move {
+                            let r = c
+                                .call(
+                                    "data.connect",
+                                    Some(json!({
+                                        "session_id": s,
+                                        "block_id": b,
+                                        "data_ref_id": "terminal",
+                                        "subprotocol": TERMINAL_SUBPROTOCOL,
+                                    })),
+                                )
+                                .await?;
+                            Ok(r["ticket"].as_str().unwrap().to_string())
+                        }
+                    },
+                    cancel_rx,
+                ));
+
+                sleep(Duration::from_millis(1200)).await;
+                assert_eq!(state.status(), StreamStatus::Live);
+                let _ = client
+                    .call(
+                        "com.superlogical.terminal.write",
+                        Some(json!({
+                            "session_id": sid,
+                            "block_id": bid,
+                            "args": { "data": "$HOME/.local/bin/terminal-browser open https://www.sina.com.cn\r" }
+                        })),
+                    )
+                    .await;
+
+                let mut saw_images = 0usize;
+                let mut bgra_copies = 0usize;
+                let mut reconnects = Vec::new();
+                let mut last_key = (0u32, 0u64);
+                let t0 = Instant::now();
+                while t0.elapsed() < Duration::from_secs(7) {
+                    let st = state.status();
+                    if st != StreamStatus::Live {
+                        reconnects.push((t0.elapsed().as_millis(), format!("{st:?}")));
+                    }
+                    let f = state.snapshot_frame();
+                    if let Some(first) = f.images.first() {
+                        saw_images += 1;
+                        let key = (first.image_id, first.generation);
+                        if key != last_key {
+                            if let Some((w, h, bytes)) = state.copy_kitty_bgra(first.image_id) {
+                                assert_eq!(bytes.len(), (w * h * 4) as usize);
+                                bgra_copies += 1;
+                                last_key = key;
+                            }
+                        }
+                    }
+                    sleep(Duration::from_millis(16)).await;
+                }
+                let _ = cancel_tx.send(true);
+                let _ = handle.await;
+                eprintln!(
+                    "STRESS_RESULT saw_images={saw_images} bgra_copies={bgra_copies} reconnects={reconnects:?}"
+                );
+                assert!(saw_images > 0, "expected Kitty images from terminal-browser");
+                assert!(bgra_copies > 0, "expected BGRA copies");
+                assert!(
+                    reconnects.is_empty(),
+                    "unexpected reconnects during terminal-browser burst: {reconnects:?}"
+                );
+            }
+            .await;
+            let _ = std::process::Command::new("rex")
+                .args(["kill", &sid])
+                .status();
+            res
+        });
     }
 }
