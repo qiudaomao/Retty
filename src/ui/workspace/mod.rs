@@ -363,13 +363,68 @@ impl WorkspaceView {
         cx.spawn(async move |this, cx| {
             while rx.recv().await.is_ok() {
                 while rx.try_recv().is_ok() {}
-                let ok = this
-                    .update(cx, |view, cx| {
-                        view.refresh_from_backend(cx);
-                    })
-                    .is_ok();
-                if !ok {
+                let state = this.update(cx, |view, cx| {
+                    view.refresh_from_backend(cx);
+                    (view.last_window_active, view.window_visible)
+                });
+                let Ok((active, visible)) = state else {
                     break;
+                };
+                // Immediately process the first metadata event for zero-latency clicks, then
+                // coalesce rapid back-to-back title/status storms from background agents.
+                let min_gap = if !visible {
+                    Duration::from_millis(250)
+                } else if !active {
+                    Duration::from_millis(120)
+                } else {
+                    Duration::from_millis(32)
+                };
+                cx.background_executor().timer(min_gap).await;
+            }
+        })
+        .detach();
+
+        // Dedicated per-terminal frame notification loop: repaints ONLY the currently visible
+        // active-tab TerminalView(s) without cloning HostSnapshots or running refresh_from_backend.
+        let term_rx = backend.term_dirty_rx.clone();
+        cx.spawn(async move |this, cx| {
+            let mut batch: Vec<(String, String)> = Vec::with_capacity(8);
+            while let Ok(first) = term_rx.recv().await {
+                batch.clear();
+                batch.push(first);
+                while let Ok(next) = term_rx.try_recv() {
+                    if !batch.contains(&next) {
+                        batch.push(next);
+                    }
+                }
+                let state = this.update(cx, |view, cx| {
+                    if !view.window_visible {
+                        return (view.last_window_active, false, false);
+                    }
+                    let mut notified_any = false;
+                    for (hid, bid) in &batch {
+                        if view.is_block_in_active_window(hid, bid) {
+                            if let Some(term) = view.terminals.get(&(hid.clone(), bid.clone())).cloned() {
+                                term.update(cx, |_, cx| cx.notify());
+                                notified_any = true;
+                            }
+                        }
+                    }
+                    (view.last_window_active, true, notified_any)
+                });
+                let Ok((active, visible, notified_any)) = state else {
+                    break;
+                };
+                if !visible {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(200))
+                        .await;
+                } else if notified_any && !active {
+                    // Visible unfocused window (e.g. secondary monitor): cap background terminal
+                    // stream repaints to 10 FPS while keeping focused panes at full native FPS.
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
                 }
             }
         })
@@ -598,6 +653,36 @@ impl WorkspaceView {
         false
     }
 
+    fn is_block_in_active_window(&self, host_id: &str, block_id: &str) -> bool {
+        if self.selected_host_id.as_deref() != Some(host_id) {
+            return false;
+        }
+        let Some(sid) = self.selected_session_id.as_deref() else {
+            return false;
+        };
+        let Some(host) = self.snapshots.iter().find(|h| h.config.id == host_id) else {
+            return false;
+        };
+        let Some(view) = host.views.get(sid) else {
+            return false;
+        };
+        let active_win = self
+            .selected_window_id
+            .as_deref()
+            .and_then(|wid| view.windows.iter().find(|w| w.window_id == wid))
+            .or_else(|| view.windows.first());
+        active_win.is_some_and(|w| {
+            if let Some(zoomed) = w.zoomed_block_id.as_deref() {
+                zoomed == block_id
+            } else {
+                w.layers
+                    .iter()
+                    .flat_map(|l| &l.blocks)
+                    .any(|b| b.is_terminal() && b.block_id == block_id)
+            }
+        })
+    }
+
     fn sync_working_anim_clock(&mut self, active: bool, cx: &mut Context<Self>) {
         if !active {
             self.anim_clock_task = None;
@@ -608,10 +693,10 @@ impl WorkspaceView {
         }
         self.anim_clock_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                // 20 FPS (50 ms) keeps working dots, breathing rings, and comet halos smooth
-                // while cutting full-workspace redraws by 6x on 120Hz/144Hz displays.
+                // 12.5 FPS (80 ms) keeps 1.2s–1.8s working dots, breathing rings, and comet halos
+                // smooth while cutting full-workspace redraws ~10x on 120Hz/144Hz displays.
                 cx.background_executor()
-                    .timer(Duration::from_millis(50))
+                    .timer(Duration::from_millis(80))
                     .await;
                 let keep_going = this
                     .update(cx, |ws, cx| {

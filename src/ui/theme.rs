@@ -29,7 +29,7 @@ impl TerminalThemeSpec {
 }
 
 /// Color tokens matched directly to Rex (macOS) dark & light surfaces plus curated themes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
     pub id: &'static str,
     pub name: &'static str,

@@ -651,6 +651,10 @@ pub struct Backend {
     cmd_tx: mpsc::UnboundedSender<HostCommand>,
     pub ui_notify_rx: async_channel::Receiver<()>,
     ui_notify_tx: async_channel::Sender<()>,
+    /// Dedicated channel for per-terminal VT frame updates so streaming output in a single pane
+    /// never triggers a full `HostSnapshot` deep-clone or `WorkspaceView` sidebar/tab-bar redraw.
+    pub term_dirty_rx: async_channel::Receiver<(String, String)>,
+    term_dirty_tx: async_channel::Sender<(String, String)>,
     default_theme: Arc<RwLock<TerminalThemeSpec>>,
     discovered: Arc<RwLock<Vec<DiscoveredRemote>>>,
     discovering: Arc<RwLock<bool>>,
@@ -668,6 +672,7 @@ impl Backend {
             .expect("create tokio runtime");
 
         let (ui_notify_tx, ui_notify_rx) = async_channel::bounded(16);
+        let (term_dirty_tx, term_dirty_rx) = async_channel::bounded(128);
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
 
         let initial_snaps: Vec<HostSnapshot> = initial_config
@@ -685,6 +690,8 @@ impl Backend {
             cmd_tx,
             ui_notify_rx,
             ui_notify_tx,
+            term_dirty_rx,
+            term_dirty_tx,
             default_theme: Arc::new(RwLock::new(default_theme)),
             discovered: Arc::new(RwLock::new(Vec::new())),
             discovering: Arc::new(RwLock::new(false)),
@@ -951,16 +958,18 @@ impl Backend {
             map.insert(key.clone(), RunningTerminal { state: state.clone(), cancel: cancel_tx });
         }
 
-        // Forward terminal dirty notifications to GPUI
+        // Forward terminal frame notifications to the dedicated per-terminal channel so active
+        // panes repaint directly without triggering `WorkspaceView::refresh_from_backend()`.
         let mut dirty_rx = state.dirty.subscribe();
-        let notify = self.ui_notify_tx.clone();
+        let term_dirty_tx = self.term_dirty_tx.clone();
+        let dirty_key = key.clone();
         let mut cancel_notify = cancel_rx.clone();
         self.rt.spawn(async move {
             loop {
                 tokio::select! {
                     res = dirty_rx.changed() => {
                         if res.is_err() { break; }
-                        let _ = notify.try_send(());
+                        let _ = term_dirty_tx.try_send(dirty_key.clone());
                     }
                     _ = cancel_notify.changed() => break,
                 }
@@ -1512,86 +1521,122 @@ impl Backend {
         let data = p.get("payload").cloned().unwrap_or_else(|| json!({}));
         let now = now_epoch_ms();
         let mut probed_pwd: Option<String> = None;
-        self.update_host(host_id, |h| {
-            let meta = h.blocks.entry(bid.to_string()).or_insert_with(|| BlockMeta {
-                session_id: sid.to_string(),
-                ..Default::default()
-            });
-            match name {
-                "title_changed" => {
-                    let t = data.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                    if !t.is_empty() && t != meta.title {
-                        meta.last_activity_ms = meta.last_activity_ms.max(now);
+        let mut changed = false;
+        if let Ok(mut snaps) = self.snapshots.write() {
+            if let Some(h) = snaps.iter_mut().find(|h| h.config.id == host_id) {
+                let meta = h.blocks.entry(bid.to_string()).or_insert_with(|| {
+                    changed = true;
+                    BlockMeta {
+                        session_id: sid.to_string(),
+                        ..Default::default()
                     }
-                    meta.title = t.to_string();
-                }
-                "pwd_changed" => {
-                    let next_pwd = data.get("pwd").and_then(|v| v.as_str()).map(String::from);
-                    if next_pwd.is_some() && next_pwd != meta.pwd {
-                        meta.last_activity_ms = meta.last_activity_ms.max(now);
-                    }
-                    if let Some(ref p) = next_pwd {
-                        probed_pwd = normalize_pwd_path(p);
-                    }
-                    meta.pwd = next_pwd;
-                }
-                "process_changed" => {
-                    let fg = data.get("foreground");
-                    meta.process = fg.and_then(|o| o.get("name")).and_then(|v| v.as_str()).map(String::from);
-                    meta.invoked_path = fg.and_then(|o| o.get("invoked_path")).and_then(|v| v.as_str()).map(String::from);
-                    meta.argv0 = fg.and_then(|o| o.get("argv0")).and_then(|v| v.as_str()).map(String::from);
-                    meta.script = fg.and_then(|o| o.get("script")).and_then(|v| v.as_str()).map(String::from);
-                    meta.exited = false;
-                    meta.last_activity_ms = meta.last_activity_ms.max(now);
-                }
-                "child_exited" => {
-                    meta.exited = true;
-                }
-                "program_status_changed" => {
-                    if let Some(rec_v) = data.get("record") {
-                        if let Ok(mut rec) = serde_json::from_value::<ProgramStatus>(rec_v.clone()) {
-                            let id = rec.id.clone();
-                            let ts = parse_rfc3339_ms(&rec.updated_at).unwrap_or(now);
-                            meta.last_activity_ms = ts;
-                            if rec.state == "done" {
-                                let fp = done_status_fingerprint(&rec);
-                                if meta.seen_done.get(&id).map(String::as_str) == Some(fp.as_str()) {
-                                    rec.state = "idle".to_string();
-                                }
-                            } else {
-                                meta.seen_done.remove(&id);
+                });
+                match name {
+                    "title_changed" => {
+                        let t = data.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                        if t != meta.title {
+                            if !t.is_empty() {
+                                meta.last_activity_ms = meta.last_activity_ms.max(now);
                             }
-                            let urgent = matches!(rec.state.as_str(), "blocked" | "error" | "done");
-                            meta.statuses.retain(|r| r.id != id);
-                            meta.statuses.push(rec);
-                            meta.statuses.sort_by(|a, b| a.id.cmp(&b.id));
-                            if urgent {
-                                meta.unseen = true;
+                            meta.title = t.to_string();
+                            changed = true;
+                        }
+                    }
+                    "pwd_changed" => {
+                        let next_pwd = data.get("pwd").and_then(|v| v.as_str()).map(String::from);
+                        if next_pwd != meta.pwd {
+                            if next_pwd.is_some() {
+                                meta.last_activity_ms = meta.last_activity_ms.max(now);
+                            }
+                            if let Some(ref p) = next_pwd {
+                                probed_pwd = normalize_pwd_path(p);
+                            }
+                            meta.pwd = next_pwd;
+                            changed = true;
+                        }
+                    }
+                    "process_changed" => {
+                        let fg = data.get("foreground");
+                        let next_process = fg.and_then(|o| o.get("name")).and_then(|v| v.as_str()).map(String::from);
+                        let next_invoked = fg.and_then(|o| o.get("invoked_path")).and_then(|v| v.as_str()).map(String::from);
+                        let next_argv0 = fg.and_then(|o| o.get("argv0")).and_then(|v| v.as_str()).map(String::from);
+                        let next_script = fg.and_then(|o| o.get("script")).and_then(|v| v.as_str()).map(String::from);
+                        if meta.process != next_process
+                            || meta.invoked_path != next_invoked
+                            || meta.argv0 != next_argv0
+                            || meta.script != next_script
+                            || meta.exited
+                        {
+                            meta.process = next_process;
+                            meta.invoked_path = next_invoked;
+                            meta.argv0 = next_argv0;
+                            meta.script = next_script;
+                            meta.exited = false;
+                            meta.last_activity_ms = meta.last_activity_ms.max(now);
+                            changed = true;
+                        }
+                    }
+                    "child_exited" => {
+                        if !meta.exited {
+                            meta.exited = true;
+                            changed = true;
+                        }
+                    }
+                    "program_status_changed" => {
+                        if let Some(rec_v) = data.get("record") {
+                            if let Ok(mut rec) = serde_json::from_value::<ProgramStatus>(rec_v.clone()) {
+                                let id = rec.id.clone();
+                                let ts = parse_rfc3339_ms(&rec.updated_at).unwrap_or(now);
+                                meta.last_activity_ms = ts;
+                                if rec.state == "done" {
+                                    let fp = done_status_fingerprint(&rec);
+                                    if meta.seen_done.get(&id).map(String::as_str) == Some(fp.as_str()) {
+                                        rec.state = "idle".to_string();
+                                    }
+                                } else {
+                                    meta.seen_done.remove(&id);
+                                }
+                                let urgent = matches!(rec.state.as_str(), "blocked" | "error" | "done");
+                                meta.statuses.retain(|r| r.id != id);
+                                meta.statuses.push(rec);
+                                meta.statuses.sort_by(|a, b| a.id.cmp(&b.id));
+                                if urgent {
+                                    meta.unseen = true;
+                                }
+                                changed = true;
                             }
                         }
                     }
-                }
-                "program_status_removed" => {
-                    if let Some(arr) = data.get("ids").and_then(|v| v.as_array()) {
-                        let gone: HashSet<String> =
-                            arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
-                        meta.statuses.retain(|r| {
-                            let key = r.id.as_deref().unwrap_or("");
-                            !gone.contains(key)
-                        });
-                        meta.seen_done
-                            .retain(|k, _| !gone.contains(k.as_deref().unwrap_or("")));
+                    "program_status_removed" => {
+                        if let Some(arr) = data.get("ids").and_then(|v| v.as_array()) {
+                            let gone: HashSet<String> =
+                                arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+                            let before = meta.statuses.len();
+                            meta.statuses.retain(|r| {
+                                let key = r.id.as_deref().unwrap_or("");
+                                !gone.contains(key)
+                            });
+                            meta.seen_done
+                                .retain(|k, _| !gone.contains(k.as_deref().unwrap_or("")));
+                            if meta.statuses.len() != before {
+                                changed = true;
+                            }
+                        }
                     }
-                }
-                "bell" | "desktop_notification" => {
-                    meta.unseen = true;
-                    if meta.statuses.is_empty() {
-                        meta.last_activity_ms = now;
+                    "bell" | "desktop_notification" => {
+                        meta.unseen = true;
+                        if meta.statuses.is_empty() {
+                            meta.last_activity_ms = now;
+                        }
+                        changed = true;
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        });
+        }
+        if changed {
+            self.notify_ui();
+        }
         if let Some(cwd) = probed_pwd {
             self.schedule_git_probe(host_id, &cwd, false);
         }

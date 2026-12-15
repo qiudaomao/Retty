@@ -380,18 +380,29 @@ impl TerminalView {
         lang: Lang,
         copy_on_select: bool,
         focused_pane: bool,
-    ) {
+    ) -> bool {
         let font_changed =
             (self.font_size - font_size).abs() > 0.01 || self.font_family.as_ref() != font_family;
+        let changed = font_changed
+            || self.theme != theme
+            || self.lang != lang
+            || self.copy_on_select != copy_on_select
+            || self.focused_pane != focused_pane;
+        if !changed {
+            return false;
+        }
         if font_changed || (focused_pane && !self.focused_pane && self.peer_owner.is_none()) {
             self.invalidate_size();
         }
         self.font_size = font_size;
-        self.font_family = SharedString::from(font_family.to_string());
+        if self.font_family.as_ref() != font_family {
+            self.font_family = SharedString::from(font_family.to_string());
+        }
         self.theme = theme;
         self.lang = lang;
         self.copy_on_select = copy_on_select;
         self.focused_pane = focused_pane;
+        true
     }
 
     pub fn take_over_size(&mut self, cx: &mut Context<Self>) {

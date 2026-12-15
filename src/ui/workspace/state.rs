@@ -41,8 +41,9 @@ impl WorkspaceView {
         for ((_, bid), entity) in &self.terminals {
             let is_focused = focused.as_deref() == Some(bid.as_str());
             entity.update(cx, |tv, cx| {
-                tv.sync_appearance(font_size, &font_family, theme, lang, copy_on_select, is_focused);
-                cx.notify();
+                if tv.sync_appearance(font_size, &font_family, theme, lang, copy_on_select, is_focused) {
+                    cx.notify();
+                }
             });
         }
         cx.notify();
