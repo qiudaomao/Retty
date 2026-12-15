@@ -547,7 +547,7 @@ impl WorkspaceView {
     }
 
     pub(super) fn should_animate(&self, window: &Window) -> bool {
-        window.is_visible() && !self.has_modal_covering_workspace()
+        window.is_window_active() && window.is_visible() && !self.has_modal_covering_workspace()
     }
 
     fn has_blocking_overlay(&self) -> bool {

@@ -88,7 +88,20 @@ typedef struct {
     size_t image_count;
 } RettyFrame;
 
+#define RETTY_MAX_KITTY_SNAPSHOTS 8
+
 typedef struct {
+    uint32_t image_id;
+    uint64_t generation;
+    uint32_t width;
+    uint32_t height;
+    uint8_t* bgra;
+    size_t bgra_len;
+    size_t bgra_cap;
+    bool used;
+} RettyKittySnapshot;
+
+typedef struct RettyTerm {
     GhosttyTerminal terminal;
     GhosttyRenderState render;
     GhosttyRenderStateRowIterator render_rows;
@@ -130,6 +143,7 @@ typedef struct {
     bool kitty_transfer_active;
     uint8_t kitty_hdr_buf[256];
     size_t kitty_hdr_len;
+    RettyKittySnapshot kitty_snaps[RETTY_MAX_KITTY_SNAPSHOTS];
 
     uint8_t sel_granularity; // 0=char, 1=word, 2=line
     bool sel_explicit;       // true for word/line multi-click (1-cell highlight allowed)
@@ -247,6 +261,8 @@ static bool append_image_placement(RettyTerm* term, const RettyImagePlacement* p
     return true;
 }
 
+static void capture_kitty_snapshots_from_render(RettyTerm* term);
+
 static void on_render_hold(GhosttyTerminal terminal, void* userdata, bool held) {
     RettyTerm* term = (RettyTerm*)userdata;
     if (!term) return;
@@ -254,6 +270,7 @@ static void on_render_hold(GhosttyTerminal terminal, void* userdata, bool held) 
         if (term->render && ghostty_render_state_update(term->render, terminal) == GHOSTTY_SUCCESS) {
             term->render_hold_captured = true;
             term->render_hold_gen++;
+            capture_kitty_snapshots_from_render(term);
         }
         term->render_held = true;
     } else {
@@ -423,6 +440,9 @@ void retty_term_free(RettyTerm* term) {
         ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_USERDATA, NULL);
         ghostty_terminal_free(term->terminal);
     }
+    for (size_t i = 0; i < RETTY_MAX_KITTY_SNAPSHOTS; i++) {
+        free(term->kitty_snaps[i].bgra);
+    }
     free(term->cells);
     free(term->utf8);
     free(term->images);
@@ -471,6 +491,9 @@ void retty_term_reset(RettyTerm* term) {
     term->kitty_scan_state = 0;
     term->kitty_cur_more = false;
     term->kitty_transfer_active = false;
+    for (size_t i = 0; i < RETTY_MAX_KITTY_SNAPSHOTS; i++) {
+        term->kitty_snaps[i].used = false;
+    }
     ghostty_terminal_reset(term->terminal);
 }
 
@@ -1537,6 +1560,110 @@ bool retty_term_copy_kitty_bgra_into(
         return false;
     }
     return true;
+}
+
+static RettyKittySnapshot* find_or_alloc_kitty_snap(RettyTerm* term, uint32_t image_id) {
+    for (size_t i = 0; i < RETTY_MAX_KITTY_SNAPSHOTS; i++) {
+        if (term->kitty_snaps[i].used && term->kitty_snaps[i].image_id == image_id) {
+            return &term->kitty_snaps[i];
+        }
+    }
+    for (size_t i = 0; i < RETTY_MAX_KITTY_SNAPSHOTS; i++) {
+        if (!term->kitty_snaps[i].used) {
+            return &term->kitty_snaps[i];
+        }
+    }
+    return &term->kitty_snaps[0];
+}
+
+// Snapshot visible Kitty image pixels while `term->render` was just updated and the terminal's
+// live Kitty storage is still intact (before an incoming Mode 2026 `a=T,m=1,i=N` frame deletes
+// `storage[N]` mid-transmission).
+static void capture_kitty_snapshots_from_render(RettyTerm* term) {
+    if (!term || !term->render || !term->render_images) return;
+    GhosttyRenderStateImageIterator img_it = term->render_images;
+    if (ghostty_render_state_get(term->render, GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR, &img_it) != GHOSTTY_SUCCESS) {
+        return;
+    }
+    while (ghostty_render_state_image_iterator_next(img_it)) {
+        GhosttyImageProtocol proto = GHOSTTY_IMAGE_PROTOCOL_KITTY;
+        uint32_t image_id = 0;
+        uint64_t generation = 0;
+        GhosttyRenderStateImageData keys[] = {
+            GHOSTTY_RENDER_STATE_IMAGE_DATA_PROTOCOL,
+            GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID,
+            GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION,
+        };
+        void* vals[] = {&proto, &image_id, &generation};
+        if (ghostty_render_state_image_get_multi(img_it, 3, keys, vals, NULL) != GHOSTTY_SUCCESS ||
+            proto != GHOSTTY_IMAGE_PROTOCOL_KITTY || image_id == 0) {
+            continue;
+        }
+        RettyKittySnapshot* slot = find_or_alloc_kitty_snap(term, image_id);
+        if (slot->used && slot->image_id == image_id && slot->generation == generation && slot->bgra_len > 0) {
+            continue;
+        }
+        uint32_t w = 0, h = 0;
+        if (!retty_term_kitty_image_dims(term, image_id, &w, &h)) {
+            continue;
+        }
+        size_t needed = (size_t)w * (size_t)h * 4;
+        if (needed == 0 || needed > 64ULL * 1024ULL * 1024ULL) {
+            continue;
+        }
+        if (needed > slot->bgra_cap) {
+            uint8_t* grown = (uint8_t*)realloc(slot->bgra, needed);
+            if (!grown) continue;
+            slot->bgra = grown;
+            slot->bgra_cap = needed;
+        }
+        if (retty_term_copy_kitty_bgra_into(term, image_id, slot->bgra, needed)) {
+            slot->image_id = image_id;
+            slot->generation = generation;
+            slot->width = w;
+            slot->height = h;
+            slot->bgra_len = needed;
+            slot->used = true;
+        }
+    }
+}
+
+bool retty_term_kitty_image_dims_for_gen(
+    RettyTerm* term,
+    uint32_t image_id,
+    uint64_t generation,
+    uint32_t* out_w,
+    uint32_t* out_h
+) {
+    if (!term || !out_w || !out_h) return false;
+    for (size_t i = 0; i < RETTY_MAX_KITTY_SNAPSHOTS; i++) {
+        const RettyKittySnapshot* s = &term->kitty_snaps[i];
+        if (s->used && s->image_id == image_id && s->generation == generation && s->bgra_len > 0) {
+            *out_w = s->width;
+            *out_h = s->height;
+            return true;
+        }
+    }
+    return retty_term_kitty_image_dims(term, image_id, out_w, out_h);
+}
+
+bool retty_term_copy_kitty_bgra_for_gen_into(
+    RettyTerm* term,
+    uint32_t image_id,
+    uint64_t generation,
+    uint8_t* dst,
+    size_t dst_len
+) {
+    if (!term || !dst || dst_len == 0) return false;
+    for (size_t i = 0; i < RETTY_MAX_KITTY_SNAPSHOTS; i++) {
+        const RettyKittySnapshot* s = &term->kitty_snaps[i];
+        if (s->used && s->image_id == image_id && s->generation == generation && s->bgra_len > 0) {
+            if (dst_len < s->bgra_len) return false;
+            memcpy(dst, s->bgra, s->bgra_len);
+            return true;
+        }
+    }
+    return retty_term_copy_kitty_bgra_into(term, image_id, dst, dst_len);
 }
 
 bool retty_term_is_alt_screen(RettyTerm* term) {

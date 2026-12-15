@@ -5,6 +5,7 @@ use crate::vt::{RenderedFrame, VtTerminal};
 use anyhow::Result;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
@@ -80,21 +81,35 @@ impl RenderPacer {
             state.rerender();
             return true;
         }
-        let candidate = state.vt.lock().ok().and_then(|mut vt| vt.render());
+        let candidate = {
+            let prev_images = state
+                .frame
+                .lock()
+                .map(|f| f.kitty_images.clone())
+                .unwrap_or_default();
+            state
+                .vt
+                .lock()
+                .ok()
+                .and_then(|mut vt| render_frame_with_kitty(&mut vt, &prev_images))
+        };
         let Some(candidate) = candidate else {
             return true;
         };
         state.sync_mode_flags(&candidate);
         if let Ok(mut dst) = state.frame.lock() {
-            let had_images = !dst.images.is_empty();
-            if had_images && candidate.images.is_empty() {
+            let had_images = !dst.images.is_empty() && !dst.kitty_images.is_empty();
+            let candidate_missing_images =
+                candidate.images.is_empty() || candidate.kitty_images.is_empty();
+            if had_images && candidate_missing_images {
                 let blank_since = *self.kitty_blank_since.get_or_insert(now);
                 if now.saturating_duration_since(blank_since) < KITTY_SWAP_GRACE_TIMEOUT {
                     return false;
                 }
             }
             self.kitty_blank_since = None;
-            *dst = candidate;
+            *dst = Arc::new(candidate);
+            state.frame_gen.fetch_add(1, Ordering::Relaxed);
         }
         state.notify_dirty();
         true
@@ -116,23 +131,24 @@ impl RenderPacer {
             return;
         }
 
-        if kitty_active {
-            let started = *self.kitty_transfer_started.get_or_insert(now);
-            if now.saturating_duration_since(started) < KITTY_TRANSFER_HOLD_TIMEOUT {
-                self.pending = true;
-                return;
-            }
-            // Safety timeout reached: allow one render and reset the hold window.
-            self.kitty_transfer_started = Some(now);
-        } else {
-            self.kitty_transfer_started = None;
-        }
-
+        // Check DEC Mode 2026 BEFORE `kitty_active`: programs like `terminal-browser` wrap every
+        // frame in `\x1b[?2026h ... a=T,m=1..m=0 ... \x1b[?2026l` back-to-back at 60fps.
+        // `on_render_hold` already snapshotted the previous completed frame (including its Kitty
+        // BGRA pixels!) at `\x1b[?2026h`, so we can display it immediately at 60fps even while
+        // the next frame's `m=1` chunks are actively streaming in!
         if held {
+            self.kitty_transfer_started = None;
             let was_held = self.hold_started.is_some();
             let started = *self.hold_started.get_or_insert(now);
             let timed_out = now.saturating_duration_since(started) >= SYNC_OUTPUT_HOLD_TIMEOUT;
             if timed_out {
+                if kitty_active {
+                    // A huge multi-chunk Kitty frame is still arriving over a slow link: keep
+                    // showing the previous complete frame instead of flashing mid-transfer.
+                    self.hold_started = Some(now);
+                    self.pending = true;
+                    return;
+                }
                 if let Ok(mut vt) = state.vt.lock() {
                     vt.release_render_hold();
                 }
@@ -176,6 +192,18 @@ impl RenderPacer {
             return;
         }
 
+        // Not inside Mode 2026: hold across un-synchronized multi-chunk Kitty transfers (`m=1`).
+        if kitty_active {
+            let started = *self.kitty_transfer_started.get_or_insert(now);
+            if now.saturating_duration_since(started) < KITTY_TRANSFER_HOLD_TIMEOUT {
+                self.pending = true;
+                return;
+            }
+            self.kitty_transfer_started = Some(now);
+        } else {
+            self.kitty_transfer_started = None;
+        }
+
         // Not held: release any previous hold tracking and pace at <= 60fps (0ms when idle).
         self.hold_started = None;
         self.captured_frame_waiting = false;
@@ -207,9 +235,6 @@ impl RenderPacer {
         if !self.pending {
             return None;
         }
-        if let Some(started) = self.kitty_transfer_started {
-            return Some(started + KITTY_TRANSFER_HOLD_TIMEOUT);
-        }
         if let Some(started) = self.hold_started {
             if self.captured_frame_waiting {
                 return Some(
@@ -219,6 +244,9 @@ impl RenderPacer {
                 );
             }
             return Some(started + SYNC_OUTPUT_HOLD_TIMEOUT);
+        }
+        if let Some(started) = self.kitty_transfer_started {
+            return Some(started + KITTY_TRANSFER_HOLD_TIMEOUT);
         }
         if let Some(blank_since) = self.kitty_blank_since {
             return Some(blank_since + KITTY_SWAP_GRACE_TIMEOUT);
@@ -243,7 +271,9 @@ pub enum StreamStatus {
 /// Shared terminal state updated by the background Rex data stream and read by the GPUI terminal view.
 pub struct LiveTerminalState {
     pub vt: Mutex<VtTerminal>,
-    pub frame: Mutex<RenderedFrame>,
+    pub frame: Mutex<Arc<RenderedFrame>>,
+    /// Monotonic generation incremented whenever `frame` is replaced (enables O(1) shaped-line caching).
+    pub frame_gen: AtomicU64,
     pub status: Mutex<StreamStatus>,
     pub dirty: watch::Sender<u64>,
     pub remote_cols: Mutex<u16>,
@@ -273,7 +303,8 @@ impl LiveTerminalState {
         let (dirty, _) = watch::channel(0u64);
         Arc::new(Self {
             vt: Mutex::new(vt),
-            frame: Mutex::new(frame),
+            frame: Mutex::new(Arc::new(frame)),
+            frame_gen: AtomicU64::new(1),
             status: Mutex::new(StreamStatus::Connecting),
             dirty,
             remote_cols: Mutex::new(cols),
@@ -342,12 +373,22 @@ impl LiveTerminalState {
         self.dirty.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    pub fn frame_gen(&self) -> u64 {
+        self.frame_gen.load(Ordering::Relaxed)
+    }
+
     pub fn rerender(&self) {
+        let prev_images = self
+            .frame
+            .lock()
+            .map(|f| f.kitty_images.clone())
+            .unwrap_or_default();
         if let Ok(mut vt) = self.vt.lock() {
-            if let Some(frame) = vt.render() {
+            if let Some(frame) = render_frame_with_kitty(&mut vt, &prev_images) {
                 self.sync_mode_flags(&frame);
                 if let Ok(mut dst) = self.frame.lock() {
-                    *dst = frame;
+                    *dst = Arc::new(frame);
+                    self.frame_gen.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -496,8 +537,11 @@ impl LiveTerminalState {
         self.vt.lock().ok()?.copy_kitty_bgra(image_id)
     }
 
-    pub fn snapshot_frame(&self) -> RenderedFrame {
-        self.frame.lock().map(|f| f.clone()).unwrap_or_default()
+    pub fn snapshot_frame(&self) -> Arc<RenderedFrame> {
+        self.frame
+            .lock()
+            .map(|f| Arc::clone(&f))
+            .unwrap_or_else(|_| Arc::new(RenderedFrame::default()))
     }
 
     pub fn status(&self) -> StreamStatus {
@@ -893,6 +937,29 @@ pub async fn run_block_stream<F, Fut>(
     }
 }
 
+fn render_frame_with_kitty(
+    vt: &mut VtTerminal,
+    prev_images: &HashMap<(u32, u64), Arc<crate::vt::KittyBgraImage>>,
+) -> Option<RenderedFrame> {
+    let mut frame = vt.render()?;
+    if !frame.images.is_empty() {
+        let mut map = HashMap::with_capacity(frame.images.len());
+        for p in &frame.images {
+            let key = (p.image_id, p.generation);
+            if map.contains_key(&key) {
+                continue;
+            }
+            if let Some(existing) = prev_images.get(&key) {
+                map.insert(key, existing.clone());
+            } else if let Some(img) = vt.copy_kitty_bgra_for_gen(p.image_id, p.generation) {
+                map.insert(key, Arc::new(img));
+            }
+        }
+        frame.kitty_images = map;
+    }
+    Some(frame)
+}
+
 fn apply_snapshot(state: &LiveTerminalState, bytes: &[u8], default_colors: (u32, u32, u32)) {
     if let Some(mut restored) = VtTerminal::from_snapshot(bytes) {
         restored.set_default_colors(default_colors.0, default_colors.1, default_colors.2);
@@ -1183,11 +1250,30 @@ mod tests {
                     .await;
 
                 let mut saw_images = 0usize;
-                let mut bgra_copies = 0usize;
+                let mut unique_gens = 0usize;
+                let mut blank_gaps = 0usize;
+                let mut missing_pixels = 0usize;
                 let mut reconnects = Vec::new();
                 let mut last_key = (0u32, 0u64);
+                let mut scrolled = false;
                 let t0 = Instant::now();
                 while t0.elapsed() < Duration::from_secs(7) {
+                    if !scrolled && t0.elapsed() > Duration::from_secs(3) {
+                        scrolled = true;
+                        for _ in 0..8 {
+                            let _ = client
+                                .call(
+                                    "com.superlogical.terminal.write",
+                                    Some(json!({
+                                        "session_id": sid,
+                                        "block_id": bid,
+                                        "args": { "data": "\x1b[<65;60;20M" }
+                                    })),
+                                )
+                                .await;
+                            sleep(Duration::from_millis(40)).await;
+                        }
+                    }
                     let st = state.status();
                     if st != StreamStatus::Live {
                         reconnects.push((t0.elapsed().as_millis(), format!("{st:?}")));
@@ -1196,23 +1282,29 @@ mod tests {
                     if let Some(first) = f.images.first() {
                         saw_images += 1;
                         let key = (first.image_id, first.generation);
-                        if key != last_key {
-                            if let Some((w, h, bytes)) = state.copy_kitty_bgra(first.image_id) {
-                                assert_eq!(bytes.len(), (w * h * 4) as usize);
-                                bgra_copies += 1;
+                        if let Some(snap) = f.kitty_images.get(&key) {
+                            assert_eq!(snap.bgra.len(), (snap.width * snap.height * 4) as usize);
+                            if key != last_key {
+                                unique_gens += 1;
                                 last_key = key;
                             }
+                        } else {
+                            missing_pixels += 1;
                         }
+                    } else if saw_images > 0 {
+                        blank_gaps += 1;
                     }
                     sleep(Duration::from_millis(16)).await;
                 }
                 let _ = cancel_tx.send(true);
                 let _ = handle.await;
                 eprintln!(
-                    "STRESS_RESULT saw_images={saw_images} bgra_copies={bgra_copies} reconnects={reconnects:?}"
+                    "STRESS_RESULT saw_images={saw_images} unique_gens={unique_gens} blank_gaps={blank_gaps} missing_pixels={missing_pixels} reconnects={reconnects:?}"
                 );
                 assert!(saw_images > 0, "expected Kitty images from terminal-browser");
-                assert!(bgra_copies > 0, "expected BGRA copies");
+                assert!(unique_gens >= 3, "expected animated frame updates, got {unique_gens}");
+                assert_eq!(blank_gaps, 0, "must never flash blank between animated Kitty frames");
+                assert_eq!(missing_pixels, 0, "every Kitty placement must carry pre-snapshotted BGRA pixels");
                 assert!(
                     reconnects.is_empty(),
                     "unexpected reconnects during terminal-browser burst: {reconnects:?}"

@@ -17,8 +17,9 @@ use gpui::{
     Bounds, ClipboardEntry, ContentMask, Context, Corners, ElementInputHandler, EntityInputHandler,
     ExternalPaths, FocusHandle, Focusable, Font, FontFallbacks, FontStyle, FontWeight, Hsla,
     ImageFormat, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
-    StrikethroughStyle, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    MouseUpEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, ShapedLine,
+    SharedString, StrikethroughStyle, Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
+    Window,
 };
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
@@ -100,6 +101,30 @@ struct HoveredLink {
     col_end: u16,
     url: String,
     kind: HoveredLinkKind,
+}
+
+struct CachedShapedRun {
+    col: u16,
+    row_offset: u16,
+    line: ShapedLine,
+}
+
+#[derive(PartialEq)]
+struct ShapedTextCacheKey {
+    frame_gen: u64,
+    font_family: SharedString,
+    font_size_bits: u32,
+    cell_w_bits: u32,
+    visible_cols: u16,
+    row_start: u16,
+    row_end: u16,
+    default_fg: u32,
+    default_bg: u32,
+}
+
+struct ShapedTextCache {
+    key: ShapedTextCacheKey,
+    runs: Arc<Vec<CachedShapedRun>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -188,6 +213,11 @@ pub struct TerminalView {
 
     // Cached GPU textures for Kitty Graphics Protocol keyed by (image_id, generation)
     kitty_cache: HashMap<(u32, u64), Arc<RenderImage>>,
+    // Cached monospace cell width per (effective_family, font_size_bits)
+    cell_w_cache: Option<(SharedString, u32, f32)>,
+    // Cached shaped terminal lines keyed by frame_gen + font/viewport metrics so animation ticks
+    // never re-run HarfBuzz/CoreText shaping on unchanged terminal frames.
+    shaped_text_cache: Option<ShapedTextCache>,
 }
 
 impl TerminalView {
@@ -240,6 +270,8 @@ impl TerminalView {
             scrollbar_dragging: false,
             marked_text: None,
             kitty_cache: HashMap::new(),
+            cell_w_cache: None,
+            shaped_text_cache: None,
         }
     }
 
@@ -979,14 +1011,16 @@ impl TerminalView {
         }));
     }
 
-    /// Resolve (or upload & cache) a GPUI `RenderImage` for each visible Kitty Graphics placement,
-    /// explicitly evicting unused textures from GPUI's GPU sprite atlas so high-FPS image streams
-    /// (such as `terminal-browser`) never leak VRAM or thrash the atlas.
+    /// Resolve (or upload & cache) a GPUI `RenderImage` for each visible Kitty Graphics placement
+    /// from the pre-snapshotted BGRA buffers attached to `frame`, explicitly evicting unused
+    /// textures from GPUI's GPU sprite atlas so high-FPS image streams never leak VRAM or flash
+    /// black when `libghostty-vt` replaces the same `image_id` on the next animation frame.
     fn resolve_kitty_images(
         &mut self,
-        placements: &[RettyImagePlacement],
+        frame: &crate::vt::RenderedFrame,
         window: &mut Window,
     ) -> Vec<(RettyImagePlacement, Arc<RenderImage>)> {
+        let placements = &frame.images;
         if placements.is_empty() {
             if !self.kitty_cache.is_empty() {
                 for (_, stale) in self.kitty_cache.drain() {
@@ -995,31 +1029,26 @@ impl TerminalView {
             }
             return Vec::new();
         }
-        let active_keys: HashSet<(u32, u64)> = placements
-            .iter()
-            .map(|p| (p.image_id, p.generation))
-            .collect();
-        let stale_keys: Vec<(u32, u64)> = self
-            .kitty_cache
-            .keys()
-            .copied()
-            .filter(|k| !active_keys.contains(k))
-            .collect();
-        for key in stale_keys {
-            if let Some(stale) = self.kitty_cache.remove(&key) {
-                let _ = window.drop_image(stale);
-            }
-        }
 
         let mut out = Vec::with_capacity(placements.len());
+        let mut resolved_keys: HashSet<(u32, u64)> = HashSet::with_capacity(placements.len());
         for &p in placements {
             let key = (p.image_id, p.generation);
             let img = if let Some(cached) = self.kitty_cache.get(&key) {
                 cached.clone()
+            } else if let Some(snap) = frame.kitty_images.get(&key) {
+                if let Some(buf) = image::RgbaImage::from_raw(snap.width, snap.height, snap.bgra.clone()) {
+                    let img_frame = image::Frame::new(buf);
+                    let ri = Arc::new(RenderImage::new(SmallVec::from_elem(img_frame, 1)));
+                    self.kitty_cache.insert(key, ri.clone());
+                    ri
+                } else {
+                    continue;
+                }
             } else if let Some((w, h, bgra_bytes)) = self.state.copy_kitty_bgra(p.image_id) {
                 if let Some(buf) = image::RgbaImage::from_raw(w, h, bgra_bytes) {
-                    let frame = image::Frame::new(buf);
-                    let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
+                    let img_frame = image::Frame::new(buf);
+                    let ri = Arc::new(RenderImage::new(SmallVec::from_elem(img_frame, 1)));
                     self.kitty_cache.insert(key, ri.clone());
                     ri
                 } else {
@@ -1028,7 +1057,28 @@ impl TerminalView {
             } else {
                 continue;
             };
+            resolved_keys.insert(key);
             out.push((p, img));
+        }
+
+        // Only evict stale textures when we successfully resolved at least one image; otherwise
+        // keep any previously cached frame intact as a fallback so the pane never flashes black.
+        if !out.is_empty() {
+            let stale_keys: Vec<(u32, u64)> = self
+                .kitty_cache
+                .keys()
+                .copied()
+                .filter(|k| !resolved_keys.contains(k))
+                .collect();
+            for key in stale_keys {
+                if let Some(stale) = self.kitty_cache.remove(&key) {
+                    let _ = window.drop_image(stale);
+                }
+            }
+        } else if !self.kitty_cache.is_empty() {
+            if let Some((_, fallback)) = self.kitty_cache.iter().next() {
+                out.push((placements[0], fallback.clone()));
+            }
         }
         out
     }
@@ -1142,7 +1192,9 @@ impl EntityInputHandler for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = self.state.snapshot_frame();
-        let kitty_draw = self.resolve_kitty_images(&frame.images, window);
+        let frame_for_prepaint = Arc::clone(&frame);
+        let frame_gen = self.state.frame_gen();
+        let kitty_draw = self.resolve_kitty_images(&frame, window);
         let status = self.state.status();
         let upload_status = self.state.upload_status();
         let stream_gen = self.state.stream_gen();
@@ -1276,20 +1328,28 @@ impl Render for TerminalView {
             .child(
                 canvas(
                     move |canvas_bounds: Bounds<Pixels>, window: &mut Window, cx: &mut gpui::App| {
-                        let sample = window.text_system().shape_line(
-                            "MMMMMMMMMMMMMMMM".into(),
-                            font_size,
-                            &[TextRun {
-                                len: 16,
-                                font: base_font.clone(),
-                                color: rgb(theme.term_fg).into(),
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            }],
-                            None,
-                        );
-                        let cell_w = (f32::from(sample.width) / 16.0).max(6.0);
+                        let font_size_bits = f32::from(font_size).to_bits();
+                        let cached_cell_w = entity.read(cx).cell_w_cache.as_ref().and_then(|(fam, bits, w)| {
+                            (*bits == font_size_bits && fam == &base_font.family).then_some(*w)
+                        });
+                        let cell_w = if let Some(w) = cached_cell_w {
+                            w
+                        } else {
+                            let sample = window.text_system().shape_line(
+                                "MMMMMMMMMMMMMMMM".into(),
+                                font_size,
+                                &[TextRun {
+                                    len: 16,
+                                    font: base_font.clone(),
+                                    color: rgb(theme.term_fg).into(),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                }],
+                                None,
+                            );
+                            (f32::from(sample.width) / 16.0).max(6.0)
+                        };
                         let cell_h = (f32::from(font_size) * 1.40).ceil().max(12.0);
                         let pad_x = if cfg!(target_os = "macos") { 9.0f32 } else { 6.0f32 };
                         let pad_y = if cfg!(target_os = "macos") { 3.0f32 } else { 2.0f32 };
@@ -1299,8 +1359,8 @@ impl Render for TerminalView {
                         let fit_rows = (avail_h / cell_h).floor().clamp(2.0, 200.0) as u16;
                         let extra_x = (avail_w - fit_cols as f32 * cell_w).max(0.0);
                         let eff_pad_x = pad_x + (extra_x * 0.5).floor();
-                        let row_start = if frame.viewport_active && frame.rows > fit_rows && frame.cursor_y >= fit_rows {
-                            (frame.cursor_y + 1).saturating_sub(fit_rows)
+                        let row_start = if frame_for_prepaint.viewport_active && frame_for_prepaint.rows > fit_rows && frame_for_prepaint.cursor_y >= fit_rows {
+                            (frame_for_prepaint.cursor_y + 1).saturating_sub(fit_rows)
                         } else {
                             0
                         };
@@ -1321,7 +1381,131 @@ impl Render for TerminalView {
                             fit_rows,
                             row_start,
                         };
+                        let visible_cols = frame_for_prepaint.cols.min(fit_cols);
+                        let row_end = frame_for_prepaint.rows.min(row_start.saturating_add(fit_rows));
+                        let cache_key = ShapedTextCacheKey {
+                            frame_gen,
+                            font_family: base_font.family.clone(),
+                            font_size_bits,
+                            cell_w_bits: cell_w.to_bits(),
+                            visible_cols,
+                            row_start,
+                            row_end,
+                            default_fg: frame_for_prepaint.default_fg,
+                            default_bg: frame_for_prepaint.default_bg,
+                        };
+                        let cached_runs = entity
+                            .read(cx)
+                            .shaped_text_cache
+                            .as_ref()
+                            .filter(|c| c.key == cache_key)
+                            .map(|c| Arc::clone(&c.runs));
+                        let shaped_runs = if let Some(runs) = cached_runs {
+                            runs
+                        } else {
+                            let default_fg = rgb(frame_for_prepaint.default_fg);
+                            let default_bg = rgb(frame_for_prepaint.default_bg);
+                            let mut runs_out: Vec<CachedShapedRun> =
+                                Vec::with_capacity((row_end.saturating_sub(row_start)) as usize);
+                            let mut seg_text = String::with_capacity(visible_cols as usize + 16);
+                            let mut seg_runs: Vec<TextRun> = Vec::with_capacity(16);
+
+                            for row in row_start..row_end {
+                                let row_offset = row - row_start;
+                                let mut col = 0u16;
+                                while col < visible_cols {
+                                    let Some(cell) = frame_for_prepaint.cell(col, row) else { break };
+                                    if (cell.flags & RETTY_FLAG_SPACER_TAIL) != 0 {
+                                        col += 1;
+                                        continue;
+                                    }
+                                    if (cell.flags & RETTY_FLAG_WIDE) != 0 {
+                                        let invisible = (cell.flags & RETTY_FLAG_INVISIBLE) != 0;
+                                        let s = if invisible { "" } else { frame_for_prepaint.cell_str(cell) };
+                                        if !s.is_empty() {
+                                            let run = make_text_run(cell, s.len(), &base_font, default_fg, default_bg);
+                                            let shaped = window.text_system().shape_line(
+                                                SharedString::from(s.to_string()),
+                                                font_size,
+                                                &[run],
+                                                None,
+                                            );
+                                            runs_out.push(CachedShapedRun {
+                                                col,
+                                                row_offset,
+                                                line: shaped,
+                                            });
+                                        }
+                                        col += 2;
+                                        continue;
+                                    }
+
+                                    let start_col = col;
+                                    seg_text.clear();
+                                    seg_runs.clear();
+                                    let mut has_visible = false;
+
+                                    while col < visible_cols {
+                                        let Some(c) = frame_for_prepaint.cell(col, row) else { break };
+                                        if (c.flags & (RETTY_FLAG_WIDE | RETTY_FLAG_SPACER_TAIL)) != 0 {
+                                            break;
+                                        }
+                                        let invisible = (c.flags & RETTY_FLAG_INVISIBLE) != 0;
+                                        let s = if invisible { "" } else { frame_for_prepaint.cell_str(c) };
+                                        let start_len = seg_text.len();
+                                        if s.is_empty() {
+                                            seg_text.push(' ');
+                                        } else {
+                                            has_visible = true;
+                                            seg_text.push_str(s);
+                                        }
+                                        let byte_len = seg_text.len() - start_len;
+                                        let run = make_text_run(c, byte_len, &base_font, default_fg, default_bg);
+                                        if let Some(last) = seg_runs.last_mut() {
+                                            if last.color == run.color
+                                                && last.font.weight == run.font.weight
+                                                && last.font.style == run.font.style
+                                                && last.underline == run.underline
+                                                && last.strikethrough == run.strikethrough
+                                            {
+                                                last.len += byte_len;
+                                                col += 1;
+                                                continue;
+                                            }
+                                        }
+                                        seg_runs.push(run);
+                                        col += 1;
+                                    }
+
+                                    if has_visible && !seg_text.is_empty() {
+                                        let shaped = window.text_system().shape_line(
+                                            SharedString::from(seg_text.clone()),
+                                            font_size,
+                                            &seg_runs,
+                                            Some(px(cell_w)),
+                                        );
+                                        runs_out.push(CachedShapedRun {
+                                            col: start_col,
+                                            row_offset,
+                                            line: shaped,
+                                        });
+                                    }
+                                }
+                            }
+                            let arc_runs = Arc::new(runs_out);
+                            let cache_entry = ShapedTextCache {
+                                key: cache_key,
+                                runs: Arc::clone(&arc_runs),
+                            };
+                            entity.update(cx, |view, _| {
+                                view.shaped_text_cache = Some(cache_entry);
+                            });
+                            arc_runs
+                        };
                         entity.update(cx, |view, cx| {
+                            if cached_cell_w.is_none() {
+                                view.cell_w_cache = Some((base_font.family.clone(), font_size_bits, cell_w));
+                            }
                             view.metrics = m;
                             view.sync_size_with_rex(
                                 fit_cols,
@@ -1331,14 +1515,14 @@ impl Render for TerminalView {
                                 is_live,
                                 window_active,
                                 stream_gen,
-                                frame.cols,
-                                frame.rows,
+                                frame_for_prepaint.cols,
+                                frame_for_prepaint.rows,
                                 cx,
                             );
                         });
-                        (m, base_font.clone())
+                        (m, base_font.clone(), shaped_runs)
                     },
-                    move |canvas_bounds, (m, base_font), window, cx| {
+                    move |canvas_bounds, (m, base_font, shaped_runs), window, cx| {
                         window.handle_input(
                             &focus_handle_for_ime,
                             ElementInputHandler::new(canvas_bounds, entity_for_paint.clone()),
@@ -1358,7 +1542,6 @@ impl Render for TerminalView {
                         .intersect(&canvas_bounds);
                         window.with_content_mask(Some(ContentMask { bounds: grid_clip }), |window| {
                             let default_fg = rgb(frame.default_fg);
-                            let default_bg = rgb(frame.default_bg);
                             let visible_cols = frame.cols.min(m.fit_cols);
                             let row_start = m.row_start;
                             let row_end = frame.rows.min(row_start.saturating_add(m.fit_rows));
@@ -1482,97 +1665,19 @@ impl Render for TerminalView {
                                 }
                             }
 
-                            // 2. Text runs per row (narrow runs + wide CJK/emoji anchored at exact columns)
-                            let mut seg_text = String::with_capacity(visible_cols as usize + 16);
-                            let mut seg_runs: Vec<TextRun> = Vec::with_capacity(16);
-
-                            for row in row_start..row_end {
-                                let y = oy + (row - row_start) as f32 * cell_h;
-                                let mut col = 0u16;
-                                while col < visible_cols {
-                                    let Some(cell) = frame.cell(col, row) else { break };
-                                    if (cell.flags & RETTY_FLAG_SPACER_TAIL) != 0 {
-                                        col += 1;
-                                        continue;
-                                    }
-                                    if (cell.flags & RETTY_FLAG_WIDE) != 0 {
-                                        let invisible = (cell.flags & RETTY_FLAG_INVISIBLE) != 0;
-                                        let s = if invisible { "" } else { frame.cell_str(cell) };
-                                        if !s.is_empty() {
-                                            let run = make_text_run(cell, s.len(), &base_font, default_fg, default_bg);
-                                            let shaped = window.text_system().shape_line(
-                                                SharedString::from(s.to_string()),
-                                                font_size,
-                                                &[run],
-                                                None,
-                                            );
-                                            let _ = shaped.paint(
-                                                point(px(ox + col as f32 * cell_w), px(y)),
-                                                px(cell_h),
-                                                TextAlign::Left,
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                        col += 2;
-                                        continue;
-                                    }
-
-                                    let start_col = col;
-                                    seg_text.clear();
-                                    seg_runs.clear();
-                                    let mut has_visible = false;
-
-                                    while col < visible_cols {
-                                        let Some(c) = frame.cell(col, row) else { break };
-                                        if (c.flags & (RETTY_FLAG_WIDE | RETTY_FLAG_SPACER_TAIL)) != 0 {
-                                            break;
-                                        }
-                                        let invisible = (c.flags & RETTY_FLAG_INVISIBLE) != 0;
-                                        let s = if invisible { "" } else { frame.cell_str(c) };
-                                        let start_len = seg_text.len();
-                                        if s.is_empty() {
-                                            seg_text.push(' ');
-                                        } else {
-                                            has_visible = true;
-                                            seg_text.push_str(s);
-                                        }
-                                        let byte_len = seg_text.len() - start_len;
-                                        let run = make_text_run(c, byte_len, &base_font, default_fg, default_bg);
-                                        if let Some(last) = seg_runs.last_mut() {
-                                            if last.color == run.color
-                                                && last.font.weight == run.font.weight
-                                                && last.font.style == run.font.style
-                                                && last.underline == run.underline
-                                                && last.strikethrough == run.strikethrough
-                                            {
-                                                last.len += byte_len;
-                                                col += 1;
-                                                continue;
-                                            }
-                                        }
-                                        seg_runs.push(run);
-                                        col += 1;
-                                    }
-
-                                    if has_visible && !seg_text.is_empty() {
-                                        let shaped = window.text_system().shape_line(
-                                            SharedString::from(seg_text.clone()),
-                                            font_size,
-                                            &seg_runs,
-                                            Some(px(cell_w)),
-                                        );
-                                        let _ = shaped.paint(
-                                            point(px(ox + start_col as f32 * cell_w), px(y)),
-                                            px(cell_h),
-                                            TextAlign::Left,
-                                            None,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }
+                            // 2. Cached shaped text runs (zero HarfBuzz/CoreText re-shaping on unchanged frames)
+                            for run in shaped_runs.iter() {
+                                let _ = run.line.paint(
+                                    point(
+                                        px(ox + run.col as f32 * cell_w),
+                                        px(oy + run.row_offset as f32 * cell_h),
+                                    ),
+                                    px(cell_h),
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
                             }
 
                             // 2b. Kitty Graphics ABOVE_TEXT (layer 2)

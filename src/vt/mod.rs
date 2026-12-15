@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 pub mod ffi;
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::Arc;
 
 pub use ffi::{
     RETTY_FLAG_BG_CUSTOM, RETTY_FLAG_BOLD, RETTY_FLAG_DIM, RETTY_FLAG_FG_CUSTOM,
@@ -62,6 +64,14 @@ pub fn ghostty_key_from_name(name: &str) -> u32 {
     unsafe { ffi::retty_key_from_name(lower.as_ptr(), lower.len()) }
 }
 
+/// Immutable pre-snapshotted BGRA8 pixel buffer for one Kitty Graphics `(image_id, generation)`.
+#[derive(Clone, Debug)]
+pub struct KittyBgraImage {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
 /// Owned snapshot of a rendered terminal frame, including visible Kitty Graphics placements.
 #[derive(Clone, Debug)]
 pub struct RenderedFrame {
@@ -84,6 +94,9 @@ pub struct RenderedFrame {
     pub cells: Vec<RettyCell>,
     pub utf8: Vec<u8>,
     pub images: Vec<RettyImagePlacement>,
+    /// Pre-snapshotted BGRA8 image pixels keyed by `(image_id, generation)` so UI painting never
+    /// races with `libghostty-vt` deleting/replacing `image_id` during the next animation frame.
+    pub kitty_images: HashMap<(u32, u64), Arc<KittyBgraImage>>,
     pub search_total: u32,
     pub search_selected: Option<u32>,
     pub search_matches: Vec<RettySearchMatch>,
@@ -113,6 +126,7 @@ impl Default for RenderedFrame {
             cells: Vec::new(),
             utf8: Vec::new(),
             images: Vec::new(),
+            kitty_images: HashMap::new(),
             search_total: 0,
             search_selected: None,
             search_matches: Vec::new(),
@@ -423,6 +437,42 @@ impl VtTerminal {
         Some((w, h, buf))
     }
 
+    /// Copy a Kitty image's pixels directly into a newly allocated BGRA8 buffer in a single pass,
+    /// consulting the pre-`render_hold` snapshot cache for `(image_id, generation)` first so
+    /// frames stay available even while `libghostty-vt` deletes `image_id` mid-replacement.
+    pub fn copy_kitty_bgra_for_gen(&self, image_id: u32, generation: u64) -> Option<KittyBgraImage> {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        if !unsafe {
+            ffi::retty_term_kitty_image_dims_for_gen(self.ptr, image_id, generation, &mut w, &mut h)
+        } {
+            return None;
+        }
+        let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        if byte_len == 0 {
+            return None;
+        }
+        let mut buf: Vec<u8> = Vec::with_capacity(byte_len);
+        let ok = unsafe {
+            ffi::retty_term_copy_kitty_bgra_for_gen_into(
+                self.ptr,
+                image_id,
+                generation,
+                buf.as_mut_ptr(),
+                byte_len,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        unsafe { buf.set_len(byte_len) };
+        Some(KittyBgraImage {
+            width: w,
+            height: h,
+            bgra: buf,
+        })
+    }
+
     pub fn render(&mut self) -> Option<RenderedFrame> {
         let mut raw = ffi::RettyFrame::default();
         let ok = unsafe { ffi::retty_term_render(self.ptr, &mut raw) };
@@ -468,6 +518,7 @@ impl VtTerminal {
             cells,
             utf8,
             images,
+            kitty_images: HashMap::new(),
             search_total,
             search_selected,
             search_matches,
@@ -825,5 +876,48 @@ mod tests {
         assert!(term.is_kitty_transfer_active());
         term.write(b"\x1b_Gm=0;AAAA\x1b\\");
         assert!(!term.is_kitty_transfer_active());
+    }
+
+    #[test]
+    fn preserves_kitty_pixels_in_render_hold_when_next_frame_replaces_same_id() {
+        let mut term = VtTerminal::new(40, 12).expect("create terminal");
+        term.resize(40, 12, 16, 32);
+
+        // Frame 1: 2x2 bright red RGBA [255, 0, 0, 255] with i=1, p=1 wrapped in Mode 2026
+        let red_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [255u8, 0, 0, 255].repeat(4),
+        );
+        let f1_seq = format!(
+            "\x1b[?2026h\x1b[H\x1b_Gt=d,m=0,a=T,f=32,s=2,v=2,i=1,p=1,C=1,q=2;{red_b64}\x1b\\\x1b[?2026l"
+        );
+        term.write(f1_seq.as_bytes());
+        let f1 = term.render().expect("render f1");
+        assert_eq!(f1.images.len(), 1);
+        let g1 = f1.images[0].generation;
+
+        // Frame 2 starts immediately with Mode 2026 + m=1 on the SAME i=1:
+        // libghostty-vt deletes live storage[1] mid-chunk, but on_render_hold must have
+        // snapshotted Frame 1's exact BGRA pixels [B=0, G=0, R=255, A=255]!
+        let green_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [0u8, 255, 0, 255].repeat(4),
+        );
+        let f2_mid = format!(
+            "\x1b[?2026h\x1b[H\x1b_Gt=d,m=1,a=T,f=32,s=2,v=2,i=1,p=1,C=1,q=2;{}\x1b\\",
+            &green_b64[..8]
+        );
+        term.write(f2_mid.as_bytes());
+        assert!(term.is_render_held());
+        assert!(term.is_kitty_transfer_active());
+
+        let held_frame = term.render().expect("render held f1");
+        assert_eq!(held_frame.images.len(), 1);
+        assert_eq!(held_frame.images[0].generation, g1);
+        let px = term
+            .copy_kitty_bgra_for_gen(1, g1)
+            .expect("snapshotted Frame 1 BGRA pixels must remain available mid-replacement");
+        assert_eq!((px.width, px.height), (2, 2));
+        assert_eq!(&px.bgra[0..4], &[0, 0, 255, 255]); // Red in BGRA8!
     }
 }

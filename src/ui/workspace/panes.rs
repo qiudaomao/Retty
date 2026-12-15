@@ -549,7 +549,8 @@ impl WorkspaceView {
                 },
             ]
         };
-        let pane_anim_visible = self.window_visible && !self.has_modal_covering_workspace();
+        let pane_anim_visible =
+            self.last_window_active && self.window_visible && !self.has_modal_covering_workspace();
         let cutout_working_el = if use_cutout && pane_is_working {
             render_working_icon_effect(
                 working_effect,
