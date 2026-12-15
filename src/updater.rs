@@ -191,7 +191,23 @@ fn curl_bin() -> &'static str {
     }
 }
 
-fn curl_get_text(url: &str, accept: &str, token: Option<&str>) -> Result<(u16, String)> {
+fn apply_curl_tls_flags(cmd: &mut Command, ignore_tls_errors: bool) {
+    if ignore_tls_errors {
+        cmd.arg("--insecure");
+        #[cfg(target_os = "windows")]
+        {
+            // Corporate MITM proxies on Windows often also fail Schannel CRL/OCSP revocation checks.
+            cmd.arg("--ssl-no-revoke");
+        }
+    }
+}
+
+fn curl_get_text(
+    url: &str,
+    accept: &str,
+    token: Option<&str>,
+    ignore_tls_errors: bool,
+) -> Result<(u16, String)> {
     let mut cmd = Command::new(curl_bin());
     cmd.args([
         "-sSL",
@@ -206,6 +222,7 @@ fn curl_get_text(url: &str, accept: &str, token: Option<&str>) -> Result<(u16, S
         "-H",
         "X-GitHub-Api-Version: 2022-11-28",
     ]);
+    apply_curl_tls_flags(&mut cmd, ignore_tls_errors);
     if let Some(tok) = token {
         cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
     }
@@ -233,7 +250,13 @@ fn curl_get_text(url: &str, accept: &str, token: Option<&str>) -> Result<(u16, S
     Ok((status, body.to_string()))
 }
 
-fn curl_download_file(url: &str, accept: &str, token: Option<&str>, dest: &Path) -> Result<()> {
+fn curl_download_file(
+    url: &str,
+    accept: &str,
+    token: Option<&str>,
+    dest: &Path,
+    ignore_tls_errors: bool,
+) -> Result<()> {
     let mut cmd = Command::new(curl_bin());
     cmd.args([
         "-fsSL",
@@ -246,6 +269,7 @@ fn curl_download_file(url: &str, accept: &str, token: Option<&str>, dest: &Path)
         "-H",
         &format!("Accept: {accept}"),
     ]);
+    apply_curl_tls_flags(&mut cmd, ignore_tls_errors);
     if let Some(tok) = token {
         cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
     }
@@ -335,14 +359,23 @@ pub fn parse_release_json(
 }
 
 /// Query GitHub Releases for the latest version of `repo` (e.g. `"qiudaomao/Retty"`).
-pub fn check_latest_release(repo: &str, config_token: Option<&str>) -> Result<UpdateCheckOutcome> {
+pub fn check_latest_release(
+    repo: &str,
+    config_token: Option<&str>,
+    ignore_tls_errors: bool,
+) -> Result<UpdateCheckOutcome> {
     let repo = repo.trim().trim_matches('/');
     if !repo.contains('/') {
         return Err(anyhow!("Invalid GitHub repository: {repo} (expected owner/repo)"));
     }
     let token = resolve_github_token(config_token);
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let (status, body) = curl_get_text(&url, "application/vnd.github+json", token.as_deref())?;
+    let (status, body) = curl_get_text(
+        &url,
+        "application/vnd.github+json",
+        token.as_deref(),
+        ignore_tls_errors,
+    )?;
     match status {
         200 => parse_release_json(
             &body,
@@ -371,6 +404,7 @@ pub fn check_latest_release(repo: &str, config_token: Option<&str>) -> Result<Up
 pub fn download_and_install(
     update: &ReleaseUpdate,
     config_token: Option<&str>,
+    ignore_tls_errors: bool,
     on_progress: impl Fn(UpdateInstallStage),
 ) -> Result<()> {
     let token = resolve_github_token(config_token);
@@ -395,7 +429,13 @@ pub fn download_and_install(
     } else {
         (update.asset_browser_url.as_str(), "*/*")
     };
-    curl_download_file(dl_url, dl_accept, token.as_deref(), &archive_path)
+    curl_download_file(
+        dl_url,
+        dl_accept,
+        token.as_deref(),
+        &archive_path,
+        ignore_tls_errors,
+    )
         .with_context(|| format!("downloading {}", update.asset_name))?;
 
     // 2. Verify SHA-256 if SHA256SUMS.txt is published with the release
@@ -409,7 +449,8 @@ pub fn download_and_install(
         } else {
             (browser_url, "text/plain")
         };
-        let (code, sums_text) = curl_get_text(sum_url, sum_accept, token.as_deref())?;
+        let (code, sums_text) =
+            curl_get_text(sum_url, sum_accept, token.as_deref(), ignore_tls_errors)?;
         if code == 200 {
             if let Some(expected_hex) = parse_sha256sums(&sums_text, &update.asset_name) {
                 let bytes = fs::read(&archive_path).context("read downloaded archive for checksum")?;

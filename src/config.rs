@@ -297,6 +297,10 @@ pub struct AppConfig {
     /// Automatically check GitHub Releases for newer versions on startup.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Ignore TLS certificate / revocation errors when checking or downloading GitHub updates
+    /// (useful behind corporate MITM SSL inspection proxies).
+    #[serde(default)]
+    pub update_ignore_tls_errors: bool,
     /// Optional GitHub PAT for private release repositories (falls back to `GITHUB_TOKEN`/`gh auth token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_token: Option<String>,
@@ -422,6 +426,7 @@ impl Default for AppConfig {
             dismissed_local_herdr_core: false,
             update_repo: default_update_repo(),
             auto_check_updates: true,
+            update_ignore_tls_errors: false,
             github_token: None,
         }
     }

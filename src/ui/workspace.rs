@@ -4458,6 +4458,14 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn toggle_update_ignore_tls_errors(&mut self, cx: &mut Context<Self>) {
+        self.config.update_ignore_tls_errors = !self.config.update_ignore_tls_errors;
+        let mut disk = AppConfig::load();
+        disk.update_ignore_tls_errors = self.config.update_ignore_tls_errors;
+        let _ = disk.save();
+        cx.notify();
+    }
+
     fn check_for_updates(&mut self, silent: bool, cx: &mut Context<Self>) {
         if matches!(
             self.update_status,
@@ -4471,10 +4479,11 @@ impl WorkspaceView {
         }
         let repo = self.config.update_repo.clone();
         let token = self.config.github_token.clone();
+        let ignore_tls = self.config.update_ignore_tls_errors;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { check_latest_release(&repo, token.as_deref()) })
+                .spawn(async move { check_latest_release(&repo, token.as_deref(), ignore_tls) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 match result {
@@ -4505,6 +4514,7 @@ impl WorkspaceView {
         self.update_status = UpdateStatus::Installing(UpdateInstallStage::Downloading);
         cx.notify();
         let token = self.config.github_token.clone();
+        let ignore_tls = self.config.update_ignore_tls_errors;
         let (stage_tx, stage_rx) = async_channel::unbounded::<UpdateInstallStage>();
         cx.spawn(async move |this, cx| {
             while let Ok(stage) = stage_rx.recv().await {
@@ -4524,7 +4534,7 @@ impl WorkspaceView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let r = download_and_install(&update, token.as_deref(), |stage| {
+                    let r = download_and_install(&update, token.as_deref(), ignore_tls, |stage| {
                         let _ = stage_tx.try_send(stage);
                     });
                     drop(stage_tx);
@@ -9090,6 +9100,7 @@ impl WorkspaceView {
                             // Software Update (GitHub OTA) card
                             .child({
                                 let auto_update = self.config.auto_check_updates;
+                                let ignore_tls = self.config.update_ignore_tls_errors;
                                 let update_repo = self.config.update_repo.clone();
                                 let upd_status = self.update_status.clone();
                                 let busy = matches!(
@@ -9305,6 +9316,71 @@ impl WorkspaceView {
                                                     .when(!auto_update, |el| el.justify_start())
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.toggle_auto_check_updates(cx);
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .w(px(14.0))
+                                                            .h(px(14.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(rgb(0xFFFFFF))
+                                                            .shadow_xs(),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(14.0))
+                                            .py(px(10.0))
+                                            .border_t_1()
+                                            .border_color(rgb(t.border_subtle))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(rgb(t.text_dim))
+                                                            .child(lang.pick(
+                                                                "Ignore TLS certificate checks",
+                                                                "检查/下载更新时忽略证书校验",
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(rgb(t.text_faint))
+                                                            .child(lang.pick(
+                                                                "Bypass SSL/revocation errors behind corporate MITM proxies",
+                                                                "适用于公司代理 / MITM SSL 解密证书环境（跳过证书与吊销检查）",
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("toggle-update-ignore-tls")
+                                                    .flex_shrink_0()
+                                                    .w(px(36.0))
+                                                    .h(px(20.0))
+                                                    .p(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgb(if ignore_tls { t.accent } else { t.sidebar_active }))
+                                                    .border_1()
+                                                    .border_color(rgb(if ignore_tls { t.accent } else { t.border }))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(ignore_tls, |el| el.justify_end())
+                                                    .when(!ignore_tls, |el| el.justify_start())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_update_ignore_tls_errors(cx);
                                                     }))
                                                     .child(
                                                         div()
