@@ -17,11 +17,17 @@ pub(crate) const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// Safety timeout (matching Ghostty/Kitty) in case a program forgets to clear DEC Mode 2026.
 pub(crate) const SYNC_OUTPUT_HOLD_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Upper bound on immediately queued packets drained before checking timers/control messages.
-pub(crate) const STREAM_DRAIN_MAX_PACKETS: usize = 64;
-pub(crate) const STREAM_DRAIN_MAX_BYTES: usize = 512 * 1024;
+pub(crate) const STREAM_DRAIN_MAX_PACKETS: usize = 256;
+pub(crate) const STREAM_DRAIN_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Safety timeout while holding rendering across multi-chunk Kitty Graphics uploads (`m=1`..`m=0`).
+pub(crate) const KITTY_TRANSFER_HOLD_TIMEOUT: Duration = Duration::from_millis(250);
+/// Grace window on alt-screen to bridge `a=d` -> `a=T` frame swaps (e.g. `terminal-browser`)
+/// without flashing an empty black/white frame between consecutive images.
+pub(crate) const KITTY_SWAP_GRACE_TIMEOUT: Duration = Duration::from_millis(120);
 
 /// Coalesces rapid VT output bursts to display refresh cadence while respecting
-/// DEC Mode 2026 (Synchronized Output) render holds with a 1s safety timeout.
+/// DEC Mode 2026 (Synchronized Output), multi-chunk Kitty Graphics transfers, and
+/// alt-screen Kitty frame swaps.
 #[derive(Default)]
 pub(crate) struct RenderPacer {
     last_render: Option<Instant>,
@@ -29,6 +35,8 @@ pub(crate) struct RenderPacer {
     hold_started: Option<Instant>,
     last_rendered_hold_gen: u64,
     captured_frame_waiting: bool,
+    kitty_transfer_started: Option<Instant>,
+    kitty_blank_since: Option<Instant>,
 }
 
 impl RenderPacer {
@@ -40,19 +48,63 @@ impl RenderPacer {
         *self = Self::default();
     }
 
-    fn query_hold(state: &LiveTerminalState) -> (bool, u64) {
+    fn query_vt_state(state: &LiveTerminalState) -> (bool, u64, bool, bool) {
         state
             .vt
             .lock()
-            .map(|vt| (vt.is_render_held(), vt.render_hold_gen()))
-            .unwrap_or((false, 0))
+            .map(|vt| {
+                (
+                    vt.is_render_held(),
+                    vt.render_hold_gen(),
+                    vt.is_kitty_transfer_active(),
+                    vt.is_alt_screen(),
+                )
+            })
+            .unwrap_or((false, 0, false, false))
+    }
+
+    /// Render the current VT frame into `state.frame`, optionally holding the previous frame
+    /// for up to `KITTY_SWAP_GRACE_TIMEOUT` when an alt-screen Kitty image temporarily disappears
+    /// between `a=d` (delete old frame) and `a=T` (transmit next frame).
+    /// Returns `true` if `state.frame` was updated, or `false` if deferred by swap grace.
+    fn commit_render(
+        &mut self,
+        state: &LiveTerminalState,
+        now: Instant,
+        alt_screen: bool,
+        allow_kitty_swap_grace: bool,
+    ) -> bool {
+        if !allow_kitty_swap_grace || !alt_screen {
+            self.kitty_blank_since = None;
+            state.rerender();
+            return true;
+        }
+        let candidate = state.vt.lock().ok().and_then(|mut vt| vt.render());
+        let Some(candidate) = candidate else {
+            return true;
+        };
+        if let Ok(mut dst) = state.frame.lock() {
+            let had_images = !dst.images.is_empty();
+            if had_images && candidate.images.is_empty() {
+                let blank_since = *self.kitty_blank_since.get_or_insert(now);
+                if now.saturating_duration_since(blank_since) < KITTY_SWAP_GRACE_TIMEOUT {
+                    return false;
+                }
+            }
+            self.kitty_blank_since = None;
+            *dst = candidate;
+        }
+        state.notify_dirty();
+        true
     }
 
     pub(crate) fn on_output(&mut self, state: &LiveTerminalState, force_immediate: bool) {
         let now = Instant::now();
-        let (held, hold_gen) = Self::query_hold(state);
+        let (held, hold_gen, kitty_active, alt_screen) = Self::query_vt_state(state);
 
         if force_immediate {
+            self.kitty_transfer_started = None;
+            self.kitty_blank_since = None;
             state.rerender();
             self.last_render = Some(now);
             self.pending = false;
@@ -60,6 +112,18 @@ impl RenderPacer {
             self.last_rendered_hold_gen = hold_gen;
             self.captured_frame_waiting = false;
             return;
+        }
+
+        if kitty_active {
+            let started = *self.kitty_transfer_started.get_or_insert(now);
+            if now.saturating_duration_since(started) < KITTY_TRANSFER_HOLD_TIMEOUT {
+                self.pending = true;
+                return;
+            }
+            // Safety timeout reached: allow one render and reset the hold window.
+            self.kitty_transfer_started = Some(now);
+        } else {
+            self.kitty_transfer_started = None;
         }
 
         if held {
@@ -70,6 +134,7 @@ impl RenderPacer {
                 if let Ok(mut vt) = state.vt.lock() {
                     vt.release_render_hold();
                 }
+                self.kitty_blank_since = None;
                 state.rerender();
                 self.last_render = Some(now);
                 self.pending = false;
@@ -97,10 +162,12 @@ impl RenderPacer {
                     .last_render
                     .is_none_or(|t| now.saturating_duration_since(t) >= STREAM_FRAME_INTERVAL)
             {
-                state.rerender();
-                self.last_render = Some(now);
-                self.last_rendered_hold_gen = hold_gen;
-                self.captured_frame_waiting = false;
+                let committed = self.commit_render(state, now, alt_screen, true);
+                if committed {
+                    self.last_render = Some(now);
+                    self.last_rendered_hold_gen = hold_gen;
+                    self.captured_frame_waiting = false;
+                }
             }
             // Keep pending = true so the 1s hold safety timeout remains armed.
             self.pending = true;
@@ -111,13 +178,17 @@ impl RenderPacer {
         self.hold_started = None;
         self.captured_frame_waiting = false;
         self.last_rendered_hold_gen = hold_gen;
-        if self
+        let frame_ready = self
             .last_render
             .is_none_or(|t| now.saturating_duration_since(t) >= STREAM_FRAME_INTERVAL)
-        {
-            state.rerender();
-            self.last_render = Some(now);
-            self.pending = false;
+            || self.kitty_blank_since.is_some();
+        if frame_ready {
+            if self.commit_render(state, now, alt_screen, true) {
+                self.last_render = Some(now);
+                self.pending = false;
+            } else {
+                self.pending = true;
+            }
         } else {
             self.pending = true;
         }
@@ -134,6 +205,9 @@ impl RenderPacer {
         if !self.pending {
             return None;
         }
+        if let Some(started) = self.kitty_transfer_started {
+            return Some(started + KITTY_TRANSFER_HOLD_TIMEOUT);
+        }
         if let Some(started) = self.hold_started {
             if self.captured_frame_waiting {
                 return Some(
@@ -143,6 +217,9 @@ impl RenderPacer {
                 );
             }
             return Some(started + SYNC_OUTPUT_HOLD_TIMEOUT);
+        }
+        if let Some(blank_since) = self.kitty_blank_since {
+            return Some(blank_since + KITTY_SWAP_GRACE_TIMEOUT);
         }
         Some(
             self.last_render
@@ -493,12 +570,15 @@ pub async fn run_block_stream<F, Fut>(
         let mut ended_cleanly = false;
         let mut fatal = false;
         let mut pacer = RenderPacer::new();
+        let mut keepalive_interval: Option<Duration> = None;
+        let mut next_ping: Option<Instant> = None;
 
         loop {
             let flush_deadline = pacer.next_deadline();
+            let ping_deadline = next_ping;
             tokio::select! {
                 _ = cancel_rx.changed() => {
-                    let _ = sink.close().await;
+                    let _ = tokio::time::timeout(Duration::from_millis(200), sink.close()).await;
                     return;
                 }
                 _ = async {
@@ -510,6 +590,20 @@ pub async fn run_block_stream<F, Fut>(
                 } => {
                     pacer.on_tick(&state);
                 }
+                _ = async {
+                    if let Some(dl) = ping_deadline {
+                        sleep_until(dl).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    next_ping = keepalive_interval.map(|d| Instant::now() + d);
+                    if let Err(e) = sink.send(Message::Ping(Vec::new().into())).await {
+                        log::warn!("rex data stream keepalive ping failed on {base_url}: {e}");
+                        state.set_status(StreamStatus::Reconnecting(e.to_string()));
+                        break;
+                    }
+                }
                 item = stream.next() => {
                     let mut pending_item = item;
                     let mut drained_packets = 0usize;
@@ -517,15 +611,23 @@ pub async fn run_block_stream<F, Fut>(
                     let mut changed = false;
                     let mut force_flush = false;
                     let mut should_break = pending_item.is_none();
+                    if should_break {
+                        state.set_status(StreamStatus::Reconnecting("connection closed".into()));
+                    }
 
                     while let Some(ev) = pending_item.take() {
                         match ev {
                             Ok(Message::Binary(data)) => {
                                 if !welcomed {
                                     match decode_reply(&data) {
-                                        Some(DataReply::Welcome { token, nonce, .. }) => {
+                                        Some(DataReply::Welcome { token, keep_ms, nonce }) => {
                                             welcomed = true;
                                             resume_token = Some(token);
+                                            let interval = Duration::from_millis(
+                                                (keep_ms / 3).clamp(5_000, 20_000),
+                                            );
+                                            keepalive_interval = Some(interval);
+                                            next_ping = Some(Instant::now() + interval);
                                             if is_fresh {
                                                 received_bytes = 0;
                                                 snapshot_buf.clear();
@@ -539,7 +641,11 @@ pub async fn run_block_stream<F, Fut>(
                                         }
                                         Some(DataReply::Reject { reason }) => {
                                             let detail = reject_reason_text(reason).to_string();
-                                            if reason != 2 {
+                                            // Reason 2 ("stream already open"): retry once with the resume
+                                            // token in case the old socket is still tearing down; after
+                                            // that, drop the token so we open a fresh stream instead of
+                                            // looping for 60s waiting for server keepalive expiry.
+                                            if reason != 2 || attempts >= 1 {
                                                 resume_token = None;
                                             }
                                             if matches!(reason, 5 | 6) {
@@ -602,8 +708,8 @@ pub async fn run_block_stream<F, Fut>(
                                 }
 
                                 // Non-blockingly drain any additional queued binary frames so large bursts
-                                // (such as long history redraws on resize) feed libghostty-vt without
-                                // stalling the socket reader on per-packet renders.
+                                // (such as long history redraws or multi-chunk Kitty Graphics frames) feed
+                                // libghostty-vt without stalling the socket reader on per-packet renders.
                                 if welcomed
                                     && !force_flush
                                     && drained_packets < STREAM_DRAIN_MAX_PACKETS
@@ -612,6 +718,9 @@ pub async fn run_block_stream<F, Fut>(
                                     if let Some(next_ev) = stream.next().now_or_never() {
                                         pending_item = next_ev;
                                         if pending_item.is_none() {
+                                            state.set_status(StreamStatus::Reconnecting(
+                                                "connection closed".into(),
+                                            ));
                                             should_break = true;
                                         }
                                     }
@@ -629,13 +738,24 @@ pub async fn run_block_stream<F, Fut>(
                                     }
                                     state.set_status(StreamStatus::Ended);
                                     ended_cleanly = true;
-                                } else if code == 1008 || code == 1013 {
-                                    resume_token = None;
+                                } else {
+                                    if code == 1008 || code == 1013 {
+                                        resume_token = None;
+                                    }
+                                    let reason = frame
+                                        .as_ref()
+                                        .map(|f| f.reason.to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| format!("ws close {code}"));
+                                    state.set_status(StreamStatus::Reconnecting(reason));
                                 }
                                 should_break = true;
                                 break;
                             }
-                            Err(_) => {
+                            Err(e) => {
+                                let msg = e.to_string();
+                                log::warn!("rex data stream error on {base_url}: {msg}");
+                                state.set_status(StreamStatus::Reconnecting(msg));
                                 should_break = true;
                                 break;
                             }
@@ -656,6 +776,13 @@ pub async fn run_block_stream<F, Fut>(
         if ended_cleanly || fatal || *cancel_rx.borrow() {
             return;
         }
+        // Gracefully close the WebSocket before dropping the underlying transport (e.g. Windows
+        // `ssh.exe`) so the remote Rex server immediately frees the stream slot instead of keeping
+        // the old session alive for 60s and rejecting reconnects with `stream already open`.
+        let _ = tokio::time::timeout(Duration::from_millis(200), sink.close()).await;
+        if attempts >= 2 {
+            resume_token = None;
+        }
         let wait = Duration::from_millis((250u64 << attempts.min(5)).min(8000));
         attempts += 1;
         tokio::select! {
@@ -670,8 +797,11 @@ fn apply_snapshot(state: &LiveTerminalState, bytes: &[u8], default_colors: (u32,
         restored.set_default_colors(default_colors.0, default_colors.1, default_colors.2);
         let (cols, rows) = restored.size();
         if cols > 0 && rows > 0 {
-            let (cw, ch) = state.desired_cell_px();
-            restored.resize(cols, rows, cw, ch);
+            let (snap_cw, snap_ch) = restored.cell_pixel_size();
+            if snap_cw == 0 || snap_ch == 0 {
+                let (cw, ch) = state.desired_cell_px();
+                restored.resize(cols, rows, cw, ch);
+            }
             if let Ok(mut rc) = state.remote_cols.lock() {
                 *rc = cols;
             }
@@ -792,5 +922,62 @@ mod tests {
         let text = state.snapshot_frame().plain_text();
         assert!(text.contains("FINAL_SCREEN"));
         assert!(!text.contains("INTERMEDIATE_SCROLL"));
+    }
+
+    #[test]
+    fn render_pacer_holds_kitty_chunked_transfers_and_alt_screen_swaps() {
+        let state = LiveTerminalState::new(40, 12, 0xE6E8EC, 0x17181B, 0x5B9BF8);
+        let mut pacer = RenderPacer::new();
+
+        // Enter alt screen and display Kitty image #1 (1x1 red RGBA pixel: /wAA/w==)
+        state
+            .vt
+            .lock()
+            .unwrap()
+            .write(b"\x1b[?1049h\x1b_Ga=T,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\");
+        pacer.on_output(&state, true);
+        let f1 = state.snapshot_frame();
+        assert_eq!(f1.images.len(), 1);
+        assert_eq!(f1.images[0].image_id, 1);
+
+        // Simulate `terminal-browser` deleting old image #1 in one packet before sending #2
+        // (past the 16ms pacing window so `commit_render` actively evaluates the blank frame):
+        // alt-screen swap grace must keep image #1 displayed instead of flashing blank!
+        pacer.last_render = None;
+        state.vt.lock().unwrap().write(b"\x1b_Ga=d,d=I,i=1,q=2\x1b\\");
+        pacer.on_output(&state, false);
+        let during_gap = state.snapshot_frame();
+        assert_eq!(during_gap.images.len(), 1);
+        assert_eq!(during_gap.images[0].image_id, 1);
+        assert!(pacer.kitty_blank_since.is_some());
+        assert!(pacer.next_deadline().is_some());
+
+        // First chunk (m=1) of replacement image #2: pacer holds during active Kitty transfer
+        state
+            .vt
+            .lock()
+            .unwrap()
+            .write(b"\x1b_Ga=T,f=32,s=1,v=1,i=2,q=2,m=1;/wAA\x1b\\");
+        pacer.on_output(&state, false);
+        let mid_transfer = state.snapshot_frame();
+        assert_eq!(mid_transfer.images.len(), 1);
+        assert_eq!(mid_transfer.images[0].image_id, 1);
+        assert!(pacer.kitty_transfer_started.is_some());
+        assert!(pacer.next_deadline().is_some());
+
+        // Final chunk (m=0) completes image #2 -> swaps directly from #1 to #2 with zero blank frame
+        state.vt.lock().unwrap().write(b"\x1b_Gm=0;/w==\x1b\\");
+        pacer.on_output(&state, false);
+        let f2 = state.snapshot_frame();
+        assert_eq!(f2.images.len(), 1);
+        assert_eq!(f2.images[0].image_id, 2);
+        assert!(pacer.kitty_blank_since.is_none());
+        assert!(pacer.kitty_transfer_started.is_none());
+
+        // Exiting alt screen clears the Kitty image immediately without waiting for grace
+        state.vt.lock().unwrap().write(b"\x1b[?1049l");
+        pacer.last_render = None;
+        pacer.on_output(&state, false);
+        assert!(state.snapshot_frame().images.is_empty());
     }
 }

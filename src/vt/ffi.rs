@@ -85,6 +85,8 @@ pub struct RettyFrame {
     pub viewport_active: u8,
     pub scrollback_rows: u32,
     pub viewport_offset: u32,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
     pub default_fg_rgb: u32,
     pub default_bg_rgb: u32,
     pub cursor_rgb: u32,
@@ -109,6 +111,8 @@ impl Default for RettyFrame {
             viewport_active: 1,
             scrollback_rows: 0,
             viewport_offset: 0,
+            cell_width_px: 8,
+            cell_height_px: 16,
             default_fg_rgb: 0xE6E8EC,
             default_bg_rgb: 0x17181B,
             cursor_rgb: 0x5B9BF8,
@@ -139,6 +143,7 @@ extern "C" {
     pub fn retty_term_free(term: *mut c_void);
     pub fn retty_term_write(term: *mut c_void, data: *const u8, len: usize);
     pub fn retty_term_resize(term: *mut c_void, cols: u16, rows: u16, cell_w_px: u32, cell_h_px: u32);
+    pub fn retty_term_cell_pixel_size(term: *mut c_void, out_w: *mut u32, out_h: *mut u32);
     pub fn retty_term_reset(term: *mut c_void);
     pub fn retty_term_scroll_delta(term: *mut c_void, delta_lines: i32);
     pub fn retty_term_scroll_bottom(term: *mut c_void);
@@ -153,6 +158,7 @@ extern "C" {
         out_end_col: *mut u16,
     ) -> usize;
     pub fn retty_term_is_render_held(term: *mut c_void) -> bool;
+    pub fn retty_term_is_kitty_transfer_active(term: *mut c_void) -> bool;
     pub fn retty_term_render_hold_gen(term: *mut c_void) -> u64;
     pub fn retty_term_release_render_hold(term: *mut c_void);
     pub fn retty_term_select_word_viewport(

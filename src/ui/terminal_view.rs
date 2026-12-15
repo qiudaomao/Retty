@@ -351,7 +351,7 @@ impl TerminalView {
     ) {
         let font_changed =
             (self.font_size - font_size).abs() > 0.01 || self.font_family.as_ref() != font_family;
-        if font_changed || (focused_pane && !self.focused_pane) {
+        if font_changed || (focused_pane && !self.focused_pane && self.peer_owner.is_none()) {
             self.invalidate_size();
         }
         self.font_size = font_size;
@@ -431,18 +431,29 @@ impl TerminalView {
             return;
         }
         let (x_px, y_px, _, _) = self.metrics.hit_test(pos);
+        let frame = self.state.snapshot_frame();
         let scale = self.metrics.scale_factor.max(1.0);
-        let sw = (self.metrics.fit_cols as f32 * self.metrics.cell_w * scale).round().max(1.0) as u32;
-        let sh = (self.metrics.fit_rows as f32 * self.metrics.cell_h * scale).round().max(1.0) as u32;
-        let cw = (self.metrics.cell_w * scale).round().max(1.0) as u32;
-        let ch = (self.metrics.cell_h * scale).round().max(1.0) as u32;
+        let cw = if frame.cell_width_px > 0 {
+            frame.cell_width_px
+        } else {
+            (self.metrics.cell_w * scale).round().max(1.0) as u32
+        };
+        let ch = if frame.cell_height_px > 0 {
+            frame.cell_height_px
+        } else {
+            (self.metrics.cell_h * scale).round().max(1.0) as u32
+        };
+        let sx = cw as f32 / self.metrics.cell_w.max(1.0);
+        let sy = ch as f32 / self.metrics.cell_h.max(1.0);
+        let sw = frame.cols.max(1) as u32 * cw;
+        let sh = frame.rows.max(1) as u32 * ch;
         if let Some(bytes) = self.state.encode_mouse(
             action,
             button,
             Self::mods_bits(mods),
             any_pressed,
-            x_px * scale,
-            y_px * scale,
+            x_px * sx,
+            y_px * sy,
             sw,
             sh,
             cw,
@@ -537,7 +548,14 @@ impl TerminalView {
         // Clicking the terminal takes over ownership & immediately fits to Retty's local pane size.
         if self.metrics.fit_cols >= 4 && self.metrics.fit_rows >= 2 {
             let frame = self.state.snapshot_frame();
-            if (frame.cols, frame.rows) != (self.metrics.fit_cols, self.metrics.fit_rows) {
+            let scale = self.metrics.scale_factor.max(1.0);
+            let phys_cw = (self.metrics.cell_w * scale).round().max(1.0) as u32;
+            let phys_ch = (self.metrics.cell_h * scale).round().max(1.0) as u32;
+            let cell_px_diff = self.peer_owner.is_some()
+                && frame.cell_width_px > 0
+                && frame.cell_height_px > 0
+                && (frame.cell_width_px != phys_cw || frame.cell_height_px != phys_ch);
+            if (frame.cols, frame.rows) != (self.metrics.fit_cols, self.metrics.fit_rows) || cell_px_diff {
                 self.take_over_size(cx);
             } else {
                 self.backend.send(HostCommand::OwnBlock {
@@ -882,6 +900,20 @@ impl TerminalView {
         self.state.set_desired_size(cols, rows);
         self.state.set_desired_cell_px(cell_w, cell_h);
 
+        // Respect another peer's active size ownership instead of fighting over ResizeBlock on
+        // window activation, tab switches, or reconnects (which causes cross-DPI ping-pong and
+        // ratchets `terminal-browser`'s `followCellZoom()` to 500%). Clicking the pane or the
+        // "Take over" pill explicitly transfers ownership.
+        if self.peer_owner.is_some() {
+            self.was_live = is_live;
+            self.was_window_active = is_window_active;
+            self.last_stream_gen = stream_gen;
+            self.last_sent_size = None;
+            self.pending_resize = None;
+            self.resize_task = None;
+            return;
+        }
+
         let became_live = is_live && !self.was_live;
         let stream_reset = stream_gen != self.last_stream_gen && (frame_cols, frame_rows) != (cols, rows);
         let window_activated =
@@ -947,11 +979,38 @@ impl TerminalView {
         }));
     }
 
-    /// Resolve (or upload & cache) a GPUI `RenderImage` for each visible Kitty Graphics placement.
-    fn resolve_kitty_images(&mut self, placements: &[RettyImagePlacement]) -> Vec<(RettyImagePlacement, Arc<RenderImage>)> {
+    /// Resolve (or upload & cache) a GPUI `RenderImage` for each visible Kitty Graphics placement,
+    /// explicitly evicting unused textures from GPUI's GPU sprite atlas so high-FPS image streams
+    /// (such as `terminal-browser`) never leak VRAM or thrash the atlas.
+    fn resolve_kitty_images(
+        &mut self,
+        placements: &[RettyImagePlacement],
+        window: &mut Window,
+    ) -> Vec<(RettyImagePlacement, Arc<RenderImage>)> {
         if placements.is_empty() {
+            if !self.kitty_cache.is_empty() {
+                for (_, stale) in self.kitty_cache.drain() {
+                    let _ = window.drop_image(stale);
+                }
+            }
             return Vec::new();
         }
+        let active_keys: HashSet<(u32, u64)> = placements
+            .iter()
+            .map(|p| (p.image_id, p.generation))
+            .collect();
+        let stale_keys: Vec<(u32, u64)> = self
+            .kitty_cache
+            .keys()
+            .copied()
+            .filter(|k| !active_keys.contains(k))
+            .collect();
+        for key in stale_keys {
+            if let Some(stale) = self.kitty_cache.remove(&key) {
+                let _ = window.drop_image(stale);
+            }
+        }
+
         let mut out = Vec::with_capacity(placements.len());
         for &p in placements {
             let key = (p.image_id, p.generation);
@@ -965,10 +1024,6 @@ impl TerminalView {
                 if let Some(buf) = image::RgbaImage::from_raw(w, h, rgba_bytes) {
                     let frame = image::Frame::new(buf);
                     let ri = Arc::new(RenderImage::new(SmallVec::from_elem(frame, 1)));
-                    // Keep cache bounded
-                    if self.kitty_cache.len() > 64 {
-                        self.kitty_cache.clear();
-                    }
                     self.kitty_cache.insert(key, ri.clone());
                     ri
                 } else {
@@ -1091,7 +1146,7 @@ impl EntityInputHandler for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = self.state.snapshot_frame();
-        let kitty_draw = self.resolve_kitty_images(&frame.images);
+        let kitty_draw = self.resolve_kitty_images(&frame.images, window);
         let status = self.state.status();
         let upload_status = self.state.upload_status();
         let stream_gen = self.state.stream_gen();
@@ -1157,11 +1212,18 @@ impl Render for TerminalView {
         };
 
         let lang = self.lang;
+        let phys_cell_w = (self.metrics.cell_w * self.metrics.scale_factor.max(1.0)).round().max(1.0) as u32;
+        let phys_cell_h = (self.metrics.cell_h * self.metrics.scale_factor.max(1.0)).round().max(1.0) as u32;
         let size_mismatch = is_live
             && self.metrics.fit_cols >= 4
             && self.metrics.fit_rows >= 2
             && self.pending_resize.is_none()
-            && (frame.cols != self.metrics.fit_cols || frame.rows != self.metrics.fit_rows);
+            && (frame.cols != self.metrics.fit_cols
+                || frame.rows != self.metrics.fit_rows
+                || (self.peer_owner.is_some()
+                    && frame.cell_width_px > 0
+                    && frame.cell_height_px > 0
+                    && (frame.cell_width_px != phys_cell_w || frame.cell_height_px != phys_cell_h)));
         let mismatch_cols = frame.cols;
         let mismatch_rows = frame.rows;
         let pill_bg = if theme.dark {
@@ -1306,7 +1368,18 @@ impl Render for TerminalView {
                             let row_end = frame.rows.min(row_start.saturating_add(m.fit_rows));
 
                             // 0. Kitty Graphics BELOW_BACKGROUND (layer 0)
-                            paint_kitty_layer(&kitty_draw, 0, ox, oy, cell_w, cell_h, row_start, window);
+                            paint_kitty_layer(
+                                &kitty_draw,
+                                0,
+                                ox,
+                                oy,
+                                cell_w,
+                                cell_h,
+                                frame.cell_width_px,
+                                frame.cell_height_px,
+                                row_start,
+                                window,
+                            );
 
                             // 1. Per-cell custom / inverse backgrounds (run-merged)
                             for row in row_start..row_end {
@@ -1339,7 +1412,18 @@ impl Render for TerminalView {
                             }
 
                             // 1b. Kitty Graphics BELOW_TEXT (layer 1)
-                            paint_kitty_layer(&kitty_draw, 1, ox, oy, cell_w, cell_h, row_start, window);
+                            paint_kitty_layer(
+                                &kitty_draw,
+                                1,
+                                ox,
+                                oy,
+                                cell_w,
+                                cell_h,
+                                frame.cell_width_px,
+                                frame.cell_height_px,
+                                row_start,
+                                window,
+                            );
 
                             // 1c. Search match highlights (current match vivid amber, others soft yellow)
                             if row_end > row_start && !frame.search_matches.is_empty() {
@@ -1496,7 +1580,18 @@ impl Render for TerminalView {
                             }
 
                             // 2b. Kitty Graphics ABOVE_TEXT (layer 2)
-                            paint_kitty_layer(&kitty_draw, 2, ox, oy, cell_w, cell_h, row_start, window);
+                            paint_kitty_layer(
+                                &kitty_draw,
+                                2,
+                                ox,
+                                oy,
+                                cell_w,
+                                cell_h,
+                                frame.cell_width_px,
+                                frame.cell_height_px,
+                                row_start,
+                                window,
+                            );
 
                             // 2c. Cmd/Ctrl-hovered hyperlink underline
                             if let Some(ref link) = hovered_link_for_paint {
@@ -1806,22 +1901,27 @@ fn paint_kitty_layer(
     oy: f32,
     cell_w: f32,
     cell_h: f32,
+    vt_cell_w: u32,
+    vt_cell_h: u32,
     row_start: u16,
     window: &mut Window,
 ) {
-    // `libghostty-vt` reports Kitty Graphics placement pixel dimensions & cell offsets in
-    // physical backing pixels (matching Ghostty's HiDPI `cell_width_px` / `cell_height_px`).
-    // Convert back to GPUI logical points by dividing by `window.scale_factor()` so Retina /
-    // HiDPI images (e.g. `terminal-browser`) render at exact 1:1 native pixel sharpness & scale.
+    // `libghostty-vt` computes Kitty placement pixel dimensions and sub-cell offsets using the
+    // terminal's configured `(vt_cell_w, vt_cell_h)` (which may belong to a remote peer at a
+    // different DPI, e.g. 2x macOS viewed from 1x Linux or 1.25x Windows). Converting via
+    // `(cell_w / vt_cell_w, cell_h / vt_cell_h)` maps placements onto the exact local cell grid
+    // across all DPIs while remaining identical to `1 / scale_factor` on the owning display.
     let inv_scale = 1.0 / window.scale_factor().max(1.0);
+    let scale_x = if vt_cell_w > 0 { cell_w / vt_cell_w as f32 } else { inv_scale };
+    let scale_y = if vt_cell_h > 0 { cell_h / vt_cell_h as f32 } else { inv_scale };
     for (p, img) in items {
         if p.layer != layer {
             continue;
         }
-        let dest_w = p.pixel_width as f32 * inv_scale;
-        let dest_h = p.pixel_height as f32 * inv_scale;
-        let x = ox + p.viewport_col as f32 * cell_w + p.cell_offset_x as f32 * inv_scale;
-        let y = oy + (p.viewport_row - row_start as i32) as f32 * cell_h + p.cell_offset_y as f32 * inv_scale;
+        let dest_w = p.pixel_width as f32 * scale_x;
+        let dest_h = p.pixel_height as f32 * scale_y;
+        let x = ox + p.viewport_col as f32 * cell_w + p.cell_offset_x as f32 * scale_x;
+        let y = oy + (p.viewport_row - row_start as i32) as f32 * cell_h + p.cell_offset_y as f32 * scale_y;
         let dest = bounds(point(px(x), px(y)), size(px(dest_w), px(dest_h)));
         // Compute full image bounds aligned to source crop if a sub-rect is requested
         let img_sz = img.size(0);

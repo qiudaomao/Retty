@@ -75,6 +75,8 @@ typedef struct {
     uint8_t  viewport_active;
     uint32_t scrollback_rows;
     uint32_t viewport_offset;
+    uint32_t cell_width_px;
+    uint32_t cell_height_px;
     uint32_t default_fg_rgb;
     uint32_t default_bg_rgb;
     uint32_t cursor_rgb;
@@ -119,6 +121,15 @@ typedef struct {
     bool render_held;
     bool render_hold_captured;
     uint64_t render_hold_gen;
+
+    uint32_t cell_w_px;
+    uint32_t cell_h_px;
+
+    uint8_t kitty_scan_state; // 0=ground, 1=ESC, 2=APC, 3=hdr, 4=payload, 5=hdr_esc, 6=pay_esc
+    bool kitty_cur_more;
+    bool kitty_transfer_active;
+    uint8_t kitty_hdr_buf[256];
+    size_t kitty_hdr_len;
 
     uint8_t sel_granularity; // 0=char, 1=word, 2=line
     bool sel_explicit;       // true for word/line multi-click (1-cell highlight allowed)
@@ -251,6 +262,86 @@ static void on_render_hold(GhosttyTerminal terminal, void* userdata, bool held) 
     }
 }
 
+static bool kitty_header_has_more(const uint8_t* hdr, size_t len) {
+    // Match `m=1` as a standalone comma-separated key=value token in Kitty APC control data.
+    size_t i = 0;
+    while (i < len) {
+        size_t start = i;
+        while (i < len && hdr[i] != ',') i++;
+        size_t tok_len = i - start;
+        if (tok_len == 3 && hdr[start] == 'm' && hdr[start + 1] == '=' && hdr[start + 2] == '1') {
+            return true;
+        }
+        if (i < len && hdr[i] == ',') i++;
+    }
+    return false;
+}
+
+static void scan_kitty_transfer(RettyTerm* term, const uint8_t* data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = data[i];
+        switch (term->kitty_scan_state) {
+            case 0: // ground
+                if (b == 0x1B) term->kitty_scan_state = 1;
+                break;
+            case 1: // saw ESC
+                if (b == '_') term->kitty_scan_state = 2;
+                else if (b == 0x1B) term->kitty_scan_state = 1;
+                else term->kitty_scan_state = 0;
+                break;
+            case 2: // saw ESC _
+                if (b == 'G') {
+                    term->kitty_scan_state = 3;
+                    term->kitty_hdr_len = 0;
+                    term->kitty_cur_more = false;
+                } else if (b == 0x1B) {
+                    term->kitty_scan_state = 1;
+                } else {
+                    term->kitty_scan_state = 0;
+                }
+                break;
+            case 3: // inside Kitty header
+                if (b == 0x1B) {
+                    term->kitty_scan_state = 5;
+                } else if (b == ';') {
+                    term->kitty_cur_more = kitty_header_has_more(term->kitty_hdr_buf, term->kitty_hdr_len);
+                    if (term->kitty_cur_more) term->kitty_transfer_active = true;
+                    term->kitty_scan_state = 4;
+                } else if (term->kitty_hdr_len < sizeof(term->kitty_hdr_buf)) {
+                    term->kitty_hdr_buf[term->kitty_hdr_len++] = b;
+                }
+                break;
+            case 4: // inside Kitty payload
+                if (b == 0x1B) term->kitty_scan_state = 6;
+                break;
+            case 5: // saw ESC inside Kitty header
+                if (b == '\\') {
+                    bool more = kitty_header_has_more(term->kitty_hdr_buf, term->kitty_hdr_len);
+                    term->kitty_transfer_active = more;
+                    term->kitty_scan_state = 0;
+                } else if (b == 0x1B) {
+                    term->kitty_scan_state = 5;
+                } else {
+                    term->kitty_scan_state = 3;
+                }
+                break;
+            case 6: // saw ESC inside Kitty payload
+                if (b == '\\') {
+                    term->kitty_transfer_active = term->kitty_cur_more;
+                    term->kitty_scan_state = 0;
+                } else if (b == 0x1B) {
+                    term->kitty_scan_state = 6;
+                } else {
+                    term->kitty_scan_state = 4;
+                }
+                break;
+            default:
+                term->kitty_scan_state = 0;
+                break;
+        }
+    }
+}
+
 static RettyTerm* wrap_terminal(GhosttyTerminal t, uint32_t scrollback_lines) {
     RettyTerm* term = (RettyTerm*)calloc(1, sizeof(RettyTerm));
     if (!term) return NULL;
@@ -260,6 +351,16 @@ static RettyTerm* wrap_terminal(GhosttyTerminal t, uint32_t scrollback_lines) {
     ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, NULL);
     uint64_t kitty_limit = 64ULL * 1024ULL * 1024ULL;
     ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &kitty_limit);
+    size_t apc_kitty_max = 64ULL * 1024ULL * 1024ULL;
+    ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_APC_MAX_BYTES_KITTY, &apc_kitty_max);
+    uint16_t cols = 0, rows = 0;
+    uint32_t wpx = 0, hpx = 0;
+    ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_COLS, &cols);
+    ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+    ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_WIDTH_PX, &wpx);
+    ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_HEIGHT_PX, &hpx);
+    term->cell_w_px = (cols > 0 && wpx > 0) ? (wpx / cols) : 0;
+    term->cell_h_px = (rows > 0 && hpx > 0) ? (hpx / rows) : 0;
     if (ghostty_render_state_new(NULL, &term->render) != GHOSTTY_SUCCESS) term->render = NULL;
     if (ghostty_render_state_row_iterator_new(NULL, &term->render_rows) != GHOSTTY_SUCCESS) term->render_rows = NULL;
     if (ghostty_render_state_row_cells_new(NULL, &term->render_cells) != GHOSTTY_SUCCESS) term->render_cells = NULL;
@@ -315,12 +416,32 @@ void retty_term_free(RettyTerm* term) {
 
 void retty_term_write(RettyTerm* term, const uint8_t* data, size_t len) {
     if (!term || !data || len == 0) return;
+    scan_kitty_transfer(term, data, len);
     ghostty_terminal_vt_write(term->terminal, data, len);
+}
+
+bool retty_term_is_kitty_transfer_active(RettyTerm* term) {
+    if (!term) return false;
+    return term->kitty_transfer_active || term->kitty_scan_state >= 3;
 }
 
 void retty_term_resize(RettyTerm* term, uint16_t cols, uint16_t rows, uint32_t cell_w_px, uint32_t cell_h_px) {
     if (!term || cols == 0 || rows == 0) return;
-    ghostty_terminal_resize(term->terminal, cols, rows, cell_w_px, cell_h_px);
+    if (cell_w_px > 0) term->cell_w_px = cell_w_px;
+    if (cell_h_px > 0) term->cell_h_px = cell_h_px;
+    uint32_t eff_w = term->cell_w_px > 0 ? term->cell_w_px : 8;
+    uint32_t eff_h = term->cell_h_px > 0 ? term->cell_h_px : 16;
+    ghostty_terminal_resize(term->terminal, cols, rows, eff_w, eff_h);
+}
+
+void retty_term_cell_pixel_size(RettyTerm* term, uint32_t* out_w, uint32_t* out_h) {
+    if (!term) {
+        if (out_w) *out_w = 0;
+        if (out_h) *out_h = 0;
+        return;
+    }
+    if (out_w) *out_w = term->cell_w_px;
+    if (out_h) *out_h = term->cell_h_px;
 }
 
 void retty_term_reset(RettyTerm* term) {
@@ -329,6 +450,9 @@ void retty_term_reset(RettyTerm* term) {
     term->sel_explicit = false;
     term->sel_dragged = false;
     term->sel_has_anchor = false;
+    term->kitty_scan_state = 0;
+    term->kitty_cur_more = false;
+    term->kitty_transfer_active = false;
     ghostty_terminal_reset(term->terminal);
 }
 
@@ -1208,6 +1332,8 @@ bool retty_term_render(RettyTerm* term, RettyFrame* out) {
     out->viewport_active = active_vp ? 1 : 0;
     out->scrollback_rows = (uint32_t)sb_rows;
     out->viewport_offset = vp_top;
+    out->cell_width_px = term->cell_w_px;
+    out->cell_height_px = term->cell_h_px;
     out->cells = term->cells;
     out->cell_count = total;
     out->utf8 = term->utf8;
@@ -1479,6 +1605,8 @@ RettyTerm* retty_term_from_snapshot(const uint8_t* bytes, size_t len, uint32_t s
     if (ghostty_snapshot_decoder_new_buf(NULL, &decoder, bytes, len) != GHOSTTY_SUCCESS || !decoder) return NULL;
     bool compress = true;
     ghostty_snapshot_decoder_set(decoder, GHOSTTY_SNAPSHOT_DECODER_OPT_COMPRESS_HISTORY, &compress);
+    uint64_t kitty_limit = 64ULL * 1024ULL * 1024ULL;
+    ghostty_snapshot_decoder_set(decoder, GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT, &kitty_limit);
     GhosttyTerminal t = NULL;
     GhosttyResult r = ghostty_snapshot_decoder_decode(decoder, &t);
     ghostty_snapshot_decoder_free(decoder);

@@ -74,6 +74,8 @@ pub struct RenderedFrame {
     pub viewport_active: bool,
     pub scrollback_rows: u32,
     pub viewport_offset: u32,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
     pub default_fg: u32,
     pub default_bg: u32,
     pub cursor_rgb: u32,
@@ -99,6 +101,8 @@ impl Default for RenderedFrame {
             viewport_active: true,
             scrollback_rows: 0,
             viewport_offset: 0,
+            cell_width_px: 8,
+            cell_height_px: 16,
             default_fg: 0xE6E8EC,
             default_bg: 0x17181B,
             cursor_rgb: 0x5B9BF8,
@@ -204,6 +208,15 @@ impl VtTerminal {
         }
     }
 
+    /// Cell pixel dimensions (`cell_w_px`, `cell_h_px`) currently configured in `libghostty-vt`.
+    /// Returns `(0, 0)` for a decoded snapshot that did not carry pixel dimensions.
+    pub fn cell_pixel_size(&self) -> (u32, u32) {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        unsafe { ffi::retty_term_cell_pixel_size(self.ptr, &mut w, &mut h) };
+        (w, h)
+    }
+
     pub fn scroll_delta(&mut self, delta_lines: i32) {
         unsafe { ffi::retty_term_scroll_delta(self.ptr, delta_lines) };
     }
@@ -245,6 +258,10 @@ impl VtTerminal {
 
     pub fn is_render_held(&self) -> bool {
         unsafe { ffi::retty_term_is_render_held(self.ptr) }
+    }
+
+    pub fn is_kitty_transfer_active(&self) -> bool {
+        unsafe { ffi::retty_term_is_kitty_transfer_active(self.ptr) }
     }
 
     pub fn render_hold_gen(&self) -> u64 {
@@ -412,6 +429,8 @@ impl VtTerminal {
             viewport_active: raw.viewport_active != 0,
             scrollback_rows: raw.scrollback_rows,
             viewport_offset: raw.viewport_offset,
+            cell_width_px: raw.cell_width_px,
+            cell_height_px: raw.cell_height_px,
             default_fg: raw.default_fg_rgb,
             default_bg: raw.default_bg_rgb,
             cursor_rgb: raw.cursor_rgb,
@@ -758,5 +777,22 @@ mod tests {
         term.scroll_to_offset(top.scrollback_rows);
         let back = term.render().expect("back to bottom");
         assert!(back.viewport_active);
+    }
+
+    #[test]
+    fn tracks_kitty_chunked_transfer_and_cell_pixel_size() {
+        let mut term = VtTerminal::new(40, 10).expect("create libghostty terminal");
+        term.resize(40, 10, 16, 32);
+        let f = term.render().expect("frame");
+        assert_eq!((f.cell_width_px, f.cell_height_px), (16, 32));
+        assert!(!term.is_kitty_transfer_active());
+
+        // Multi-chunk Kitty transmission (m=1) holds active across split writes until m=0 completes
+        term.write(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,m=1;AA");
+        assert!(term.is_kitty_transfer_active());
+        term.write(b"AA\x1b\\");
+        assert!(term.is_kitty_transfer_active());
+        term.write(b"\x1b_Gm=0;AAAA\x1b\\");
+        assert!(!term.is_kitty_transfer_active());
     }
 }

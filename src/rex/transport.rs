@@ -79,6 +79,12 @@ pub async fn connect_ws(base_url: &str, path: &str, subprotocol: &str) -> Result
     connect_http_ws(base_url, path, subprotocol).await
 }
 
+fn unlimited_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(None)
+        .max_frame_size(None)
+}
+
 fn ws_request(ws_url: &str, host_header: &str, subprotocol: &str) -> Result<Request<()>> {
     use tokio_tungstenite::tungstenite::handshake::client::generate_key;
     Ok(Request::builder()
@@ -109,7 +115,7 @@ async fn connect_http_ws(base_url: &str, path: &str, subprotocol: &str) -> Resul
         _ => "localhost".to_string(),
     };
     let req = ws_request(&full, &host_header, subprotocol)?;
-    let (ws, _resp) = tokio_tungstenite::connect_async(req)
+    let (ws, _resp) = tokio_tungstenite::connect_async_with_config(req, Some(unlimited_ws_config()), false)
         .await
         .with_context(|| format!("connecting to {full}"))?;
     Ok(Box::pin(ws))
@@ -122,7 +128,7 @@ async fn connect_unix_ws(raw_path: &str, path: &str, subprotocol: &str) -> Resul
         .await
         .with_context(|| format!("connecting to Unix socket {decoded}"))?;
     let req = ws_request(&format!("ws://localhost{path}"), "localhost", subprotocol)?;
-    let (ws, _resp) = tokio_tungstenite::client_async(req, stream)
+    let (ws, _resp) = tokio_tungstenite::client_async_with_config(req, stream, Some(unlimited_ws_config()))
         .await
         .with_context(|| format!("WebSocket handshake over {decoded}"))?;
     Ok(Box::pin(ws))
@@ -189,7 +195,7 @@ async fn connect_local_stdio_ws(path: &str, subprotocol: &str) -> Result<RexWebS
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("missing child stdout"))?;
     let stream = ChildStdioStream { _child: child, stdout, stdin };
     let req = ws_request(&format!("ws://localhost{path}"), "localhost", subprotocol)?;
-    let (ws, _) = tokio_tungstenite::client_async(req, stream)
+    let (ws, _) = tokio_tungstenite::client_async_with_config(req, stream, Some(unlimited_ws_config()))
         .await
         .context("WebSocket handshake over local rex dial-stdio")?;
     Ok(Box::pin(ws))
@@ -296,7 +302,7 @@ async fn connect_ssh_ws(ssh_authority_raw: &str, path: &str, subprotocol: &str) 
     let mut stderr = child.stderr.take();
     let stream = ChildStdioStream { _child: child, stdout, stdin };
     let req = ws_request(&format!("ws://127.0.0.1:7297{path}"), "127.0.0.1:7297", subprotocol)?;
-    match tokio_tungstenite::client_async(req, stream).await {
+    match tokio_tungstenite::client_async_with_config(req, stream, Some(unlimited_ws_config())).await {
         Ok((ws, _)) => Ok(Box::pin(ws)),
         Err(err) => {
             let err_text = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
