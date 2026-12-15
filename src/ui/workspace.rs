@@ -1729,7 +1729,9 @@ pub struct WorkspaceView {
     sidebar_open: bool,
     sidebar_anim_gen: usize,
     pinned_sidebar_panel: Option<PinnedSidebarPanel>,
-    sidebar_hovered: bool,
+    sidebar_filter_hovered: bool,
+    sidebar_filter_was_shown: bool,
+    sidebar_filter_anim_gen: usize,
     sidebar_filter_query: String,
     sidebar_filter_input: Entity<TextInputView>,
     collapsed_hosts: HashSet<String>,
@@ -1995,7 +1997,9 @@ impl WorkspaceView {
             sidebar_open,
             sidebar_anim_gen: 0,
             pinned_sidebar_panel: None,
-            sidebar_hovered: false,
+            sidebar_filter_hovered: false,
+            sidebar_filter_was_shown: false,
+            sidebar_filter_anim_gen: 0,
             sidebar_filter_query: String::new(),
             sidebar_filter_input,
             collapsed_hosts: HashSet::new(),
@@ -6160,7 +6164,12 @@ impl WorkspaceView {
         let filter_query = self.sidebar_filter_query.clone();
         let has_filter_query = !filter_query.trim().is_empty();
         let filter_focused = self.is_sidebar_filter_focused(window, cx);
-        let show_filter_bar = self.sidebar_hovered || filter_focused || has_filter_query;
+        let show_filter_bar = self.sidebar_filter_hovered || filter_focused || has_filter_query;
+        if show_filter_bar != self.sidebar_filter_was_shown {
+            self.sidebar_filter_was_shown = show_filter_bar;
+            self.sidebar_filter_anim_gen = self.sidebar_filter_anim_gen.wrapping_add(1);
+        }
+        let filter_anim_gen = self.sidebar_filter_anim_gen;
 
         let mut attentions: Vec<(String, String, String, String, String, BlockMeta)> = Vec::new();
         let mut any_active_agent = false;
@@ -7088,7 +7097,7 @@ impl WorkspaceView {
             )
             // Main sidebar area: Hosts → Sessions list OR pinned Activity / Git panel
             .child(main_sidebar_body)
-            // Bottom bar (Rex-style): [Filter button -> hover-expanded pill]   [Hosts] [Settings]
+            // Bottom bar (Rex-style): [Filter area -> fades in/out on hover of filter area only]   [Update?] [Hosts] [Settings]
             .child(
                 div()
                     .id("sidebar-footer")
@@ -7098,148 +7107,149 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if this.sidebar_hovered != *hovered {
-                            this.sidebar_hovered = *hovered;
-                            cx.notify();
-                        }
-                    }))
-                    // Left slot: compact Filter icon button at rest; expands into Rex-style pill input on footer hover / focus / active query
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
+                    // Left filter area: hover ONLY this area to fade-in the Rex-style filter pill
+                    .child({
+                        let pill_bg = if t.dark {
+                            rgba((t.pane_bg << 8) | 0xD8)
+                        } else {
+                            rgba(0x0000000D)
+                        };
+                        let pill = div()
+                            .id("sidebar-filter-bar")
+                            .w_full()
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(999.0))
+                            .bg(pill_bg)
+                            .border_1()
+                            .border_color(if filter_focused || has_filter_query {
+                                rgb(t.accent)
+                            } else {
+                                rgb(t.border_subtle)
+                            })
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .when(show_filter_bar, |el| {
-                                let pill_bg = if t.dark {
-                                    rgba((t.pane_bg << 8) | 0xD8)
+                            .child(icon_filter(
+                                if filter_focused || has_filter_query {
+                                    t.accent
                                 } else {
-                                    rgba(0x0000000D)
-                                };
-                                el.child(
+                                    t.text_dim
+                                },
+                                15.0,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(self.sidebar_filter_input.clone()),
+                            )
+                            .when(has_filter_query, |row| {
+                                row.child(
                                     div()
-                                        .id("sidebar-filter-bar")
-                                        .w_full()
-                                        .h(px(28.0))
-                                        .px(px(8.0))
-                                        .rounded(px(999.0))
-                                        .bg(pill_bg)
-                                        .border_1()
-                                        .border_color(if filter_focused || has_filter_query {
-                                            rgb(t.accent)
-                                        } else {
-                                            rgb(t.border_subtle)
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(icon_filter(
-                                            if filter_focused || has_filter_query {
-                                                t.accent
-                                            } else {
-                                                t.text_dim
-                                            },
-                                            15.0,
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .child(self.sidebar_filter_input.clone()),
-                                        )
-                                        .when(has_filter_query, |row| {
-                                            row.child(
-                                                div()
-                                                    .id("sidebar-filter-clear")
-                                                    .flex_shrink_0()
-                                                    .w(px(16.0))
-                                                    .h(px(16.0))
-                                                    .rounded(px(999.0))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.clear_sidebar_filter(cx);
-                                                    }))
-                                                    .child(icon_close(t.text_dim, 9.0)),
-                                            )
-                                        }),
-                                )
-                            })
-                            .when(!show_filter_bar, |el| {
-                                el.child(
-                                    div()
-                                        .id("footer-filter-btn")
+                                        .id("sidebar-filter-clear")
                                         .flex_shrink_0()
-                                        .w(px(26.0))
-                                        .h(px(26.0))
+                                        .w(px(16.0))
+                                        .h(px(16.0))
                                         .rounded(px(999.0))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
                                         .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                        .tooltip(hover_tooltip(
-                                            lang.pick("Filter", "过滤"),
-                                            None,
-                                            t,
-                                        ))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.sidebar_hovered = true;
-                                            let focus = this.sidebar_filter_input.read(cx).focus_handle.clone();
-                                            window.focus(&focus, cx);
-                                            cx.notify();
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_sidebar_filter(cx);
                                         }))
-                                        .child(icon_filter(t.text_dim, 15.5)),
+                                        .child(icon_close(t.text_dim, 9.0)),
                                 )
-                                .when_some(
-                                    match &self.update_status {
-                                        UpdateStatus::Available(u) => Some(u.version.clone()),
-                                        _ => None,
-                                    },
-                                    |slot, ver| {
-                                        slot.child(
-                                            div()
-                                                .id("footer-update-badge")
-                                                .px(px(7.0))
-                                                .py(px(2.5))
-                                                .rounded(px(999.0))
-                                                .bg(rgba(t.accent_soft))
-                                                .border_1()
-                                                .border_color(rgb(t.accent))
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(t.accent))
-                                                .cursor_pointer()
-                                                .hover(move |s| s.bg(rgb(t.accent)).text_color(rgb(0xFFFFFF)))
-                                                .tooltip(hover_tooltip(
-                                                    lang.pick("Update available — click to install", "有新版本可用，点击更新"),
-                                                    None,
-                                                    t,
-                                                ))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.open_settings(SettingsTab::General, window, cx);
-                                                }))
-                                                .child(format!("↑ v{ver}")),
-                                        )
-                                    },
-                                )
-                            }),
-                    )
-                    // Right side: Hosts (globe) + Settings (gear at the far right)
+                            });
+
+                        let animated_pill: AnyElement = if filter_anim_gen == 0 {
+                            pill.opacity(if show_filter_bar { 1.0 } else { 0.0 })
+                                .into_any_element()
+                        } else {
+                            let anim_id = SharedString::from(format!(
+                                "sidebar-filter-fade-{filter_anim_gen}"
+                            ));
+                            pill.with_animation(
+                                anim_id,
+                                Animation::new(Duration::from_millis(180))
+                                    .with_easing(ease_out_quint()),
+                                move |el, delta| {
+                                    let alpha = if show_filter_bar {
+                                        delta
+                                    } else {
+                                        1.0 - delta
+                                    };
+                                    el.opacity(alpha)
+                                },
+                            )
+                            .into_any_element()
+                        };
+
+                        div()
+                            .id("sidebar-filter-area")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if this.sidebar_filter_hovered != *hovered {
+                                    this.sidebar_filter_hovered = *hovered;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(animated_pill)
+                    })
+                    // Right side: optional update badge + Hosts (globe) + Settings (gear at the far right)
                     .child(
                         div()
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(2.0))
+                            .when_some(
+                                match &self.update_status {
+                                    UpdateStatus::Available(u) => Some(u.version.clone()),
+                                    _ => None,
+                                },
+                                |slot, ver| {
+                                    slot.child(
+                                        div()
+                                            .id("footer-update-badge")
+                                            .mr(px(2.0))
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(t.accent_soft))
+                                            .border_1()
+                                            .border_color(rgb(t.accent))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.accent))
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(rgb(t.accent)).text_color(rgb(0xFFFFFF))
+                                            })
+                                            .tooltip(hover_tooltip(
+                                                lang.pick(
+                                                    "Update available — click to install",
+                                                    "有新版本可用，点击更新",
+                                                ),
+                                                None,
+                                                t,
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_settings(SettingsTab::General, window, cx);
+                                            }))
+                                            .child(format!("↑ v{ver}")),
+                                    )
+                                },
+                            )
                             .child(
                                 div()
                                     .id("footer-hosts")
