@@ -17370,7 +17370,8 @@ fn find_pane_in_direction(
 
 /// Return true if a terminal pane without an explicit OSC 7501 `program_status` is actively
 /// running a non-shell foreground command (e.g. `cargo`, `ssh`, `python`, `vim`, `make`).
-/// Idle interactive shells (`zsh`, `bash`, `fish`, `powershell`, `cmd`, etc.) and exited panes return false.
+/// Idle interactive shells (`zsh`, `bash`, `fish`, `pwsh.exe`, `powershell.exe`, `cmd.exe`, etc.)
+/// and exited panes return false.
 fn is_running_shell_command(meta: Option<&BlockMeta>, program: &str) -> bool {
     let Some(m) = meta else {
         return false;
@@ -17378,18 +17379,60 @@ fn is_running_shell_command(meta: Option<&BlockMeta>, program: &str) -> bool {
     if m.exited {
         return false;
     }
-    let clean = program
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Unwrap quoted paths and strip trailing args after Windows executable extensions.
+    let raw = if let Some(q) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let rest = &trimmed[q.len_utf8()..];
+        rest.split(q).next().unwrap_or(rest).trim()
+    } else {
+        let lc = trimmed.to_ascii_lowercase();
+        let mut end = trimmed.len();
+        for ext in [".exe", ".cmd", ".bat", ".com"] {
+            if let Some(pos) = lc.find(ext) {
+                let after = pos + ext.len();
+                if after == trimmed.len() || trimmed[after..].starts_with(char::is_whitespace) {
+                    end = after;
+                    break;
+                }
+            }
+        }
+        &trimmed[..end]
+    };
+    let clean = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
         .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
         .trim_start_matches('-')
         .to_ascii_lowercase();
-    let clean = clean.strip_suffix(".exe").unwrap_or(&clean);
+    let clean = clean
+        .strip_suffix(".exe")
+        .or_else(|| clean.strip_suffix(".cmd"))
+        .or_else(|| clean.strip_suffix(".bat"))
+        .or_else(|| clean.strip_suffix(".com"))
+        .unwrap_or(&clean);
     if clean.is_empty() {
+        return false;
+    }
+    if clean.starts_with("pwsh-")
+        || clean.starts_with("pwsh_")
+        || clean.starts_with("powershell-")
+        || clean.starts_with("powershell_")
+        || clean.starts_with("zsh-")
+        || clean.starts_with("bash-")
+    {
         return false;
     }
     !matches!(
         clean,
         "zsh"
             | "bash"
+            | "rbash"
+            | "git-bash"
             | "sh"
             | "fish"
             | "dash"
@@ -17401,7 +17444,14 @@ fn is_running_shell_command(meta: Option<&BlockMeta>, program: &str) -> bool {
             | "nushell"
             | "pwsh"
             | "powershell"
+            | "windows powershell"
             | "cmd"
+            | "command prompt"
+            | "elvish"
+            | "xonsh"
+            | "conhost"
+            | "openconsole"
+            | "mintty"
             | "login"
             | "su"
             | "terminal"
@@ -17726,7 +17776,29 @@ mod tests {
         };
         assert!(!is_running_shell_command(Some(&idle_zsh), "zsh"));
         assert!(!is_running_shell_command(Some(&idle_zsh), "-zsh"));
-        assert!(!is_running_shell_command(Some(&idle_zsh), "powershell.exe"));
+        assert!(!is_running_shell_command(Some(&idle_zsh), "bash"));
+        assert!(!is_running_shell_command(Some(&idle_zsh), "pwsh.exe"));
+        assert!(!is_running_shell_command(
+            Some(&idle_zsh),
+            "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoLogo"
+        ));
+        assert!(!is_running_shell_command(
+            Some(&idle_zsh),
+            "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+        ));
+        assert!(!is_running_shell_command(Some(&idle_zsh), "cmd.exe"));
+        assert!(!is_running_shell_command(Some(&idle_zsh), "C:\\Windows\\System32\\cmd.exe"));
+        assert!(!is_running_shell_command(Some(&idle_zsh), "pwsh-preview.exe"));
+        assert!(!is_running_shell_command(Some(&idle_zsh), "conhost.exe"));
+
+        // Quoted Windows path through `program_name` also resolves cleanly to `"pwsh"`, never running.
+        let win_pwsh = BlockMeta {
+            argv0: Some("\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoLogo".into()),
+            ..Default::default()
+        };
+        let win_prog = program_name(Some(&win_pwsh));
+        assert_eq!(win_prog, "pwsh");
+        assert!(!is_running_shell_command(Some(&win_pwsh), &win_prog));
 
         let running_cargo = BlockMeta {
             process: Some("cargo".into()),

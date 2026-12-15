@@ -36,6 +36,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "clang" => Some(GlyphSpec { name: "clang", png: include_bytes!("../../assets/glyphs/rex_glyph_clang.png"), colored: false, card_bg: Some(0x262D3A), card_fg: Some(0xFFFFFF) }),
         "claude" => Some(GlyphSpec { name: "claude", png: include_bytes!("../../assets/glyphs/rex_glyph_claude.png"), colored: false, card_bg: Some(0xD97757), card_fg: Some(0xFFFFFF) }),
         "cloudflare" => Some(GlyphSpec { name: "cloudflare", png: include_bytes!("../../assets/glyphs/rex_glyph_cloudflare.png"), colored: false, card_bg: Some(0xF38020), card_fg: Some(0xFFFFFF) }),
+        "cmd" => Some(GlyphSpec { name: "cmd", png: include_bytes!("../../assets/glyphs/rex_glyph_cmd.png"), colored: false, card_bg: Some(0x2B2D31), card_fg: Some(0xFFFFFF) }),
         "coder" => Some(GlyphSpec { name: "coder", png: include_bytes!("../../assets/glyphs/rex_glyph_coder.png"), colored: false, card_bg: Some(0x090B0B), card_fg: Some(0xFFFFFF) }),
         "codex" => Some(GlyphSpec { name: "codex", png: include_bytes!("../../assets/glyphs/rex_glyph_codex.png"), colored: false, card_bg: Some(0x111111), card_fg: Some(0xFFFFFF) }),
         "consul" => Some(GlyphSpec { name: "consul", png: include_bytes!("../../assets/glyphs/rex_glyph_consul.png"), colored: false, card_bg: Some(0xF24C53), card_fg: Some(0xFFFFFF) }),
@@ -109,6 +110,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "proto" => Some(GlyphSpec { name: "proto", png: include_bytes!("../../assets/glyphs/rex_glyph_proto.png"), colored: false, card_bg: Some(0x6F53F3), card_fg: Some(0xFFFFFF) }),
         "proton-drive" => Some(GlyphSpec { name: "proton-drive", png: include_bytes!("../../assets/glyphs/rex_glyph_proton_drive.png"), colored: false, card_bg: Some(0xEB508D), card_fg: Some(0xFFFFFF) }),
         "proton-pass" => Some(GlyphSpec { name: "proton-pass", png: include_bytes!("../../assets/glyphs/rex_glyph_proton_pass.png"), colored: false, card_bg: Some(0x6D4AFF), card_fg: Some(0xFFFFFF) }),
+        "pwsh" => Some(GlyphSpec { name: "pwsh", png: include_bytes!("../../assets/glyphs/rex_glyph_pwsh.png"), colored: false, card_bg: Some(0x1D63C6), card_fg: Some(0xFFFFFF) }),
         "python" => Some(GlyphSpec { name: "python", png: include_bytes!("../../assets/glyphs/rex_glyph_python.png"), colored: false, card_bg: Some(0x3776AB), card_fg: Some(0xFFFFFF) }),
         "railway" => Some(GlyphSpec { name: "railway", png: include_bytes!("../../assets/glyphs/rex_glyph_railway.png"), colored: false, card_bg: Some(0x0B0D0E), card_fg: Some(0xFFFFFF) }),
         "rclone" => Some(GlyphSpec { name: "rclone", png: include_bytes!("../../assets/glyphs/rex_glyph_rclone.png"), colored: false, card_bg: Some(0x3F79AD), card_fg: Some(0xFFFFFF) }),
@@ -146,27 +148,57 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
     }
 }
 
-const SHELLS: &[&str] = &[
-    "zsh", "bash", "fish", "sh", "ash", "nu", "nushell", "dash", "ksh", "tcsh", "login", "pwsh", "powershell", "elvish", "xonsh", "cmd",
+const GENERIC_SHELLS: &[&str] = &[
+    "sh", "ash", "dash", "ksh", "csh", "tcsh", "login", "su", "elvish", "xonsh", "conhost", "openconsole",
 ];
 
 /// Resolve a process/agent name into its canonical Rex glyph name (None = unknown program).
 pub fn resolve_glyph_name(program: &str) -> Option<&'static str> {
-    let raw = program.trim().to_ascii_lowercase();
+    let raw = program
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .to_ascii_lowercase();
     let base = raw
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
+        .trim_matches(|c| c == '"' || c == '\'')
         .trim_start_matches('-');
     let p = base
         .strip_suffix(".exe")
         .or_else(|| base.strip_suffix(".cmd"))
         .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".com"))
         .unwrap_or(base);
     if p.is_empty() {
         return None;
     }
-    if SHELLS.contains(&p) {
+    if p == "zsh" || p.starts_with("zsh-") {
+        return Some("zsh");
+    }
+    if p == "bash" || p.starts_with("bash-") || p == "rbash" || p == "git-bash" {
+        return Some("bash");
+    }
+    if p == "fish" {
+        return Some("fish");
+    }
+    if p == "nu" || p == "nushell" {
+        return Some("nushell");
+    }
+    if p == "pwsh"
+        || p.starts_with("pwsh-")
+        || p.starts_with("pwsh_")
+        || p == "powershell"
+        || p.starts_with("powershell-")
+        || p.starts_with("powershell_")
+        || p == "windows powershell"
+    {
+        return Some("pwsh");
+    }
+    if p == "cmd" || p == "command prompt" {
+        return Some("cmd");
+    }
+    if GENERIC_SHELLS.contains(&p) {
         return Some("terminal");
     }
     if p.starts_with("claude") {
@@ -557,6 +589,7 @@ pub fn program_accent_color(program: &str, dark: bool, fallback_rgb: u32) -> u32
         "tmux" => Some(0x1BB91F),
         "herdr" => Some(0xEA7B3C),
         "zellij" => Some(0x7DA6C7),
+        "pwsh" => Some(0x3B82F6),
         _ => None,
     };
     if let Some(c) = explicit {
@@ -613,10 +646,19 @@ pub fn is_agent_glyph(glyph: &str) -> bool {
     )
 }
 
+/// Return true if a resolved Rex glyph name represents an interactive shell environment.
+pub fn is_shell_glyph(glyph: &str) -> bool {
+    matches!(
+        glyph,
+        "terminal" | "zsh" | "bash" | "fish" | "nushell" | "pwsh" | "cmd"
+    )
+}
+
 fn program_priority(glyph: Option<&'static str>) -> u8 {
     match glyph {
         Some(g) if is_agent_glyph(g) => 0,
-        Some("terminal" | "zsh" | "bash" | "fish" | "nushell") | None => 2,
+        Some(g) if is_shell_glyph(g) => 2,
+        None => 2,
         Some(_) => 1,
     }
 }
@@ -1228,9 +1270,26 @@ mod tests {
         assert_eq!(resolve_glyph_name("gemini-cli"), Some("gemini"));
         assert_eq!(resolve_glyph_name("jupyter-lab"), Some("jupyter"));
         assert!(is_agent_glyph("hermes"));
-        assert_eq!(resolve_glyph_name("zsh"), Some("terminal"));
+        assert_eq!(resolve_glyph_name("zsh"), Some("zsh"));
+        assert_eq!(resolve_glyph_name("-zsh"), Some("zsh"));
+        assert_eq!(resolve_glyph_name("bash"), Some("bash"));
+        assert_eq!(resolve_glyph_name("git-bash.exe"), Some("bash"));
+        assert_eq!(resolve_glyph_name("fish"), Some("fish"));
+        assert_eq!(resolve_glyph_name("nu"), Some("nushell"));
+        assert_eq!(resolve_glyph_name("nushell"), Some("nushell"));
+        assert_eq!(resolve_glyph_name("pwsh"), Some("pwsh"));
+        assert_eq!(resolve_glyph_name("pwsh.exe"), Some("pwsh"));
+        assert_eq!(resolve_glyph_name("\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\""), Some("pwsh"));
+        assert_eq!(resolve_glyph_name("powershell.exe"), Some("pwsh"));
+        assert_eq!(resolve_glyph_name("cmd"), Some("cmd"));
+        assert_eq!(resolve_glyph_name("cmd.exe"), Some("cmd"));
+        assert_eq!(resolve_glyph_name("sh"), Some("terminal"));
+        assert!(is_shell_glyph("pwsh"));
+        assert!(is_shell_glyph("cmd"));
+        assert!(is_shell_glyph("bash"));
+        assert!(is_shell_glyph("zsh"));
         assert_eq!(resolve_glyph_name("unknown-tool-xyz"), None);
-        for name in ["claude", "antigravity", "opencode", "codex", "gemini", "hermes", "neovim", "node", "python", "cargo", "rust", "leaf", "ssh", "android", "tmux", "herdr", "zellij", "terminal", "btop", "docker"] {
+        for name in ["claude", "antigravity", "opencode", "codex", "gemini", "hermes", "neovim", "node", "python", "cargo", "rust", "leaf", "ssh", "android", "tmux", "herdr", "zellij", "bash", "zsh", "fish", "nushell", "pwsh", "cmd", "terminal", "btop", "docker"] {
             let spec = lookup_spec(name).expect(name);
             assert!(cached_glyph_image(spec, spec.card_fg.unwrap_or(0xFFFFFF)).is_some(), "failed to decode {name}");
         }
@@ -1253,6 +1312,9 @@ mod tests {
         let mixed: Vec<String> = vec!["bash".into(), "neovim".into(), "gemini".into()];
         let picked2 = select_session_stack_programs(&mixed, 3);
         assert_eq!(picked2, vec!["gemini", "neovim", "bash"]);
+
+        let win_shells: Vec<String> = vec!["pwsh.exe".into(), "cmd.exe".into(), "cargo".into(), "claude".into()];
+        assert_eq!(select_session_stack_programs(&win_shells, 3), vec!["claude", "cargo", "pwsh.exe"]);
 
         // Sessions with 3 panes where 2 are shells still show 3 stacked cards (agent in front + 2 shells behind)
         let dup_shells: Vec<String> = vec!["zsh".into(), "zsh".into(), "claude".into()];

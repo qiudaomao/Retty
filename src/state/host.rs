@@ -4122,11 +4122,16 @@ pub fn pretty_path(pwd: Option<&str>) -> Option<String> {
 }
 
 fn strip_program_ext(raw_name: &str) -> String {
-    let base = raw_name.trim().trim_start_matches('-').to_ascii_lowercase();
+    let base = raw_name
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
     let stripped = base
         .strip_suffix(".exe")
         .or_else(|| base.strip_suffix(".cmd"))
         .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".com"))
         .or_else(|| base.strip_suffix(".py"))
         .or_else(|| base.strip_suffix(".js"))
         .or_else(|| base.strip_suffix(".mjs"))
@@ -4141,11 +4146,27 @@ fn strip_program_ext(raw_name: &str) -> String {
 
 fn clean_program_token(raw: &str) -> String {
     let trimmed = raw.trim();
-    // Preserve paths containing spaces (e.g. macOS `/Users/.../Application Support/...` or
-    // Windows `C:\Program Files\...`), while still taking the first token for multi-word
-    // command strings like `"npm run b"`.
-    let candidate = if looks_like_path(trimmed) {
-        trimmed
+    // Unwrap leading quoted executable path (e.g. `"C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo`).
+    let candidate = if let Some(quote) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let rest = &trimmed[quote.len_utf8()..];
+        rest.split(quote).next().unwrap_or(rest).trim()
+    } else if looks_like_path(trimmed) {
+        // Preserve spaces in paths like `C:\Program Files\PowerShell\7\pwsh.exe`, while trimming
+        // trailing CLI flags after an executable suffix (e.g. `pwsh.exe -NoLogo`).
+        let lc = trimmed.to_ascii_lowercase();
+        let mut end = trimmed.len();
+        for ext in [".exe", ".cmd", ".bat", ".com"] {
+            if let Some(pos) = lc.find(ext) {
+                let after = pos + ext.len();
+                if after == trimmed.len()
+                    || trimmed[after..].starts_with(char::is_whitespace)
+                {
+                    end = after;
+                    break;
+                }
+            }
+        }
+        &trimmed[..end]
     } else {
         trimmed.split_whitespace().next().unwrap_or("")
     };
@@ -4181,7 +4202,7 @@ fn is_version_token(name: &str) -> bool {
 /// `.../node_modules/@anthropic-ai/claude-code/cli.js` -> `"claude-code"`,
 /// `.../Tern/omp/versions/19.4.7` -> `"omp"`).
 fn extract_script_program(script_path: &str) -> Option<String> {
-    let trimmed = script_path.trim();
+    let trimmed = script_path.trim().trim_matches(|c| c == '"' || c == '\'');
     if trimmed.is_empty() {
         return None;
     }
@@ -4269,7 +4290,32 @@ pub fn program_name(meta: Option<&BlockMeta>) -> String {
             }
         })
         .unwrap_or_default();
-    let shells = ["zsh", "bash", "fish", "sh", "nu", "pwsh", "powershell", "cmd", "login"];
+    let shells = [
+        "zsh",
+        "bash",
+        "rbash",
+        "git-bash",
+        "fish",
+        "sh",
+        "ash",
+        "dash",
+        "ksh",
+        "csh",
+        "tcsh",
+        "nu",
+        "nushell",
+        "pwsh",
+        "pwsh-preview",
+        "powershell",
+        "powershell_ise",
+        "cmd",
+        "elvish",
+        "xonsh",
+        "conhost",
+        "openconsole",
+        "mintty",
+        "login",
+    ];
 
     // 2. Per Rex's official process spec: use the first of `script`, `argv0`, `invoked_path`, and `name`.
     //    (When `script` is present for python/node/ruby/etc., it carries the real CLI/agent name like `hermes`!)

@@ -221,7 +221,30 @@ impl HcTerminal {
             let proc_name = (!fg.name.trim().is_empty()).then(|| fg.name.clone());
             let a0 = fg.argv.first().cloned().or_else(|| self.argv.first().cloned());
             // When an interpreter runs a script (e.g. `["python3", ".../bin/hermes"]`), capture the script arg.
-            let script_arg = if fg.argv.len() >= 2 {
+            // Avoid capturing shell flag values (e.g. `pwsh.exe -ExecutionPolicy Bypass`) as scripts.
+            let is_interp = proc_name
+                .as_deref()
+                .or(a0.as_deref())
+                .map(|raw| {
+                    let b = raw
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or("")
+                        .trim_start_matches('-')
+                        .to_ascii_lowercase();
+                    let b = b.strip_suffix(".exe").unwrap_or(&b);
+                    b == "python"
+                        || b.starts_with("python2")
+                        || b.starts_with("python3")
+                        || matches!(
+                            b,
+                            "pypy" | "pypy3" | "node" | "nodejs" | "bun" | "deno" | "ruby" | "perl" | "java" | "javaw" | "php" | "env"
+                        )
+                })
+                .unwrap_or(false);
+            let script_arg = if is_interp && fg.argv.len() >= 2 {
                 fg.argv
                     .iter()
                     .skip(1)
@@ -242,7 +265,7 @@ impl HcTerminal {
             let a0 = self.argv.first().cloned();
             let proc_name = a0
                 .as_deref()
-                .and_then(|s| s.rsplit('/').next())
+                .and_then(|s| s.trim_matches(|c| c == '"' || c == '\'').rsplit(['/', '\\']).next())
                 .map(|s| s.trim_start_matches('-').to_string());
             let dir = (!self.cwd.trim().is_empty()).then(|| self.cwd.clone());
             (proc_name, a0, None, dir)
