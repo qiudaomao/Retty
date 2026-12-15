@@ -7107,18 +7107,19 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    // Left filter area: hover ONLY this area to fade-in the Rex-style filter pill
+                    // Left filter area: Filter icon button is ALWAYS visible; hovering the filter area
+                    // smoothly fades the Rex-style pill shell & text input in/out around it with zero icon shift.
                     .child({
                         let pill_bg = if t.dark {
                             rgba((t.pane_bg << 8) | 0xD8)
                         } else {
                             rgba(0x0000000D)
                         };
-                        let pill = div()
+                        let pill_and_input = div()
                             .id("sidebar-filter-bar")
-                            .w_full()
-                            .h(px(28.0))
-                            .px(px(8.0))
+                            .size_full()
+                            .pl(px(29.0))
+                            .pr(px(8.0))
                             .rounded(px(999.0))
                             .bg(pill_bg)
                             .border_1()
@@ -7129,15 +7130,7 @@ impl WorkspaceView {
                             })
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(icon_filter(
-                                if filter_focused || has_filter_query {
-                                    t.accent
-                                } else {
-                                    t.text_dim
-                                },
-                                15.0,
-                            ))
+                            .gap(px(4.0))
                             .child(
                                 div()
                                     .flex_1()
@@ -7168,26 +7161,28 @@ impl WorkspaceView {
                             });
 
                         let animated_pill: AnyElement = if filter_anim_gen == 0 {
-                            pill.opacity(if show_filter_bar { 1.0 } else { 0.0 })
+                            pill_and_input
+                                .opacity(if show_filter_bar { 1.0 } else { 0.0 })
                                 .into_any_element()
                         } else {
                             let anim_id = SharedString::from(format!(
                                 "sidebar-filter-fade-{filter_anim_gen}"
                             ));
-                            pill.with_animation(
-                                anim_id,
-                                Animation::new(Duration::from_millis(180))
-                                    .with_easing(ease_out_quint()),
-                                move |el, delta| {
-                                    let alpha = if show_filter_bar {
-                                        delta
-                                    } else {
-                                        1.0 - delta
-                                    };
-                                    el.opacity(alpha)
-                                },
-                            )
-                            .into_any_element()
+                            pill_and_input
+                                .with_animation(
+                                    anim_id,
+                                    Animation::new(Duration::from_millis(180))
+                                        .with_easing(ease_out_quint()),
+                                    move |el, delta| {
+                                        let alpha = if show_filter_bar {
+                                            delta
+                                        } else {
+                                            1.0 - delta
+                                        };
+                                        el.opacity(alpha)
+                                    },
+                                )
+                                .into_any_element()
                         };
 
                         div()
@@ -7203,7 +7198,52 @@ impl WorkspaceView {
                                     cx.notify();
                                 }
                             }))
-                            .child(animated_pill)
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(28.0))
+                                    .child(animated_pill)
+                                    // Always-visible Filter button anchored at exact same x as the pill's leading icon
+                                    .child(
+                                        div()
+                                            .id("footer-filter-btn")
+                                            .absolute()
+                                            .left(px(2.5))
+                                            .top(px(1.0))
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(999.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .when(!show_filter_bar, |el| {
+                                                el.hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.sidebar_filter_hovered = true;
+                                                let focus = this
+                                                    .sidebar_filter_input
+                                                    .read(cx)
+                                                    .focus_handle
+                                                    .clone();
+                                                window.focus(&focus, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(icon_filter(
+                                                if filter_focused || has_filter_query {
+                                                    t.accent
+                                                } else {
+                                                    t.text_dim
+                                                },
+                                                15.0,
+                                            )),
+                                    ),
+                            )
                     })
                     // Right side: optional update badge + Hosts (globe) + Settings (gear at the far right)
                     .child(
