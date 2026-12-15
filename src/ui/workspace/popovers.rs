@@ -14,7 +14,7 @@ impl WorkspaceView {
         let mut tier_done: Vec<ActivityItem> = Vec::new();
         let mut tier_idle: Vec<ActivityItem> = Vec::new();
 
-        for h in &self.snapshots {
+        for h in self.snapshots.iter() {
             if h.status != ConnStatus::Online {
                 continue;
             }
@@ -177,7 +177,7 @@ impl WorkspaceView {
         let has_query = !query_tokens.is_empty();
 
         let mut groups: Vec<GitRepoGroup> = Vec::new();
-        for h in &self.snapshots {
+        for h in self.snapshots.iter() {
             if h.status != ConnStatus::Online || h.git_repos.is_empty() {
                 continue;
             }

@@ -2,7 +2,7 @@ use super::*;
 
 impl WorkspaceView {
     pub(super) fn refresh_from_backend(&mut self, cx: &mut Context<Self>) {
-        let prev = std::mem::replace(&mut self.snapshots, self.backend.snapshots());
+        let prev = std::mem::replace(&mut self.snapshots, Arc::new(self.backend.snapshots()));
         self.config.hosts = self.snapshots.iter().map(|h| h.config.clone()).collect();
         self.track_transitions(&prev, cx);
         self.try_restore_last_selection(cx);
@@ -58,7 +58,7 @@ impl WorkspaceView {
         let mut moved_block_ids: Vec<(String, String)> = Vec::new();
         let mut zoom_changed = false;
 
-        for h in &self.snapshots {
+        for h in self.snapshots.iter() {
             if h.status != ConnStatus::Online {
                 continue;
             }

@@ -4,7 +4,7 @@ impl WorkspaceView {
     pub(super) fn refresh_local_probe(&mut self, reconnect_offline: bool, cx: &mut Context<Self>) {
         if reconnect_offline {
             self.onboarding_feedback = None;
-            for h in &self.snapshots {
+            for h in self.snapshots.iter() {
                 if !matches!(h.status, ConnStatus::Online) {
                     self.backend.send(HostCommand::Reconnect {
                         host_id: h.config.id.clone(),

@@ -551,16 +551,27 @@ impl WorkspaceView {
         };
         let pane_anim_visible =
             self.last_window_active && self.window_visible && !self.has_modal_covering_workspace();
+        let effect_duration_ms = match working_effect {
+            WorkingIconEffect::Comet => 1450,
+            WorkingIconEffect::Breathe => 1900,
+            WorkingIconEffect::Off => 1450,
+        };
+        let working_progress = if pane_anim_visible && pane_is_working {
+            self.anim_phase(effect_duration_ms)
+        } else {
+            0.35
+        };
+        let _ = working_comet_id;
         let cutout_working_el = if use_cutout && pane_is_working {
             render_working_icon_effect(
                 working_effect,
-                working_comet_id.clone(),
                 working_comet_rgb,
                 pane_dark,
                 PANE_CORNER_ICON_INSET - 3.0,
                 PANE_CORNER_ICON_INSET - 3.0,
                 PANE_CORNER_ICON_SIZE + 6.0,
                 pane_anim_visible,
+                working_progress,
             )
         } else {
             None
@@ -568,13 +579,13 @@ impl WorkspaceView {
         let inline_working_el = if !use_cutout && pane_is_working {
             render_working_icon_effect(
                 working_effect,
-                working_comet_id,
                 working_comet_rgb,
                 pane_dark,
                 -3.0,
                 -3.0,
                 26.0,
                 pane_anim_visible,
+                working_progress,
             )
         } else {
             None

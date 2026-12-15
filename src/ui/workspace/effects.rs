@@ -311,27 +311,15 @@ pub(super) fn paint_working_icon_comet(
     let h = (f32::from(rect.size.height) - 3.0).max(2.0);
     let r = (w * 0.30).clamp(5.5, 7.6);
 
-    // 1. Subtle orbital guide ring around the icon
-    {
-        const RING_STEPS: usize = 36;
-        let mut pb = PathBuilder::stroke(px(1.0));
-        let (sx, sy) = sample_rounded_rect_point(x0, y0, w, h, r, 0.0);
-        pb.move_to(point(px(sx), px(sy)));
-        for i in 1..=RING_STEPS {
-            let (px_i, py_i) =
-                sample_rounded_rect_point(x0, y0, w, h, r, i as f32 / RING_STEPS as f32);
-            pb.line_to(point(px(px_i), px(py_i)));
-        }
-        pb.close();
-        if let Ok(path) = pb.build() {
-            let ring_alpha = if is_dark { 0x26 } else { 0x1E };
-            window.paint_path(path, rgba((color_rgb << 8) | ring_alpha));
-        }
+    // 1. Subtle orbital guide ring around the icon (4 Beziers instead of 36 straight segments)
+    if let Some(path) = build_rounded_ring_path(x0, y0, w, h, r, 1.0) {
+        let ring_alpha = if is_dark { 0x26 } else { 0x1E };
+        window.paint_path(path, rgba((color_rgb << 8) | ring_alpha));
     }
 
     // 2. Tapering luminous comet tail (outer soft bloom + crisp bright core)
     const TAIL_LEN: f32 = 0.44;
-    const SEGS: usize = 28;
+    const SEGS: usize = 12;
     let mut pts = [(0.0f32, 0.0f32); SEGS + 1];
     for (i, slot) in pts.iter_mut().enumerate() {
         let u = i as f32 / SEGS as f32; // 0.0 = tail tip, 1.0 = comet head
@@ -494,19 +482,17 @@ pub(super) fn paint_working_icon_breathe(
 
 pub(super) fn render_working_icon_effect(
     effect: WorkingIconEffect,
-    anim_id: SharedString,
     color_rgb: u32,
     is_dark: bool,
     left_px: f32,
     top_px: f32,
     size_px: f32,
     animated: bool,
+    progress: f32,
 ) -> Option<AnyElement> {
-    let duration_ms = match effect {
-        WorkingIconEffect::Comet => 1450,
-        WorkingIconEffect::Breathe => 1900,
-        WorkingIconEffect::Off => return None,
-    };
+    if effect == WorkingIconEffect::Off {
+        return None;
+    }
     let base = div()
         .absolute()
         .left(px(left_px))
@@ -514,7 +500,7 @@ pub(super) fn render_working_icon_effect(
         .w(px(size_px))
         .h(px(size_px));
     if !animated {
-        // Window is unfocused: paint a static subtle halo with zero CADisplayLink / animation ticks.
+        // Window is unfocused: paint a static subtle halo with zero animation ticks.
         return Some(
             base.child(
                 canvas(
@@ -529,26 +515,20 @@ pub(super) fn render_working_icon_effect(
         );
     }
     Some(
-        base.with_animation(
-            anim_id,
-            Animation::new(Duration::from_millis(duration_ms)).repeat(),
-            move |wrap, delta| {
-                wrap.child(
-                    canvas(
-                        |_, _, _| {},
-                        move |rect, _, window, _| match effect {
-                            WorkingIconEffect::Comet => {
-                                paint_working_icon_comet(rect, delta, color_rgb, is_dark, window);
-                            }
-                            WorkingIconEffect::Breathe => {
-                                paint_working_icon_breathe(rect, delta, color_rgb, is_dark, window);
-                            }
-                            WorkingIconEffect::Off => {}
-                        },
-                    )
-                    .size_full(),
-                )
-            },
+        base.child(
+            canvas(
+                |_, _, _| {},
+                move |rect, _, window, _| match effect {
+                    WorkingIconEffect::Comet => {
+                        paint_working_icon_comet(rect, progress, color_rgb, is_dark, window);
+                    }
+                    WorkingIconEffect::Breathe => {
+                        paint_working_icon_breathe(rect, progress, color_rgb, is_dark, window);
+                    }
+                    WorkingIconEffect::Off => {}
+                },
+            )
+            .size_full(),
         )
         .into_any_element(),
     )

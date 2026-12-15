@@ -27,6 +27,12 @@ impl WorkspaceView {
                 && matches!(window.window_decorations(), gpui::Decorations::Client { .. }));
         let is_maximized = window.is_maximized();
         let tab_anim_visible = self.should_animate(window);
+        let tab_work_alpha = if tab_anim_visible {
+            let delta = self.anim_phase(1200);
+            0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs()
+        } else {
+            0.65
+        };
         let shell_picker_open = self.shell_picker_open;
         let hov_wid = self.hovered_tab_id.clone();
 
@@ -433,19 +439,7 @@ impl WorkspaceView {
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(rgb(t.working))
                                                         .child("···");
-                                                    if tab_anim_visible {
-                                                        el.child(dots.with_animation(
-                                                            SharedString::from(format!("tab-work-pulse-{wid}")),
-                                                            Animation::new(Duration::from_millis(1200)).repeat(),
-                                                            |el, delta| {
-                                                                let alpha = 0.35
-                                                                    + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
-                                                                el.opacity(alpha)
-                                                            },
-                                                        ))
-                                                    } else {
-                                                        el.child(dots.opacity(0.65))
-                                                    }
+                                                    el.child(dots.opacity(tab_work_alpha))
                                                 })
                                                 .child(
                                                     div()

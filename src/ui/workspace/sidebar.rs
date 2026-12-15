@@ -28,6 +28,12 @@ impl WorkspaceView {
         let window_visible = window.is_visible();
         let sidebar_anim_visible =
             self.should_animate(window) && target_open && pinned_panel.is_none();
+        let sidebar_work_alpha = if sidebar_anim_visible {
+            let delta = self.anim_phase(1200);
+            0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs()
+        } else {
+            0.65
+        };
         let show_filter_bar = self.sidebar_filter_hovered || filter_focused || has_filter_query;
         if show_filter_bar != self.sidebar_filter_was_shown {
             self.sidebar_filter_was_shown = show_filter_bar;
@@ -37,7 +43,7 @@ impl WorkspaceView {
 
         let mut attentions: Vec<(String, String, String, String, String, BlockMeta)> = Vec::new();
         let mut any_active_agent = false;
-        for h in &snapshots {
+        for h in snapshots.iter() {
             if h.status != ConnStatus::Online {
                 continue;
             }
@@ -102,15 +108,14 @@ impl WorkspaceView {
                 attentions
             };
 
-        let mut visible_hosts: Vec<(HostSnapshot, Vec<SessionSummary>)> = Vec::with_capacity(snapshots.len());
+        let mut visible_hosts: Vec<(&HostSnapshot, Vec<&SessionSummary>)> = Vec::with_capacity(snapshots.len());
         if pinned_panel.is_none() {
-            for host in snapshots {
+            for host in snapshots.iter() {
                 if has_filter_query {
-                    let matched: Vec<SessionSummary> = host
+                    let matched: Vec<&SessionSummary> = host
                         .sessions
                         .iter()
-                        .filter(|s| session_matches_filter(&host, s, &filter_query))
-                        .cloned()
+                        .filter(|s| session_matches_filter(host, s, &filter_query))
                         .collect();
                     let host_label_matches = filter_query
                         .split_whitespace()
@@ -119,7 +124,7 @@ impl WorkspaceView {
                         visible_hosts.push((host, matched));
                     }
                 } else {
-                    let all = host.sessions.clone();
+                    let all: Vec<&SessionSummary> = host.sessions.iter().collect();
                     visible_hosts.push((host, all));
                 }
             }
@@ -249,7 +254,7 @@ impl WorkspaceView {
                     let is_collapsing = !has_filter_query && self.collapsing_hosts.contains(&hid);
                     let expand_gen = self.host_expand_gen.get(&hid).copied().unwrap_or(0);
                     let collapsed_session_count = filtered_sessions.len();
-                    let sessions_to_show: Vec<SessionSummary> = if is_collapsed && !is_collapsing {
+                    let sessions_to_show: Vec<&SessionSummary> = if is_collapsed && !is_collapsing {
                         Vec::new()
                     } else {
                         filtered_sessions
@@ -529,18 +534,7 @@ impl WorkspaceView {
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(t.working))
                                         .child("···");
-                                    if sidebar_anim_visible {
-                                        el.child(dots.with_animation(
-                                            SharedString::from(format!("work-pulse-{hid}-{sid}")),
-                                            Animation::new(Duration::from_millis(1200)).repeat(),
-                                            |el, delta| {
-                                                let alpha = 0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
-                                                el.opacity(alpha)
-                                            },
-                                        ))
-                                    } else {
-                                        el.child(dots.opacity(0.65))
-                                    }
+                                    el.child(dots.opacity(sidebar_work_alpha))
                                 })
                                 .when(win_count > 0, |el| {
                                     el.child(

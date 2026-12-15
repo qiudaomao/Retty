@@ -79,7 +79,7 @@ pub struct WorkspaceView {
     backend: Arc<Backend>,
     config: AppConfig,
     theme: Theme,
-    snapshots: Vec<HostSnapshot>,
+    snapshots: Arc<Vec<HostSnapshot>>,
 
     selected_host_id: Option<String>,
     selected_session_id: Option<String>,
@@ -178,6 +178,8 @@ pub struct WorkspaceView {
     last_window_active: bool,
     window_visible: bool,
     window_save_task: Option<gpui::Task<()>>,
+    anim_epoch: std::time::Instant,
+    anim_clock_task: Option<gpui::Task<()>>,
     image_preview: Option<ImagePreviewState>,
     add_host_popup: Option<AddHostPopupTab>,
     editing_host_id: Option<String>,
@@ -272,7 +274,7 @@ impl WorkspaceView {
             })
             .detach();
 
-        let snapshots = backend.snapshots();
+        let snapshots = Arc::new(backend.snapshots());
         let sidebar_open = config.sidebar_open;
         let pending_restore = match (config.last_host_id.clone(), config.last_session_id.clone()) {
             (Some(host_id), Some(session_id)) => Some(SavedSelection {
@@ -449,6 +451,8 @@ impl WorkspaceView {
             last_window_active: window.is_window_active(),
             window_visible: window.is_visible(),
             window_save_task: None,
+            anim_epoch: std::time::Instant::now(),
+            anim_clock_task: None,
             image_preview: None,
             add_host_popup: None,
             editing_host_id: None,
@@ -511,7 +515,7 @@ impl WorkspaceView {
                                 config: HostConfig::local_herdr_core(),
                             });
                         }
-                        for h in &v.snapshots {
+                        for h in v.snapshots.iter() {
                             if matches!(h.status, ConnStatus::Offline) {
                                 v.backend.send(HostCommand::Reconnect {
                                     host_id: h.config.id.clone(),
@@ -548,6 +552,85 @@ impl WorkspaceView {
 
     pub(super) fn should_animate(&self, window: &Window) -> bool {
         window.is_window_active() && window.is_visible() && !self.has_modal_covering_workspace()
+    }
+
+    pub(super) fn anim_phase(&self, duration_ms: u64) -> f32 {
+        let ms = self.anim_epoch.elapsed().as_millis() as u64;
+        ((ms % duration_ms) as f32) / (duration_ms as f32)
+    }
+
+    /// True if at least one currently visible sidebar session, tab, or pane has a live working
+    /// animation that requires the shared 20 FPS timer clock.
+    fn has_visible_working_animation(&self, window: &Window) -> bool {
+        if !self.should_animate(window) {
+            return false;
+        }
+        let sidebar_visible = self.sidebar_open && self.pinned_sidebar_panel.is_none();
+        if sidebar_visible {
+            for h in self.snapshots.iter() {
+                if h.status != ConnStatus::Online || self.collapsed_hosts.contains(&h.config.id) {
+                    continue;
+                }
+                if h.blocks.values().any(|b| b.top_status().is_some_and(|s| s.state == "working")) {
+                    return true;
+                }
+            }
+        }
+        if let (Some(hid), Some(sid)) = (
+            self.selected_host_id.as_deref(),
+            self.selected_session_id.as_deref(),
+        ) {
+            if let Some(h) = self.snapshots.iter().find(|h| h.config.id == hid) {
+                if let Some(v) = h.views.get(sid) {
+                    for w in &v.windows {
+                        if w.terminal_blocks().iter().any(|blk| {
+                            h.blocks
+                                .get(&blk.block_id)
+                                .and_then(|b| b.top_status())
+                                .is_some_and(|s| s.state == "working")
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn sync_working_anim_clock(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active {
+            self.anim_clock_task = None;
+            return;
+        }
+        if self.anim_clock_task.is_some() {
+            return;
+        }
+        self.anim_clock_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                // 20 FPS (50 ms) keeps working dots, breathing rings, and comet halos smooth
+                // while cutting full-workspace redraws by 6x on 120Hz/144Hz displays.
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let keep_going = this
+                    .update(cx, |ws, cx| {
+                        if !ws.last_window_active
+                            || !ws.window_visible
+                            || ws.has_modal_covering_workspace()
+                        {
+                            ws.anim_clock_task = None;
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
     }
 
     fn has_blocking_overlay(&self) -> bool {
@@ -664,6 +747,8 @@ impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.last_window_active = window.is_window_active();
         self.window_visible = window.is_visible();
+        let needs_anim_clock = self.has_visible_working_animation(window);
+        self.sync_working_anim_clock(needs_anim_clock, cx);
         let t = self.theme;
         let lang = self.lang();
         let is_windows = cfg!(target_os = "windows")

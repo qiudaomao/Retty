@@ -1878,7 +1878,7 @@ impl WorkspaceView {
                                             .overflow_x_hidden()
                                             .flex()
                                             .flex_col()
-                                            .children(snaps.into_iter().enumerate().map(|(i, h)| {
+                                            .children(snaps.iter().enumerate().map(|(i, h)| {
                                 let hid_drag = h.config.id.clone();
                                 let hid_chk = h.config.id.clone();
                                 let hid_up = h.config.id.clone();
@@ -1911,7 +1911,7 @@ impl WorkspaceView {
                                     )
                                 };
                                 let has_any_pw = h.config.has_any_ssh_password();
-                                let host_err = h.error.filter(|_| h.status != ConnStatus::Online);
+                                let host_err = h.error.clone().filter(|_| h.status != ConnStatus::Online);
                                 let err_copied = copied_err_id.as_deref() == Some(h.config.id.as_str());
                                 let mono_err = mono_font.clone();
                                 let drag_payload = DragHost {
