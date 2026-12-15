@@ -1784,6 +1784,23 @@ impl WorkspaceView {
         })
         .detach();
 
+        // Keep keyboard input focus on the active terminal pane whenever the window
+        // regains activation or finishes a titlebar drag/move/resize without an overlay open.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && !this.has_blocking_overlay() {
+                this.pending_terminal_focus = true;
+                this.focus_active_terminal_if_idle(window, cx);
+            }
+        })
+        .detach();
+
+        cx.observe_window_bounds(window, |this, window, cx| {
+            if window.is_window_active() && !this.has_blocking_overlay() {
+                this.focus_active_terminal_if_idle(window, cx);
+            }
+        })
+        .detach();
+
         let snapshots = backend.snapshots();
         let sidebar_open = config.sidebar_open;
         let pending_restore = match (config.last_host_id.clone(), config.last_session_id.clone()) {
@@ -5859,7 +5876,7 @@ impl WorkspaceView {
                             ),
                     )
                     // Dedicated non-interactive drag spacer (never wraps buttons so Windows WM_NCHITTEST won't swallow clicks)
-                    .child(window_drag_spacer())
+                    .child(self.window_drag_spacer(cx))
                     .child(
                         div()
                             .flex()
@@ -7255,7 +7272,7 @@ impl WorkspaceView {
                     })
                     // Dedicated non-interactive titlebar drag spacer to the right of the tab capsule
                     // (never wraps interactive tabs or buttons so Windows WM_NCHITTEST never turns tab clicks into window drags)
-                    .child(window_drag_spacer().min_w(px(16.0))),
+                    .child(self.window_drag_spacer(cx).min_w(px(16.0))),
             )
             .child(
                 div()
@@ -15071,28 +15088,72 @@ fn pane_icon_btn(
         .child(icon)
 }
 
-/// Non-interactive titlebar drag spacer: uses `WindowControlArea::Drag` for macOS/Windows
-/// native hit-testing and explicitly triggers `window.start_window_move()` (plus double-click
-/// maximize) on Linux Wayland/X11 where `on_hit_test_window_control` is a no-op.
-fn window_drag_spacer() -> gpui::Div {
-    let d = div()
-        .flex_1()
-        .h_full()
-        .window_control_area(WindowControlArea::Drag);
-    #[cfg(target_os = "linux")]
-    {
-        d.on_mouse_down(MouseButton::Left, |ev, window, cx| {
-            cx.stop_propagation();
-            if ev.click_count >= 2 {
-                window.zoom_window();
-            } else {
-                window.start_window_move();
-            }
-        })
+impl WorkspaceView {
+    fn has_blocking_overlay(&self) -> bool {
+        self.settings_open.is_some()
+            || self.about_open
+            || self.add_host_popup.is_some()
+            || self.action_menu_open
+            || self.waiting_open
+            || self.git_popover_open
+            || self.context_menu.is_some()
+            || self.rename_dialog.is_some()
+            || self.worktree_modal.is_some()
+            || self.terminal_search.is_some()
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        d
+
+    fn focus_active_terminal_if_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_blocking_overlay() {
+            return;
+        }
+        if let (Some(hid), Some(bid)) = (
+            self.selected_host_id.as_deref(),
+            self.focused_block_id.as_deref(),
+        ) {
+            if let Some(term) = self
+                .terminals
+                .get(&(hid.to_string(), bid.to_string()))
+                .cloned()
+            {
+                let handle = term.read(cx).focus_handle.clone();
+                if self.pending_terminal_focus || !handle.is_focused(window) {
+                    window.focus(&handle, cx);
+                }
+                self.pending_terminal_focus = false;
+            }
+        }
+    }
+
+    /// Non-interactive titlebar drag spacer: uses `WindowControlArea::Drag` for macOS/Windows
+    /// native hit-testing and explicitly triggers `window.start_window_move()` (plus double-click
+    /// maximize) on Linux Wayland/X11 where `on_hit_test_window_control` is a no-op, while keeping
+    /// keyboard focus on the active terminal pane.
+    fn window_drag_spacer(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let d = div()
+            .flex_1()
+            .h_full()
+            .window_control_area(WindowControlArea::Drag);
+        #[cfg(target_os = "linux")]
+        {
+            d.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.pending_terminal_focus = true;
+                    if ev.click_count >= 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                    this.focus_active_terminal_if_idle(window, cx);
+                }),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cx;
+            d
+        }
     }
 }
 
@@ -15400,7 +15461,7 @@ impl Render for WorkspaceView {
                                         )
                                     }),
                             )
-                            .child(window_drag_spacer())
+                            .child(self.window_drag_spacer(cx))
                             .child(render_windows_caption_controls(is_maximized, t, lang)),
                     )
                 })
@@ -15415,36 +15476,14 @@ impl Render for WorkspaceView {
                 .into_any_element()
         };
 
-        let overlay_open = self.settings_open.is_some()
-            || self.about_open
-            || self.add_host_popup.is_some()
-            || self.action_menu_open
-            || self.waiting_open
-            || self.git_popover_open
-            || self.context_menu.is_some()
-            || self.rename_dialog.is_some()
-            || self.worktree_modal.is_some()
-            || self.terminal_search.is_some();
+        let overlay_open = self.has_blocking_overlay();
         if self.was_overlay_open && !overlay_open {
             self.pending_terminal_focus = true;
         }
         self.was_overlay_open = overlay_open;
 
-        if self.pending_terminal_focus && !overlay_open {
-            if let (Some(hid), Some(bid)) = (
-                self.selected_host_id.as_deref(),
-                self.focused_block_id.as_deref(),
-            ) {
-                if let Some(term) = self
-                    .terminals
-                    .get(&(hid.to_string(), bid.to_string()))
-                    .cloned()
-                {
-                    let handle = term.read(cx).focus_handle.clone();
-                    window.focus(&handle, cx);
-                    self.pending_terminal_focus = false;
-                }
-            }
+        if !overlay_open && (self.pending_terminal_focus || window.is_window_active()) {
+            self.focus_active_terminal_if_idle(window, cx);
         }
 
         let active_drag_mode = self.floating_drag.as_ref().map(|d| d.mode);
@@ -15485,8 +15524,11 @@ impl Render for WorkspaceView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
                     this.finish_floating_drag(cx);
+                    if window.is_window_active() && !this.has_blocking_overlay() {
+                        this.focus_active_terminal_if_idle(window, cx);
+                    }
                 }),
             )
             // Standard macOS / desktop menu bar action handlers
