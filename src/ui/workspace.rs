@@ -27,9 +27,9 @@ use crate::ui::glyphs::{
 use crate::ui::i18n::Lang;
 use crate::ui::icons::{
     hover_tooltip, icon_alert, icon_arrow_down, icon_arrow_up, icon_close, icon_command,
-    icon_edit, icon_eye, icon_float, icon_git_branch, icon_globe, icon_laptop, icon_new_float, icon_plus,
-    icon_refresh, icon_search, icon_settings, icon_sidebar, icon_split_down, icon_split_right,
-    icon_sun, icon_win_close, icon_win_maximize, icon_win_minimize, icon_zoom,
+    icon_edit, icon_eye, icon_float, icon_git_branch, icon_globe, icon_laptop, icon_new_float,
+    icon_pin, icon_plus, icon_refresh, icon_search, icon_settings, icon_sidebar, icon_split_down,
+    icon_split_right, icon_sun, icon_win_close, icon_win_maximize, icon_win_minimize, icon_zoom,
 };
 use crate::ui::terminal_view::TerminalView;
 use crate::ui::theme::{
@@ -619,6 +619,51 @@ enum AddHostPopupTab {
     Discover,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PinnedSidebarPanel {
+    Waiting,
+    Git,
+}
+
+struct ActivityItem {
+    host_id: String,
+    session_id: String,
+    window_id: String,
+    block_id: String,
+    host_label: String,
+    session_label: String,
+    tab_label: String,
+    title: String,
+    detail: String,
+    program: String,
+    state: String,
+    /// Primary status priority: 5=blocked, 4=error, 3=working, 2=done, 1=idle-agent, 0=terminal
+    status_priority: u8,
+    /// Secondary sort key: most recent activity timestamp (ms since epoch)
+    last_activity_ms: u64,
+}
+
+struct GitWorktreeRow {
+    path: String,
+    dir_name: String,
+    branch: String,
+    is_main: bool,
+    is_active: bool,
+    session_id: String,
+    session_label: String,
+    tab_window_id: Option<String>,
+    tab_count: usize,
+}
+
+struct GitRepoGroup {
+    host_id: String,
+    host_label: String,
+    default_session_id: Option<String>,
+    repo_root: String,
+    repo_name: String,
+    worktrees: Vec<GitWorktreeRow>,
+}
+
 #[derive(Clone)]
 struct ExitingSession {
     host_id: String,
@@ -848,6 +893,7 @@ struct TextInputView {
     theme: Theme,
     height: f32,
     font_size: f32,
+    borderless: bool,
     masked: bool,
     revealed: bool,
     reveal_label: SharedString,
@@ -884,6 +930,7 @@ impl TextInputView {
             theme,
             height: 30.0,
             font_size: 12.0,
+            borderless: false,
             masked: false,
             revealed: false,
             reveal_label: "Show".into(),
@@ -942,7 +989,7 @@ impl TextInputView {
 
     fn byte_index_for_x(&self, window_x: Pixels) -> usize {
         let bounds = self.bounds.get();
-        let pad_l = 10.0;
+        let pad_l = if self.borderless { 0.0 } else { 10.0 };
         let local_x = (f32::from(window_x - bounds.origin.x) - pad_l + self.scroll_x.get()).max(0.0);
         if let Some(ref shaped) = *self.last_shaped.borrow() {
             let disp_idx = shaped.closest_index_for_x(px(local_x));
@@ -1058,6 +1105,16 @@ impl TextInputView {
     fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.text.len();
+    }
+
+    fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let len = text.len();
+        self.text = text;
+        self.cursor = len;
+        self.anchor = len;
+        self.marked_text = None;
+        self.scroll_x.set(0.0);
+        cx.notify();
     }
 
     fn move_cursor(&mut self, pos: usize, extend_selection: bool) {
@@ -1247,7 +1304,14 @@ impl Render for TextInputView {
         let focused = self.focus_handle.is_focused(window);
         let sel_bg = rgba((t.accent << 8) | if t.dark { 0x5A } else { 0x3D });
         let show_toggle = self.masked && !self.text.is_empty();
-        let right_pad = if show_toggle { 48.0 } else { 10.0 };
+        let pad_l = if self.borderless { 0.0 } else { 10.0 };
+        let right_pad = if show_toggle {
+            48.0
+        } else if self.borderless {
+            2.0
+        } else {
+            10.0
+        };
 
         // Shape the displayed line for accurate click-to-position and horizontal caret auto-scroll
         let run = TextRun {
@@ -1268,7 +1332,7 @@ impl Render for TextInputView {
         let caret_x = f32::from(shaped.x_for_index(d_cursor));
         let total_w = f32::from(shaped.width);
         let box_w = f32::from(self.bounds.get().size.width);
-        let vis_w = (box_w - 10.0 - right_pad).max(40.0);
+        let vis_w = (box_w - pad_l - right_pad).max(40.0);
         let mut sx = self.scroll_x.get();
         if total_w <= vis_w {
             sx = 0.0;
@@ -1296,12 +1360,14 @@ impl Render for TextInputView {
             .w_full()
             .min_w(px(0.0))
             .h(px(self.height))
-            .pl(px(10.0))
-            .pr(px(if show_toggle { 6.0 } else { 10.0 }))
-            .rounded(px(7.0))
-            .bg(rgb(t.pane_bg))
-            .border_1()
-            .border_color(rgb(if focused { t.accent } else { t.border }))
+            .when(!self.borderless, |el| {
+                el.pl(px(10.0))
+                    .pr(px(if show_toggle { 6.0 } else { 10.0 }))
+                    .rounded(px(7.0))
+                    .bg(rgb(t.pane_bg))
+                    .border_1()
+                    .border_color(rgb(if focused { t.accent } else { t.border }))
+            })
             .track_focus(&self.focus_handle)
             .flex()
             .items_center()
@@ -1661,6 +1727,10 @@ pub struct WorkspaceView {
 
     sidebar_open: bool,
     sidebar_anim_gen: usize,
+    pinned_sidebar_panel: Option<PinnedSidebarPanel>,
+    sidebar_hovered: bool,
+    sidebar_filter_query: String,
+    sidebar_filter_input: Entity<TextInputView>,
     collapsed_hosts: HashSet<String>,
     collapsing_hosts: HashSet<String>,
     host_expand_gen: HashMap<String, usize>,
@@ -1787,7 +1857,10 @@ impl WorkspaceView {
         // Keep keyboard input focus on the active terminal pane whenever the window
         // regains activation or finishes a titlebar drag/move/resize without an overlay open.
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() && !this.has_blocking_overlay() {
+            if window.is_window_active()
+                && !this.has_blocking_overlay()
+                && !this.is_sidebar_filter_focused(window, cx)
+            {
                 this.pending_terminal_focus = true;
                 this.focus_active_terminal_if_idle(window, cx);
             }
@@ -1795,7 +1868,10 @@ impl WorkspaceView {
         .detach();
 
         cx.observe_window_bounds(window, |this, window, cx| {
-            if window.is_window_active() && !this.has_blocking_overlay() {
+            if window.is_window_active()
+                && !this.has_blocking_overlay()
+                && !this.is_sidebar_filter_focused(window, cx)
+            {
                 this.focus_active_terminal_if_idle(window, cx);
             }
         })
@@ -1814,6 +1890,46 @@ impl WorkspaceView {
         };
         let root_focus = cx.focus_handle();
         let modal_focus = cx.focus_handle();
+        let initial_lang = Lang::resolve(&config.language);
+        let filter_placeholder: SharedString = initial_lang
+            .pick("Filter sessions…", "过滤会话…")
+            .into();
+        let ws_filter_change = cx.entity().downgrade();
+        let ws_filter_cancel = ws_filter_change.clone();
+        let sidebar_filter_input = cx.new(|cx| {
+            let mut inp = TextInputView::new_input(
+                "sidebar-filter-input",
+                String::new(),
+                filter_placeholder,
+                theme,
+                false,
+                cx,
+            );
+            inp.height = 24.0;
+            inp.font_size = 11.5;
+            inp.borderless = true;
+            inp.on_change = Some(Box::new(move |val, _w, cx| {
+                if let Some(ws) = ws_filter_change.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.sidebar_filter_query = val;
+                        cx.notify();
+                    });
+                }
+            }));
+            inp.on_cancel = Some(Box::new(move |w, cx| {
+                if let Some(ws) = ws_filter_cancel.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.sidebar_filter_query.clear();
+                        this.sidebar_filter_input
+                            .update(cx, |v, cx| v.set_text(String::new(), cx));
+                        this.pending_terminal_focus = true;
+                        this.focus_active_terminal_if_idle(w, cx);
+                        cx.notify();
+                    });
+                }
+            }));
+            inp
+        });
 
         let rx = backend.ui_notify_rx.clone();
         cx.spawn(async move |this, cx| {
@@ -1845,6 +1961,10 @@ impl WorkspaceView {
             window_focused_block: HashMap::new(),
             sidebar_open,
             sidebar_anim_gen: 0,
+            pinned_sidebar_panel: None,
+            sidebar_hovered: false,
+            sidebar_filter_query: String::new(),
+            sidebar_filter_input,
             collapsed_hosts: HashSet::new(),
             collapsing_hosts: HashSet::new(),
             host_expand_gen: HashMap::new(),
@@ -3596,6 +3716,10 @@ impl WorkspaceView {
             self.system_dark,
         );
         self.theme = resolved;
+        self.sidebar_filter_input.update(cx, |inp, cx| {
+            inp.theme = resolved;
+            cx.notify();
+        });
         if let Some(ref dlg) = self.rename_dialog {
             dlg.input.update(cx, |inp, cx| {
                 inp.theme = resolved;
@@ -3675,8 +3799,84 @@ impl WorkspaceView {
     fn select_language(&mut self, lang_code: &str, cx: &mut Context<Self>) {
         self.config.language = lang_code.to_string();
         let _ = self.config.save();
+        self.sync_sidebar_filter_placeholder(cx);
         menu::apply_menus(self.lang(), cx);
         self.refresh_from_backend(cx);
+    }
+
+    fn sync_sidebar_filter_placeholder(&mut self, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        let placeholder: SharedString = match self.pinned_sidebar_panel {
+            Some(PinnedSidebarPanel::Waiting) => lang.pick("Filter activity…", "过滤活动与状态…").into(),
+            Some(PinnedSidebarPanel::Git) => lang.pick("Filter repos & branches…", "过滤工程与分支…").into(),
+            None => lang.pick("Filter sessions…", "过滤会话…").into(),
+        };
+        self.sidebar_filter_input.update(cx, |inp, cx| {
+            inp.placeholder = placeholder;
+            cx.notify();
+        });
+    }
+
+    fn pin_sidebar_panel(
+        &mut self,
+        panel: PinnedSidebarPanel,
+        initial_query: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.pinned_sidebar_panel = Some(panel);
+        self.waiting_open = false;
+        self.git_popover_open = false;
+        self.hovered_pane_wt_menu = None;
+        if !self.sidebar_open {
+            self.sidebar_open = true;
+            self.sidebar_anim_gen = self.sidebar_anim_gen.wrapping_add(1);
+            self.config.sidebar_open = true;
+            let _ = self.config.save();
+        }
+        if !initial_query.trim().is_empty() {
+            self.sidebar_filter_query = initial_query.clone();
+            self.sidebar_filter_input
+                .update(cx, |inp, cx| inp.set_text(initial_query, cx));
+        }
+        self.sync_sidebar_filter_placeholder(cx);
+        if panel == PinnedSidebarPanel::Git {
+            self.refresh_active_pane_worktrees();
+        }
+        cx.notify();
+    }
+
+    fn unpin_sidebar_panel(&mut self, cx: &mut Context<Self>) {
+        if self.pinned_sidebar_panel.take().is_some() {
+            self.sync_sidebar_filter_placeholder(cx);
+            cx.notify();
+        }
+    }
+
+    fn refresh_active_pane_worktrees(&self) {
+        if let (Some(hid), Some(bid)) = (
+            self.selected_host_id.as_deref(),
+            self.focused_block_id.as_deref(),
+        ) {
+            if let Some(pwd) = self
+                .snapshots
+                .iter()
+                .find(|h| h.config.id == hid)
+                .and_then(|h| h.blocks.get(bid))
+                .and_then(|m| m.pwd.clone())
+            {
+                self.backend.send(HostCommand::RefreshWorktrees {
+                    host_id: hid.to_string(),
+                    cwd: pwd,
+                });
+            }
+        }
+    }
+
+    fn clear_sidebar_filter(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_filter_query.clear();
+        self.sidebar_filter_input
+            .update(cx, |inp, cx| inp.set_text(String::new(), cx));
+        cx.notify();
     }
 
     fn expand_host(&mut self, host_id: String, cx: &mut Context<Self>) {
@@ -4832,6 +5032,10 @@ impl WorkspaceView {
 
     fn toggle_waiting_popover(&mut self, cx: &mut Context<Self>) {
         self.hovered_pane_wt_menu = None;
+        if self.pinned_sidebar_panel == Some(PinnedSidebarPanel::Waiting) {
+            self.unpin_sidebar_panel(cx);
+            return;
+        }
         self.waiting_open = !self.waiting_open;
         if self.waiting_open {
             self.waiting_query.clear();
@@ -4846,6 +5050,10 @@ impl WorkspaceView {
 
     fn toggle_git_popover(&mut self, cx: &mut Context<Self>) {
         self.hovered_pane_wt_menu = None;
+        if self.pinned_sidebar_panel == Some(PinnedSidebarPanel::Git) {
+            self.unpin_sidebar_panel(cx);
+            return;
+        }
         self.git_popover_open = !self.git_popover_open;
         if self.git_popover_open {
             self.git_popover_query.clear();
@@ -4855,23 +5063,7 @@ impl WorkspaceView {
             self.shortcut_conflict = None;
             self.settings_open = None;
             // Gently refresh active focused pane's git worktrees when opening the popover
-            if let (Some(hid), Some(bid)) = (
-                self.selected_host_id.as_deref(),
-                self.focused_block_id.as_deref(),
-            ) {
-                if let Some(pwd) = self
-                    .snapshots
-                    .iter()
-                    .find(|h| h.config.id == hid)
-                    .and_then(|h| h.blocks.get(bid))
-                    .and_then(|m| m.pwd.clone())
-                {
-                    self.backend.send(HostCommand::RefreshWorktrees {
-                        host_id: hid.to_string(),
-                        cwd: pwd,
-                    });
-                }
-            }
+            self.refresh_active_pane_worktrees();
         }
         cx.notify();
     }
@@ -5311,6 +5503,9 @@ impl WorkspaceView {
         }
         if self.settings_open.is_some() {
             self.handle_settings_key(ev, cx);
+            return;
+        }
+        if self.is_sidebar_filter_focused(window, cx) {
             return;
         }
         if let Some(ref search) = self.terminal_search {
@@ -5779,17 +5974,29 @@ impl WorkspaceView {
 
     // ---- Level 1: Rex macOS-style Left Sidebar (Hosts & Sessions) ----
 
-    fn render_sidebar(&mut self, is_fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(
+        &mut self,
+        is_fullscreen: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme;
         let selected_hid = self.selected_host_id.clone();
         let selected_sid = self.selected_session_id.clone();
         let waiting_open = self.waiting_open;
         let git_popover_open = self.git_popover_open;
+        let pinned_panel = self.pinned_sidebar_panel;
+        let eye_pinned = pinned_panel == Some(PinnedSidebarPanel::Waiting);
+        let git_pinned = pinned_panel == Some(PinnedSidebarPanel::Git);
         let has_git_repos = self.snapshots.iter().any(|h| !h.git_repos.is_empty());
         let action_menu_open = self.action_menu_open;
         let snapshots = self.snapshots.clone();
         let target_open = self.sidebar_open;
         let anim_id = SharedString::from(format!("sidebar-slide-{}", self.sidebar_anim_gen));
+        let filter_query = self.sidebar_filter_query.clone();
+        let has_filter_query = !filter_query.trim().is_empty();
+        let filter_focused = self.is_sidebar_filter_focused(window, cx);
+        let show_filter_bar = self.sidebar_hovered || filter_focused || has_filter_query;
 
         let mut attentions: Vec<(String, String, String, String, String, BlockMeta)> = Vec::new();
         let mut any_active_agent = false;
@@ -5835,15 +6042,721 @@ impl WorkspaceView {
         let sc_settings = self.shortcut_hint(AppAction::OpenSettings);
         let sc_hosts = self.shortcut_hint(AppAction::ManageHosts);
 
+        let pinned_border = rgba((t.accent << 8) | if t.dark { 0x88 } else { 0x70 });
+
+        // Filter NEEDS YOU attention items when a sidebar filter query is active (Sessions mode)
+        let filtered_attentions: Vec<(String, String, String, String, String, BlockMeta)> =
+            if has_filter_query && pinned_panel.is_none() {
+                let tokens: Vec<String> = filter_query
+                    .split_whitespace()
+                    .map(|tok| tok.to_ascii_lowercase())
+                    .filter(|tok| !tok.is_empty())
+                    .collect();
+                attentions
+                    .into_iter()
+                    .filter(|(_, _, _, _, host_lbl, meta)| {
+                        let hay = format!(
+                            "{} {} {} {}",
+                            host_lbl,
+                            block_title(Some(meta)),
+                            program_name(Some(meta)),
+                            meta.pwd.as_deref().unwrap_or("")
+                        )
+                        .to_ascii_lowercase();
+                        tokens.iter().all(|tok| hay.contains(tok.as_str()))
+                    })
+                    .collect()
+            } else {
+                attentions
+            };
+
+        let mut visible_hosts: Vec<(HostSnapshot, Vec<SessionSummary>)> = Vec::with_capacity(snapshots.len());
+        if pinned_panel.is_none() {
+            for host in snapshots {
+                if has_filter_query {
+                    let matched: Vec<SessionSummary> = host
+                        .sessions
+                        .iter()
+                        .filter(|s| session_matches_filter(&host, s, &filter_query))
+                        .cloned()
+                        .collect();
+                    let host_label_matches = filter_query
+                        .split_whitespace()
+                        .all(|tok| host.config.label.to_ascii_lowercase().contains(&tok.to_ascii_lowercase()));
+                    if !matched.is_empty() || (host.sessions.is_empty() && host_label_matches) {
+                        visible_hosts.push((host, matched));
+                    }
+                } else {
+                    let all = host.sessions.clone();
+                    visible_hosts.push((host, all));
+                }
+            }
+        }
+        let no_session_matches =
+            has_filter_query && filtered_attentions.is_empty() && visible_hosts.is_empty();
+
+        let main_sidebar_body: AnyElement = match pinned_panel {
+            Some(PinnedSidebarPanel::Waiting) => {
+                self.render_pinned_waiting_sidebar(&filter_query, cx).into_any_element()
+            }
+            Some(PinnedSidebarPanel::Git) => {
+                self.render_pinned_git_sidebar(&filter_query, cx).into_any_element()
+            }
+            None => div()
+                .id("sidebar-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .pl(px(10.0))
+                .pr(px(0.0))
+                .py(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .when(no_session_matches, |el| {
+                    el.child(
+                        div()
+                            .py(px(28.0))
+                            .px(px(12.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.text_dim))
+                                    .child(lang.pick("No matching sessions", "没有匹配的会话")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(t.text_faint))
+                                    .child(lang.pick("Press Esc to clear filter", "按 Esc 清空过滤")),
+                            ),
+                    )
+                })
+                .when(!filtered_attentions.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px(px(8.0))
+                            .pt(px(2.0))
+                            .pb(px(4.0))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.blocked))
+                            .child(format!(
+                                "{} · {}",
+                                lang.pick("NEEDS YOU", "等待处理"),
+                                filtered_attentions.len()
+                            )),
+                    )
+                    .children(filtered_attentions.into_iter().map(|(hid, sid, wid, bid, host_lbl, meta)| {
+                        let is_err = meta.top_status().map(|s| s.state.as_str()) == Some("error");
+                        let accent = if is_err { t.error } else { t.blocked };
+                        let prog = program_name(Some(&meta));
+                        let title = block_title(Some(&meta));
+                        div()
+                            .id(SharedString::from(format!("attn-{hid}-{bid}")))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .mb(px(4.0))
+                            .rounded(px(11.0))
+                            .bg(rgba((accent << 8) | 0x1E))
+                            .border_1()
+                            .border_color(rgba((accent << 8) | 0x48))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.focus_pane(hid.clone(), sid.clone(), wid.clone(), bid.clone(), cx);
+                            }))
+                            .child(program_badge(&prog, &t))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.text))
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(t.text_dim))
+                                            .truncate()
+                                            .child(host_lbl),
+                                    ),
+                            )
+                    }))
+                })
+                .children(visible_hosts.into_iter().enumerate().map(|(idx, (host, filtered_sessions))| {
+                    let hid = host.config.id.clone();
+                    let is_local = host.config.url.starts_with("local://");
+                    let icon_color = match host.status {
+                        ConnStatus::Offline => t.blocked,
+                        ConnStatus::Connecting => t.text_faint,
+                        ConnStatus::Online => t.text_dim,
+                    };
+                    let host_icon_el: AnyElement = match host.status {
+                        ConnStatus::Offline => icon_alert(icon_color, 13.0).into_any_element(),
+                        _ if is_local => icon_laptop(icon_color, 13.0).into_any_element(),
+                        _ => icon_globe(icon_color, 13.0).into_any_element(),
+                    };
+                    let host_lbl_tip = host.config.label.clone();
+                    let session_ids: Vec<String> = host.sessions.iter().map(|s| s.session_id.clone()).collect();
+                    // Auto-expand collapsed hosts while filtering so matches are immediately visible
+                    let is_collapsed = !has_filter_query && self.collapsed_hosts.contains(&hid);
+                    let is_collapsing = !has_filter_query && self.collapsing_hosts.contains(&hid);
+                    let expand_gen = self.host_expand_gen.get(&hid).copied().unwrap_or(0);
+                    let collapsed_session_count = filtered_sessions.len();
+                    let sessions_to_show: Vec<SessionSummary> = if is_collapsed && !is_collapsing {
+                        Vec::new()
+                    } else {
+                        filtered_sessions
+                    };
+                    let host_group = SharedString::from(format!("host-hdr-{hid}"));
+                    let hid_toggle = hid.clone();
+                    let hid_end_chk = hid.clone();
+                    let hid_end_drop = hid.clone();
+                    let est_list_h = ((sessions_to_show.len().max(1) as f32) * 38.0 + 12.0).max(44.0);
+                    let session_rows_el = div()
+                        .flex()
+                        .flex_col()
+                        .when(!is_collapsed && host.sessions.is_empty() && host.status != ConnStatus::Online, |el| {
+                            let msg = host
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| lang.pick("Connecting…", "正在连接…").to_string());
+                            el.child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(3.0))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(if host.status == ConnStatus::Offline { t.blocked } else { t.text_faint }))
+                                    .truncate()
+                                    .child(msg),
+                            )
+                        })
+                        // Modern Rex-style pill rows for Sessions
+                        .children(sessions_to_show.into_iter().map(|session| {
+                            let sid = session.session_id.clone();
+                            let is_sel = selected_hid.as_deref() == Some(hid.as_str())
+                                && selected_sid.as_deref() == Some(sid.as_str());
+                            let view = host.views.get(&sid);
+                            let win_count = view.map(|v| v.windows.len()).unwrap_or(0);
+                            let metas: Vec<&BlockMeta> = view
+                                .map(|v| {
+                                    v.windows
+                                        .iter()
+                                        .flat_map(|w| w.terminal_blocks())
+                                        .filter_map(|b| host.blocks.get(&b.block_id))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let top_state = metas
+                                .iter()
+                                .filter_map(|m| m.top_status())
+                                .max_by_key(|s| status_rank(&s.state))
+                                .map(|s| s.state.clone());
+                            let active_wid_for_session = if is_sel {
+                                self.selected_window_id.as_deref()
+                            } else {
+                                view.and_then(|v| v.active_window_id.as_deref())
+                            };
+                            let mut session_icon_candidates: Vec<SessionIconCandidate> = Vec::new();
+                            let mut session_any_working = false;
+                            let mut session_has_unseen = false;
+                            if let Some(v) = view {
+                                for w in &v.windows {
+                                    let win_is_active = active_wid_for_session
+                                        .map(|aid| aid == w.window_id)
+                                        .unwrap_or(false);
+                                    let win_focused_bid = if is_sel && win_is_active {
+                                        self.focused_block_id
+                                            .as_deref()
+                                            .or(w.focused_block_id.as_deref())
+                                    } else {
+                                        w.focused_block_id.as_deref()
+                                    };
+                                    let blocks = w.terminal_blocks();
+                                    let single = blocks.len() == 1;
+                                    for b in blocks {
+                                        let meta = host.blocks.get(&b.block_id);
+                                        let mut block_unseen = false;
+                                        if let Some(m) = meta {
+                                            if m.top_status().map(|s| s.state.as_str()) == Some("working") {
+                                                session_any_working = true;
+                                            }
+                                            let viewing_this = is_sel
+                                                && win_is_active
+                                                && self.focused_block_id.as_deref() == Some(b.block_id.as_str());
+                                            if m.unseen && !viewing_this {
+                                                session_has_unseen = true;
+                                                block_unseen = true;
+                                            }
+                                        }
+                                        let st = meta.and_then(|m| m.primary_status());
+                                        let status_priority = match st.map(|s| s.state.as_str()) {
+                                            Some("blocked") => 5,
+                                            Some("error") => 4,
+                                            Some("working") => 3,
+                                            _ if block_unseen => 2,
+                                            Some("done" | "idle") => 1,
+                                            _ => 0,
+                                        };
+                                        let last_activity_ms = meta
+                                            .map(|m| m.status_updated_ms().max(m.last_activity_ms))
+                                            .unwrap_or(0);
+                                        let is_active = win_is_active
+                                            && (single || win_focused_bid == Some(b.block_id.as_str()));
+                                        session_icon_candidates.push(SessionIconCandidate {
+                                            program: program_name(meta),
+                                            status_priority,
+                                            last_activity_ms,
+                                            is_active,
+                                        });
+                                    }
+                                }
+                            }
+                            let session_icon_badge =
+                                resolve_icon_status_kind(top_state.as_deref(), session_has_unseen);
+                            let sel_pill_bg = if t.dark { t.sidebar_active } else { t.tab_active_bg };
+                            let label = if session.label.trim().is_empty() {
+                                "Default".to_string()
+                            } else {
+                                session.label.clone()
+                            };
+                            let subtitle = {
+                                let progs: Vec<String> = metas
+                                    .iter()
+                                    .map(|m| display_program(Some(m)))
+                                    .filter(|s| !s.is_empty())
+                                    .take(2)
+                                    .collect();
+                                if !progs.is_empty() {
+                                    progs.join(" · ")
+                                } else {
+                                    metas
+                                        .first()
+                                        .and_then(|m| pretty_path(m.pwd.as_deref()))
+                                        .unwrap_or_default()
+                                }
+                            };
+
+                            let drag_payload = DragSession {
+                                host_id: hid.clone(),
+                                session_id: sid.clone(),
+                                label: label.clone(),
+                            };
+                            let hid_click = hid.clone();
+                            let sid_click = sid.clone();
+                            let hid_ctx = hid.clone();
+                            let sid_ctx = sid.clone();
+                            let lbl_ctx = label.clone();
+                            let hid_drop = hid.clone();
+                            let sid_drop = sid.clone();
+                            let sids_drop = session_ids.clone();
+                            let sids_chk = session_ids.clone();
+                            let hid_check = hid.clone();
+                            let sid_check = sid.clone();
+                            let ctx_git_repo: Option<(String, String)> = host
+                                .session_git_repos(&sid)
+                                .first()
+                                .map(|r| (r.repo_root.clone(), r.repo_name.clone()));
+                            let is_entering = self.entering_sessions.contains(&(hid.clone(), sid.clone()));
+                            let drag_sub = lang.pick("Drop to reorder session", "拖动以调整会话顺序");
+
+                            let row = div()
+                                .id(SharedString::from(format!("sess-{hid}-{sid}")))
+                                .h(px(32.0))
+                                .my(px(2.0))
+                                .px(px(10.0))
+                                .rounded(px(999.0))
+                                .border_1()
+                                .when(is_sel, |el| {
+                                    el.bg(rgb(sel_pill_bg))
+                                        .border_color(rgb(t.border_subtle))
+                                        .shadow_xs()
+                                })
+                                .when(!is_sel, |el| {
+                                    el.border_color(rgba(0x00000000))
+                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                })
+                                .when(!subtitle.is_empty(), |el| {
+                                    el.tooltip(hover_tooltip(subtitle, None, t))
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .on_drag(drag_payload, move |drag, _, _, cx| {
+                                    cx.new(|_| DragGhostView {
+                                        title: drag.label.clone().into(),
+                                        subtitle: drag_sub.into(),
+                                        program: None,
+                                        theme: t,
+                                    })
+                                })
+                                .drag_over::<DragSession>(move |style, drag, _, _| {
+                                    if drag.host_id == hid_check && drag.session_id != sid_check {
+                                        if should_insert_after(&sids_chk, &drag.session_id, &sid_check) {
+                                            style.border_b_2().border_color(rgb(t.accent))
+                                        } else {
+                                            style.border_t_2().border_color(rgb(t.accent))
+                                        }
+                                    } else {
+                                        style
+                                    }
+                                })
+                                .on_drop(cx.listener(move |this, drag: &DragSession, _, _| {
+                                    if drag.host_id != hid_drop || drag.session_id == sid_drop {
+                                        return;
+                                    }
+                                    if let Some(before) = compute_smart_reorder_before(&sids_drop, &drag.session_id, &sid_drop) {
+                                        this.backend.send(HostCommand::MoveSession {
+                                            host_id: hid_drop.clone(),
+                                            session_id: drag.session_id.clone(),
+                                            before_session_id: before,
+                                        });
+                                    }
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_context_menu(
+                                            ev.position,
+                                            ContextMenuKind::Session {
+                                                host_id: hid_ctx.clone(),
+                                                session_id: sid_ctx.clone(),
+                                                current_label: lbl_ctx.clone(),
+                                                git_repo: ctx_git_repo.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_session(hid_click.clone(), sid_click.clone(), cx);
+                                }))
+                                .child(vertical_session_badges(
+                                    &session_icon_candidates,
+                                    &t,
+                                    session_icon_badge,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .text_size(px(12.5))
+                                        .font_weight(if is_sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                        .text_color(rgb(if is_sel { t.text } else { t.text_dim }))
+                                        .truncate()
+                                        .child(label),
+                                )
+                                .when(session_any_working, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(16.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(t.working))
+                                            .child("···")
+                                            .with_animation(
+                                                SharedString::from(format!("work-pulse-{hid}-{sid}")),
+                                                Animation::new(Duration::from_millis(1200)).repeat(),
+                                                |el, delta| {
+                                                    let alpha = 0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
+                                                    el.opacity(alpha)
+                                                },
+                                            ),
+                                    )
+                                })
+                                .when(win_count > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .min_w(px(24.0))
+                                            .h(px(18.0))
+                                            .px(px(5.0))
+                                            .rounded(px(99.0))
+                                            .bg(rgb(if is_sel { t.sidebar_bg } else { t.sidebar_hover }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(t.text_faint))
+                                            .child(format!("{win_count}")),
+                                    )
+                                });
+
+                            if is_entering {
+                                div()
+                                    .overflow_hidden()
+                                    .child(row)
+                                    .with_animation(
+                                        SharedString::from(format!("sess-in-{hid}-{sid}")),
+                                        Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
+                                        |el, d| el.max_h(px(36.0 * d)).opacity(d),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                row.into_any_element()
+                            }
+                        }))
+                        // Smoothly collapsing ghost rows for recently removed sessions
+                        .when(!has_filter_query && !is_collapsed && !is_collapsing, |el| {
+                            el.children(
+                                self.exiting_sessions
+                                    .iter()
+                                    .filter(|e| e.host_id == hid)
+                                    .cloned()
+                                    .map(|ex| {
+                                        div()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h(px(32.0))
+                                                    .my(px(2.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(999.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(program_badge("", &t))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .text_color(rgb(t.text_dim))
+                                                            .truncate()
+                                                            .child(ex.label),
+                                                    ),
+                                            )
+                                            .with_animation(
+                                                SharedString::from(format!("sess-out-{}-{}", ex.host_id, ex.session_id)),
+                                                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                                                |el, d| el.max_h(px(36.0 * (1.0 - d))).opacity(1.0 - d),
+                                            )
+                                    }),
+                            )
+                        })
+                        // Trailing drop zone so a session can always be dragged directly to the very end
+                        .when(!has_filter_query && host.sessions.len() > 1, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("sess-end-{hid}")))
+                                    .h(px(3.0))
+                                    .w_full()
+                                    .rounded(px(2.0))
+                                    .drag_over::<DragSession>(move |style, drag, _, _| {
+                                        if drag.host_id == hid_end_chk {
+                                            style.border_t_2().border_color(rgb(t.accent))
+                                        } else {
+                                            style
+                                        }
+                                    })
+                                    .on_drop(cx.listener(move |this, drag: &DragSession, _, _| {
+                                        if drag.host_id == hid_end_drop {
+                                            this.backend.send(HostCommand::MoveSession {
+                                                host_id: hid_end_drop.clone(),
+                                                session_id: drag.session_id.clone(),
+                                                before_session_id: None,
+                                            });
+                                        }
+                                    })),
+                            )
+                        });
+
+                    let animated_sessions: Option<AnyElement> = if is_collapsed && !is_collapsing {
+                        None
+                    } else if is_collapsing {
+                        Some(
+                            div()
+                                .overflow_hidden()
+                                .child(session_rows_el)
+                                .with_animation(
+                                    SharedString::from(format!("host-collapse-{hid}-{expand_gen}")),
+                                    Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
+                                    move |el, d| el.max_h(px(est_list_h * (1.0 - d))).opacity(1.0 - d),
+                                )
+                                .into_any_element(),
+                        )
+                    } else if expand_gen > 0 && !has_filter_query {
+                        Some(
+                            div()
+                                .overflow_hidden()
+                                .child(session_rows_el)
+                                .with_animation(
+                                    SharedString::from(format!("host-expand-{hid}-{expand_gen}")),
+                                    Animation::new(Duration::from_millis(210)).with_easing(ease_out_quint()),
+                                    move |el, d| el.max_h(px(est_list_h * d)).opacity(d),
+                                )
+                                .into_any_element(),
+                        )
+                    } else {
+                        Some(session_rows_el.into_any_element())
+                    };
+
+                    div()
+                        .flex()
+                        .flex_col()
+                        .when(idx > 0, |el| el.mt(px(5.0)))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("host-row-{hid}")))
+                                .group(host_group.clone())
+                                .h(px(26.0))
+                                .pl(px(11.0))
+                                .pr(px(8.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_host_collapsed(hid_toggle.clone(), cx);
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .w(px(28.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(host_icon_el),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.text_dim))
+                                                .truncate()
+                                                .child(host.config.label.clone()),
+                                        )
+                                        .when(host.config.backend == HostBackend::HerdrCore, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.0))
+                                                    .py(px(0.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(t.sidebar_hover))
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(t.accent))
+                                                    .child("hc"),
+                                            )
+                                        })
+                                        .when((is_collapsed || is_collapsing) && collapsed_session_count > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.0))
+                                                    .py(px(0.5))
+                                                    .rounded(px(99.0))
+                                                    .bg(rgb(t.sidebar_hover))
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(t.text_faint))
+                                                    .child(format!("{collapsed_session_count}")),
+                                            )
+                                        }),
+                                )
+                                .child({
+                                    let hid_btn = hid.clone();
+                                    let is_online = host.status == ConnStatus::Online;
+                                    let tip_text = if is_online {
+                                        format!(
+                                            "{} ({host_lbl_tip})",
+                                            lang.pick("New Session", "新建会话")
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} ({host_lbl_tip})",
+                                            lang.pick("Reconnect", "重新连接")
+                                        )
+                                    };
+                                    div()
+                                        .id(SharedString::from(format!("host-act-{hid}")))
+                                        .flex_shrink_0()
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .when(is_online, |el| {
+                                            el.opacity(0.0)
+                                                .group_hover(host_group.clone(), |s| s.opacity(1.0))
+                                        })
+                                        .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                        .tooltip(hover_tooltip(tip_text, None, t))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if is_online {
+                                                this.expand_host(hid_btn.clone(), cx);
+                                                this.pending_focus_new_session = Some(hid_btn.clone());
+                                                this.backend.send(HostCommand::NewSession {
+                                                    host_id: hid_btn.clone(),
+                                                    label: None,
+                                                });
+                                            } else {
+                                                this.backend.send(HostCommand::Reconnect {
+                                                    host_id: hid_btn.clone(),
+                                                });
+                                            }
+                                        }))
+                                        .child(if is_online {
+                                            icon_plus(t.text_faint, 13.0).into_any_element()
+                                        } else {
+                                            icon_refresh(t.text_faint, 12.5).into_any_element()
+                                        })
+                                }),
+                        )
+                        .when_some(animated_sessions, |el, s| el.child(s))
+                }))
+                .into_any_element(),
+        };
+
         let inner = div()
+            .id("sidebar-inner")
             .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.sidebar_hovered != *hovered {
+                    this.sidebar_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
             // Top bar matching Rex.app button placement:
-            // macOS:         [traffic lights] [sidebar]        [eye] [⌘] [+]
-            // Windows/Linux: [dino] [sidebar]                  [eye] [⌘] [+]
+            // macOS:         [traffic lights] [sidebar]        [eye] [branch] [⌘]
+            // Windows/Linux: [dino] [sidebar]                  [eye] [branch] [⌘]
             .child(
                 div()
                     .h(px(42.0))
@@ -5893,7 +6806,8 @@ impl WorkspaceView {
                             .items_center()
                             .gap(px(2.0))
                             .child(
-                                // Eye icon: opens the Waiting / Needs-Attention agents popover across all hosts
+                                // Eye icon: opens the Waiting / Needs-Attention agents popover across all hosts,
+                                // or stays highlighted when pinned to the sidebar (click to unpin back to Sessions).
                                 div()
                                     .id("eye-waiting-btn")
                                     .relative()
@@ -5903,16 +6817,36 @@ impl WorkspaceView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .when(waiting_open, |el| el.bg(rgb(t.sidebar_active)))
+                                    .when(eye_pinned, |el| {
+                                        el.bg(rgba(t.accent_soft))
+                                            .border_1()
+                                            .border_color(pinned_border)
+                                    })
+                                    .when(!eye_pinned && waiting_open, |el| {
+                                        el.bg(rgb(t.sidebar_active))
+                                    })
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .hover(move |s| {
+                                        if eye_pinned {
+                                            s.bg(rgba((t.accent << 8) | if t.dark { 0x42 } else { 0x2E }))
+                                        } else {
+                                            s.bg(rgb(t.sidebar_hover))
+                                        }
+                                    })
                                     .tooltip(hover_tooltip(
-                                        lang.pick("Waiting & Activity", "等待与运行状态"),
+                                        if eye_pinned {
+                                            lang.pick(
+                                                "Unpin Activity (back to Sessions)",
+                                                "取消固定活动面板（返回会话列表）",
+                                            )
+                                        } else {
+                                            lang.pick("Waiting & Activity", "等待与运行状态")
+                                        },
                                         sc_waiting,
                                         t,
                                     ))
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_waiting_popover(cx)))
-                                    .child(icon_eye(if waiting_open { t.accent } else { t.text_dim }))
+                                    .child(icon_eye(if waiting_open || eye_pinned { t.accent } else { t.text_dim }))
                                     .when(has_waiting || any_active_agent, |el| {
                                         el.child(
                                             div()
@@ -5927,7 +6861,8 @@ impl WorkspaceView {
                                     }),
                             )
                             .child(
-                                // Git Branch icon: opens overview of all Git projects & worktrees across hosts
+                                // Git Branch icon: opens overview of all Git projects & worktrees across hosts,
+                                // or stays highlighted when pinned to the sidebar (click to unpin back to Sessions).
                                 div()
                                     .id("git-repos-btn")
                                     .relative()
@@ -5937,12 +6872,32 @@ impl WorkspaceView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .when(git_popover_open, |el| el.bg(rgb(t.sidebar_active)))
+                                    .when(git_pinned, |el| {
+                                        el.bg(rgba(t.accent_soft))
+                                            .border_1()
+                                            .border_color(pinned_border)
+                                    })
+                                    .when(!git_pinned && git_popover_open, |el| {
+                                        el.bg(rgb(t.sidebar_active))
+                                    })
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .hover(move |s| {
+                                        if git_pinned {
+                                            s.bg(rgba((t.accent << 8) | if t.dark { 0x42 } else { 0x2E }))
+                                        } else {
+                                            s.bg(rgb(t.sidebar_hover))
+                                        }
+                                    })
                                     .tooltip(hover_tooltip(
-                                        lang.pick("Git Projects & Branches", "Git 工程与分支"),
-                                        if has_git_repos {
+                                        if git_pinned {
+                                            lang.pick(
+                                                "Unpin Git Projects (back to Sessions)",
+                                                "取消固定 Git 面板（返回会话列表）",
+                                            )
+                                        } else {
+                                            lang.pick("Git Projects & Branches", "Git 工程与分支")
+                                        },
+                                        if git_pinned || has_git_repos {
                                             None
                                         } else {
                                             Some(lang.pick("No Git repos detected yet", "暂未检测到 Git 工程").to_string())
@@ -5951,7 +6906,7 @@ impl WorkspaceView {
                                     ))
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_git_popover(cx)))
                                     .child(icon_git_branch(
-                                        if git_popover_open { t.accent } else { t.text_dim },
+                                        if git_popover_open || git_pinned { t.accent } else { t.text_dim },
                                         14.5,
                                     )),
                             )
@@ -5978,620 +6933,71 @@ impl WorkspaceView {
                             ),
                     ),
             )
-            // Scrollable Hosts → Sessions list
-            .child(
-                div()
-                    .id("sidebar-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .pl(px(10.0))
-                    .pr(px(0.0))
-                    .py(px(4.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .when(!attentions.is_empty(), |el| {
-                        el.child(
+            // Main sidebar area: Hosts → Sessions list OR pinned Activity / Git panel
+            .child(main_sidebar_body)
+            // Hover-revealed bottom filter bar (stays visible while focused or filtering)
+            .when(show_filter_bar, |el| {
+                el.child(
+                    div()
+                        .id("sidebar-filter-bar")
+                        .pl(px(10.0))
+                        .pr(px(4.0))
+                        .pt(px(4.0))
+                        .pb(px(2.0))
+                        .child(
                             div()
+                                .h(px(28.0))
                                 .px(px(8.0))
-                                .pt(px(2.0))
-                                .pb(px(4.0))
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(t.blocked))
-                                .child(format!(
-                                    "{} · {}",
-                                    lang.pick("NEEDS YOU", "等待处理"),
-                                    attentions.len()
-                                )),
-                        )
-                        .children(attentions.into_iter().map(|(hid, sid, wid, bid, host_lbl, meta)| {
-                            let is_err = meta.top_status().map(|s| s.state.as_str()) == Some("error");
-                            let accent = if is_err { t.error } else { t.blocked };
-                            let prog = program_name(Some(&meta));
-                            let title = block_title(Some(&meta));
-                            div()
-                                .id(SharedString::from(format!("attn-{hid}-{bid}")))
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .mb(px(4.0))
-                                .rounded(px(11.0))
-                                .bg(rgba((accent << 8) | 0x1E))
+                                .rounded(px(8.0))
+                                .bg(rgb(t.pane_bg))
                                 .border_1()
-                                .border_color(rgba((accent << 8) | 0x48))
-                                .cursor_pointer()
+                                .border_color(rgb(if filter_focused || has_filter_query {
+                                    t.accent
+                                } else {
+                                    t.border_subtle
+                                }))
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.focus_pane(hid.clone(), sid.clone(), wid.clone(), bid.clone(), cx);
-                                }))
-                                .child(program_badge(&prog, &t))
+                                .gap(px(6.0))
+                                .child(icon_search(
+                                    if filter_focused || has_filter_query {
+                                        t.accent
+                                    } else {
+                                        t.text_faint
+                                    },
+                                    12.0,
+                                ))
                                 .child(
                                     div()
                                         .flex_1()
-                                        .overflow_hidden()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(t.text))
-                                                .truncate()
-                                                .child(title),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(t.text_dim))
-                                                .truncate()
-                                                .child(host_lbl),
-                                        ),
+                                        .min_w(px(0.0))
+                                        .child(self.sidebar_filter_input.clone()),
                                 )
-                        }))
-                    })
-                    .children(snapshots.into_iter().enumerate().map(|(idx, host)| {
-                        let hid = host.config.id.clone();
-                        let is_local = host.config.url.starts_with("local://");
-                        let icon_color = match host.status {
-                            ConnStatus::Offline => t.blocked,
-                            ConnStatus::Connecting => t.text_faint,
-                            ConnStatus::Online => t.text_dim,
-                        };
-                        let host_icon_el: AnyElement = match host.status {
-                            ConnStatus::Offline => icon_alert(icon_color, 13.0).into_any_element(),
-                            _ if is_local => icon_laptop(icon_color, 13.0).into_any_element(),
-                            _ => icon_globe(icon_color, 13.0).into_any_element(),
-                        };
-                        let host_lbl_tip = host.config.label.clone();
-                        let session_ids: Vec<String> = host.sessions.iter().map(|s| s.session_id.clone()).collect();
-                        let is_collapsed = self.collapsed_hosts.contains(&hid);
-                        let is_collapsing = self.collapsing_hosts.contains(&hid);
-                        let expand_gen = self.host_expand_gen.get(&hid).copied().unwrap_or(0);
-                        let collapsed_session_count = host.sessions.len();
-                        let sessions_to_show: Vec<SessionSummary> = if is_collapsed && !is_collapsing {
-                            Vec::new()
-                        } else {
-                            host.sessions.clone()
-                        };
-                        let host_group = SharedString::from(format!("host-hdr-{hid}"));
-                        let hid_toggle = hid.clone();
-                        let hid_end_chk = hid.clone();
-                        let hid_end_drop = hid.clone();
-                        let est_list_h = ((host.sessions.len().max(1) as f32) * 38.0 + 12.0).max(44.0);
-                        let session_rows_el = div()
-                            .flex()
-                            .flex_col()
-                            .when(!is_collapsed && host.sessions.is_empty() && host.status != ConnStatus::Online, |el| {
-                                let msg = host
-                                    .error
-                                    .clone()
-                                    .unwrap_or_else(|| lang.pick("Connecting…", "正在连接…").to_string());
-                                el.child(
-                                    div()
-                                        .px(px(10.0))
-                                        .py(px(3.0))
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(if host.status == ConnStatus::Offline { t.blocked } else { t.text_faint }))
-                                        .truncate()
-                                        .child(msg),
-                                )
-                            })
-                            // Modern Rex-style pill rows for Sessions
-                            .children(sessions_to_show.into_iter().map(|session| {
-                                let sid = session.session_id.clone();
-                                let is_sel = selected_hid.as_deref() == Some(hid.as_str())
-                                    && selected_sid.as_deref() == Some(sid.as_str());
-                                let view = host.views.get(&sid);
-                                let win_count = view.map(|v| v.windows.len()).unwrap_or(0);
-                                let metas: Vec<&BlockMeta> = view
-                                    .map(|v| {
-                                        v.windows
-                                            .iter()
-                                            .flat_map(|w| w.terminal_blocks())
-                                            .filter_map(|b| host.blocks.get(&b.block_id))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                let top_state = metas
-                                    .iter()
-                                    .filter_map(|m| m.top_status())
-                                    .max_by_key(|s| status_rank(&s.state))
-                                    .map(|s| s.state.clone());
-                                let active_wid_for_session = if is_sel {
-                                    self.selected_window_id.as_deref()
-                                } else {
-                                    view.and_then(|v| v.active_window_id.as_deref())
-                                };
-                                let mut session_icon_candidates: Vec<SessionIconCandidate> = Vec::new();
-                                let mut session_any_working = false;
-                                let mut session_has_unseen = false;
-                                if let Some(v) = view {
-                                    for w in &v.windows {
-                                        let win_is_active = active_wid_for_session
-                                            .map(|aid| aid == w.window_id)
-                                            .unwrap_or(false);
-                                        let win_focused_bid = if is_sel && win_is_active {
-                                            self.focused_block_id
-                                                .as_deref()
-                                                .or(w.focused_block_id.as_deref())
-                                        } else {
-                                            w.focused_block_id.as_deref()
-                                        };
-                                        let blocks = w.terminal_blocks();
-                                        let single = blocks.len() == 1;
-                                        for b in blocks {
-                                            let meta = host.blocks.get(&b.block_id);
-                                            let mut block_unseen = false;
-                                            if let Some(m) = meta {
-                                                if m.top_status().map(|s| s.state.as_str()) == Some("working") {
-                                                    session_any_working = true;
-                                                }
-                                                let viewing_this = is_sel
-                                                    && win_is_active
-                                                    && self.focused_block_id.as_deref() == Some(b.block_id.as_str());
-                                                if m.unseen && !viewing_this {
-                                                    session_has_unseen = true;
-                                                    block_unseen = true;
-                                                }
-                                            }
-                                            let st = meta.and_then(|m| m.primary_status());
-                                            let status_priority = match st.map(|s| s.state.as_str()) {
-                                                Some("blocked") => 5,
-                                                Some("error") => 4,
-                                                Some("working") => 3,
-                                                _ if block_unseen => 2,
-                                                Some("done" | "idle") => 1,
-                                                _ => 0,
-                                            };
-                                            let last_activity_ms = meta
-                                                .map(|m| m.status_updated_ms().max(m.last_activity_ms))
-                                                .unwrap_or(0);
-                                            let is_active = win_is_active
-                                                && (single || win_focused_bid == Some(b.block_id.as_str()));
-                                            session_icon_candidates.push(SessionIconCandidate {
-                                                program: program_name(meta),
-                                                status_priority,
-                                                last_activity_ms,
-                                                is_active,
-                                            });
-                                        }
-                                    }
-                                }
-                                let session_icon_badge =
-                                    resolve_icon_status_kind(top_state.as_deref(), session_has_unseen);
-                                let sel_pill_bg = if t.dark { t.sidebar_active } else { t.tab_active_bg };
-                                let label = if session.label.trim().is_empty() {
-                                    "Default".to_string()
-                                } else {
-                                    session.label.clone()
-                                };
-                                let subtitle = {
-                                    let progs: Vec<String> = metas
-                                        .iter()
-                                        .map(|m| display_program(Some(m)))
-                                        .filter(|s| !s.is_empty())
-                                        .take(2)
-                                        .collect();
-                                    if !progs.is_empty() {
-                                        progs.join(" · ")
-                                    } else {
-                                        metas
-                                            .first()
-                                            .and_then(|m| pretty_path(m.pwd.as_deref()))
-                                            .unwrap_or_default()
-                                    }
-                                };
-
-                                let drag_payload = DragSession {
-                                    host_id: hid.clone(),
-                                    session_id: sid.clone(),
-                                    label: label.clone(),
-                                };
-                                let hid_click = hid.clone();
-                                let sid_click = sid.clone();
-                                let hid_ctx = hid.clone();
-                                let sid_ctx = sid.clone();
-                                let lbl_ctx = label.clone();
-                                let hid_drop = hid.clone();
-                                let sid_drop = sid.clone();
-                                let sids_drop = session_ids.clone();
-                                let sids_chk = session_ids.clone();
-                                let hid_check = hid.clone();
-                                let sid_check = sid.clone();
-                                let ctx_git_repo: Option<(String, String)> = host
-                                    .session_git_repos(&sid)
-                                    .first()
-                                    .map(|r| (r.repo_root.clone(), r.repo_name.clone()));
-                                let is_entering = self.entering_sessions.contains(&(hid.clone(), sid.clone()));
-                                let drag_sub = lang.pick("Drop to reorder session", "拖动以调整会话顺序");
-
-                                let row = div()
-                                    .id(SharedString::from(format!("sess-{hid}-{sid}")))
-                                    .h(px(32.0))
-                                    .my(px(2.0))
-                                    .px(px(10.0))
-                                    .rounded(px(999.0))
-                                    .border_1()
-                                    .when(is_sel, |el| {
-                                        el.bg(rgb(sel_pill_bg))
-                                            .border_color(rgb(t.border_subtle))
-                                            .shadow_xs()
-                                    })
-                                    .when(!is_sel, |el| {
-                                        el.border_color(rgba(0x00000000))
-                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                    })
-                                    .when(!subtitle.is_empty(), |el| {
-                                        el.tooltip(hover_tooltip(subtitle, None, t))
-                                    })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .on_drag(drag_payload, move |drag, _, _, cx| {
-                                        cx.new(|_| DragGhostView {
-                                            title: drag.label.clone().into(),
-                                            subtitle: drag_sub.into(),
-                                            program: None,
-                                            theme: t,
-                                        })
-                                    })
-                                    .drag_over::<DragSession>(move |style, drag, _, _| {
-                                        if drag.host_id == hid_check && drag.session_id != sid_check {
-                                            if should_insert_after(&sids_chk, &drag.session_id, &sid_check) {
-                                                style.border_b_2().border_color(rgb(t.accent))
-                                            } else {
-                                                style.border_t_2().border_color(rgb(t.accent))
-                                            }
-                                        } else {
-                                            style
-                                        }
-                                    })
-                                    .on_drop(cx.listener(move |this, drag: &DragSession, _, _| {
-                                        if drag.host_id != hid_drop || drag.session_id == sid_drop {
-                                            return;
-                                        }
-                                        if let Some(before) = compute_smart_reorder_before(&sids_drop, &drag.session_id, &sid_drop) {
-                                            this.backend.send(HostCommand::MoveSession {
-                                                host_id: hid_drop.clone(),
-                                                session_id: drag.session_id.clone(),
-                                                before_session_id: before,
-                                            });
-                                        }
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_context_menu(
-                                                ev.position,
-                                                ContextMenuKind::Session {
-                                                    host_id: hid_ctx.clone(),
-                                                    session_id: sid_ctx.clone(),
-                                                    current_label: lbl_ctx.clone(),
-                                                    git_repo: ctx_git_repo.clone(),
-                                                },
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_session(hid_click.clone(), sid_click.clone(), cx);
-                                    }))
-                                    .child(vertical_session_badges(
-                                        &session_icon_candidates,
-                                        &t,
-                                        session_icon_badge,
-                                    ))
-                                    .child(
+                                .when(has_filter_query, |row| {
+                                    row.child(
                                         div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .overflow_hidden()
-                                            .text_size(px(12.5))
-                                            .font_weight(if is_sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                                            .text_color(rgb(if is_sel { t.text } else { t.text_dim }))
-                                            .truncate()
-                                            .child(label),
-                                    )
-                                    .when(session_any_working, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .w(px(16.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(t.working))
-                                                .child("···")
-                                                .with_animation(
-                                                    SharedString::from(format!("work-pulse-{hid}-{sid}")),
-                                                    Animation::new(Duration::from_millis(1200)).repeat(),
-                                                    |el, delta| {
-                                                        let alpha = 0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
-                                                        el.opacity(alpha)
-                                                    },
-                                                ),
-                                        )
-                                    })
-                                    .when(win_count > 0, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .min_w(px(24.0))
-                                                .h(px(18.0))
-                                                .px(px(5.0))
-                                                .rounded(px(99.0))
-                                                .bg(rgb(if is_sel { t.sidebar_bg } else { t.sidebar_hover }))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(10.0))
-                                                .text_color(rgb(t.text_faint))
-                                                .child(format!("{win_count}")),
-                                        )
-                                    });
-
-                                if is_entering {
-                                    div()
-                                        .overflow_hidden()
-                                        .child(row)
-                                        .with_animation(
-                                            SharedString::from(format!("sess-in-{hid}-{sid}")),
-                                            Animation::new(Duration::from_millis(200)).with_easing(ease_out_quint()),
-                                            |el, d| el.max_h(px(36.0 * d)).opacity(d),
-                                        )
-                                        .into_any_element()
-                                } else {
-                                    row.into_any_element()
-                                }
-                            }))
-                            // Smoothly collapsing ghost rows for recently removed sessions
-                            .when(!is_collapsed && !is_collapsing, |el| {
-                                el.children(
-                                    self.exiting_sessions
-                                        .iter()
-                                        .filter(|e| e.host_id == hid)
-                                        .cloned()
-                                        .map(|ex| {
-                                            div()
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .h(px(32.0))
-                                                        .my(px(2.0))
-                                                        .px(px(10.0))
-                                                        .rounded(px(999.0))
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(8.0))
-                                                        .child(program_badge("", &t))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.5))
-                                                                .text_color(rgb(t.text_dim))
-                                                                .truncate()
-                                                                .child(ex.label),
-                                                        ),
-                                                )
-                                                .with_animation(
-                                                    SharedString::from(format!("sess-out-{}-{}", ex.host_id, ex.session_id)),
-                                                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                                                    |el, d| el.max_h(px(36.0 * (1.0 - d))).opacity(1.0 - d),
-                                                )
-                                        }),
-                                )
-                            })
-                            // Trailing drop zone so a session can always be dragged directly to the very end
-                            .when(host.sessions.len() > 1, |el| {
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("sess-end-{hid}")))
-                                        .h(px(3.0))
-                                        .w_full()
-                                        .rounded(px(2.0))
-                                        .drag_over::<DragSession>(move |style, drag, _, _| {
-                                            if drag.host_id == hid_end_chk {
-                                                style.border_t_2().border_color(rgb(t.accent))
-                                            } else {
-                                                style
-                                            }
-                                        })
-                                        .on_drop(cx.listener(move |this, drag: &DragSession, _, _| {
-                                            if drag.host_id == hid_end_drop {
-                                                this.backend.send(HostCommand::MoveSession {
-                                                    host_id: hid_end_drop.clone(),
-                                                    session_id: drag.session_id.clone(),
-                                                    before_session_id: None,
-                                                });
-                                            }
-                                        })),
-                                )
-                            });
-
-                        let animated_sessions: Option<AnyElement> = if is_collapsed && !is_collapsing {
-                            None
-                        } else if is_collapsing {
-                            Some(
-                                div()
-                                    .overflow_hidden()
-                                    .child(session_rows_el)
-                                    .with_animation(
-                                        SharedString::from(format!("host-collapse-{hid}-{expand_gen}")),
-                                        Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
-                                        move |el, d| el.max_h(px(est_list_h * (1.0 - d))).opacity(1.0 - d),
-                                    )
-                                    .into_any_element(),
-                            )
-                        } else if expand_gen > 0 {
-                            Some(
-                                div()
-                                    .overflow_hidden()
-                                    .child(session_rows_el)
-                                    .with_animation(
-                                        SharedString::from(format!("host-expand-{hid}-{expand_gen}")),
-                                        Animation::new(Duration::from_millis(210)).with_easing(ease_out_quint()),
-                                        move |el, d| el.max_h(px(est_list_h * d)).opacity(d),
-                                    )
-                                    .into_any_element(),
-                            )
-                        } else {
-                            Some(session_rows_el.into_any_element())
-                        };
-
-                        div()
-                            .flex()
-                            .flex_col()
-                            .when(idx > 0, |el| el.mt(px(5.0)))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("host-row-{hid}")))
-                                    .group(host_group.clone())
-                                    .h(px(26.0))
-                                    .pl(px(11.0))
-                                    .pr(px(8.0))
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_host_collapsed(hid_toggle.clone(), cx);
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .overflow_hidden()
-                                            .child(
-                                                div()
-                                                    .w(px(28.0))
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(host_icon_el),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(t.text_dim))
-                                                    .truncate()
-                                                    .child(host.config.label.clone()),
-                                            )
-                                            .when(host.config.backend == HostBackend::HerdrCore, |el| {
-                                                el.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px(px(5.0))
-                                                        .py(px(0.5))
-                                                        .rounded(px(4.0))
-                                                        .bg(rgb(t.sidebar_hover))
-                                                        .text_size(px(9.5))
-                                                        .text_color(rgb(t.accent))
-                                                        .child("hc"),
-                                                )
-                                            })
-                                            .when((is_collapsed || is_collapsing) && collapsed_session_count > 0, |el| {
-                                                el.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px(px(5.0))
-                                                        .py(px(0.5))
-                                                        .rounded(px(99.0))
-                                                        .bg(rgb(t.sidebar_hover))
-                                                        .text_size(px(9.5))
-                                                        .text_color(rgb(t.text_faint))
-                                                        .child(format!("{collapsed_session_count}")),
-                                                )
-                                            }),
-                                    )
-                                    .child({
-                                        let hid_btn = hid.clone();
-                                        let is_online = host.status == ConnStatus::Online;
-                                        let tip_text = if is_online {
-                                            format!(
-                                                "{} ({host_lbl_tip})",
-                                                lang.pick("New Session", "新建会话")
-                                            )
-                                        } else {
-                                            format!(
-                                                "{} ({host_lbl_tip})",
-                                                lang.pick("Reconnect", "重新连接")
-                                            )
-                                        };
-                                        div()
-                                            .id(SharedString::from(format!("host-act-{hid}")))
+                                            .id("sidebar-filter-clear")
                                             .flex_shrink_0()
-                                            .w(px(22.0))
-                                            .h(px(22.0))
-                                            .rounded(px(6.0))
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded(px(999.0))
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .when(is_online, |el| {
-                                                el.opacity(0.0)
-                                                    .group_hover(host_group.clone(), |s| s.opacity(1.0))
-                                            })
-                                            .hover(move |s| s.bg(rgb(t.sidebar_active)))
-                                            .tooltip(hover_tooltip(tip_text, None, t))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
-                                                if is_online {
-                                                    this.expand_host(hid_btn.clone(), cx);
-                                                    this.pending_focus_new_session = Some(hid_btn.clone());
-                                                    this.backend.send(HostCommand::NewSession {
-                                                        host_id: hid_btn.clone(),
-                                                        label: None,
-                                                    });
-                                                } else {
-                                                    this.backend.send(HostCommand::Reconnect {
-                                                        host_id: hid_btn.clone(),
-                                                    });
-                                                }
-                                            }))
-                                            .child(if is_online {
-                                                icon_plus(t.text_faint, 13.0).into_any_element()
-                                            } else {
-                                                icon_refresh(t.text_faint, 12.5).into_any_element()
                                             })
-                                    }),
-                            )
-                            .when_some(animated_sessions, |el, s| el.child(s))
-                    })),
-            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_sidebar_filter(cx);
+                                            }))
+                                            .child(icon_close(t.text_dim, 9.5)),
+                                    )
+                                }),
+                        ),
+                )
+            })
             // Bottom bar matching Rex.app: bottom-left Settings icon, bottom-right Sync & Hosts (globe) icons!
             .child(
                 div()
@@ -11863,32 +12269,14 @@ impl WorkspaceView {
             )
     }
 
-    // ---- Top-Left Eye Popover: Complete Pane & Agent Activity (Status-First, Recency-Second) ----
+    // ---- Top-Left Eye Popover & Pinned Sidebar: Complete Pane & Agent Activity ----
 
-    fn render_waiting_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn collect_activity_sections(
+        &self,
+        query: &str,
+        lang: Lang,
+    ) -> (Vec<(&'static str, u32, Vec<ActivityItem>)>, usize, usize) {
         let t = self.theme;
-        let lang = self.lang();
-        let zh = lang == Lang::Zh;
-        let now_ms = now_epoch_ms();
-
-        struct ActivityItem {
-            host_id: String,
-            session_id: String,
-            window_id: String,
-            block_id: String,
-            host_label: String,
-            session_label: String,
-            tab_label: String,
-            title: String,
-            detail: String,
-            program: String,
-            state: String,
-            /// Primary status priority: 5=blocked, 4=error, 3=working, 2=done, 1=idle-agent, 0=terminal
-            status_priority: u8,
-            /// Secondary sort key: most recent activity timestamp (ms since epoch)
-            last_activity_ms: u64,
-        }
-
         let mut tier_waiting: Vec<ActivityItem> = Vec::new();
         let mut tier_working: Vec<ActivityItem> = Vec::new();
         let mut tier_done: Vec<ActivityItem> = Vec::new();
@@ -11904,23 +12292,18 @@ impl WorkspaceView {
                 } else {
                     s.label.clone()
                 };
-                let Some(v) = h.views.get(&s.session_id) else { continue };
+                let Some(v) = h.views.get(&s.session_id) else {
+                    continue;
+                };
                 for w in &v.windows {
-                    let rep_meta = representative_block(w, &h.blocks).and_then(|id| h.blocks.get(&id));
+                    let rep_meta =
+                        representative_block(w, &h.blocks).and_then(|id| h.blocks.get(&id));
                     let tab_label = window_title(w, rep_meta);
                     for b in w.terminal_blocks() {
                         let m = h.blocks.get(&b.block_id);
                         let any_st = m.and_then(|meta| meta.primary_status());
-                        let state_str = any_st
-                            .map(|st| st.state.as_str())
-                            .unwrap_or("terminal");
+                        let state_str = any_st.map(|st| st.state.as_str()).unwrap_or("terminal");
 
-                        // Match Rex Activity Overview grouping:
-                        // - Waiting: blocked (5) / error (4)
-                        // - Working: working (3)
-                        // - Done: both `done` and `idle` program_status records (2), sorted together
-                        //   strictly by `updated_at` descending!
-                        // - Other/Terminals: panes with no program_status record (0)
                         let (priority, reason) = match (state_str, any_st.and_then(|s| s.kind.as_deref())) {
                             ("blocked", Some("permission")) => (5u8, lang.pick("Waiting for permission", "等待授权")),
                             ("blocked", Some("question")) => (5u8, lang.pick("Waiting for answer", "等待回答")),
@@ -11970,49 +12353,41 @@ impl WorkspaceView {
             }
         }
 
-        let query_tokens: Vec<String> = self
-            .waiting_query
+        let query_tokens: Vec<String> = query
             .split_whitespace()
             .map(|tok| tok.to_ascii_lowercase())
             .filter(|tok| !tok.is_empty())
             .collect();
-        let has_query = !query_tokens.is_empty();
-
-        let matches_waiting_query = |item: &ActivityItem| -> bool {
-            if query_tokens.is_empty() {
-                return true;
-            }
-            let status_aliases = match item.state.as_str() {
-                "blocked" => "blocked waiting permission 等待",
-                "error" => "error failed 错误 失败",
-                "working" => "working running active 运行中 工作中",
-                "done" => "done finished 已完成 完成",
-                "idle" => "idle 空闲",
-                _ => "terminal shell 终端",
+        if !query_tokens.is_empty() {
+            let matches_query = |item: &ActivityItem| -> bool {
+                let status_aliases = match item.state.as_str() {
+                    "blocked" => "blocked waiting permission 等待",
+                    "error" => "error failed 错误 失败",
+                    "working" => "working running active 运行中 工作中",
+                    "done" => "done finished 已完成 完成",
+                    "idle" => "idle 空闲",
+                    _ => "terminal shell 终端",
+                };
+                let hay = format!(
+                    "{} {} {} {} {} {} {} {}",
+                    item.program,
+                    item.title,
+                    item.detail,
+                    item.host_label,
+                    item.session_label,
+                    item.tab_label,
+                    item.state,
+                    status_aliases
+                )
+                .to_ascii_lowercase();
+                query_tokens.iter().all(|tok| hay.contains(tok.as_str()))
             };
-            let hay = format!(
-                "{} {} {} {} {} {} {} {}",
-                item.program,
-                item.title,
-                item.detail,
-                item.host_label,
-                item.session_label,
-                item.tab_label,
-                item.state,
-                status_aliases
-            )
-            .to_ascii_lowercase();
-            query_tokens.iter().all(|tok| hay.contains(tok.as_str()))
-        };
-
-        if has_query {
-            tier_waiting.retain(&matches_waiting_query);
-            tier_working.retain(&matches_waiting_query);
-            tier_done.retain(&matches_waiting_query);
-            tier_idle.retain(&matches_waiting_query);
+            tier_waiting.retain(&matches_query);
+            tier_working.retain(&matches_query);
+            tier_done.retain(&matches_query);
+            tier_idle.retain(&matches_query);
         }
 
-        // Primary sort: status priority descending; Secondary sort: most recent activity descending!
         let sort_items = |list: &mut Vec<ActivityItem>| {
             list.sort_by(|a, b| {
                 b.status_priority
@@ -12029,6 +12404,777 @@ impl WorkspaceView {
 
         let waiting_count = tier_waiting.len();
         let total_count = waiting_count + tier_working.len() + tier_done.len() + tier_idle.len();
+
+        let sections: Vec<(&'static str, u32, Vec<ActivityItem>)> = [
+            (lang.pick("WAITING FOR YOU", "等待处理"), t.blocked, tier_waiting),
+            (lang.pick("WORKING", "运行中"), t.working, tier_working),
+            (lang.pick("DONE", "已完成"), t.online, tier_done),
+            (lang.pick("IDLE & TERMINALS", "空闲与终端"), t.text_faint, tier_idle),
+        ]
+        .into_iter()
+        .filter(|(_, _, items)| !items.is_empty())
+        .collect();
+
+        (sections, waiting_count, total_count)
+    }
+
+    fn collect_git_groups(&self, query: &str) -> (Vec<GitRepoGroup>, usize, usize) {
+        let active_wt_key: Option<(String, String)> =
+            self.selected_host_id.as_deref().and_then(|hid| {
+                let bid = self.focused_block_id.as_deref()?;
+                let h = self.snapshots.iter().find(|h| h.config.id == hid)?;
+                let pwd = h.blocks.get(bid)?.pwd.as_deref()?;
+                let (_, wt) = h.worktree_for_cwd(pwd)?;
+                Some((hid.to_string(), crate::git::normalize_path_key(&wt.path)))
+            });
+
+        let query_tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let has_query = !query_tokens.is_empty();
+
+        let mut groups: Vec<GitRepoGroup> = Vec::new();
+        for h in &self.snapshots {
+            if h.status != ConnStatus::Online || h.git_repos.is_empty() {
+                continue;
+            }
+            let mut repos: Vec<&crate::git::GitRepoWorktrees> = h.git_repos.values().collect();
+            repos.sort_by(|a, b| {
+                a.repo_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.repo_name.to_ascii_lowercase())
+            });
+
+            for repo in repos {
+                let repo_key = crate::git::normalize_path_key(&repo.repo_root);
+                let mut repo_session_id: Option<String> = None;
+                for s in &h.sessions {
+                    if h.session_git_repos(&s.session_id)
+                        .iter()
+                        .any(|r| crate::git::normalize_path_key(&r.repo_root) == repo_key)
+                    {
+                        repo_session_id = Some(s.session_id.clone());
+                        break;
+                    }
+                }
+                let fallback_sid = repo_session_id
+                    .clone()
+                    .or_else(|| h.sessions.first().map(|s| s.session_id.clone()));
+
+                let mut wt_items: Vec<GitWorktreeRow> = Vec::new();
+                for wt in &repo.worktrees {
+                    let wt_norm = crate::git::normalize_path_key(&wt.path);
+                    let mut matched_sid = fallback_sid.clone().unwrap_or_default();
+                    let mut matched_slabel = String::new();
+                    let mut matched_wid: Option<String> = None;
+                    let mut tab_count = 0usize;
+
+                    for s in &h.sessions {
+                        let wins = h.session_tabs_in_worktree(&s.session_id, &wt.path);
+                        if !wins.is_empty() {
+                            if matched_wid.is_none() {
+                                matched_sid = s.session_id.clone();
+                                matched_slabel = if s.label.trim().is_empty() {
+                                    "Default".to_string()
+                                } else {
+                                    s.label.clone()
+                                };
+                                matched_wid = wins.first().cloned();
+                            }
+                            tab_count += wins.len();
+                        }
+                    }
+
+                    if has_query {
+                        let hay = format!(
+                            "{} {} {} {} {} {}",
+                            h.config.label,
+                            repo.repo_name,
+                            wt.dir_name,
+                            wt.branch,
+                            wt.path,
+                            matched_slabel
+                        )
+                        .to_ascii_lowercase();
+                        if !query_tokens.iter().all(|tok| hay.contains(tok.as_str())) {
+                            continue;
+                        }
+                    }
+
+                    let is_active = active_wt_key
+                        .as_ref()
+                        .is_some_and(|(ah, ap)| ah == &h.config.id && ap == &wt_norm);
+                    wt_items.push(GitWorktreeRow {
+                        path: wt.path.clone(),
+                        dir_name: wt.dir_name.clone(),
+                        branch: wt.branch.clone(),
+                        is_main: wt.is_main,
+                        is_active,
+                        session_id: matched_sid,
+                        session_label: matched_slabel,
+                        tab_window_id: matched_wid,
+                        tab_count,
+                    });
+                }
+
+                if !wt_items.is_empty() {
+                    groups.push(GitRepoGroup {
+                        host_id: h.config.id.clone(),
+                        host_label: h.config.label.clone(),
+                        default_session_id: fallback_sid,
+                        repo_root: repo.repo_root.clone(),
+                        repo_name: repo.repo_name.clone(),
+                        worktrees: wt_items,
+                    });
+                }
+            }
+        }
+
+        let repo_count = groups.len();
+        let wt_count: usize = groups.iter().map(|g| g.worktrees.len()).sum();
+        (groups, repo_count, wt_count)
+    }
+
+    fn render_pinned_waiting_sidebar(
+        &self,
+        filter_query: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let zh = lang == Lang::Zh;
+        let now_ms = now_epoch_ms();
+        let has_query = !filter_query.trim().is_empty();
+        let (sections, waiting_count, total_count) = self.collect_activity_sections(filter_query, lang);
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // Compact pinned header with unpin toggle
+            .child(
+                div()
+                    .pl(px(12.0))
+                    .pr(px(4.0))
+                    .pt(px(2.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .truncate()
+                                    .child(lang.pick("Activity", "全部状态")),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(0.5))
+                                    .rounded(px(99.0))
+                                    .bg(rgb(t.sidebar_hover))
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(if waiting_count > 0 { t.blocked } else { t.text_faint }))
+                                    .child(if waiting_count > 0 {
+                                        format!("{waiting_count}/{total_count}")
+                                    } else {
+                                        format!("{total_count}")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("pinned-waiting-unpin")
+                            .flex_shrink_0()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(t.accent_soft))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgba((t.accent << 8) | if t.dark { 0x42 } else { 0x2E })))
+                            .tooltip(hover_tooltip(
+                                lang.pick("Unpin (back to Sessions)", "取消固定（返回会话列表）"),
+                                None,
+                                t,
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| this.unpin_sidebar_panel(cx)))
+                            .child(icon_pin(t.accent, 11.5)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-pinned-waiting-scroll")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .pl(px(8.0))
+                    .pr(px(2.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .when(sections.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .py(px(24.0))
+                                .px(px(10.0))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.text_dim))
+                                        .child(if has_query {
+                                            lang.pick("No matching panes", "没有匹配的窗格")
+                                        } else {
+                                            lang.pick("No active panes", "暂无活跃窗格")
+                                        }),
+                                ),
+                        )
+                    })
+                    .children(sections.into_iter().enumerate().map(|(sec_idx, (title, color, items))| {
+                        let count = items.len();
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .when(sec_idx > 0, |el| {
+                                el.mt(px(5.0))
+                                    .pt(px(6.0))
+                                    .border_t_1()
+                                    .border_color(rgb(t.border_subtle))
+                            })
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(color))
+                                    .child(format!("{title} ({count})")),
+                            )
+                            .children(items.into_iter().map(|item| {
+                                let hid = item.host_id;
+                                let sid = item.session_id;
+                                let wid = item.window_id;
+                                let bid = item.block_id;
+                                let is_focused = self.selected_host_id.as_deref() == Some(hid.as_str())
+                                    && self.focused_block_id.as_deref() == Some(bid.as_str());
+                                let dot_color = match item.state.as_str() {
+                                    "blocked" => t.blocked,
+                                    "error" => t.error,
+                                    "working" => t.working,
+                                    "done" => t.online,
+                                    "idle" => t.text_dim,
+                                    _ => t.text_faint,
+                                };
+                                let rel_time = format_relative_time(item.last_activity_ms, now_ms, zh);
+                                let sub = if !item.detail.is_empty() {
+                                    format!("{} · {}", item.host_label, item.detail)
+                                } else {
+                                    format!("{} · {}", item.host_label, item.session_label)
+                                };
+                                let sub_color = if matches!(item.state.as_str(), "blocked" | "error" | "working") {
+                                    dot_color
+                                } else {
+                                    t.text_faint
+                                };
+                                div()
+                                    .id(SharedString::from(format!("pin-wait-{hid}-{bid}")))
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .px(px(7.0))
+                                    .py(px(5.5))
+                                    .rounded(px(8.0))
+                                    .when(is_focused, |el| {
+                                        el.bg(rgb(if t.dark { t.sidebar_active } else { t.tab_active_bg }))
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.focus_pane(
+                                            hid.clone(),
+                                            sid.clone(),
+                                            wid.clone(),
+                                            bid.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(program_badge(&item.program, &t))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(if is_focused {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(rgb(t.text))
+                                                    .truncate()
+                                                    .child(item.title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(sub_color))
+                                                    .truncate()
+                                                    .child(sub),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .flex_col()
+                                            .items_end()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(rgb(dot_color)),
+                                            )
+                                            .when(!rel_time.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(9.0))
+                                                        .text_color(rgb(t.text_faint))
+                                                        .child(rel_time),
+                                                )
+                                            }),
+                                    )
+                            }))
+                    })),
+            )
+    }
+
+    fn render_pinned_git_sidebar(
+        &self,
+        filter_query: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let has_query = !filter_query.trim().is_empty();
+        let (groups, repo_count, _wt_count) = self.collect_git_groups(filter_query);
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // Compact pinned header with unpin toggle
+            .child(
+                div()
+                    .pl(px(12.0))
+                    .pr(px(4.0))
+                    .pt(px(2.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .truncate()
+                                    .child(lang.pick("Git Projects", "Git 工程")),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(0.5))
+                                    .rounded(px(99.0))
+                                    .bg(rgb(t.sidebar_hover))
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(t.text_faint))
+                                    .child(format!("{repo_count}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("pinned-git-unpin")
+                            .flex_shrink_0()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(t.accent_soft))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgba((t.accent << 8) | if t.dark { 0x42 } else { 0x2E })))
+                            .tooltip(hover_tooltip(
+                                lang.pick("Unpin (back to Sessions)", "取消固定（返回会话列表）"),
+                                None,
+                                t,
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| this.unpin_sidebar_panel(cx)))
+                            .child(icon_pin(t.accent, 11.5)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-pinned-git-scroll")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .pl(px(8.0))
+                    .pr(px(2.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .when(groups.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .py(px(24.0))
+                                .px(px(10.0))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.text_dim))
+                                        .child(if has_query {
+                                            lang.pick("No matching repos", "没有匹配的 Git 工程")
+                                        } else {
+                                            lang.pick("No Git repos detected", "暂未检测到 Git 工程")
+                                        }),
+                                ),
+                        )
+                    })
+                    .children(groups.into_iter().enumerate().map(|(g_idx, group)| {
+                        let hid_new = group.host_id.clone();
+                        let sid_new = group.default_session_id.clone();
+                        let root_new = group.repo_root.clone();
+                        let name_new = group.repo_name.clone();
+                        let hid_ref = group.host_id.clone();
+                        let root_ref = group.repo_root.clone();
+                        let repo_group_id = SharedString::from(format!("pin-git-repo-{g_idx}"));
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .when(g_idx > 0, |el| {
+                                el.mt(px(3.0))
+                                    .pt(px(6.0))
+                                    .border_t_1()
+                                    .border_color(rgb(t.border_subtle))
+                            })
+                            .child(
+                                div()
+                                    .group(repo_group_id.clone())
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(t.text))
+                                                    .truncate()
+                                                    .child(group.repo_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(4.0))
+                                                    .py(px(0.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(t.sidebar_hover))
+                                                    .text_size(px(9.0))
+                                                    .text_color(rgb(t.text_faint))
+                                                    .child(group.host_label.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!("pin-git-ref-{g_idx}")))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                    .tooltip(hover_tooltip(
+                                                        lang.pick("Refresh Worktrees", "刷新 Worktree"),
+                                                        None,
+                                                        t,
+                                                    ))
+                                                    .on_click(cx.listener(move |this, _, _, _| {
+                                                        this.backend.send(HostCommand::RefreshWorktrees {
+                                                            host_id: hid_ref.clone(),
+                                                            cwd: root_ref.clone(),
+                                                        });
+                                                    }))
+                                                    .child(icon_refresh(t.text_dim, 10.5)),
+                                            )
+                                            .when_some(sid_new, |el, sid_for_new| {
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("pin-git-add-{g_idx}")))
+                                                        .w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .rounded(px(5.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                        .tooltip(hover_tooltip(
+                                                            lang.pick("New Worktree…", "新建 Worktree…"),
+                                                            None,
+                                                            t,
+                                                        ))
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.open_create_worktree_modal(
+                                                                hid_new.clone(),
+                                                                sid_for_new.clone(),
+                                                                root_new.clone(),
+                                                                name_new.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(icon_plus(t.text_dim, 11.0)),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .children(group.worktrees.into_iter().enumerate().map(|(w_idx, wt)| {
+                                let hid_click = group.host_id.clone();
+                                let sid_click = wt.session_id.clone();
+                                let wid_click = wt.tab_window_id.clone();
+                                let path_click = wt.path.clone();
+                                let hid_del = group.host_id.clone();
+                                let sid_del = wt.session_id.clone();
+                                let root_del = group.repo_root.clone();
+                                let path_del = wt.path.clone();
+                                let dir_del = wt.dir_name.clone();
+                                let branch_del = wt.branch.clone();
+                                let tab_count = wt.tab_count;
+                                let wt_group = SharedString::from(format!("pin-wt-{g_idx}-{w_idx}"));
+                                let pill_bg: Hsla = if wt.is_active || !wt.is_main {
+                                    rgba((t.accent << 8) | if t.dark { 0x26 } else { 0x1A }).into()
+                                } else {
+                                    rgb(t.sidebar_hover).into()
+                                };
+                                let pill_fg = if wt.is_active || !wt.is_main {
+                                    t.accent
+                                } else {
+                                    t.text_dim
+                                };
+                                let subtitle = if !wt.session_label.is_empty() && tab_count > 0 {
+                                    format!("{} · {tab_count}", wt.session_label)
+                                } else {
+                                    pretty_path(Some(&wt.path)).unwrap_or(wt.path.clone())
+                                };
+                                div()
+                                    .id(SharedString::from(format!("pin-git-wt-{g_idx}-{w_idx}")))
+                                    .group(wt_group.clone())
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .px(px(7.0))
+                                    .py(px(5.0))
+                                    .rounded(px(8.0))
+                                    .when(wt.is_active, |el| {
+                                        el.bg(rgba((t.accent << 8) | if t.dark { 0x1A } else { 0x12 }))
+                                    })
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if sid_click.is_empty() {
+                                            return;
+                                        }
+                                        this.select_session(hid_click.clone(), sid_click.clone(), cx);
+                                        if let Some(ref wid) = wid_click {
+                                            this.select_window(wid.clone(), cx);
+                                        } else {
+                                            this.pending_focus_new_window =
+                                                Some((hid_click.clone(), sid_click.clone()));
+                                            this.backend.send(HostCommand::NewWindowAtCwd {
+                                                host_id: hid_click.clone(),
+                                                session_id: sid_click.clone(),
+                                                cwd: path_click.clone(),
+                                            });
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(icon_git_branch(pill_fg, 11.5))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .text_size(px(11.5))
+                                                            .font_weight(if wt.is_active {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(rgb(t.text))
+                                                            .truncate()
+                                                            .child(wt.dir_name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .max_w(px(92.0))
+                                                            .px(px(4.5))
+                                                            .py(px(0.5))
+                                                            .rounded(px(4.0))
+                                                            .bg(pill_bg)
+                                                            .text_size(px(9.5))
+                                                            .text_color(rgb(pill_fg))
+                                                            .truncate()
+                                                            .child(wt.branch),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(t.text_faint))
+                                                    .truncate()
+                                                    .child(subtitle),
+                                            ),
+                                    )
+                                    .when(!wt.is_main && !sid_del.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!("pin-git-del-{g_idx}-{w_idx}")))
+                                                .flex_shrink_0()
+                                                .w(px(18.0))
+                                                .h(px(18.0))
+                                                .rounded(px(5.0))
+                                                .opacity(0.0)
+                                                .group_hover(wt_group.clone(), |s| s.opacity(1.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgba((t.error << 8) | 0x24)))
+                                                .tooltip(hover_tooltip(
+                                                    lang.pick("Delete Worktree…", "删除 Worktree…"),
+                                                    None,
+                                                    t,
+                                                ))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_delete_worktree_modal(
+                                                        hid_del.clone(),
+                                                        sid_del.clone(),
+                                                        root_del.clone(),
+                                                        path_del.clone(),
+                                                        dir_del.clone(),
+                                                        branch_del.clone(),
+                                                        tab_count,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(icon_close(t.text_faint, 10.0)),
+                                        )
+                                    })
+                            }))
+                    })),
+            )
+    }
+
+    fn render_waiting_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let zh = lang == Lang::Zh;
+        let now_ms = now_epoch_ms();
+        let has_query = !self.waiting_query.trim().is_empty();
+        let (sections, waiting_count, total_count) =
+            self.collect_activity_sections(&self.waiting_query, lang);
 
         let render_row = |item: ActivityItem, t: Theme, cx: &mut Context<Self>| {
             let hid = item.host_id;
@@ -12113,17 +13259,6 @@ impl WorkspaceView {
                 )
         };
 
-        // Non-empty status sections separated by crisp 1px horizontal dividers
-        let sections: Vec<(&'static str, u32, Vec<ActivityItem>)> = [
-            (lang.pick("WAITING FOR YOU", "等待处理"), t.blocked, tier_waiting),
-            (lang.pick("WORKING", "运行中"), t.working, tier_working),
-            (lang.pick("DONE", "已完成"), t.online, tier_done),
-            (lang.pick("IDLE & TERMINALS", "空闲与终端"), t.text_faint, tier_idle),
-        ]
-        .into_iter()
-        .filter(|(_, _, items)| !items.is_empty())
-        .collect();
-
         div()
             .id("waiting-backdrop")
             .occlude()
@@ -12171,23 +13306,51 @@ impl WorkspaceView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(if waiting_count > 0 { t.blocked } else { t.text_faint }))
-                                    .child(if waiting_count > 0 {
-                                        if zh {
-                                            format!("{waiting_count} 项等待 · 共 {total_count} 窗格")
-                                        } else {
-                                            format!("{waiting_count} waiting · {total_count} total")
-                                        }
-                                    } else if total_count > 0 {
-                                        if zh {
-                                            format!("共 {total_count} 个活跃窗格")
-                                        } else {
-                                            format!("{total_count} active panes")
-                                        }
-                                    } else {
-                                        lang.pick("No active panes", "暂无活跃窗格").to_string()
-                                    }),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(if waiting_count > 0 { t.blocked } else { t.text_faint }))
+                                            .child(if waiting_count > 0 {
+                                                if zh {
+                                                    format!("{waiting_count} 项等待 · 共 {total_count} 窗格")
+                                                } else {
+                                                    format!("{waiting_count} waiting · {total_count} total")
+                                                }
+                                            } else if total_count > 0 {
+                                                if zh {
+                                                    format!("共 {total_count} 个活跃窗格")
+                                                } else {
+                                                    format!("{total_count} active panes")
+                                                }
+                                            } else {
+                                                lang.pick("No active panes", "暂无活跃窗格").to_string()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("waiting-pin-btn")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .tooltip(hover_tooltip(
+                                                lang.pick("Pin to Sidebar", "固定到侧边栏"),
+                                                None,
+                                                t,
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let q = this.waiting_query.clone();
+                                                this.pin_sidebar_panel(PinnedSidebarPanel::Waiting, q, cx);
+                                            }))
+                                            .child(icon_pin(t.text_dim, 13.0)),
+                                    ),
                             ),
                     )
                     // Keyword filter input bar to quickly find agents/sessions/hosts
@@ -12329,141 +13492,8 @@ impl WorkspaceView {
         let t = self.theme;
         let lang = self.lang();
         let zh = lang == Lang::Zh;
-
-        struct PopoverWorktreeItem {
-            path: String,
-            dir_name: String,
-            branch: String,
-            is_main: bool,
-            is_active: bool,
-            session_id: String,
-            session_label: String,
-            tab_window_id: Option<String>,
-            tab_count: usize,
-        }
-
-        struct PopoverRepoGroup {
-            host_id: String,
-            host_label: String,
-            default_session_id: Option<String>,
-            repo_root: String,
-            repo_name: String,
-            worktrees: Vec<PopoverWorktreeItem>,
-        }
-
-        let active_wt_key: Option<(String, String)> =
-            self.selected_host_id.as_deref().and_then(|hid| {
-                let bid = self.focused_block_id.as_deref()?;
-                let h = self.snapshots.iter().find(|h| h.config.id == hid)?;
-                let pwd = h.blocks.get(bid)?.pwd.as_deref()?;
-                let (_, wt) = h.worktree_for_cwd(pwd)?;
-                Some((hid.to_string(), crate::git::normalize_path_key(&wt.path)))
-            });
-
-        let query_tokens: Vec<String> = self
-            .git_popover_query
-            .split_whitespace()
-            .map(|s| s.to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let has_query = !query_tokens.is_empty();
-
-        let mut groups: Vec<PopoverRepoGroup> = Vec::new();
-        for h in &self.snapshots {
-            if h.status != ConnStatus::Online || h.git_repos.is_empty() {
-                continue;
-            }
-            let mut repos: Vec<&crate::git::GitRepoWorktrees> = h.git_repos.values().collect();
-            repos.sort_by(|a, b| a.repo_name.to_ascii_lowercase().cmp(&b.repo_name.to_ascii_lowercase()));
-
-            for repo in repos {
-                // Find the primary session on this host associated with this repo (falling back to first session)
-                let repo_key = crate::git::normalize_path_key(&repo.repo_root);
-                let mut repo_session_id: Option<String> = None;
-                for s in &h.sessions {
-                    if h.session_git_repos(&s.session_id)
-                        .iter()
-                        .any(|r| crate::git::normalize_path_key(&r.repo_root) == repo_key)
-                    {
-                        repo_session_id = Some(s.session_id.clone());
-                        break;
-                    }
-                }
-                let fallback_sid = repo_session_id
-                    .clone()
-                    .or_else(|| h.sessions.first().map(|s| s.session_id.clone()));
-
-                let mut wt_items: Vec<PopoverWorktreeItem> = Vec::new();
-                for wt in &repo.worktrees {
-                    let wt_norm = crate::git::normalize_path_key(&wt.path);
-                    let mut matched_sid = fallback_sid.clone().unwrap_or_default();
-                    let mut matched_slabel = String::new();
-                    let mut matched_wid: Option<String> = None;
-                    let mut tab_count = 0usize;
-
-                    for s in &h.sessions {
-                        let wins = h.session_tabs_in_worktree(&s.session_id, &wt.path);
-                        if !wins.is_empty() {
-                            if matched_wid.is_none() {
-                                matched_sid = s.session_id.clone();
-                                matched_slabel = if s.label.trim().is_empty() {
-                                    "Default".to_string()
-                                } else {
-                                    s.label.clone()
-                                };
-                                matched_wid = wins.first().cloned();
-                            }
-                            tab_count += wins.len();
-                        }
-                    }
-
-                    if has_query {
-                        let hay = format!(
-                            "{} {} {} {} {} {}",
-                            h.config.label,
-                            repo.repo_name,
-                            wt.dir_name,
-                            wt.branch,
-                            wt.path,
-                            matched_slabel
-                        )
-                        .to_ascii_lowercase();
-                        if !query_tokens.iter().all(|tok| hay.contains(tok.as_str())) {
-                            continue;
-                        }
-                    }
-
-                    let is_active = active_wt_key
-                        .as_ref()
-                        .is_some_and(|(ah, ap)| ah == &h.config.id && ap == &wt_norm);
-                    wt_items.push(PopoverWorktreeItem {
-                        path: wt.path.clone(),
-                        dir_name: wt.dir_name.clone(),
-                        branch: wt.branch.clone(),
-                        is_main: wt.is_main,
-                        is_active,
-                        session_id: matched_sid,
-                        session_label: matched_slabel,
-                        tab_window_id: matched_wid,
-                        tab_count,
-                    });
-                }
-
-                if !wt_items.is_empty() {
-                    groups.push(PopoverRepoGroup {
-                        host_id: h.config.id.clone(),
-                        host_label: h.config.label.clone(),
-                        default_session_id: fallback_sid,
-                        repo_root: repo.repo_root.clone(),
-                        repo_name: repo.repo_name.clone(),
-                        worktrees: wt_items,
-                    });
-                }
-            }
-        }
-
-        let repo_count = groups.len();
-        let wt_count: usize = groups.iter().map(|g| g.worktrees.len()).sum();
+        let has_query = !self.git_popover_query.trim().is_empty();
+        let (groups, repo_count, wt_count) = self.collect_git_groups(&self.git_popover_query);
 
         div()
             .id("git-popover-backdrop")
@@ -12519,17 +13549,45 @@ impl WorkspaceView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(t.text_faint))
-                                    .child(if repo_count > 0 {
-                                        if zh {
-                                            format!("{repo_count} 个工程 · {wt_count} 个 Worktree")
-                                        } else {
-                                            format!("{repo_count} repos · {wt_count} worktrees")
-                                        }
-                                    } else {
-                                        lang.pick("None detected", "暂无工程").to_string()
-                                    }),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(t.text_faint))
+                                            .child(if repo_count > 0 {
+                                                if zh {
+                                                    format!("{repo_count} 个工程 · {wt_count} 个 Worktree")
+                                                } else {
+                                                    format!("{repo_count} repos · {wt_count} worktrees")
+                                                }
+                                            } else {
+                                                lang.pick("None detected", "暂无工程").to_string()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("git-pin-btn")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .tooltip(hover_tooltip(
+                                                lang.pick("Pin to Sidebar", "固定到侧边栏"),
+                                                None,
+                                                t,
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let q = this.git_popover_query.clone();
+                                                this.pin_sidebar_panel(PinnedSidebarPanel::Git, q, cx);
+                                            }))
+                                            .child(icon_pin(t.text_dim, 13.0)),
+                                    ),
                             ),
                     )
                     // Keyword filter bar
@@ -15178,8 +16236,15 @@ impl WorkspaceView {
             || self.terminal_search.is_some()
     }
 
+    fn is_sidebar_filter_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.sidebar_filter_input.read(cx).focus_handle.is_focused(window)
+    }
+
     fn focus_active_terminal_if_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_blocking_overlay() {
+            return;
+        }
+        if !self.pending_terminal_focus && self.is_sidebar_filter_focused(window, cx) {
             return;
         }
         if let (Some(hid), Some(bid)) = (
@@ -15664,6 +16729,11 @@ impl Render for WorkspaceView {
                     input.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
                     return;
                 }
+                if this.is_sidebar_filter_focused(w, cx) {
+                    let input = this.sidebar_filter_input.clone();
+                    input.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
+                    return;
+                }
                 if let (Some(hid), Some(bid)) = (this.selected_host_id.clone(), this.focused_block_id.clone()) {
                     if let Some(term) = this.terminals.get(&(hid, bid)).cloned() {
                         term.update(cx, |tv, cx| tv.copy_to_clipboard(cx));
@@ -15701,6 +16771,11 @@ impl Render for WorkspaceView {
                     input.update(cx, |inp, cx| inp.paste_from_clipboard(w, cx));
                     return;
                 }
+                if this.is_sidebar_filter_focused(w, cx) {
+                    let input = this.sidebar_filter_input.clone();
+                    input.update(cx, |inp, cx| inp.paste_from_clipboard(w, cx));
+                    return;
+                }
                 if let (Some(hid), Some(bid)) = (this.selected_host_id.clone(), this.focused_block_id.clone()) {
                     if let Some(term) = this.terminals.get(&(hid, bid)).cloned() {
                         term.update(cx, |tv, cx| tv.paste_from_clipboard(cx));
@@ -15710,7 +16785,7 @@ impl Render for WorkspaceView {
             .flex()
             .flex_row()
             .overflow_hidden()
-            .child(self.render_sidebar(is_fullscreen, cx))
+            .child(self.render_sidebar(is_fullscreen, window, cx))
             .child(right_pane)
             .when(self.hovered_pane_wt_menu.is_some(), |el| {
                 el.child(self.render_pane_wt_hover_menu(window, cx))
@@ -15766,6 +16841,61 @@ impl Render for WorkspaceView {
                 el.child(shield)
             })
     }
+}
+
+/// Match a sidebar session against a whitespace-tokenized search query across host label,
+/// session name, tab titles, pane titles, running programs/agents, cwds, and detected Git repos/branches.
+fn session_matches_filter(host: &HostSnapshot, session: &SessionSummary, query: &str) -> bool {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|tok| tok.to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+
+    let mut hay = String::with_capacity(256);
+    hay.push_str(&host.config.label);
+    hay.push(' ');
+    if session.label.trim().is_empty() {
+        hay.push_str("default");
+    } else {
+        hay.push_str(&session.label);
+    }
+    if let Some(view) = host.views.get(&session.session_id) {
+        for w in &view.windows {
+            let rep_meta = representative_block(w, &host.blocks).and_then(|id| host.blocks.get(&id));
+            hay.push(' ');
+            hay.push_str(&window_title(w, rep_meta));
+            for b in w.terminal_blocks() {
+                if let Some(m) = host.blocks.get(&b.block_id) {
+                    hay.push(' ');
+                    hay.push_str(&block_title(Some(m)));
+                    hay.push(' ');
+                    hay.push_str(&program_name(Some(m)));
+                    hay.push(' ');
+                    hay.push_str(&display_program(Some(m)));
+                    if let Some(ref pwd) = m.pwd {
+                        hay.push(' ');
+                        hay.push_str(pwd);
+                    }
+                }
+            }
+        }
+    }
+    for repo in host.session_git_repos(&session.session_id) {
+        hay.push(' ');
+        hay.push_str(&repo.repo_name);
+        for wt in &repo.worktrees {
+            hay.push(' ');
+            hay.push_str(&wt.branch);
+            hay.push(' ');
+            hay.push_str(&wt.dir_name);
+        }
+    }
+    let hay_lower = hay.to_ascii_lowercase();
+    tokens.iter().all(|tok| hay_lower.contains(tok.as_str()))
 }
 
 /// Normalize modifier aliases for shortcut search tokens (e.g. `⌘` / `command` -> `cmd`).
@@ -15893,5 +17023,56 @@ mod tests {
         assert!(action_matches_query(AppAction::ActionMenu, &cfg, Lang::Zh, "cmd shift p"));
         assert!(action_matches_query(AppAction::CopyCurrentPath, &cfg, Lang::Zh, "copy path"));
         assert!(action_matches_query(AppAction::CopyCurrentPath, &cfg, Lang::Zh, "复制当前路径"));
+    }
+
+    #[test]
+    fn sidebar_session_filter_matches_host_session_program_and_path() {
+        let mut cfg = HostConfig::local_default();
+        cfg.label = "Linux Box".into();
+        let mut snap = HostSnapshot::new(cfg);
+        snap.status = ConnStatus::Online;
+        snap.sessions = vec![SessionSummary {
+            session_id: "s1".into(),
+            label: "Retty".into(),
+            ..Default::default()
+        }];
+        snap.blocks.insert(
+            "b1".into(),
+            BlockMeta {
+                title: "claude-code".into(),
+                pwd: Some("/home/dev/proj/Retty".into()),
+                ..Default::default()
+            },
+        );
+        snap.views.insert(
+            "s1".into(),
+            crate::rex::protocol::SessionView {
+                session_id: Some("s1".into()),
+                label: Some("Retty".into()),
+                active_window_id: Some("w1".into()),
+                windows: vec![WindowView {
+                    window_id: "w1".into(),
+                    label: Some("Main Tab".into()),
+                    focused_block_id: Some("b1".into()),
+                    layers: vec![crate::rex::protocol::Layer {
+                        blocks: vec![crate::rex::protocol::BlockInfo {
+                            block_id: "b1".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+
+        let s = &snap.sessions[0];
+        assert!(session_matches_filter(&snap, s, ""));
+        assert!(session_matches_filter(&snap, s, "retty"));
+        assert!(session_matches_filter(&snap, s, "linux retty"));
+        assert!(session_matches_filter(&snap, s, "claude"));
+        assert!(session_matches_filter(&snap, s, "/home/dev"));
+        assert!(!session_matches_filter(&snap, s, "nonexistent"));
     }
 }
