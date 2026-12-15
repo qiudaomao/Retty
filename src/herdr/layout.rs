@@ -1,3 +1,4 @@
+use crate::herdr::compat::{fresh_herdr_app_id, fresh_sheprd_id, HerdrSessionOrigin};
 use crate::rex::protocol::{
     BlockInfo, Layer, LayoutNode, LayoutSplit, SessionSummary, SessionView, WindowView,
     SHELL_FLAVOR, TERMINAL_CREATOR,
@@ -22,12 +23,28 @@ pub struct HerdrHostLayout {
     pub block_owners: HashMap<String, String>,
 }
 
+fn default_explicit_name() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HerdrSession {
     pub session_id: String,
     pub label: String,
     pub active_window_id: Option<String>,
     pub windows: Vec<HerdrWindow>,
+    /// Which `herdr-core` protocol owns this session (`herdr-app` by default, `sheprd.spaces` if created by Sheprd).
+    #[serde(default)]
+    pub origin: HerdrSessionOrigin,
+    /// `false` when loaded from an unnamed `herdr-app` space (`name: ""`) so write-backs preserve auto-naming.
+    #[serde(default = "default_explicit_name")]
+    pub explicit_name: bool,
+    /// Workspace root folder (`space.folder` in `herdr-app` or `workspace.cwd` in `sheprd.spaces`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Preserves `custom: true/false` for `sheprd.spaces` workspaces.
+    #[serde(default)]
+    pub custom_label: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -200,21 +217,33 @@ impl HerdrHostLayout {
             }
         }
 
-        // 3. Add any unmapped live terminals to the first session (creating "Default" if needed)
+        // 3. Add any unmapped live terminals to `"hc-default"` (creating `"Default"` if needed)
+        //    so unmapped CLI terminals never pollute `Sheprd` or `HerdrApp` workspaces.
         let unmapped: Vec<&String> = live_addresses
             .iter()
             .filter(|addr| !mapped.contains(addr.as_str()))
             .collect();
         if !unmapped.is_empty() {
-            if self.sessions.is_empty() {
+            let def_idx = if let Some(idx) = self
+                .sessions
+                .iter()
+                .position(|s| s.session_id == "hc-default")
+            {
+                idx
+            } else {
                 self.sessions.push(HerdrSession {
                     session_id: "hc-default".to_string(),
                     label: "Default".to_string(),
                     active_window_id: None,
                     windows: Vec::new(),
+                    origin: HerdrSessionOrigin::RettyFallback,
+                    explicit_name: true,
+                    folder: None,
+                    custom_label: false,
                 });
-            }
-            let sess = &mut self.sessions[0];
+                self.sessions.len() - 1
+            };
+            let sess = &mut self.sessions[def_idx];
             for addr in unmapped {
                 let wid = format!("hc-w-{}", short_id());
                 sess.windows.push(HerdrWindow {
@@ -254,11 +283,43 @@ impl HerdrHostLayout {
         None
     }
 
+    /// Return the originating protocol of `session_id`, if present.
+    pub fn session_origin(&self, session_id: &str) -> Option<HerdrSessionOrigin> {
+        self.sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+            .map(|s| s.origin)
+    }
+
+    /// Return `(session_id, origin)` for the session owning `block_id`, if present.
+    pub fn session_and_origin_of_block(
+        &self,
+        block_id: &str,
+    ) -> Option<(String, HerdrSessionOrigin)> {
+        for sess in &self.sessions {
+            for win in &sess.windows {
+                if win.contains_block(block_id) {
+                    return Some((sess.session_id.clone(), sess.origin));
+                }
+            }
+        }
+        None
+    }
+
+    fn new_window_id_for(origin: HerdrSessionOrigin) -> String {
+        match origin {
+            HerdrSessionOrigin::HerdrApp => fresh_herdr_app_id("tb"),
+            HerdrSessionOrigin::Sheprd => fresh_sheprd_id("tab"),
+            HerdrSessionOrigin::RettyFallback => format!("hc-w-{}", short_id()),
+        }
+    }
+
     pub fn add_session(&mut self, label: Option<String>, terminal_addr: String) -> String {
         // Remove any ghost copy that `events.subscribe` -> `reconcile` may have auto-placed in Default.
         self.remove_block(&terminal_addr);
-        let sid = format!("hc-s-{}", short_id());
-        let wid = format!("hc-w-{}", short_id());
+        // New sessions created in Retty default to official `herdr-app` format (`sp...` / `tb...`).
+        let sid = fresh_herdr_app_id("sp");
+        let wid = fresh_herdr_app_id("tb");
         let lbl = label
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("Session {}", self.sessions.len() + 1));
@@ -274,6 +335,10 @@ impl HerdrHostLayout {
                 layout: leaf_node(&terminal_addr),
                 floating: Vec::new(),
             }],
+            origin: HerdrSessionOrigin::HerdrApp,
+            explicit_name: true,
+            folder: None,
+            custom_label: true,
         });
         sid
     }
@@ -286,7 +351,7 @@ impl HerdrHostLayout {
             .position(|s| s.session_id == session_id)
             .or_else(|| (!self.sessions.is_empty()).then_some(0))?;
         let sess = &mut self.sessions[idx];
-        let wid = format!("hc-w-{}", short_id());
+        let wid = Self::new_window_id_for(sess.origin);
         sess.windows.push(HerdrWindow {
             window_id: wid.clone(),
             label: None,
@@ -612,7 +677,7 @@ impl HerdrHostLayout {
                 break;
             }
         }
-        let wid = format!("hc-w-{}", short_id());
+        let wid = Self::new_window_id_for(sess.origin);
         sess.windows.push(HerdrWindow {
             window_id: wid.clone(),
             label: None,
@@ -663,6 +728,8 @@ impl HerdrHostLayout {
             } else {
                 trimmed.to_string()
             };
+            sess.explicit_name = true;
+            sess.custom_label = true;
             return true;
         }
         false

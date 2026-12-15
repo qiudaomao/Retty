@@ -82,8 +82,16 @@ pub struct AttachedHerdrTerminal {
     pub rx: mpsc::UnboundedReceiver<ChannelPacket>,
 }
 
-/// Dedicated `herdr-core` document name used by Retty to sync Sessions, Tabs, Splits,
-/// Floating Layers, and custom labels across all connected Retty clients (macOS, Windows, Linux).
+/// Official open-source `herdr-app` (and Herdr Mobile) shared layout document name.
+/// Retty uses this as its default write target for new sessions and `herdr-app`-origin sessions.
+pub const HERDR_APP_DOC_NAME: &str = "herdr-app";
+
+/// Sheprd (`Sheprd.app`) shared workspace/tab/split layout document name.
+/// Retty reads this and writes back to it ONLY for sessions that originated in `sheprd.spaces`.
+pub const SHEPRD_SPACES_DOC_NAME: &str = "sheprd.spaces";
+
+/// Retty-specific sidecar metadata document name (peer resize owners, custom block labels,
+/// floating layers, and legacy Retty-only sessions).
 pub const RETTY_LAYOUT_DOC_NAME: &str = "retty-layout";
 
 impl HerdrClient {
@@ -518,6 +526,28 @@ impl HerdrClient {
             .get("version")
             .and_then(|v| v.as_u64())
             .unwrap_or(version.saturating_add(1)))
+    }
+
+    /// Set one or more key/value labels on a `herdr-core` terminal (`terminal.label`),
+    /// such as `herdr.seen` or `where`.
+    pub async fn set_terminal_labels(
+        &self,
+        address: &str,
+        labels: HashMap<String, String>,
+    ) -> Result<()> {
+        if labels.is_empty() {
+            return Ok(());
+        }
+        let _ = self
+            .call(
+                "terminal.label",
+                json!({
+                    "terminal": address,
+                    "labels": labels,
+                }),
+            )
+            .await?;
+        Ok(())
     }
 }
 

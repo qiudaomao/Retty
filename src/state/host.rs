@@ -7,7 +7,13 @@ use crate::git::{
     create_worktree, list_worktrees, list_worktrees_via_herdr_client, match_worktree_for_cwd,
     normalize_path_key, remove_worktree, GitRepoWorktrees, GitWorktree, HostGitTarget,
 };
-use crate::herdr::client::{HerdrClient, RETTY_LAYOUT_DOC_NAME};
+use crate::herdr::client::{
+    HerdrClient, HERDR_APP_DOC_NAME, RETTY_LAYOUT_DOC_NAME, SHEPRD_SPACES_DOC_NAME,
+};
+use crate::herdr::compat::{
+    apply_layout_to_herdr_app_doc, apply_layout_to_sheprd_doc, derive_herdr_space_name,
+    format_herdr_where_label, merge_herdr_docs, HerdrAppDoc, HerdrSessionOrigin, SheprdSpacesDoc,
+};
 use crate::herdr::layout::HerdrHostLayout;
 use crate::herdr::protocol::{ChannelPacket, HcEventMsg, HcForeground, HcStatus, HcTerminal};
 use crate::rex::control::{local_peer_summary, ControlClient};
@@ -480,6 +486,51 @@ struct GitProbeEntry {
     in_flight: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct HerdrSyncTargets {
+    herdr_app: bool,
+    sheprd: bool,
+    retty_meta: bool,
+}
+
+impl HerdrSyncTargets {
+    fn none() -> Self {
+        Self::default()
+    }
+
+    fn retty_only() -> Self {
+        Self {
+            herdr_app: false,
+            sheprd: false,
+            retty_meta: true,
+        }
+    }
+
+    fn for_origin(origin: HerdrSessionOrigin, with_retty_meta: bool) -> Self {
+        match origin {
+            HerdrSessionOrigin::HerdrApp => Self {
+                herdr_app: true,
+                sheprd: false,
+                retty_meta: with_retty_meta,
+            },
+            HerdrSessionOrigin::Sheprd => Self {
+                herdr_app: false,
+                sheprd: true,
+                retty_meta: with_retty_meta,
+            },
+            HerdrSessionOrigin::RettyFallback => Self {
+                herdr_app: false,
+                sheprd: false,
+                retty_meta: true,
+            },
+        }
+    }
+
+    fn any(self) -> bool {
+        self.herdr_app || self.sheprd || self.retty_meta
+    }
+}
+
 struct HerdrHostRuntime {
     client: Arc<Mutex<Option<HerdrClient>>>,
     layout: Arc<Mutex<HerdrHostLayout>>,
@@ -489,9 +540,15 @@ struct HerdrHostRuntime {
     /// While > 0, `sync_herdr_snapshot` defers `reconcile()` so `events.subscribe` `"created"` events
     /// can never prematurely dump a brand-new Session/Split terminal into `Default` as a tab.
     pending_creates: Arc<std::sync::atomic::AtomicUsize>,
-    /// Server-side `retty-layout` document sync state (via `herdr-core` `doc.get` / `doc.set`).
-    doc_name: String,
-    doc_version: Arc<Mutex<u64>>,
+    /// Official `herdr-app` document cache & version (default write target for new Retty sessions).
+    herdr_app_doc: Arc<Mutex<Option<HerdrAppDoc>>>,
+    herdr_app_version: Arc<Mutex<u64>>,
+    /// Sheprd `sheprd.spaces` document cache & version (read + write-back only for Sheprd-origin sessions).
+    sheprd_doc: Arc<Mutex<Option<SheprdSpacesDoc>>>,
+    sheprd_version: Arc<Mutex<u64>>,
+    /// Retty sidecar `retty-layout` document cache & version (peer owners, floats, legacy sessions).
+    retty_doc_name: String,
+    retty_version: Arc<Mutex<u64>>,
     doc_supported: Arc<std::sync::atomic::AtomicBool>,
     doc_lock: Arc<Mutex<()>>,
 }
@@ -938,10 +995,12 @@ impl Backend {
         }
     }
 
-    pub fn mark_seen(&self, host_id: &str, block_id: &str) {
+    pub fn mark_seen(self: &Arc<Self>, host_id: &str, block_id: &str) {
         let mut changed = false;
+        let mut is_herdr = false;
         if let Ok(mut snaps) = self.snapshots.write() {
             if let Some(h) = snaps.iter_mut().find(|h| h.config.id == host_id) {
+                is_herdr = h.config.backend == HostBackend::HerdrCore;
                 if let Some(b) = h.blocks.get_mut(block_id) {
                     if b.unseen {
                         b.unseen = false;
@@ -952,6 +1011,46 @@ impl Backend {
         }
         if changed {
             self.notify_ui();
+        }
+        if is_herdr {
+            let b = self.clone();
+            let hid = host_id.to_string();
+            let bid = block_id.to_string();
+            self.rt.spawn(async move {
+                b.sync_herdr_seen_label(&hid, &bid).await;
+            });
+        }
+    }
+
+    async fn sync_herdr_seen_label(&self, host_id: &str, block_id: &str) {
+        let Some(rt) = self.herdr_for(host_id).await else {
+            return;
+        };
+        let turn_to_write = {
+            let mut terms = rt.terminals.lock().await;
+            let Some(t) = terms.get_mut(block_id) else {
+                return;
+            };
+            let current_seen = t.herdr_seen_turn();
+            // Follow `herdr-app` `docs/labels.md`: raise `herdr.seen=<turn>` only when turn > seen
+            // (or when missing and turn > 0) so we don't clobber a peer's "mark unread".
+            let should_write = match current_seen {
+                Some(seen) => t.turn > seen,
+                None => t.turn > 0,
+            };
+            if should_write {
+                t.labels.insert("herdr.seen".to_string(), t.turn.to_string());
+                Some(t.turn)
+            } else {
+                None
+            }
+        };
+        if let Some(turn) = turn_to_write {
+            if let Some(client) = rt.client.lock().await.clone() {
+                let mut labels = HashMap::new();
+                labels.insert("herdr.seen".to_string(), turn.to_string());
+                let _ = client.set_terminal_labels(block_id, labels).await;
+            }
         }
     }
 
@@ -1490,8 +1589,12 @@ impl Backend {
             terminals: Arc::new(Mutex::new(HashMap::new())),
             attached_channels: Arc::new(Mutex::new(HashMap::new())),
             pending_creates: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            doc_name: RETTY_LAYOUT_DOC_NAME.to_string(),
-            doc_version: Arc::new(Mutex::new(0)),
+            herdr_app_doc: Arc::new(Mutex::new(None)),
+            herdr_app_version: Arc::new(Mutex::new(0)),
+            sheprd_doc: Arc::new(Mutex::new(None)),
+            sheprd_version: Arc::new(Mutex::new(0)),
+            retty_doc_name: RETTY_LAYOUT_DOC_NAME.to_string(),
+            retty_version: Arc::new(Mutex::new(0)),
             doc_supported: Arc::new(std::sync::atomic::AtomicBool::new(enable_remote_doc)),
             doc_lock: Arc::new(Mutex::new(())),
         });
@@ -1536,8 +1639,19 @@ impl Backend {
                                 }
                                 let seeded_needed =
                                     b.init_herdr_layout_from_server(&host_id, &client, &runtime).await;
-                                b.sync_herdr_snapshot_ext(&host_id, &runtime, true, seeded_needed)
-                                    .await;
+                                let init_targets = if seeded_needed {
+                                    HerdrSyncTargets::retty_only()
+                                } else {
+                                    HerdrSyncTargets::none()
+                                };
+                                b.sync_herdr_snapshot_with_targets(
+                                    &host_id,
+                                    &runtime,
+                                    true,
+                                    init_targets,
+                                    &HashSet::new(),
+                                )
+                                .await;
 
                                 loop {
                                     tokio::select! {
@@ -1589,9 +1703,10 @@ impl Backend {
         });
     }
 
-    /// Fetch the shared `retty-layout` document from `herdr-core` on initial connect.
-    /// Returns `true` if the server has no layout document yet (`version == 0, value == None`)
-    /// so the caller should seed the server with our reconciled local layout.
+    /// Fetch `sheprd.spaces`, `herdr-app`, and `retty-layout` documents from `herdr-core` on
+    /// initial connect and merge them into Retty's unified `HerdrHostLayout` preserving each
+    /// session's originating protocol (`Sheprd` vs `HerdrApp` vs `RettyFallback`).
+    /// Returns `true` only if NO layout doc exists on the server yet so Retty seeds `retty-layout`.
     async fn init_herdr_layout_from_server(
         &self,
         host_id: &str,
@@ -1602,35 +1717,101 @@ impl Backend {
             return false;
         }
         let _guard = runtime.doc_lock.lock().await;
-        match client.doc_get(&runtime.doc_name).await {
-            Ok((ver, Some(val))) => {
-                *runtime.doc_version.lock().await = ver;
-                if let Ok(remote_layout) = serde_json::from_value::<HerdrHostLayout>(val) {
-                    *runtime.layout.lock().await = remote_layout.clone();
-                    remote_layout.save_for_host(host_id);
+
+        let mut any_rpc_ok = false;
+        let mut any_doc_present = false;
+
+        // 1. Read `sheprd.spaces`
+        match client.doc_get(SHEPRD_SPACES_DOC_NAME).await {
+            Ok((ver, maybe_val)) => {
+                any_rpc_ok = true;
+                *runtime.sheprd_version.lock().await = ver;
+                if let Some(val) = maybe_val {
+                    any_doc_present = true;
+                    match serde_json::from_value::<SheprdSpacesDoc>(val) {
+                        Ok(doc) => *runtime.sheprd_doc.lock().await = Some(doc),
+                        Err(err) => {
+                            eprintln!("herdr-core: could not parse `{SHEPRD_SPACES_DOC_NAME}`: {err}");
+                        }
+                    }
+                } else {
+                    *runtime.sheprd_doc.lock().await = None;
                 }
-                false
             }
-            Ok((ver, None)) => {
-                *runtime.doc_version.lock().await = ver;
-                true
-            }
-            Err(_) => {
-                // Older herdr-core without `doc.get` support: fall back to local layout file only.
-                runtime
-                    .doc_supported
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                false
-            }
+            Err(_) => {}
         }
+
+        // 2. Read official `herdr-app`
+        match client.doc_get(HERDR_APP_DOC_NAME).await {
+            Ok((ver, maybe_val)) => {
+                any_rpc_ok = true;
+                *runtime.herdr_app_version.lock().await = ver;
+                if let Some(val) = maybe_val {
+                    any_doc_present = true;
+                    match serde_json::from_value::<HerdrAppDoc>(val) {
+                        Ok(doc) => *runtime.herdr_app_doc.lock().await = Some(doc),
+                        Err(err) => {
+                            eprintln!("herdr-core: could not parse `{HERDR_APP_DOC_NAME}`: {err}");
+                        }
+                    }
+                } else {
+                    *runtime.herdr_app_doc.lock().await = None;
+                }
+            }
+            Err(_) => {}
+        }
+
+        // 3. Read Retty sidecar `retty-layout`
+        let mut base_retty: Option<HerdrHostLayout> = None;
+        match client.doc_get(&runtime.retty_doc_name).await {
+            Ok((ver, maybe_val)) => {
+                any_rpc_ok = true;
+                *runtime.retty_version.lock().await = ver;
+                if let Some(val) = maybe_val {
+                    any_doc_present = true;
+                    if let Ok(remote_layout) = serde_json::from_value::<HerdrHostLayout>(val) {
+                        base_retty = Some(remote_layout);
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+
+        if !any_rpc_ok {
+            // Older herdr-core without `doc.get` support: fall back to local layout file only.
+            runtime
+                .doc_supported
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+
+        let live_terms: Vec<HcTerminal> = {
+            let map = runtime.terminals.lock().await;
+            let mut list: Vec<HcTerminal> = map.values().filter(|t| t.is_live()).cloned().collect();
+            list.sort_by(|a, b| sort_herdr_addr(&a.address, &b.address));
+            list
+        };
+        let sheprd_snap = runtime.sheprd_doc.lock().await.clone();
+        let ha_snap = runtime.herdr_app_doc.lock().await.clone();
+        {
+            let mut layout = runtime.layout.lock().await;
+            let prev = base_retty.as_ref().unwrap_or(&*layout);
+            let merged = merge_herdr_docs(sheprd_snap.as_ref(), ha_snap.as_ref(), prev, &live_terms);
+            *layout = merged.clone();
+            merged.save_for_host(host_id);
+        }
+
+        !any_doc_present
     }
 
-    /// Pull the latest shared `retty-layout` document from `herdr-core` (triggered by a remote `"doc"`
-    /// event or `"missed"` resync) and update our in-memory layout if the server version advanced.
-    async fn pull_herdr_layout_from_server(
+    /// Pull updated `sheprd.spaces`, `herdr-app`, and/or `retty-layout` documents from `herdr-core`
+    /// (triggered by a remote `"doc"` event, `"missed"` resync, or deferred `"created"` sync)
+    /// and re-merge them into Retty's unified layout if any server version advanced.
+    async fn pull_herdr_docs_from_server(
         &self,
         host_id: &str,
         runtime: &Arc<HerdrHostRuntime>,
+        doc_filter: Option<&str>,
         event_version: Option<u64>,
     ) -> bool {
         if !runtime.doc_supported.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1641,66 +1822,275 @@ impl Backend {
             None => return false,
         };
         let _guard = runtime.doc_lock.lock().await;
-        let cur_ver = *runtime.doc_version.lock().await;
-        if let Some(ev) = event_version {
-            if ev <= cur_ver {
-                return false;
-            }
-        }
-        match client.doc_get(&runtime.doc_name).await {
-            Ok((ver, Some(val))) => {
-                if ver > cur_ver {
-                    *runtime.doc_version.lock().await = ver;
-                    if let Ok(remote_layout) = serde_json::from_value::<HerdrHostLayout>(val) {
-                        *runtime.layout.lock().await = remote_layout.clone();
-                        remote_layout.save_for_host(host_id);
-                        return true;
+
+        let mut updated = false;
+        let mut remote_retty: Option<HerdrHostLayout> = None;
+
+        // 1. `sheprd.spaces`
+        if doc_filter.is_none() || doc_filter == Some(SHEPRD_SPACES_DOC_NAME) {
+            let cur_ver = *runtime.sheprd_version.lock().await;
+            let should_fetch = match (doc_filter, event_version) {
+                (Some(_), Some(ev)) => ev > cur_ver,
+                _ => true,
+            };
+            if should_fetch {
+                if let Ok((ver, maybe_val)) = client.doc_get(SHEPRD_SPACES_DOC_NAME).await {
+                    if ver > cur_ver {
+                        *runtime.sheprd_version.lock().await = ver;
+                        match maybe_val {
+                            Some(val) => {
+                                if let Ok(doc) = serde_json::from_value::<SheprdSpacesDoc>(val) {
+                                    *runtime.sheprd_doc.lock().await = Some(doc);
+                                    updated = true;
+                                }
+                            }
+                            None => {
+                                *runtime.sheprd_doc.lock().await = None;
+                                updated = true;
+                            }
+                        }
                     }
                 }
             }
-            Ok((ver, None)) => {
-                if ver > cur_ver {
-                    *runtime.doc_version.lock().await = ver;
+        }
+
+        // 2. `herdr-app`
+        if doc_filter.is_none() || doc_filter == Some(HERDR_APP_DOC_NAME) {
+            let cur_ver = *runtime.herdr_app_version.lock().await;
+            let should_fetch = match (doc_filter, event_version) {
+                (Some(_), Some(ev)) => ev > cur_ver,
+                _ => true,
+            };
+            if should_fetch {
+                if let Ok((ver, maybe_val)) = client.doc_get(HERDR_APP_DOC_NAME).await {
+                    if ver > cur_ver {
+                        *runtime.herdr_app_version.lock().await = ver;
+                        match maybe_val {
+                            Some(val) => {
+                                if let Ok(doc) = serde_json::from_value::<HerdrAppDoc>(val) {
+                                    *runtime.herdr_app_doc.lock().await = Some(doc);
+                                    updated = true;
+                                }
+                            }
+                            None => {
+                                *runtime.herdr_app_doc.lock().await = None;
+                                updated = true;
+                            }
+                        }
+                    }
                 }
             }
-            Err(_) => {}
         }
-        false
+
+        // 3. `retty-layout`
+        if doc_filter.is_none() || doc_filter == Some(runtime.retty_doc_name.as_str()) {
+            let cur_ver = *runtime.retty_version.lock().await;
+            let should_fetch = match (doc_filter, event_version) {
+                (Some(_), Some(ev)) => ev > cur_ver,
+                _ => true,
+            };
+            if should_fetch {
+                if let Ok((ver, maybe_val)) = client.doc_get(&runtime.retty_doc_name).await {
+                    if ver > cur_ver {
+                        *runtime.retty_version.lock().await = ver;
+                        if let Some(val) = maybe_val {
+                            if let Ok(rl) = serde_json::from_value::<HerdrHostLayout>(val) {
+                                remote_retty = Some(rl);
+                                updated = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if updated {
+            let live_terms: Vec<HcTerminal> = {
+                let map = runtime.terminals.lock().await;
+                let mut list: Vec<HcTerminal> = map.values().filter(|t| t.is_live()).cloned().collect();
+                list.sort_by(|a, b| sort_herdr_addr(&a.address, &b.address));
+                list
+            };
+            let sheprd_snap = runtime.sheprd_doc.lock().await.clone();
+            let ha_snap = runtime.herdr_app_doc.lock().await.clone();
+            let mut layout = runtime.layout.lock().await;
+            let base = remote_retty.as_ref().unwrap_or(&*layout);
+            let merged = merge_herdr_docs(sheprd_snap.as_ref(), ha_snap.as_ref(), base, &live_terms);
+            *layout = merged.clone();
+            merged.save_for_host(host_id);
+        }
+
+        updated
     }
 
-    /// Push our updated `HerdrHostLayout` to `herdr-core`'s `retty-layout` document so every other
-    /// connected Retty client immediately mirrors Sessions, Tabs, Splits, Floating Layers, and names.
-    async fn push_herdr_layout_to_server(
+    /// Push targeted layout updates to `herdr-app`, `sheprd.spaces`, and/or `retty-layout`
+    /// based on which session protocol(s) were modified (CAS with conflict re-read & retry).
+    async fn push_herdr_docs_to_server(
         &self,
         runtime: &Arc<HerdrHostRuntime>,
         layout: &HerdrHostLayout,
+        targets: HerdrSyncTargets,
+        removed_sessions: &HashSet<String>,
     ) {
-        if !runtime.doc_supported.load(std::sync::atomic::Ordering::Relaxed) {
+        if !targets.any() || !runtime.doc_supported.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let client = match runtime.client.lock().await.clone() {
             Some(c) => c,
             None => return,
         };
-        let Ok(val) = serde_json::to_value(layout) else {
-            return;
-        };
+        let live_terms: HashMap<String, HcTerminal> = runtime.terminals.lock().await.clone();
         let _guard = runtime.doc_lock.lock().await;
-        let cur_ver = *runtime.doc_version.lock().await;
-        match client.doc_set(&runtime.doc_name, cur_ver, val.clone()).await {
-            Ok(new_ver) => {
-                *runtime.doc_version.lock().await = new_ver;
+
+        // 1. Write official `herdr-app` doc (default for Retty-created & `herdr-app`-origin sessions)
+        if targets.herdr_app {
+            let cur_ver = *runtime.herdr_app_version.lock().await;
+            let base = runtime.herdr_app_doc.lock().await.clone();
+            let next_doc =
+                apply_layout_to_herdr_app_doc(base.as_ref(), layout, &live_terms, removed_sessions);
+            if let Ok(val) = serde_json::to_value(&next_doc) {
+                match client.doc_set(HERDR_APP_DOC_NAME, cur_ver, val).await {
+                    Ok(new_ver) => {
+                        *runtime.herdr_app_version.lock().await = new_ver;
+                        *runtime.herdr_app_doc.lock().await = Some(next_doc);
+                    }
+                    Err(err) if err.to_string().to_ascii_lowercase().contains("conflict") => {
+                        if let Ok((latest_ver, latest_val)) = client.doc_get(HERDR_APP_DOC_NAME).await
+                        {
+                            let latest_base = latest_val
+                                .and_then(|v| serde_json::from_value::<HerdrAppDoc>(v).ok());
+                            let merged_doc = apply_layout_to_herdr_app_doc(
+                                latest_base.as_ref(),
+                                layout,
+                                &live_terms,
+                                removed_sessions,
+                            );
+                            if let Ok(retry_val) = serde_json::to_value(&merged_doc) {
+                                if let Ok(new_ver) =
+                                    client.doc_set(HERDR_APP_DOC_NAME, latest_ver, retry_val).await
+                                {
+                                    *runtime.herdr_app_version.lock().await = new_ver;
+                                    *runtime.herdr_app_doc.lock().await = Some(merged_doc);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
             }
-            Err(err) => {
-                // Optimistic-concurrency conflict: refresh current server version and retry once.
-                if err.to_string().to_ascii_lowercase().contains("conflict") {
-                    if let Ok((latest_ver, _)) = client.doc_get(&runtime.doc_name).await {
-                        if let Ok(new_ver) = client.doc_set(&runtime.doc_name, latest_ver, val).await {
-                            *runtime.doc_version.lock().await = new_ver;
+        }
+
+        // 2. Write Sheprd `sheprd.spaces` doc (ONLY when editing sessions initially created by Sheprd)
+        if targets.sheprd {
+            let cur_ver = *runtime.sheprd_version.lock().await;
+            let base = runtime.sheprd_doc.lock().await.clone();
+            let next_doc =
+                apply_layout_to_sheprd_doc(base.as_ref(), layout, &live_terms, removed_sessions);
+            if let Ok(val) = serde_json::to_value(&next_doc) {
+                match client.doc_set(SHEPRD_SPACES_DOC_NAME, cur_ver, val).await {
+                    Ok(new_ver) => {
+                        *runtime.sheprd_version.lock().await = new_ver;
+                        *runtime.sheprd_doc.lock().await = Some(next_doc);
+                    }
+                    Err(err) if err.to_string().to_ascii_lowercase().contains("conflict") => {
+                        if let Ok((latest_ver, latest_val)) =
+                            client.doc_get(SHEPRD_SPACES_DOC_NAME).await
+                        {
+                            let latest_base = latest_val
+                                .and_then(|v| serde_json::from_value::<SheprdSpacesDoc>(v).ok());
+                            let merged_doc = apply_layout_to_sheprd_doc(
+                                latest_base.as_ref(),
+                                layout,
+                                &live_terms,
+                                removed_sessions,
+                            );
+                            if let Ok(retry_val) = serde_json::to_value(&merged_doc) {
+                                if let Ok(new_ver) = client
+                                    .doc_set(SHEPRD_SPACES_DOC_NAME, latest_ver, retry_val)
+                                    .await
+                                {
+                                    *runtime.sheprd_version.lock().await = new_ver;
+                                    *runtime.sheprd_doc.lock().await = Some(merged_doc);
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        // 3. Write Retty sidecar `retty-layout` (peer owners, floats, custom block labels, legacy sessions)
+        if targets.retty_meta {
+            let Ok(val) = serde_json::to_value(layout) else {
+                return;
+            };
+            let cur_ver = *runtime.retty_version.lock().await;
+            match client.doc_set(&runtime.retty_doc_name, cur_ver, val.clone()).await {
+                Ok(new_ver) => {
+                    *runtime.retty_version.lock().await = new_ver;
+                }
+                Err(err) if err.to_string().to_ascii_lowercase().contains("conflict") => {
+                    if let Ok((latest_ver, _)) = client.doc_get(&runtime.retty_doc_name).await {
+                        if let Ok(new_ver) =
+                            client.doc_set(&runtime.retty_doc_name, latest_ver, val).await
+                        {
+                            *runtime.retty_version.lock().await = new_ver;
                         }
                     }
                 }
+                Err(_) => {}
             }
+        }
+    }
+
+    /// Update `herdr-app`-compatible `where` (and optional initial `herdr.seen=0`) terminal labels
+    /// for a terminal belonging to a `HerdrApp` session.
+    async fn sync_herdr_where_labels_for_session(
+        &self,
+        runtime: &Arc<HerdrHostRuntime>,
+        session_id: &str,
+        only_block: Option<&str>,
+        init_seen_zero: bool,
+    ) {
+        let Some(client) = runtime.client.lock().await.clone() else {
+            return;
+        };
+        let updates: Vec<(String, String)> = {
+            let layout = runtime.layout.lock().await;
+            let Some(sess) = layout.sessions.iter().find(|s| s.session_id == session_id) else {
+                return;
+            };
+            if sess.origin != HerdrSessionOrigin::HerdrApp {
+                return;
+            }
+            let mut list = Vec::new();
+            for (idx, win) in sess.windows.iter().enumerate() {
+                let place = format_herdr_where_label(&sess.label, win.label.as_deref(), idx);
+                for (bid, _) in win.layout.leaves() {
+                    if only_block.is_none_or(|b| b == bid) {
+                        list.push((bid, place.clone()));
+                    }
+                }
+            }
+            list
+        };
+        for (bid, place) in updates {
+            let mut labels = HashMap::new();
+            labels.insert("where".to_string(), place.clone());
+            if init_seen_zero {
+                labels.insert("herdr.seen".to_string(), "0".to_string());
+            }
+            {
+                let mut terms = runtime.terminals.lock().await;
+                if let Some(t) = terms.get_mut(&bid) {
+                    t.labels.insert("where".to_string(), place);
+                    if init_seen_zero {
+                        t.labels.insert("herdr.seen".to_string(), "0".to_string());
+                    }
+                }
+            }
+            let _ = client.set_terminal_labels(&bid, labels).await;
         }
     }
 
@@ -1726,7 +2116,9 @@ impl Backend {
                         }
                     }
                 }
-                let _ = self.pull_herdr_layout_from_server(host_id, runtime, None).await;
+                let _ = self
+                    .pull_herdr_docs_from_server(host_id, runtime, None, None)
+                    .await;
                 dirty = true;
                 layout_changed = true;
             }
@@ -1737,15 +2129,27 @@ impl Backend {
                 ..
             } => {
                 if event_type == "doc" {
-                    let doc_name_matches = data
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .map(|n| n == runtime.doc_name)
-                        .unwrap_or(true);
-                    if doc_name_matches {
+                    let ev_name = data.get("name").and_then(|v| v.as_str());
+                    let is_tracked = matches!(
+                        ev_name,
+                        None
+                            | Some(HERDR_APP_DOC_NAME)
+                            | Some(SHEPRD_SPACES_DOC_NAME)
+                    ) || ev_name == Some(runtime.retty_doc_name.as_str());
+                    if is_tracked {
                         let ev_ver = data.get("version").and_then(|v| v.as_u64());
-                        if self.pull_herdr_layout_from_server(host_id, runtime, ev_ver).await {
-                            self.sync_herdr_snapshot_ext(host_id, runtime, true, false).await;
+                        if self
+                            .pull_herdr_docs_from_server(host_id, runtime, ev_name, ev_ver)
+                            .await
+                        {
+                            self.sync_herdr_snapshot_with_targets(
+                                host_id,
+                                runtime,
+                                true,
+                                HerdrSyncTargets::none(),
+                                &HashSet::new(),
+                            )
+                            .await;
                         }
                     }
                     return;
@@ -1845,6 +2249,44 @@ impl Backend {
                             }
                         }
                     }
+                    "turn" => {
+                        if let Some(addr) = terminal {
+                            if let Some(t) = map.get_mut(&addr) {
+                                if let Some(turn) = data.get("turn").and_then(|v| v.as_u64()) {
+                                    t.turn = turn;
+                                    if t.herdr_seen_turn().is_some_and(|seen| turn > seen) {
+                                        newly_unseen = Some(addr.clone());
+                                    }
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    "labels" => {
+                        if let Some(addr) = terminal {
+                            if let Some(t) = map.get_mut(&addr) {
+                                let obj = data
+                                    .get("labels")
+                                    .and_then(|v| v.as_object())
+                                    .or_else(|| data.as_object());
+                                if let Some(obj) = obj {
+                                    let mut next = HashMap::new();
+                                    for (k, v) in obj {
+                                        if let Some(s) = v.as_str() {
+                                            next.insert(k.clone(), s.to_string());
+                                        }
+                                    }
+                                    let had_space = t.labels.get("herdr.space").cloned();
+                                    let now_space = next.get("herdr.space").cloned();
+                                    t.labels = next;
+                                    if had_space != now_space {
+                                        layout_changed = true;
+                                    }
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
                     "finished" | "removed" => {
                         if let Some(addr) = terminal {
                             if map.remove(&addr).is_some() {
@@ -1872,15 +2314,28 @@ impl Backend {
             let rt = runtime.clone();
             tokio::spawn(async move {
                 sleep(Duration::from_millis(160)).await;
-                let _ = b.pull_herdr_layout_from_server(&hid, &rt, None).await;
-                b.sync_herdr_snapshot_ext(&hid, &rt, true, false).await;
+                let _ = b.pull_herdr_docs_from_server(&hid, &rt, None, None).await;
+                b.sync_herdr_snapshot_with_targets(
+                    &hid,
+                    &rt,
+                    true,
+                    HerdrSyncTargets::none(),
+                    &HashSet::new(),
+                )
+                .await;
             });
             return;
         }
         if dirty {
-            // Remote events update our local cache and UI, but NEVER overwrite the shared server doc.
-            self.sync_herdr_snapshot_ext(host_id, runtime, layout_changed, false)
-                .await;
+            // Remote events update our local cache and UI, but NEVER overwrite shared server docs.
+            self.sync_herdr_snapshot_with_targets(
+                host_id,
+                runtime,
+                layout_changed,
+                HerdrSyncTargets::none(),
+                &HashSet::new(),
+            )
+            .await;
             if let Some(addr) = newly_unseen {
                 self.update_host(host_id, |h| {
                     if let Some(meta) = h.blocks.get_mut(&addr) {
@@ -1897,16 +2352,28 @@ impl Backend {
         runtime: &Arc<HerdrHostRuntime>,
         persist_layout: bool,
     ) {
-        self.sync_herdr_snapshot_ext(host_id, runtime, persist_layout, persist_layout)
-            .await;
+        let targets = if persist_layout {
+            HerdrSyncTargets::retty_only()
+        } else {
+            HerdrSyncTargets::none()
+        };
+        self.sync_herdr_snapshot_with_targets(
+            host_id,
+            runtime,
+            persist_layout,
+            targets,
+            &HashSet::new(),
+        )
+        .await;
     }
 
-    async fn sync_herdr_snapshot_ext(
+    async fn sync_herdr_snapshot_with_targets(
         &self,
         host_id: &str,
         runtime: &Arc<HerdrHostRuntime>,
         persist_local: bool,
-        push_remote_doc: bool,
+        targets: HerdrSyncTargets,
+        removed_sessions: &HashSet<String>,
     ) {
         let terms_snapshot: Vec<HcTerminal> = {
             let map = runtime.terminals.lock().await;
@@ -1915,6 +2382,10 @@ impl Backend {
             list
         };
         let live_addrs: Vec<String> = terms_snapshot.iter().map(|t| t.address.clone()).collect();
+        let term_by_addr: HashMap<&str, &HcTerminal> = terms_snapshot
+            .iter()
+            .map(|t| (t.address.as_str(), t))
+            .collect();
 
         let defer_reconcile =
             runtime.pending_creates.load(std::sync::atomic::Ordering::SeqCst) > 0;
@@ -1923,10 +2394,25 @@ impl Backend {
             let mut to_push = None;
             if !defer_reconcile {
                 layout.reconcile(&live_addrs);
+                // Keep unnamed `herdr-app` spaces dynamically named after their live cwd/repo
+                for sess in &mut layout.sessions {
+                    if sess.origin == HerdrSessionOrigin::HerdrApp && !sess.explicit_name {
+                        let first_term = sess
+                            .windows
+                            .first()
+                            .and_then(|w| w.layout.leaves().into_iter().next())
+                            .and_then(|(bid, _)| term_by_addr.get(bid.as_str()).copied());
+                        sess.label = derive_herdr_space_name(
+                            "",
+                            sess.folder.as_deref().unwrap_or(""),
+                            first_term,
+                        );
+                    }
+                }
                 if persist_local {
                     layout.save_for_host(host_id);
                 }
-                if push_remote_doc {
+                if targets.any() {
                     to_push = Some(layout.clone());
                 }
             }
@@ -1944,8 +2430,14 @@ impl Backend {
         self.update_host(host_id, |h| {
             let mut merged_blocks = blocks;
             for (bid, meta) in &mut merged_blocks {
-                if let Some(prev) = h.blocks.get(bid) {
-                    meta.unseen = prev.unseen;
+                let has_shared_seen = term_by_addr
+                    .get(bid.as_str())
+                    .and_then(|t| t.herdr_seen_turn())
+                    .is_some();
+                if !has_shared_seen {
+                    if let Some(prev) = h.blocks.get(bid) {
+                        meta.unseen = prev.unseen;
+                    }
                 }
             }
             h.status = ConnStatus::Online;
@@ -1963,7 +2455,8 @@ impl Backend {
         }
 
         if let Some(layout_snap) = layout_to_push {
-            self.push_herdr_layout_to_server(runtime, &layout_snap).await;
+            self.push_herdr_docs_to_server(runtime, &layout_snap, targets, removed_sessions)
+                .await;
         }
     }
 
@@ -2468,13 +2961,23 @@ impl Backend {
                                 }
                                 let addr = term.address.clone();
                                 rt.terminals.lock().await.insert(addr.clone(), term);
-                                {
+                                let new_sid = {
                                     let mut layout = rt.layout.lock().await;
-                                    layout.add_session(label, addr.clone());
+                                    let sid = layout.add_session(label, addr.clone());
                                     layout.set_block_owner(&addr, local_peer_summary());
-                                }
+                                    sid
+                                };
                                 drop(guard);
-                                self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                                self.sync_herdr_snapshot_with_targets(
+                                    &host_id,
+                                    &rt,
+                                    true,
+                                    HerdrSyncTargets::for_origin(HerdrSessionOrigin::HerdrApp, true),
+                                    &HashSet::new(),
+                                )
+                                .await;
+                                self.sync_herdr_where_labels_for_session(&rt, &new_sid, Some(&addr), true)
+                                    .await;
                             }
                             Err(err) => {
                                 drop(guard);
@@ -2516,14 +3019,37 @@ impl Backend {
                                 }
                                 let addr = term.address.clone();
                                 rt.terminals.lock().await.insert(addr.clone(), term);
-                                let mut layout = rt.layout.lock().await;
-                                if layout.add_window(&session_id, addr.clone()).is_none() {
-                                    layout.add_session(None, addr.clone());
-                                }
-                                layout.set_block_owner(&addr, local_peer_summary());
-                                drop(layout);
+                                let (target_sid, origin) = {
+                                    let mut layout = rt.layout.lock().await;
+                                    let target_sid = if layout.add_window(&session_id, addr.clone()).is_none() {
+                                        layout.add_session(None, addr.clone())
+                                    } else {
+                                        session_id.clone()
+                                    };
+                                    layout.set_block_owner(&addr, local_peer_summary());
+                                    let origin = layout
+                                        .session_origin(&target_sid)
+                                        .unwrap_or(HerdrSessionOrigin::HerdrApp);
+                                    (target_sid, origin)
+                                };
                                 drop(guard);
-                                self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                                self.sync_herdr_snapshot_with_targets(
+                                    &host_id,
+                                    &rt,
+                                    true,
+                                    HerdrSyncTargets::for_origin(origin, true),
+                                    &HashSet::new(),
+                                )
+                                .await;
+                                if origin == HerdrSessionOrigin::HerdrApp {
+                                    self.sync_herdr_where_labels_for_session(
+                                        &rt,
+                                        &target_sid,
+                                        Some(&addr),
+                                        true,
+                                    )
+                                    .await;
+                                }
                             }
                             Err(err) => {
                                 drop(guard);
@@ -2565,14 +3091,37 @@ impl Backend {
                                 }
                                 let addr = term.address.clone();
                                 rt.terminals.lock().await.insert(addr.clone(), term);
-                                let mut layout = rt.layout.lock().await;
-                                if layout.add_window(&session_id, addr.clone()).is_none() {
-                                    layout.add_session(None, addr.clone());
-                                }
-                                layout.set_block_owner(&addr, local_peer_summary());
-                                drop(layout);
+                                let (target_sid, origin) = {
+                                    let mut layout = rt.layout.lock().await;
+                                    let target_sid = if layout.add_window(&session_id, addr.clone()).is_none() {
+                                        layout.add_session(None, addr.clone())
+                                    } else {
+                                        session_id.clone()
+                                    };
+                                    layout.set_block_owner(&addr, local_peer_summary());
+                                    let origin = layout
+                                        .session_origin(&target_sid)
+                                        .unwrap_or(HerdrSessionOrigin::HerdrApp);
+                                    (target_sid, origin)
+                                };
                                 drop(guard);
-                                self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                                self.sync_herdr_snapshot_with_targets(
+                                    &host_id,
+                                    &rt,
+                                    true,
+                                    HerdrSyncTargets::for_origin(origin, true),
+                                    &HashSet::new(),
+                                )
+                                .await;
+                                if origin == HerdrSessionOrigin::HerdrApp {
+                                    self.sync_herdr_where_labels_for_session(
+                                        &rt,
+                                        &target_sid,
+                                        Some(&addr),
+                                        true,
+                                    )
+                                    .await;
+                                }
                             }
                             Err(err) => {
                                 drop(guard);
@@ -2721,17 +3270,36 @@ impl Backend {
                                 }
                                 let addr = term.address.clone();
                                 rt.terminals.lock().await.insert(addr.clone(), term);
-                                let mut layout = rt.layout.lock().await;
-                                if layout
-                                    .add_floating_layer(&session_id, window_id.as_deref(), addr.clone(), bounds)
-                                    .is_none()
-                                {
-                                    layout.add_session(None, addr.clone());
-                                }
-                                layout.set_block_owner(&addr, local_peer_summary());
-                                drop(layout);
+                                let (target_sid, origin) = {
+                                    let mut layout = rt.layout.lock().await;
+                                    let target_sid = if layout
+                                        .add_floating_layer(&session_id, window_id.as_deref(), addr.clone(), bounds)
+                                        .is_none()
+                                    {
+                                        layout.add_session(None, addr.clone())
+                                    } else {
+                                        session_id.clone()
+                                    };
+                                    layout.set_block_owner(&addr, local_peer_summary());
+                                    let origin = layout
+                                        .session_origin(&target_sid)
+                                        .unwrap_or(HerdrSessionOrigin::RettyFallback);
+                                    (target_sid, origin)
+                                };
                                 drop(guard);
-                                self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                                let targets = if target_sid != session_id {
+                                    HerdrSyncTargets::for_origin(origin, true)
+                                } else {
+                                    HerdrSyncTargets::retty_only()
+                                };
+                                self.sync_herdr_snapshot_with_targets(
+                                    &host_id,
+                                    &rt,
+                                    true,
+                                    targets,
+                                    &HashSet::new(),
+                                )
+                                .await;
                             }
                             Err(err) => {
                                 drop(guard);
@@ -2792,11 +3360,22 @@ impl Backend {
             } => {
                 let bounds = self.next_floating_bounds(&host_id, &session_id, window_id.as_deref());
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    rt.layout
-                        .lock()
-                        .await
-                        .float_block(&session_id, &block_id, bounds);
-                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let origin = {
+                        let mut layout = rt.layout.lock().await;
+                        let o = layout
+                            .session_origin(&session_id)
+                            .unwrap_or(HerdrSessionOrigin::RettyFallback);
+                        layout.float_block(&session_id, &block_id, bounds);
+                        o
+                    };
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        true,
+                        HerdrSyncTargets::for_origin(origin, true),
+                        &HashSet::new(),
+                    )
+                    .await;
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
@@ -2819,11 +3398,22 @@ impl Backend {
                 anchor_tiled_block_id,
             } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    rt.layout
-                        .lock()
-                        .await
-                        .unfloat_block(&session_id, &block_id);
-                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let origin = {
+                        let mut layout = rt.layout.lock().await;
+                        let o = layout
+                            .session_origin(&session_id)
+                            .unwrap_or(HerdrSessionOrigin::RettyFallback);
+                        layout.unfloat_block(&session_id, &block_id);
+                        o
+                    };
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        true,
+                        HerdrSyncTargets::for_origin(origin, true),
+                        &HashSet::new(),
+                    )
+                    .await;
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
@@ -2964,13 +3554,32 @@ impl Backend {
                                 }
                                 let addr = term.address.clone();
                                 rt.terminals.lock().await.insert(addr.clone(), term);
-                                {
+                                let origin = {
                                     let mut layout = rt.layout.lock().await;
                                     layout.split_block(&session_id, &anchor_block_id, addr.clone(), &direction);
                                     layout.set_block_owner(&addr, local_peer_summary());
-                                }
+                                    layout
+                                        .session_origin(&session_id)
+                                        .unwrap_or(HerdrSessionOrigin::RettyFallback)
+                                };
                                 drop(guard);
-                                self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                                self.sync_herdr_snapshot_with_targets(
+                                    &host_id,
+                                    &rt,
+                                    true,
+                                    HerdrSyncTargets::for_origin(origin, true),
+                                    &HashSet::new(),
+                                )
+                                .await;
+                                if origin == HerdrSessionOrigin::HerdrApp {
+                                    self.sync_herdr_where_labels_for_session(
+                                        &rt,
+                                        &session_id,
+                                        Some(&addr),
+                                        true,
+                                    )
+                                    .await;
+                                }
                             }
                             Err(err) => {
                                 drop(guard);
@@ -3003,9 +3612,27 @@ impl Backend {
             HostCommand::CloseBlock { host_id, session_id, block_id } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     self.drop_terminal(&host_id, &block_id);
-                    rt.layout.lock().await.remove_block(&block_id);
+                    let (origin, removed_sessions) = {
+                        let mut layout = rt.layout.lock().await;
+                        let (sid, origin) = layout
+                            .session_and_origin_of_block(&block_id)
+                            .unwrap_or_else(|| (session_id.clone(), HerdrSessionOrigin::RettyFallback));
+                        layout.remove_block(&block_id);
+                        let mut removed = HashSet::new();
+                        if !layout.sessions.iter().any(|s| s.session_id == sid) {
+                            removed.insert(sid);
+                        }
+                        (origin, removed)
+                    };
                     rt.terminals.lock().await.remove(&block_id);
-                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        true,
+                        HerdrSyncTargets::for_origin(origin, true),
+                        &removed_sessions,
+                    )
+                    .await;
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         let _ = c.kill_and_rm(&block_id).await;
@@ -3020,7 +3647,18 @@ impl Backend {
             }
             HostCommand::CloseWindow { host_id, session_id, window_id } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    let blocks = rt.layout.lock().await.remove_window(&session_id, &window_id);
+                    let (blocks, origin, removed_sessions) = {
+                        let mut layout = rt.layout.lock().await;
+                        let origin = layout
+                            .session_origin(&session_id)
+                            .unwrap_or(HerdrSessionOrigin::RettyFallback);
+                        let blocks = layout.remove_window(&session_id, &window_id);
+                        let mut removed = HashSet::new();
+                        if !layout.sessions.iter().any(|s| s.session_id == session_id) {
+                            removed.insert(session_id.clone());
+                        }
+                        (blocks, origin, removed)
+                    };
                     {
                         let mut terms = rt.terminals.lock().await;
                         for bid in &blocks {
@@ -3028,7 +3666,14 @@ impl Backend {
                             terms.remove(bid);
                         }
                     }
-                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        true,
+                        HerdrSyncTargets::for_origin(origin, true),
+                        &removed_sessions,
+                    )
+                    .await;
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         for bid in blocks {
@@ -3045,7 +3690,14 @@ impl Backend {
             }
             HostCommand::CloseSession { host_id, session_id } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    let blocks = rt.layout.lock().await.remove_session(&session_id);
+                    let (blocks, origin) = {
+                        let mut layout = rt.layout.lock().await;
+                        let origin = layout
+                            .session_origin(&session_id)
+                            .unwrap_or(HerdrSessionOrigin::RettyFallback);
+                        let blocks = layout.remove_session(&session_id);
+                        (blocks, origin)
+                    };
                     {
                         let mut terms = rt.terminals.lock().await;
                         for bid in &blocks {
@@ -3053,7 +3705,16 @@ impl Backend {
                             terms.remove(bid);
                         }
                     }
-                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let mut removed_sessions = HashSet::new();
+                    removed_sessions.insert(session_id.clone());
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        true,
+                        HerdrSyncTargets::for_origin(origin, true),
+                        &removed_sessions,
+                    )
+                    .await;
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         for bid in blocks {
@@ -3090,7 +3751,14 @@ impl Backend {
                             }
                         }
                     }
-                    self.sync_herdr_snapshot_ext(&host_id, &rt, true, false).await;
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        true,
+                        HerdrSyncTargets::none(),
+                        &HashSet::new(),
+                    )
+                    .await;
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
@@ -3105,7 +3773,14 @@ impl Backend {
             HostCommand::FocusBlock { host_id, session_id, block_id } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     rt.layout.lock().await.focus_block(&session_id, &block_id);
-                    self.sync_herdr_snapshot_ext(&host_id, &rt, true, false).await;
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        true,
+                        HerdrSyncTargets::none(),
+                        &HashSet::new(),
+                    )
+                    .await;
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
@@ -3299,8 +3974,31 @@ impl Backend {
             }
             HostCommand::RenameSession { host_id, session_id, label } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    if rt.layout.lock().await.rename_session(&session_id, &label) {
-                        self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let renamed = {
+                        let mut layout = rt.layout.lock().await;
+                        if layout.rename_session(&session_id, &label) {
+                            Some(
+                                layout
+                                    .session_origin(&session_id)
+                                    .unwrap_or(HerdrSessionOrigin::RettyFallback),
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(origin) = renamed {
+                        self.sync_herdr_snapshot_with_targets(
+                            &host_id,
+                            &rt,
+                            true,
+                            HerdrSyncTargets::for_origin(origin, false),
+                            &HashSet::new(),
+                        )
+                        .await;
+                        if origin == HerdrSessionOrigin::HerdrApp {
+                            self.sync_herdr_where_labels_for_session(&rt, &session_id, None, false)
+                                .await;
+                        }
                     }
                     return;
                 }
@@ -3315,13 +4013,31 @@ impl Backend {
             }
             HostCommand::RenameWindow { host_id, session_id, window_id, label } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    if rt
-                        .layout
-                        .lock()
-                        .await
-                        .rename_window(&session_id, &window_id, &label)
-                    {
-                        self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let renamed = {
+                        let mut layout = rt.layout.lock().await;
+                        if layout.rename_window(&session_id, &window_id, &label) {
+                            Some(
+                                layout
+                                    .session_origin(&session_id)
+                                    .unwrap_or(HerdrSessionOrigin::RettyFallback),
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(origin) = renamed {
+                        self.sync_herdr_snapshot_with_targets(
+                            &host_id,
+                            &rt,
+                            true,
+                            HerdrSyncTargets::for_origin(origin, false),
+                            &HashSet::new(),
+                        )
+                        .await;
+                        if origin == HerdrSessionOrigin::HerdrApp {
+                            self.sync_herdr_where_labels_for_session(&rt, &session_id, None, false)
+                                .await;
+                        }
                     }
                     return;
                 }
@@ -3484,14 +4200,27 @@ impl Backend {
             }
             HostCommand::MoveBlock { host_id, session_id, block_id, anchor_block_id, direction, side } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    rt.layout.lock().await.move_block(
-                        &session_id,
-                        &block_id,
-                        &anchor_block_id,
-                        &direction,
-                        &side,
-                    );
-                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let origin = {
+                        let mut layout = rt.layout.lock().await;
+                        layout.move_block(
+                            &session_id,
+                            &block_id,
+                            &anchor_block_id,
+                            &direction,
+                            &side,
+                        );
+                        layout
+                            .session_origin(&session_id)
+                            .unwrap_or(HerdrSessionOrigin::RettyFallback)
+                    };
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        true,
+                        HerdrSyncTargets::for_origin(origin, false),
+                        &HashSet::new(),
+                    )
+                    .await;
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
@@ -3511,11 +4240,21 @@ impl Backend {
             }
             HostCommand::SwapBlocks { host_id, session_id, block_id, other_block_id } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    rt.layout
-                        .lock()
-                        .await
-                        .swap_blocks(&session_id, &block_id, &other_block_id);
-                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let origin = {
+                        let mut layout = rt.layout.lock().await;
+                        layout.swap_blocks(&session_id, &block_id, &other_block_id);
+                        layout
+                            .session_origin(&session_id)
+                            .unwrap_or(HerdrSessionOrigin::RettyFallback)
+                    };
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        true,
+                        HerdrSyncTargets::for_origin(origin, false),
+                        &HashSet::new(),
+                    )
+                    .await;
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
@@ -3541,14 +4280,33 @@ impl Backend {
             } => {
                 let clamped = ratio.clamp(0.1, 0.9);
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    if rt.layout.lock().await.resize_pane(
-                        &session_id,
-                        &direction,
-                        &before_block_id,
-                        &after_block_id,
-                        clamped,
-                    ) {
-                        self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let resized_origin = {
+                        let mut layout = rt.layout.lock().await;
+                        if layout.resize_pane(
+                            &session_id,
+                            &direction,
+                            &before_block_id,
+                            &after_block_id,
+                            clamped,
+                        ) {
+                            Some(
+                                layout
+                                    .session_origin(&session_id)
+                                    .unwrap_or(HerdrSessionOrigin::RettyFallback),
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(origin) = resized_origin {
+                        self.sync_herdr_snapshot_with_targets(
+                            &host_id,
+                            &rt,
+                            true,
+                            HerdrSyncTargets::for_origin(origin, false),
+                            &HashSet::new(),
+                        )
+                        .await;
                     }
                     return;
                 }
@@ -3569,11 +4327,30 @@ impl Backend {
             }
             HostCommand::BreakPaneToNewWindow { host_id, session_id, block_id } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    rt.layout
-                        .lock()
-                        .await
-                        .break_pane_to_new_window(&session_id, &block_id);
-                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let origin = {
+                        let mut layout = rt.layout.lock().await;
+                        layout.break_pane_to_new_window(&session_id, &block_id);
+                        layout
+                            .session_origin(&session_id)
+                            .unwrap_or(HerdrSessionOrigin::RettyFallback)
+                    };
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        true,
+                        HerdrSyncTargets::for_origin(origin, false),
+                        &HashSet::new(),
+                    )
+                    .await;
+                    if origin == HerdrSessionOrigin::HerdrApp {
+                        self.sync_herdr_where_labels_for_session(
+                            &rt,
+                            &session_id,
+                            Some(&block_id),
+                            false,
+                        )
+                        .await;
+                    }
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
@@ -3616,12 +4393,25 @@ impl Backend {
             }
             HostCommand::MoveWindow { host_id, session_id, window_id, before_window_id } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    rt.layout.lock().await.move_window(
-                        &session_id,
-                        &window_id,
-                        before_window_id.as_deref(),
-                    );
-                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let origin = {
+                        let mut layout = rt.layout.lock().await;
+                        layout.move_window(
+                            &session_id,
+                            &window_id,
+                            before_window_id.as_deref(),
+                        );
+                        layout
+                            .session_origin(&session_id)
+                            .unwrap_or(HerdrSessionOrigin::RettyFallback)
+                    };
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        true,
+                        HerdrSyncTargets::for_origin(origin, false),
+                        &HashSet::new(),
+                    )
+                    .await;
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
@@ -3634,11 +4424,21 @@ impl Backend {
             }
             HostCommand::MoveSession { host_id, session_id, before_session_id } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    rt.layout
-                        .lock()
-                        .await
-                        .move_session(&session_id, before_session_id.as_deref());
-                    self.sync_herdr_snapshot(&host_id, &rt, true).await;
+                    let origin = {
+                        let mut layout = rt.layout.lock().await;
+                        layout.move_session(&session_id, before_session_id.as_deref());
+                        layout
+                            .session_origin(&session_id)
+                            .unwrap_or(HerdrSessionOrigin::RettyFallback)
+                    };
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        true,
+                        HerdrSyncTargets::for_origin(origin, false),
+                        &HashSet::new(),
+                    )
+                    .await;
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {

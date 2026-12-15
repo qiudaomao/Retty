@@ -187,6 +187,8 @@ pub struct HcTerminal {
     pub records: HashMap<String, HcStatus>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: HashMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub turn: u64,
     #[serde(default)]
     pub exit_code: Option<i32>,
     #[serde(default)]
@@ -196,6 +198,13 @@ pub struct HcTerminal {
 impl HcTerminal {
     pub fn is_live(&self) -> bool {
         self.state == "live"
+    }
+
+    /// Last turn marked seen across Herdr clients via `labels["herdr.seen"]`, if set.
+    pub fn herdr_seen_turn(&self) -> Option<u64> {
+        self.labels
+            .get("herdr.seen")
+            .and_then(|s| s.trim().parse::<u64>().ok())
     }
 
     /// Live working directory: prefer the foreground process's `cwd` (updated on `cd`),
@@ -279,6 +288,10 @@ impl HcTerminal {
             String::new()
         };
 
+        let unseen = self
+            .herdr_seen_turn()
+            .is_some_and(|seen| self.turn > seen);
+
         BlockMeta {
             session_id: session_id.to_string(),
             title,
@@ -289,7 +302,7 @@ impl HcTerminal {
             script,
             statuses,
             exited: !self.is_live(),
-            unseen: false,
+            unseen,
             last_activity_ms: self.status_ms.unwrap_or(self.created_ms),
         }
     }
