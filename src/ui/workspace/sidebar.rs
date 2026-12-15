@@ -25,7 +25,9 @@ impl WorkspaceView {
         let filter_query = self.sidebar_filter_query.clone();
         let has_filter_query = !filter_query.trim().is_empty();
         let filter_focused = self.is_sidebar_filter_focused(window, cx);
-        let window_active = window.is_window_active();
+        let window_visible = window.is_visible();
+        let sidebar_anim_visible =
+            self.should_animate(window) && target_open && pinned_panel.is_none();
         let show_filter_bar = self.sidebar_filter_hovered || filter_focused || has_filter_query;
         if show_filter_bar != self.sidebar_filter_was_shown {
             self.sidebar_filter_was_shown = show_filter_bar;
@@ -527,7 +529,7 @@ impl WorkspaceView {
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(t.working))
                                         .child("···");
-                                    if window_active {
+                                    if sidebar_anim_visible {
                                         el.child(dots.with_animation(
                                             SharedString::from(format!("work-pulse-{hid}-{sid}")),
                                             Animation::new(Duration::from_millis(1200)).repeat(),
@@ -1226,11 +1228,9 @@ impl WorkspaceView {
                     ),
             );
 
-        div()
-            .h_full()
-            .overflow_hidden()
-            .child(inner)
-            .with_animation(
+        let wrap = div().h_full().overflow_hidden().child(inner);
+        if window_visible {
+            wrap.with_animation(
                 anim_id,
                 Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
                 move |el, delta| {
@@ -1242,5 +1242,10 @@ impl WorkspaceView {
                     el.w(px(w))
                 },
             )
+            .into_any_element()
+        } else {
+            wrap.w(px(if target_open { SIDEBAR_WIDTH } else { 0.0 }))
+                .into_any_element()
+        }
     }
 }

@@ -1,4 +1,7 @@
 use crate::config::WindowsShortcutPreset;
+use crate::image_preview::{
+    decode_file_url_to_path, is_image_extension, is_image_url, ImagePreviewSource,
+};
 use crate::rex::data::{LiveTerminalState, StreamStatus};
 use crate::state::host::{Backend, FileAttachment, HostCommand};
 use crate::ui::i18n::Lang;
@@ -74,12 +77,29 @@ fn resolve_effective_mono_font(preferred: &str, window: &Window) -> SharedString
     SharedString::from(crate::config::default_font_family())
 }
 
+#[derive(Clone, Debug)]
+pub enum TerminalViewEvent {
+    OpenImagePreview {
+        host_id: String,
+        block_id: String,
+        source: ImagePreviewSource,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoveredLinkKind {
+    Url,
+    ImageUrl,
+    ImagePath,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HoveredLink {
     row: u16,
     col_start: u16,
     col_end: u16,
     url: String,
+    kind: HoveredLinkKind,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -441,24 +461,27 @@ impl TerminalView {
     }
 
     fn resolve_link_at(&self, col: u16, abs_row: u16) -> Option<HoveredLink> {
-        if let Some((sc, ec, url)) = self.state.hyperlink_at(col, abs_row) {
+        if let Some((sc, ec, uri)) = self.state.hyperlink_at(col, abs_row) {
+            let (kind, target) = classify_uri(&uri);
             return Some(HoveredLink {
                 row: abs_row,
                 col_start: sc,
                 col_end: ec,
-                url,
+                url: target,
+                kind,
             });
         }
         let frame = self.state.snapshot_frame();
         if abs_row >= frame.rows || col >= frame.cols {
             return None;
         }
-        let (sc, ec, url) = detect_url_in_frame_row(&frame, abs_row, col)?;
+        let (sc, ec, target, kind) = detect_link_in_frame_row(&frame, abs_row, col)?;
         Some(HoveredLink {
             row: abs_row,
             col_start: sc,
             col_end: ec,
-            url,
+            url: target,
+            kind,
         })
     }
 
@@ -483,7 +506,28 @@ impl TerminalView {
             let (_, _, col, row) = self.metrics.hit_test(ev.position);
             let abs_row = row.saturating_add(self.metrics.row_start);
             if let Some(link) = self.resolve_link_at(col, abs_row) {
-                cx.open_url(&link.url);
+                match link.kind {
+                    HoveredLinkKind::Url => {
+                        cx.open_url(&link.url);
+                    }
+                    HoveredLinkKind::ImageUrl => {
+                        cx.emit(TerminalViewEvent::OpenImagePreview {
+                            host_id: self.host_id.clone(),
+                            block_id: self.block_id.clone(),
+                            source: ImagePreviewSource::Url(link.url),
+                        });
+                    }
+                    HoveredLinkKind::ImagePath => {
+                        cx.emit(TerminalViewEvent::OpenImagePreview {
+                            host_id: self.host_id.clone(),
+                            block_id: self.block_id.clone(),
+                            source: ImagePreviewSource::FilePath {
+                                raw_path: link.url,
+                                cwd: self.state.pwd(),
+                            },
+                        });
+                    }
+                }
                 cx.stop_propagation();
                 return;
             }
@@ -938,6 +982,8 @@ impl TerminalView {
         out
     }
 }
+
+impl gpui::EventEmitter<TerminalViewEvent> for TerminalView {}
 
 impl Focusable for TerminalView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
@@ -1656,6 +1702,12 @@ impl Render for TerminalView {
                 } else {
                     link.url.clone()
                 };
+                let prefix_badge = match link.kind {
+                    HoveredLinkKind::Url => "↗",
+                    HoveredLinkKind::ImageUrl | HoveredLinkKind::ImagePath => {
+                        lang.pick("Preview", "预览")
+                    }
+                };
                 el.child(
                     div()
                         .absolute()
@@ -1673,7 +1725,7 @@ impl Render for TerminalView {
                         .text_color(rgb(theme.text))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .child(format!("↗ {display_url}")),
+                        .child(format!("{prefix_badge} {display_url}")),
                 )
             })
             .when(show_scrollbar, |el| {
@@ -1914,14 +1966,24 @@ fn map_gpui_key(key: &str) -> (u32, u32) {
     (gkey, unshifted)
 }
 
-/// Detect a plain-text URL (`https://`, `http://`, `file://`, `mailto:`) covering `target_col`
-/// on `row` of `frame`, accurately mapping character byte offsets back to cell columns even
-/// when wide CJK/emoji cells precede the URL.
-fn detect_url_in_frame_row(
+fn classify_uri(uri: &str) -> (HoveredLinkKind, String) {
+    if is_image_url(uri) {
+        (HoveredLinkKind::ImageUrl, uri.to_string())
+    } else if uri.starts_with("file://") && is_image_extension(uri) {
+        let path = decode_file_url_to_path(uri).unwrap_or_else(|| uri.to_string());
+        (HoveredLinkKind::ImagePath, path)
+    } else {
+        (HoveredLinkKind::Url, uri.to_string())
+    }
+}
+
+/// Detect a plain-text URL or local/remote image path covering `target_col` on `row` of `frame`,
+/// accurately mapping character byte offsets back to cell columns even when wide CJK/emoji cells precede it.
+fn detect_link_in_frame_row(
     frame: &crate::vt::RenderedFrame,
     row: u16,
     target_col: u16,
-) -> Option<(u16, u16, String)> {
+) -> Option<(u16, u16, String, HoveredLinkKind)> {
     let mut text = String::with_capacity(frame.cols as usize);
     let mut byte_to_col: Vec<u16> = Vec::with_capacity(frame.cols as usize);
     let mut col = 0u16;
@@ -1943,7 +2005,101 @@ fn detect_url_in_frame_row(
         }
         col += if (c.flags & RETTY_FLAG_WIDE) != 0 { 2 } else { 1 };
     }
-    detect_url_at_col_with_map(&text, &byte_to_col, target_col)
+    if let Some((sc, ec, url)) = detect_url_at_col_with_map(&text, &byte_to_col, target_col) {
+        let (kind, target) = classify_uri(&url);
+        return Some((sc, ec, target, kind));
+    }
+    if let Some((sc, ec, path)) = detect_image_path_at_col_with_map(&text, &byte_to_col, target_col)
+    {
+        return Some((sc, ec, path, HoveredLinkKind::ImagePath));
+    }
+    None
+}
+
+fn detect_image_path_at_col_with_map(
+    text: &str,
+    byte_to_col: &[u16],
+    target_col: u16,
+) -> Option<(u16, u16, String)> {
+    // 1. Check quoted spans ("..." or '...') first so paths containing spaces work seamlessly.
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' {
+            if let Some(rel_end) = text[i + 1..].find(q as char) {
+                let inner_start = i + 1;
+                let inner_end = inner_start + rel_end;
+                if inner_end > inner_start {
+                    let cand = text[inner_start..inner_end].trim();
+                    if is_image_extension(cand) && !cand.contains("://") {
+                        let sc = *byte_to_col.get(inner_start)?;
+                        let ec = *byte_to_col.get(inner_end.saturating_sub(1))?;
+                        if target_col >= sc && target_col <= ec {
+                            return Some((sc, ec, cand.to_string()));
+                        }
+                    }
+                }
+                i = inner_end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Scan whitespace-delimited tokens and strip surrounding wrappers / trailing punctuation.
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && text[pos..].chars().next().unwrap().is_whitespace() {
+            pos += text[pos..].chars().next().unwrap().len_utf8();
+        }
+        let tok_start = pos;
+        while pos < bytes.len() && !text[pos..].chars().next().unwrap().is_whitespace() {
+            pos += text[pos..].chars().next().unwrap().len_utf8();
+        }
+        let tok_end = pos;
+        if tok_end <= tok_start {
+            continue;
+        }
+        let mut s = tok_start;
+        let mut e = tok_end;
+        while s < e {
+            let ch = text[s..e].chars().next().unwrap();
+            if matches!(ch, '(' | '[' | '{' | '<' | '"' | '\'' | '`') {
+                s += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        while e > s {
+            let ch = text[s..e].chars().next_back().unwrap();
+            if matches!(ch, ')' | ']' | '}' | '>' | '"' | '\'' | '`' | '.' | ',' | ';' | ':' | '!' | '?') {
+                e -= ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if e <= s {
+            continue;
+        }
+        let mut cand = &text[s..e];
+        // Handle `path=/tmp/foo.png` or `file:/tmp/foo.png` prefix cleanly
+        if let Some(eq_idx) = cand.find('=') {
+            let rhs = &cand[eq_idx + 1..];
+            if is_image_extension(rhs) && !rhs.contains("://") {
+                s += eq_idx + 1;
+                cand = rhs;
+            }
+        }
+        if is_image_extension(cand) && !cand.contains("://") {
+            let sc = *byte_to_col.get(s)?;
+            let ec = *byte_to_col.get(e.saturating_sub(1))?;
+            if target_col >= sc && target_col <= ec {
+                return Some((sc, ec, cand.to_string()));
+            }
+        }
+    }
+    None
 }
 
 fn detect_url_at_col_with_map(
@@ -2043,5 +2199,21 @@ mod tests {
         assert_eq!(u1, "file:///tmp/report.html");
         let (_, _, u2) = detect_ascii(line, 36).expect("mailto url");
         assert_eq!(u2, "mailto:dev@example.com");
+    }
+
+    #[test]
+    fn detects_local_remote_and_quoted_image_paths() {
+        let detect_img = |line: &str, col: u16| {
+            let map: Vec<u16> = (0..line.len() as u16).collect();
+            detect_image_path_at_col_with_map(line, &map, col)
+        };
+        let (_, _, p1) = detect_img("Saved screenshot to /tmp/ui_shot.png.", 26).expect("unix path");
+        // Trailing period is part of extension check; wait: check without trailing dot and with comma/parens!
+        assert_eq!(p1, "/tmp/ui_shot.png");
+        let (_, _, p2) = detect_img("(see ~/Desktop/demo.webp, ok)", 10).expect("tilde path");
+        assert_eq!(p2, "~/Desktop/demo.webp");
+        let (_, _, p3) = detect_img("output=\"C:\\Users\\zfu\\my cap.jpg\" done", 15).expect("quoted win path");
+        assert_eq!(p3, "C:\\Users\\zfu\\my cap.jpg");
+        assert!(detect_img("edit src/main.rs now", 8).is_none());
     }
 }

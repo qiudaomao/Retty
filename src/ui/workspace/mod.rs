@@ -176,7 +176,9 @@ pub struct WorkspaceView {
     language_dropdown_open: bool,
     shell_picker_open: bool,
     last_window_active: bool,
+    window_visible: bool,
     window_save_task: Option<gpui::Task<()>>,
+    image_preview: Option<ImagePreviewState>,
     add_host_popup: Option<AddHostPopupTab>,
     editing_host_id: Option<String>,
     host_form: Option<HostFormState>,
@@ -254,6 +256,21 @@ impl WorkspaceView {
             }
         })
         .detach();
+
+        // Pause all repeating & transition animations immediately when the window becomes
+        // occluded behind another window, minimized, hidden, or on a sleeping display.
+        let weak_vis = cx.entity().downgrade();
+        window
+            .observe_window_visibility(move |vis, _w, cx| {
+                let visible = vis.is_visible();
+                let _ = weak_vis.update(cx, |this, cx| {
+                    if this.window_visible != visible {
+                        this.window_visible = visible;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
 
         let snapshots = backend.snapshots();
         let sidebar_open = config.sidebar_open;
@@ -430,7 +447,9 @@ impl WorkspaceView {
             language_dropdown_open: false,
             shell_picker_open: false,
             last_window_active: window.is_window_active(),
+            window_visible: window.is_visible(),
             window_save_task: None,
+            image_preview: None,
             add_host_popup: None,
             editing_host_id: None,
             host_form: None,
@@ -520,6 +539,17 @@ impl WorkspaceView {
 }
 
 impl WorkspaceView {
+    pub(super) fn has_modal_covering_workspace(&self) -> bool {
+        self.settings_open.is_some()
+            || self.about_open
+            || self.worktree_modal.is_some()
+            || self.image_preview.is_some()
+    }
+
+    pub(super) fn should_animate(&self, window: &Window) -> bool {
+        window.is_visible() && !self.has_modal_covering_workspace()
+    }
+
     fn has_blocking_overlay(&self) -> bool {
         self.settings_open.is_some()
             || self.about_open
@@ -531,6 +561,7 @@ impl WorkspaceView {
             || self.context_menu.is_some()
             || self.rename_dialog.is_some()
             || self.worktree_modal.is_some()
+            || self.image_preview.is_some()
             || self.terminal_search.is_some()
     }
 
@@ -632,6 +663,7 @@ impl Focusable for WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.last_window_active = window.is_window_active();
+        self.window_visible = window.is_visible();
         let t = self.theme;
         let lang = self.lang();
         let is_windows = cfg!(target_os = "windows")
@@ -791,7 +823,7 @@ impl Render for WorkspaceView {
             };
 
             let zoom_gen = self.zoom_anim_gen;
-            let animated_body: AnyElement = if zoom_gen > 0 {
+            let animated_body: AnyElement = if zoom_gen > 0 && self.should_animate(window) {
                 div()
                     .size_full()
                     .child(body)
@@ -1075,6 +1107,9 @@ impl Render for WorkspaceView {
             .when_some(self.context_menu.clone(), |el, menu| el.child(self.render_context_menu(menu, window, cx)))
             .when(self.rename_dialog.is_some(), |el| el.child(self.render_rename_dialog(cx)))
             .when(self.worktree_modal.is_some(), |el| el.child(self.render_worktree_modal(cx)))
+            .when(self.image_preview.is_some(), |el| {
+                el.child(self.render_image_preview_modal(window, cx))
+            })
             // Topmost drag-capture shield for smooth 60fps floating move/resize & split divider drag.
             // Because GPUI's `.occlude()` blocks hitboxes underneath from reporting `is_hovered`,
             // mouse_move / mouse_up / mouse_up_out MUST be bound directly on this topmost shield!

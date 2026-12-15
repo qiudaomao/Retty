@@ -1860,4 +1860,381 @@ impl WorkspaceView {
             .child(card)
             .into_any_element()
     }
+
+    pub(super) fn render_image_preview_modal(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(ref preview) = self.image_preview else {
+            return div().into_any_element();
+        };
+        let t = self.theme;
+        let lang = self.lang();
+        let vp = window.viewport_size();
+        let max_modal_w = (f32::from(vp.width) - 64.0).clamp(360.0, 1180.0);
+        let max_modal_h = (f32::from(vp.height) - 64.0).clamp(280.0, 860.0);
+        let stage_w = (max_modal_w - 32.0).max(240.0);
+        let stage_h = (max_modal_h - 92.0).max(180.0);
+
+        let title = preview.title.clone();
+        let host_label = preview.host_label.clone();
+        let source_label = preview.source_label.clone();
+        let source_for_copy = source_label.clone();
+        let open_url = preview.open_url.clone();
+        let zoom = preview.zoom;
+
+        let meta_badge: Option<String> = match &preview.status {
+            ImagePreviewStatus::Ready(img) => Some(format!(
+                "{}×{} · {}",
+                img.width,
+                img.height,
+                crate::image_preview::format_byte_size(img.byte_len)
+            )),
+            _ => None,
+        };
+
+        let zoom_label = match zoom {
+            None => lang.pick("Fit", "适应").to_string(),
+            Some(z) => format!("{}%", (z * 100.0).round() as i32),
+        };
+
+        let body: AnyElement = match &preview.status {
+            ImagePreviewStatus::Loading => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(t.text_dim))
+                        .child(lang.pick("Loading image…", "正在加载图片…")),
+                )
+                .child(
+                    div()
+                        .max_w(px(stage_w - 40.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(t.text_faint))
+                        .truncate()
+                        .child(source_label.clone()),
+                )
+                .into_any_element(),
+            ImagePreviewStatus::Error(err) => div()
+                .size_full()
+                .p(px(24.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.error))
+                        .child(lang.pick("Could not preview image", "无法预览图片")),
+                )
+                .child(
+                    div()
+                        .max_w(px(stage_w - 40.0))
+                        .text_size(px(11.5))
+                        .text_color(rgb(t.text_dim))
+                        .child(err.clone()),
+                )
+                .child(
+                    div()
+                        .max_w(px(stage_w - 40.0))
+                        .text_size(px(10.5))
+                        .text_color(rgb(t.text_faint))
+                        .truncate()
+                        .child(source_label.clone()),
+                )
+                .into_any_element(),
+            ImagePreviewStatus::Ready(decoded) => {
+                let nat_w = decoded.width.max(1) as f32;
+                let nat_h = decoded.height.max(1) as f32;
+                let (draw_w, draw_h) = match zoom {
+                    None => {
+                        let scale = (stage_w / nat_w).min(stage_h / nat_h).min(1.0);
+                        ((nat_w * scale).max(1.0), (nat_h * scale).max(1.0))
+                    }
+                    Some(z) => ((nat_w * z).max(1.0), (nat_h * z).max(1.0)),
+                };
+                div()
+                    .id("img-preview-scroll")
+                    .size_full()
+                    .overflow_scroll()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        gpui::img(decoded.image.clone())
+                            .w(px(draw_w))
+                            .h(px(draw_h))
+                            .rounded(px(6.0))
+                            .shadow_md(),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .id("img-preview-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000088))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.image_preview = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(max_modal_w))
+                    .h(px(max_modal_h))
+                    .rounded(px(14.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header bar
+                    .child(
+                        div()
+                            .h(px(44.0))
+                            .px(px(14.0))
+                            .border_b_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text))
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(5.0))
+                                            .bg(rgb(t.sidebar_active))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(host_label),
+                                    )
+                                    .when_some(meta_badge, |row, meta| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(t.text_faint))
+                                                .child(meta),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .id("img-zoom-out")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(13.0))
+                                            .text_color(rgb(t.text_dim))
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(ref mut st) = this.image_preview {
+                                                    st.zoom = Some(
+                                                        (st.zoom.unwrap_or(1.0) / 1.25).clamp(0.2, 6.0),
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("−"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("img-zoom-fit")
+                                            .h(px(24.0))
+                                            .px(px(7.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(t.sidebar_active))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(t.text))
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(ref mut st) = this.image_preview {
+                                                    st.zoom = if st.zoom.is_none() { Some(1.0) } else { None };
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(zoom_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("img-zoom-in")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(13.0))
+                                            .text_color(rgb(t.text_dim))
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(ref mut st) = this.image_preview {
+                                                    st.zoom = Some(
+                                                        (st.zoom.unwrap_or(1.0) * 1.25).clamp(0.2, 6.0),
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("+"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("img-copy-path")
+                                            .h(px(24.0))
+                                            .px(px(8.0))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(rgb(t.border_subtle))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(t.text_dim))
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    source_for_copy.clone(),
+                                                ));
+                                            }))
+                                            .child(lang.pick("Copy Path", "复制路径")),
+                                    )
+                                    .when_some(open_url, |row, url| {
+                                        row.child(
+                                            div()
+                                                .id("img-open-browser")
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(rgb(t.border_subtle))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(t.text_dim))
+                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.open_url(&url);
+                                                }))
+                                                .child(lang.pick("Browser", "浏览器打开")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("img-preview-close")
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .rounded(px(7.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.image_preview = None;
+                                                cx.notify();
+                                            }))
+                                            .child(icon_close(t.text_dim, 13.0)),
+                                    ),
+                            ),
+                    )
+                    // Image viewport
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .p(px(16.0))
+                            .bg(rgb(t.pane_bg))
+                            .child(body),
+                    )
+                    // Subtle footer showing full resolved path
+                    .child(
+                        div()
+                            .h(px(28.0))
+                            .px(px(14.0))
+                            .border_t_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(t.text_faint))
+                                    .truncate()
+                                    .child(source_label),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(t.text_faint))
+                                    .child(lang.pick(
+                                        "+/- Zoom · 0 Fit · Esc Close",
+                                        "+/- 缩放 · 0 适应 · Esc 关闭",
+                                    )),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
 }

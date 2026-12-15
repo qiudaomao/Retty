@@ -1052,6 +1052,74 @@ impl Backend {
         }
     }
 
+    /// Fetch raw image bytes (local file, HTTP(S) URL, remote `herdr-core` via `machine.exec`,
+    /// or remote SSH Rex) on the Tokio runtime so GPUI callers can await safely without a Tokio reactor.
+    pub fn fetch_image_preview(
+        self: &Arc<Self>,
+        host_id: String,
+        source: crate::image_preview::ImagePreviewSource,
+        proxy: Option<String>,
+        ignore_tls: bool,
+    ) -> async_channel::Receiver<anyhow::Result<(Vec<u8>, String)>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let b = self.clone();
+        self.rt.spawn(async move {
+            let res = async {
+                match source {
+                    crate::image_preview::ImagePreviewSource::Url(url) => {
+                        let bytes = crate::image_preview::fetch_image_url(
+                            &url,
+                            proxy.as_deref(),
+                            ignore_tls,
+                        )
+                        .await?;
+                        Ok((bytes, url))
+                    }
+                    crate::image_preview::ImagePreviewSource::FilePath { raw_path, cwd } => {
+                        let resolved =
+                            crate::image_preview::resolve_path_against_cwd(&raw_path, cwd.as_deref());
+                        let snap = b
+                            .snapshots()
+                            .into_iter()
+                            .find(|h| h.config.id == host_id);
+                        let Some(snap) = snap else {
+                            return Err(anyhow::anyhow!("Host not found"));
+                        };
+                        let bytes = if snap.config.url.starts_with("local://") {
+                            crate::image_preview::fetch_local_image(&resolved).await?
+                        } else if snap.config.backend == HostBackend::HerdrCore {
+                            let rt = b
+                                .herdr_for(&host_id)
+                                .await
+                                .ok_or_else(|| anyhow::anyhow!("herdr-core host is offline"))?;
+                            let client = rt
+                                .client
+                                .lock()
+                                .await
+                                .clone()
+                                .ok_or_else(|| anyhow::anyhow!("herdr-core host is offline"))?;
+                            crate::image_preview::fetch_remote_image_via_herdr(&client, &resolved)
+                                .await?
+                        } else if let Some(ssh_target) =
+                            snap.config.transport_url().strip_prefix("ssh://")
+                        {
+                            crate::image_preview::fetch_remote_image_via_ssh(ssh_target, &resolved)
+                                .await?
+                        } else {
+                            return Err(anyhow::anyhow!(
+                                "Remote file preview requires SSH or herdr-core transport"
+                            ));
+                        };
+                        Ok((bytes, resolved))
+                    }
+                }
+            }
+            .await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
     pub fn mark_seen(self: &Arc<Self>, host_id: &str, block_id: &str) {
         let mut changed = false;
         let mut is_herdr = false;

@@ -549,6 +549,7 @@ impl WorkspaceView {
                 },
             ]
         };
+        let pane_anim_visible = self.window_visible && !self.has_modal_covering_workspace();
         let cutout_working_el = if use_cutout && pane_is_working {
             render_working_icon_effect(
                 working_effect,
@@ -558,7 +559,7 @@ impl WorkspaceView {
                 PANE_CORNER_ICON_INSET - 3.0,
                 PANE_CORNER_ICON_INSET - 3.0,
                 PANE_CORNER_ICON_SIZE + 6.0,
-                self.last_window_active,
+                pane_anim_visible,
             )
         } else {
             None
@@ -572,7 +573,7 @@ impl WorkspaceView {
                 -3.0,
                 -3.0,
                 26.0,
-                self.last_window_active,
+                pane_anim_visible,
             )
         } else {
             None

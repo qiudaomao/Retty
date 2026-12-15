@@ -2785,8 +2785,118 @@ impl WorkspaceView {
                 cx,
             )
         });
+        cx.subscribe(&entity, |this, _tv, ev: &crate::ui::terminal_view::TerminalViewEvent, cx| {
+            match ev {
+                crate::ui::terminal_view::TerminalViewEvent::OpenImagePreview {
+                    host_id,
+                    block_id,
+                    source,
+                } => {
+                    this.open_image_preview(host_id.clone(), block_id.clone(), source.clone(), cx);
+                }
+            }
+        })
+        .detach();
         self.terminals.insert(key, entity.clone());
         entity
+    }
+
+    pub(super) fn open_image_preview(
+        &mut self,
+        host_id: String,
+        block_id: String,
+        mut source: crate::image_preview::ImagePreviewSource,
+        cx: &mut Context<Self>,
+    ) {
+        let host_snap = self.snapshots.iter().find(|h| h.config.id == host_id);
+        let host_label = host_snap
+            .map(|h| h.config.label.clone())
+            .unwrap_or_else(|| host_id.clone());
+
+        // Fill in pane cwd from BlockMeta when OSC 7 pwd wasn't set on the VT terminal
+        if let crate::image_preview::ImagePreviewSource::FilePath { ref mut cwd, .. } = source {
+            if cwd.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                *cwd = host_snap
+                    .and_then(|h| h.blocks.get(&block_id))
+                    .and_then(|m| m.pwd.clone());
+            }
+        }
+
+        let (title, source_label, open_url) = match &source {
+            crate::image_preview::ImagePreviewSource::Url(u) => (
+                crate::image_preview::display_filename(u),
+                u.clone(),
+                Some(u.clone()),
+            ),
+            crate::image_preview::ImagePreviewSource::FilePath { raw_path, cwd } => {
+                let resolved =
+                    crate::image_preview::resolve_path_against_cwd(raw_path, cwd.as_deref());
+                (
+                    crate::image_preview::display_filename(&resolved),
+                    resolved,
+                    None,
+                )
+            }
+        };
+
+        static NEXT_IMG_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let req_id = NEXT_IMG_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.image_preview = Some(ImagePreviewState {
+            request_id: req_id,
+            host_label,
+            title,
+            source_label,
+            open_url,
+            zoom: None,
+            status: ImagePreviewStatus::Loading,
+        });
+        cx.notify();
+
+        let proxy = self
+            .config
+            .update_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let ignore_tls = self.config.update_ignore_tls_errors;
+        let rx = self
+            .backend
+            .fetch_image_preview(host_id, source, proxy, ignore_tls);
+
+        cx.spawn(async move |this, cx| {
+            let fetched = match rx.recv().await {
+                Ok(res) => res,
+                Err(_) => Err(anyhow::anyhow!("Image fetch cancelled")),
+            };
+            let decoded = match fetched {
+                Ok((bytes, resolved_path)) => {
+                    let dec = cx
+                        .background_executor()
+                        .spawn(async move { crate::image_preview::decode_image_bytes(&bytes) })
+                        .await;
+                    dec.map(|img| (img, resolved_path))
+                }
+                Err(e) => Err(e),
+            };
+            let _ = this.update(cx, |view, cx| {
+                if let Some(ref mut st) = view.image_preview {
+                    if st.request_id == req_id {
+                        match decoded {
+                            Ok((img, resolved_path)) => {
+                                st.source_label = resolved_path;
+                                st.status = ImagePreviewStatus::Ready(img);
+                            }
+                            Err(e) => {
+                                st.status = ImagePreviewStatus::Error(e.to_string());
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn handle_global_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2817,6 +2927,34 @@ impl WorkspaceView {
                 && (ks.key.eq_ignore_ascii_case("enter") || ks.key.eq_ignore_ascii_case("return"))
             {
                 self.submit_worktree_modal(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.image_preview.is_some() {
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.image_preview = None;
+                cx.notify();
+                cx.stop_propagation();
+            } else if ks.key == "+" || ks.key == "=" {
+                if let Some(ref mut st) = self.image_preview {
+                    let next = (st.zoom.unwrap_or(1.0) * 1.25).clamp(0.2, 6.0);
+                    st.zoom = Some(next);
+                }
+                cx.notify();
+                cx.stop_propagation();
+            } else if ks.key == "-" {
+                if let Some(ref mut st) = self.image_preview {
+                    let next = (st.zoom.unwrap_or(1.0) / 1.25).clamp(0.2, 6.0);
+                    st.zoom = Some(next);
+                }
+                cx.notify();
+                cx.stop_propagation();
+            } else if ks.key == "0" {
+                if let Some(ref mut st) = self.image_preview {
+                    st.zoom = None;
+                }
+                cx.notify();
                 cx.stop_propagation();
             }
             return;

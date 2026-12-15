@@ -309,3 +309,22 @@ pub(super) enum PaneFocusDirection {
     Right,
 }
 
+#[derive(Clone)]
+pub(super) enum ImagePreviewStatus {
+    Loading,
+    Ready(crate::image_preview::DecodedImagePreview),
+    Error(String),
+}
+
+#[derive(Clone)]
+pub(super) struct ImagePreviewState {
+    pub(super) request_id: u64,
+    pub(super) host_label: String,
+    pub(super) title: String,
+    pub(super) source_label: String,
+    pub(super) open_url: Option<String>,
+    /// `None` = Fit to window, `Some(factor)` = explicit zoom multiplier (e.g. 1.0 = 100%).
+    pub(super) zoom: Option<f32>,
+    pub(super) status: ImagePreviewStatus,
+}
+

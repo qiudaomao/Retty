@@ -26,7 +26,7 @@ impl WorkspaceView {
             || (cfg!(target_os = "linux")
                 && matches!(window.window_decorations(), gpui::Decorations::Client { .. }));
         let is_maximized = window.is_maximized();
-        let window_active = window.is_window_active();
+        let tab_anim_visible = self.should_animate(window);
         let shell_picker_open = self.shell_picker_open;
         let hov_wid = self.hovered_tab_id.clone();
 
@@ -433,7 +433,7 @@ impl WorkspaceView {
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(rgb(t.working))
                                                         .child("···");
-                                                    if window_active {
+                                                    if tab_anim_visible {
                                                         el.child(dots.with_animation(
                                                             SharedString::from(format!("tab-work-pulse-{wid}")),
                                                             Animation::new(Duration::from_millis(1200)).repeat(),

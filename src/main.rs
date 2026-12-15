@@ -4,6 +4,7 @@ mod config;
 mod discovery;
 mod git;
 mod herdr;
+mod image_preview;
 mod menu;
 mod notify;
 mod onboarding;
