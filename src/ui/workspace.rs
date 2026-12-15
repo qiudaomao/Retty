@@ -1813,6 +1813,7 @@ pub struct WorkspaceView {
     add_host_error: Option<String>,
     copied_host_error_id: Option<String>,
     update_status: UpdateStatus,
+    update_proxy_input: Entity<TextInputView>,
     onboarding_grace_done: bool,
     local_probe: LocalDaemonProbe,
     onboarding_starting: Option<&'static str>,
@@ -1931,6 +1932,37 @@ impl WorkspaceView {
             inp
         });
 
+        let ws_proxy_change = cx.entity().downgrade();
+        let ws_proxy_submit = ws_proxy_change.clone();
+        let initial_proxy = config.update_proxy.clone().unwrap_or_default();
+        let update_proxy_input = cx.new(|cx| {
+            let mut inp = TextInputView::new_input(
+                "update-proxy-input",
+                initial_proxy,
+                "http://127.0.0.1:7890",
+                theme,
+                false,
+                cx,
+            );
+            inp.height = 28.0;
+            inp.font_size = 11.5;
+            inp.on_change = Some(Box::new(move |val, _w, cx| {
+                if let Some(ws) = ws_proxy_change.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.set_update_proxy(val, cx);
+                    });
+                }
+            }));
+            inp.on_submit = Some(Box::new(move |_val, _w, cx| {
+                if let Some(ws) = ws_proxy_submit.upgrade() {
+                    ws.update(cx, |this, cx| {
+                        this.check_for_updates(false, cx);
+                    });
+                }
+            }));
+            inp
+        });
+
         let rx = backend.ui_notify_rx.clone();
         cx.spawn(async move |this, cx| {
             while rx.recv().await.is_ok() {
@@ -2024,6 +2056,7 @@ impl WorkspaceView {
             add_host_error: None,
             copied_host_error_id: None,
             update_status: UpdateStatus::Idle,
+            update_proxy_input,
             onboarding_grace_done: false,
             local_probe: LocalDaemonProbe::default(),
             onboarding_starting: None,
@@ -3720,6 +3753,10 @@ impl WorkspaceView {
             inp.theme = resolved;
             cx.notify();
         });
+        self.update_proxy_input.update(cx, |inp, cx| {
+            inp.theme = resolved;
+            cx.notify();
+        });
         if let Some(ref dlg) = self.rename_dialog {
             dlg.input.update(cx, |inp, cx| {
                 inp.theme = resolved;
@@ -4666,6 +4703,24 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn set_update_proxy(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim().to_string();
+        let next = if trimmed.is_empty() { None } else { Some(trimmed) };
+        if self.config.update_proxy != next {
+            self.config.update_proxy = next.clone();
+            let mut disk = AppConfig::load();
+            disk.update_proxy = next;
+            let _ = disk.save();
+            cx.notify();
+        }
+    }
+
+    fn clear_update_proxy(&mut self, cx: &mut Context<Self>) {
+        self.update_proxy_input
+            .update(cx, |inp, cx| inp.set_text(String::new(), cx));
+        self.set_update_proxy(String::new(), cx);
+    }
+
     fn check_for_updates(&mut self, silent: bool, cx: &mut Context<Self>) {
         if matches!(
             self.update_status,
@@ -4680,10 +4735,13 @@ impl WorkspaceView {
         let repo = self.config.update_repo.clone();
         let token = self.config.github_token.clone();
         let ignore_tls = self.config.update_ignore_tls_errors;
+        let proxy = self.config.update_proxy.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { check_latest_release(&repo, token.as_deref(), ignore_tls) })
+                .spawn(async move {
+                    check_latest_release(&repo, token.as_deref(), ignore_tls, proxy.as_deref())
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 match result {
@@ -4715,6 +4773,7 @@ impl WorkspaceView {
         cx.notify();
         let token = self.config.github_token.clone();
         let ignore_tls = self.config.update_ignore_tls_errors;
+        let proxy = self.config.update_proxy.clone();
         let (stage_tx, stage_rx) = async_channel::unbounded::<UpdateInstallStage>();
         cx.spawn(async move |this, cx| {
             while let Ok(stage) = stage_rx.recv().await {
@@ -4734,9 +4793,15 @@ impl WorkspaceView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let r = download_and_install(&update, token.as_deref(), ignore_tls, |stage| {
-                        let _ = stage_tx.try_send(stage);
-                    });
+                    let r = download_and_install(
+                        &update,
+                        token.as_deref(),
+                        ignore_tls,
+                        proxy.as_deref(),
+                        |stage| {
+                            let _ = stage_tx.try_send(stage);
+                        },
+                    );
                     drop(stage_tx);
                     r
                 })
@@ -9798,6 +9863,83 @@ impl WorkspaceView {
                                                     ),
                                             ),
                                     )
+                                    .child({
+                                        let has_proxy = self
+                                            .config
+                                            .update_proxy
+                                            .as_deref()
+                                            .is_some_and(|s| !s.trim().is_empty());
+                                        div()
+                                            .px(px(14.0))
+                                            .py(px(10.0))
+                                            .border_t_1()
+                                            .border_color(rgb(t.border_subtle))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(rgb(t.text_dim))
+                                                            .child(lang.pick("HTTP Proxy", "HTTP 代理")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(rgb(t.text_faint))
+                                                            .child(lang.pick(
+                                                                "Proxy for checking & downloading updates (empty = system default)",
+                                                                "检查与下载更新时使用的代理（留空则使用系统默认）",
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .w(px(228.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .child(self.update_proxy_input.clone()),
+                                                    )
+                                                    .when(has_proxy, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .id("clear-update-proxy")
+                                                                .flex_shrink_0()
+                                                                .w(px(22.0))
+                                                                .h(px(22.0))
+                                                                .rounded(px(6.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                                .tooltip(hover_tooltip(
+                                                                    lang.pick("Clear proxy", "清空代理"),
+                                                                    None,
+                                                                    t,
+                                                                ))
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.clear_update_proxy(cx);
+                                                                }))
+                                                                .child(icon_close(t.text_dim, 10.5)),
+                                                        )
+                                                    }),
+                                            )
+                                    })
                             }),
                     )
                     // Floating language dropdown menu
@@ -16729,6 +16871,11 @@ impl Render for WorkspaceView {
                     input.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
                     return;
                 }
+                if this.update_proxy_input.read(cx).focus_handle.is_focused(w) {
+                    let input = this.update_proxy_input.clone();
+                    input.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
+                    return;
+                }
                 if this.is_sidebar_filter_focused(w, cx) {
                     let input = this.sidebar_filter_input.clone();
                     input.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
@@ -16768,6 +16915,11 @@ impl Render for WorkspaceView {
                     }
                 }
                 if let Some(input) = this.focused_host_form_input(w, cx) {
+                    input.update(cx, |inp, cx| inp.paste_from_clipboard(w, cx));
+                    return;
+                }
+                if this.update_proxy_input.read(cx).focus_handle.is_focused(w) {
+                    let input = this.update_proxy_input.clone();
                     input.update(cx, |inp, cx| inp.paste_from_clipboard(w, cx));
                     return;
                 }

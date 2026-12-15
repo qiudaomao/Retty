@@ -301,6 +301,10 @@ pub struct AppConfig {
     /// (useful behind corporate MITM SSL inspection proxies).
     #[serde(default)]
     pub update_ignore_tls_errors: bool,
+    /// Optional HTTP(S)/SOCKS proxy URL used when checking or downloading GitHub OTA updates
+    /// (e.g. `http://127.0.0.1:7890`). Empty / `None` falls back to system environment proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_proxy: Option<String>,
     /// Optional GitHub PAT for private release repositories (falls back to `GITHUB_TOKEN`/`gh auth token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_token: Option<String>,
@@ -427,6 +431,7 @@ impl Default for AppConfig {
             update_repo: default_update_repo(),
             auto_check_updates: true,
             update_ignore_tls_errors: false,
+            update_proxy: None,
             github_token: None,
         }
     }

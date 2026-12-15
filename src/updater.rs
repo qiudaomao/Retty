@@ -191,9 +191,29 @@ fn curl_bin() -> &'static str {
     }
 }
 
-fn apply_curl_tls_flags(cmd: &mut Command, ignore_tls_errors: bool) {
+/// Normalize an optional user-supplied proxy address for curl (`--proxy`).
+/// Bare `host:port` values default to `http://host:port`; empty strings return `None`.
+pub fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+fn apply_curl_network_flags(cmd: &mut Command, ignore_tls_errors: bool, proxy: Option<&str>) {
+    if let Some(proxy_url) = proxy.and_then(normalize_proxy_url) {
+        cmd.args(["--proxy", &proxy_url]);
+    }
     if ignore_tls_errors {
         cmd.arg("--insecure");
+        if proxy.and_then(normalize_proxy_url).is_some() {
+            cmd.arg("--proxy-insecure");
+        }
         #[cfg(target_os = "windows")]
         {
             // Corporate MITM proxies on Windows often also fail Schannel CRL/OCSP revocation checks.
@@ -207,6 +227,7 @@ fn curl_get_text(
     accept: &str,
     token: Option<&str>,
     ignore_tls_errors: bool,
+    proxy: Option<&str>,
 ) -> Result<(u16, String)> {
     let mut cmd = Command::new(curl_bin());
     cmd.args([
@@ -222,7 +243,7 @@ fn curl_get_text(
         "-H",
         "X-GitHub-Api-Version: 2022-11-28",
     ]);
-    apply_curl_tls_flags(&mut cmd, ignore_tls_errors);
+    apply_curl_network_flags(&mut cmd, ignore_tls_errors, proxy);
     if let Some(tok) = token {
         cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
     }
@@ -256,6 +277,7 @@ fn curl_download_file(
     token: Option<&str>,
     dest: &Path,
     ignore_tls_errors: bool,
+    proxy: Option<&str>,
 ) -> Result<()> {
     let mut cmd = Command::new(curl_bin());
     cmd.args([
@@ -269,7 +291,7 @@ fn curl_download_file(
         "-H",
         &format!("Accept: {accept}"),
     ]);
-    apply_curl_tls_flags(&mut cmd, ignore_tls_errors);
+    apply_curl_network_flags(&mut cmd, ignore_tls_errors, proxy);
     if let Some(tok) = token {
         cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
     }
@@ -363,6 +385,7 @@ pub fn check_latest_release(
     repo: &str,
     config_token: Option<&str>,
     ignore_tls_errors: bool,
+    proxy: Option<&str>,
 ) -> Result<UpdateCheckOutcome> {
     let repo = repo.trim().trim_matches('/');
     if !repo.contains('/') {
@@ -375,6 +398,7 @@ pub fn check_latest_release(
         "application/vnd.github+json",
         token.as_deref(),
         ignore_tls_errors,
+        proxy,
     )?;
     match status {
         200 => parse_release_json(
@@ -405,6 +429,7 @@ pub fn download_and_install(
     update: &ReleaseUpdate,
     config_token: Option<&str>,
     ignore_tls_errors: bool,
+    proxy: Option<&str>,
     on_progress: impl Fn(UpdateInstallStage),
 ) -> Result<()> {
     let token = resolve_github_token(config_token);
@@ -435,6 +460,7 @@ pub fn download_and_install(
         token.as_deref(),
         &archive_path,
         ignore_tls_errors,
+        proxy,
     )
         .with_context(|| format!("downloading {}", update.asset_name))?;
 
@@ -449,8 +475,13 @@ pub fn download_and_install(
         } else {
             (browser_url, "text/plain")
         };
-        let (code, sums_text) =
-            curl_get_text(sum_url, sum_accept, token.as_deref(), ignore_tls_errors)?;
+        let (code, sums_text) = curl_get_text(
+            sum_url,
+            sum_accept,
+            token.as_deref(),
+            ignore_tls_errors,
+            proxy,
+        )?;
         if code == 200 {
             if let Some(expected_hex) = parse_sha256sums(&sums_text, &update.asset_name) {
                 let bytes = fs::read(&archive_path).context("read downloaded archive for checksum")?;
@@ -995,6 +1026,24 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Retty-linux-x8
                 current: "0.2.0".into(),
                 latest: "0.2.0".into(),
             }
+        );
+    }
+
+    #[test]
+    fn normalizes_update_proxy_urls() {
+        assert_eq!(normalize_proxy_url(""), None);
+        assert_eq!(normalize_proxy_url("   "), None);
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:7890"),
+            Some("http://127.0.0.1:7890".into())
+        );
+        assert_eq!(
+            normalize_proxy_url(" http://user:pass@proxy.corp:8080 "),
+            Some("http://user:pass@proxy.corp:8080".into())
+        );
+        assert_eq!(
+            normalize_proxy_url("socks5://127.0.0.1:1080"),
+            Some("socks5://127.0.0.1:1080".into())
         );
     }
 }
