@@ -326,6 +326,7 @@ impl HcTerminal {
             statuses,
             exited: !self.is_live(),
             unseen,
+            seen_done: HashMap::new(),
             last_activity_ms: self.status_ms.unwrap_or(self.created_ms),
         }
     }

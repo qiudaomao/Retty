@@ -56,11 +56,58 @@ pub struct BlockMeta {
     pub statuses: Vec<ProgramStatus>,
     pub exited: bool,
     pub unseen: bool,
+    /// Fingerprints of completed (`"done"`) Rex status records already acknowledged on focus
+    /// (keyed by `ProgramStatus.id`), so background `program_status` refreshes never resurrect
+    /// a cleared `"done"` badge while `"blocked"` / `"error"` records remain visible.
+    pub seen_done: HashMap<Option<String>, String>,
     /// Epoch milliseconds of the most recent status/title/process activity (for secondary recency sorting).
     pub last_activity_ms: u64,
 }
 
+fn done_status_fingerprint(st: &ProgramStatus) -> String {
+    format!(
+        "{}|{}|{}",
+        st.updated_at,
+        st.title.as_deref().unwrap_or(""),
+        st.msg.as_deref().unwrap_or("")
+    )
+}
+
 impl BlockMeta {
+    /// Acknowledge all currently completed (`"done"`) status records on focus, downgrading them
+    /// to `"idle"` so their completion badge clears while leaving `"blocked"`, `"error"`, and
+    /// `"working"` records untouched. Returns `true` if any status or `unseen` changed.
+    pub fn acknowledge_done_on_focus(&mut self) -> bool {
+        let mut changed = false;
+        if self.unseen {
+            self.unseen = false;
+            changed = true;
+        }
+        for st in &mut self.statuses {
+            if st.state == "done" {
+                self.seen_done
+                    .insert(st.id.clone(), done_status_fingerprint(st));
+                st.state = "idle".to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Re-apply previously acknowledged `"done"` fingerprints after refreshing Rex `program_status`
+    /// records, and prune stale entries whose record moved on to a non-`"done"` state.
+    pub fn apply_seen_done_mask(&mut self) {
+        for st in &mut self.statuses {
+            if st.state == "done" {
+                let fp = done_status_fingerprint(st);
+                if self.seen_done.get(&st.id).map(String::as_str) == Some(fp.as_str()) {
+                    st.state = "idle".to_string();
+                }
+            } else {
+                self.seen_done.remove(&st.id);
+            }
+        }
+    }
     pub fn top_status(&self) -> Option<&ProgramStatus> {
         self.statuses
             .iter()
@@ -1002,10 +1049,7 @@ impl Backend {
             if let Some(h) = snaps.iter_mut().find(|h| h.config.id == host_id) {
                 is_herdr = h.config.backend == HostBackend::HerdrCore;
                 if let Some(b) = h.blocks.get_mut(block_id) {
-                    if b.unseen {
-                        b.unseen = false;
-                        changed = true;
-                    }
+                    changed = b.acknowledge_done_on_focus();
                 }
             }
         }
@@ -1426,11 +1470,19 @@ impl Backend {
                 }
                 "program_status_changed" => {
                     if let Some(rec_v) = data.get("record") {
-                        if let Ok(rec) = serde_json::from_value::<ProgramStatus>(rec_v.clone()) {
+                        if let Ok(mut rec) = serde_json::from_value::<ProgramStatus>(rec_v.clone()) {
                             let id = rec.id.clone();
-                            let urgent = matches!(rec.state.as_str(), "blocked" | "error" | "done");
                             let ts = parse_rfc3339_ms(&rec.updated_at).unwrap_or(now);
                             meta.last_activity_ms = ts;
+                            if rec.state == "done" {
+                                let fp = done_status_fingerprint(&rec);
+                                if meta.seen_done.get(&id).map(String::as_str) == Some(fp.as_str()) {
+                                    rec.state = "idle".to_string();
+                                }
+                            } else {
+                                meta.seen_done.remove(&id);
+                            }
+                            let urgent = matches!(rec.state.as_str(), "blocked" | "error" | "done");
                             meta.statuses.retain(|r| r.id != id);
                             meta.statuses.push(rec);
                             meta.statuses.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1448,6 +1500,8 @@ impl Backend {
                             let key = r.id.as_deref().unwrap_or("");
                             !gone.contains(key)
                         });
+                        meta.seen_done
+                            .retain(|k, _| !gone.contains(k.as_deref().unwrap_or("")));
                     }
                 }
                 "bell" | "desktop_notification" => {
@@ -1580,6 +1634,7 @@ impl Backend {
                             meta.last_activity_ms = newest;
                         }
                         meta.statuses = st.records;
+                        meta.apply_seen_done_mask();
                     }
                 });
                 if let Some(cwd) = probed_pwd {
@@ -6177,5 +6232,63 @@ mod tests {
             snap.block_peer_owner_label("s1", "b1").as_deref(),
             Some("Retty (zfu-PC · Windows)")
         );
+    }
+
+    #[test]
+    fn rex_focus_clears_completed_done_status_while_keeping_blocked_questions() {
+        let mut meta = BlockMeta {
+            session_id: "s1".into(),
+            unseen: true,
+            statuses: vec![ProgramStatus {
+                id: Some("agent".into()),
+                state: "done".into(),
+                app: Some("claude".into()),
+                updated_at: "2026-12-15T19:00:00Z".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // Focusing clears `done` -> `idle` (`top_status() == None`) and clears `unseen`
+        assert!(meta.acknowledge_done_on_focus());
+        assert_eq!(meta.top_status(), None);
+        assert_eq!(meta.primary_status().map(|s| s.state.as_str()), Some("idle"));
+        assert!(!meta.unseen);
+
+        // Re-fetching the exact same `done` record from Rex server keeps it cleared
+        meta.statuses = vec![ProgramStatus {
+            id: Some("agent".into()),
+            state: "done".into(),
+            app: Some("claude".into()),
+            updated_at: "2026-12-15T19:00:00Z".into(),
+            ..Default::default()
+        }];
+        meta.apply_seen_done_mask();
+        assert_eq!(meta.top_status(), None);
+
+        // A brand-new completion timestamp shows `done` again
+        meta.statuses = vec![ProgramStatus {
+            id: Some("agent".into()),
+            state: "done".into(),
+            app: Some("claude".into()),
+            updated_at: "2026-12-15T19:05:00Z".into(),
+            ..Default::default()
+        }];
+        meta.apply_seen_done_mask();
+        assert_eq!(meta.top_status().map(|s| s.state.as_str()), Some("done"));
+
+        // Focusing a `blocked` (question/approval) record keeps `blocked` intact!
+        meta.statuses = vec![ProgramStatus {
+            id: Some("agent".into()),
+            state: "blocked".into(),
+            app: Some("claude".into()),
+            updated_at: "2026-12-15T19:06:00Z".into(),
+            ..Default::default()
+        }];
+        meta.apply_seen_done_mask();
+        meta.unseen = true;
+        assert!(meta.acknowledge_done_on_focus());
+        assert_eq!(meta.top_status().map(|s| s.state.as_str()), Some("blocked"));
+        assert!(!meta.unseen);
     }
 }
