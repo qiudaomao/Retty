@@ -6193,11 +6193,6 @@ impl WorkspaceView {
         }
         let has_waiting = !attentions.is_empty();
 
-        let first_online_rex_host = snapshots
-            .iter()
-            .find(|h| h.status == ConnStatus::Online && h.config.backend == HostBackend::Rex)
-            .map(|h| h.config.id.clone());
-
         let lang = self.lang();
         let sc_sidebar = self.shortcut_hint(AppAction::ToggleSidebar);
         let sc_waiting = self.shortcut_hint(AppAction::ShowWaiting);
@@ -7098,188 +7093,156 @@ impl WorkspaceView {
             )
             // Main sidebar area: Hosts → Sessions list OR pinned Activity / Git panel
             .child(main_sidebar_body)
-            // Hover-revealed bottom filter bar (stays visible while focused or filtering)
-            .when(show_filter_bar, |el| {
-                el.child(
-                    div()
-                        .id("sidebar-filter-bar")
-                        .pl(px(10.0))
-                        .pr(px(4.0))
-                        .pt(px(4.0))
-                        .pb(px(2.0))
-                        .child(
-                            div()
-                                .h(px(28.0))
-                                .px(px(8.0))
-                                .rounded(px(8.0))
-                                .bg(rgb(t.pane_bg))
-                                .border_1()
-                                .border_color(rgb(if filter_focused || has_filter_query {
-                                    t.accent
-                                } else {
-                                    t.border_subtle
-                                }))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(icon_search(
-                                    if filter_focused || has_filter_query {
-                                        t.accent
-                                    } else {
-                                        t.text_faint
-                                    },
-                                    12.0,
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(self.sidebar_filter_input.clone()),
-                                )
-                                .when(has_filter_query, |row| {
-                                    row.child(
-                                        div()
-                                            .id("sidebar-filter-clear")
-                                            .flex_shrink_0()
-                                            .w(px(16.0))
-                                            .h(px(16.0))
-                                            .rounded(px(999.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.clear_sidebar_filter(cx);
-                                            }))
-                                            .child(icon_close(t.text_dim, 9.5)),
-                                    )
-                                }),
-                        ),
-                )
-            })
-            // Bottom bar matching Rex.app: bottom-left Settings icon, bottom-right Sync & Hosts (globe) icons!
+            // Bottom bar: [Settings] [hover-revealed filter input] [Hosts]
             .child(
                 div()
                     .h(px(38.0))
                     .pl(px(12.0))
-                    .pr(px(2.0))
+                    .pr(px(4.0))
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(6.0))
                     .child(
                         div()
+                            .id("footer-settings")
+                            .flex_shrink_0()
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(px(7.0))
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("footer-settings")
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(7.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                    .tooltip(hover_tooltip(
-                                        lang.pick("Settings", "设置"),
-                                        sc_settings,
-                                        t,
-                                    ))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_settings(SettingsTab::General, window, cx);
-                                    }))
-                                    .child(icon_settings(t.text_dim)),
-                            )
-                            .when_some(
-                                match &self.update_status {
-                                    UpdateStatus::Available(u) => Some(u.version.clone()),
-                                    _ => None,
-                                },
-                                |el, ver| {
-                                    el.child(
-                                        div()
-                                            .id("footer-update-badge")
-                                            .px(px(7.0))
-                                            .py(px(2.5))
-                                            .rounded(px(999.0))
-                                            .bg(rgba(t.accent_soft))
-                                            .border_1()
-                                            .border_color(rgb(t.accent))
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(t.accent))
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(rgb(t.accent)).text_color(rgb(0xFFFFFF)))
-                                            .tooltip(hover_tooltip(
-                                                lang.pick("Update available — click to install", "有新版本可用，点击更新"),
-                                                None,
-                                                t,
-                                            ))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_settings(SettingsTab::General, window, cx);
-                                            }))
-                                            .child(format!("↑ v{ver}")),
-                                    )
-                                },
-                            ),
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .tooltip(hover_tooltip(
+                                lang.pick("Settings", "设置"),
+                                sc_settings,
+                                t,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings(SettingsTab::General, window, cx);
+                            }))
+                            .child(icon_settings(t.text_dim)),
+                    )
+                    // Middle slot: hover-revealed filter input (or update badge when idle & unhovered)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .when(show_filter_bar, |el| {
+                                el.child(
+                                    div()
+                                        .id("sidebar-filter-bar")
+                                        .w_full()
+                                        .h(px(26.0))
+                                        .px(px(7.0))
+                                        .rounded(px(7.0))
+                                        .bg(rgb(t.pane_bg))
+                                        .border_1()
+                                        .border_color(rgb(if filter_focused || has_filter_query {
+                                            t.accent
+                                        } else {
+                                            t.border_subtle
+                                        }))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(icon_search(
+                                            if filter_focused || has_filter_query {
+                                                t.accent
+                                            } else {
+                                                t.text_faint
+                                            },
+                                            11.5,
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .child(self.sidebar_filter_input.clone()),
+                                        )
+                                        .when(has_filter_query, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("sidebar-filter-clear")
+                                                    .flex_shrink_0()
+                                                    .w(px(15.0))
+                                                    .h(px(15.0))
+                                                    .rounded(px(999.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_sidebar_filter(cx);
+                                                    }))
+                                                    .child(icon_close(t.text_dim, 9.0)),
+                                            )
+                                        }),
+                                )
+                            })
+                            .when(!show_filter_bar, |el| {
+                                el.when_some(
+                                    match &self.update_status {
+                                        UpdateStatus::Available(u) => Some(u.version.clone()),
+                                        _ => None,
+                                    },
+                                    |slot, ver| {
+                                        slot.child(
+                                            div()
+                                                .id("footer-update-badge")
+                                                .px(px(7.0))
+                                                .py(px(2.5))
+                                                .rounded(px(999.0))
+                                                .bg(rgba(t.accent_soft))
+                                                .border_1()
+                                                .border_color(rgb(t.accent))
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.accent))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.accent)).text_color(rgb(0xFFFFFF)))
+                                                .tooltip(hover_tooltip(
+                                                    lang.pick("Update available — click to install", "有新版本可用，点击更新"),
+                                                    None,
+                                                    t,
+                                                ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_settings(SettingsTab::General, window, cx);
+                                                }))
+                                                .child(format!("↑ v{ver}")),
+                                        )
+                                    },
+                                )
+                            }),
                     )
                     .child(
                         div()
+                            .id("footer-hosts")
+                            .flex_shrink_0()
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(px(7.0))
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .when_some(first_online_rex_host, |el, hid| {
-                                el.child(
-                                    div()
-                                        .id("footer-sync-hosts")
-                                        .w(px(26.0))
-                                        .h(px(26.0))
-                                        .rounded(px(7.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                        .tooltip(hover_tooltip(
-                                            lang.pick("Sync Hosts from Rex", "从 Rex 同步主机"),
-                                            None,
-                                            t,
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.backend.send(HostCommand::ImportHosts {
-                                                from_host_id: hid.clone(),
-                                            });
-                                        }))
-                                        .child(icon_refresh(t.text_dim, 14.0)),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id("footer-hosts")
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(7.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                    .tooltip(hover_tooltip(
-                                        lang.pick("Manage Hosts", "管理主机"),
-                                        sc_hosts,
-                                        t,
-                                    ))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_settings(SettingsTab::Hosts, window, cx);
-                                    }))
-                                    .child(icon_globe(t.text_dim, 14.5)),
-                            ),
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .tooltip(hover_tooltip(
+                                lang.pick("Manage Hosts", "管理主机"),
+                                sc_hosts,
+                                t,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings(SettingsTab::Hosts, window, cx);
+                            }))
+                            .child(icon_globe(t.text_dim, 14.5)),
                     ),
             );
 
@@ -11123,41 +11086,81 @@ impl WorkspaceView {
                             )
                             .child(
                                 div()
-                                    .id("hosts-add-menu-btn")
                                     .flex_shrink_0()
-                                    .h(px(28.0))
-                                    .px(px(11.0))
-                                    .rounded(px(8.0))
-                                    .bg(rgb(if popup_open { t.sidebar_active } else { t.accent }))
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if popup_open { t.text } else { 0xFFFFFF }))
-                                    .cursor_pointer()
-                                    .tooltip(hover_tooltip(
-                                        lang.pick(
-                                            "Add host manually or discover remotes",
-                                            "手动添加主机或发现远端主机",
-                                        ),
-                                        None,
-                                        t,
-                                    ))
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        if this.add_host_popup.is_some() {
-                                            this.add_host_popup = None;
-                                            this.host_form = None;
-                                            cx.notify();
-                                        } else {
-                                            this.open_add_host_popup(AddHostPopupTab::Manual, None, w, cx);
-                                        }
-                                    }))
-                                    .child(icon_plus(
-                                        if popup_open { t.text } else { 0xFFFFFF },
-                                        13.0,
-                                    ))
-                                    .child(lang.pick("Add ▾", "添加 ▾")),
+                                    .gap(px(6.0))
+                                    .when_some(first_online_rex_host.clone(), |el, hid| {
+                                        el.child(
+                                            div()
+                                                .id("hosts-sync-rex-btn")
+                                                .flex_shrink_0()
+                                                .h(px(28.0))
+                                                .px(px(10.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(t.sidebar_hover))
+                                                .border_1()
+                                                .border_color(rgb(t.border_subtle))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.text_dim))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_active)).text_color(rgb(t.text)))
+                                                .tooltip(hover_tooltip(
+                                                    lang.pick("Sync Hosts from Rex", "从 Rex 同步主机"),
+                                                    None,
+                                                    t,
+                                                ))
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    this.backend.send(HostCommand::ImportHosts {
+                                                        from_host_id: hid.clone(),
+                                                    });
+                                                }))
+                                                .child(icon_refresh(t.text_dim, 12.5))
+                                                .child(lang.pick("Sync from Rex", "从 Rex 同步")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("hosts-add-menu-btn")
+                                            .flex_shrink_0()
+                                            .h(px(28.0))
+                                            .px(px(11.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(if popup_open { t.sidebar_active } else { t.accent }))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(if popup_open { t.text } else { 0xFFFFFF }))
+                                            .cursor_pointer()
+                                            .tooltip(hover_tooltip(
+                                                lang.pick(
+                                                    "Add host manually or discover remotes",
+                                                    "手动添加主机或发现远端主机",
+                                                ),
+                                                None,
+                                                t,
+                                            ))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                if this.add_host_popup.is_some() {
+                                                    this.add_host_popup = None;
+                                                    this.host_form = None;
+                                                    cx.notify();
+                                                } else {
+                                                    this.open_add_host_popup(AddHostPopupTab::Manual, None, w, cx);
+                                                }
+                                            }))
+                                            .child(icon_plus(
+                                                if popup_open { t.text } else { 0xFFFFFF },
+                                                13.0,
+                                            ))
+                                            .child(lang.pick("Add ▾", "添加 ▾")),
+                                    ),
                             ),
                     )
                     // Full-height bottom-aligned Configured Hosts card with internal smooth vertical scroll
