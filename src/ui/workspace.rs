@@ -12545,15 +12545,20 @@ impl WorkspaceView {
                     for b in w.terminal_blocks() {
                         let m = h.blocks.get(&b.block_id);
                         let any_st = m.and_then(|meta| meta.primary_status());
-                        let state_str = any_st.map(|st| st.state.as_str()).unwrap_or("terminal");
+                        let prog = program_name(m);
+                        let running_shell = any_st.is_none() && is_running_shell_command(m, &prog);
+                        let state_str = any_st
+                            .map(|st| st.state.as_str())
+                            .unwrap_or(if running_shell { "running" } else { "terminal" });
 
                         let (priority, reason) = match (state_str, any_st.and_then(|s| s.kind.as_deref())) {
-                            ("blocked", Some("permission")) => (5u8, lang.pick("Waiting for permission", "等待授权")),
-                            ("blocked", Some("question")) => (5u8, lang.pick("Waiting for answer", "等待回答")),
-                            ("blocked", Some("auth")) => (5u8, lang.pick("Waiting for auth", "等待认证")),
-                            ("blocked", _) => (5u8, lang.pick("Waiting for you", "等待处理")),
-                            ("error", _) => (4u8, lang.pick("Failed", "失败")),
-                            ("working", _) => (3u8, lang.pick("Working", "运行中")),
+                            ("blocked", Some("permission")) => (6u8, lang.pick("Waiting for permission", "等待授权")),
+                            ("blocked", Some("question")) => (6u8, lang.pick("Waiting for answer", "等待回答")),
+                            ("blocked", Some("auth")) => (6u8, lang.pick("Waiting for auth", "等待认证")),
+                            ("blocked", _) => (6u8, lang.pick("Waiting for you", "等待处理")),
+                            ("error", _) => (5u8, lang.pick("Failed", "失败")),
+                            ("working", _) => (4u8, lang.pick("Working", "运行中")),
+                            ("running", _) => (3u8, lang.pick("Running", "运行中")),
                             ("done", _) => (2u8, lang.pick("Done", "已完成")),
                             ("idle", _) => (2u8, lang.pick("Idle", "空闲")),
                             _ => (0u8, ""),
@@ -12565,6 +12570,9 @@ impl WorkspaceView {
                         {
                             Some(msg) if !reason.is_empty() => format!("{reason} · {msg}"),
                             Some(msg) => msg.to_string(),
+                            None if running_shell && !prog.is_empty() => {
+                                format!("{reason} · {}", display_program(m))
+                            }
                             None => reason.to_string(),
                         };
 
@@ -12579,15 +12587,15 @@ impl WorkspaceView {
                             tab_label: tab_label.clone(),
                             title: block_title(m),
                             detail,
-                            program: program_name(m),
+                            program: prog,
                             state: state_str.to_string(),
                             status_priority: priority,
                             last_activity_ms,
                         };
 
                         match priority {
-                            4..=5 => tier_waiting.push(item),
-                            3 => tier_working.push(item),
+                            5..=6 => tier_waiting.push(item),
+                            3..=4 => tier_working.push(item),
                             2 => tier_done.push(item),
                             _ => tier_idle.push(item),
                         }
@@ -12606,7 +12614,8 @@ impl WorkspaceView {
                 let status_aliases = match item.state.as_str() {
                     "blocked" => "blocked waiting permission 等待",
                     "error" => "error failed 错误 失败",
-                    "working" => "working running active 运行中 工作中",
+                    "working" => "working running active agent 运行中 工作中",
+                    "running" => "working running active shell command 运行中 工作中 终端",
                     "done" => "done finished 已完成 完成",
                     "idle" => "idle 空闲",
                     _ => "terminal shell 终端",
@@ -12930,7 +12939,7 @@ impl WorkspaceView {
                                 let dot_color = match item.state.as_str() {
                                     "blocked" => t.blocked,
                                     "error" => t.error,
-                                    "working" => t.working,
+                                    "working" | "running" => t.working,
                                     "done" => t.online,
                                     "idle" => t.text_dim,
                                     _ => t.text_faint,
@@ -12941,7 +12950,10 @@ impl WorkspaceView {
                                 } else {
                                     format!("{} · {}", item.host_label, item.session_label)
                                 };
-                                let sub_color = if matches!(item.state.as_str(), "blocked" | "error" | "working") {
+                                let sub_color = if matches!(
+                                    item.state.as_str(),
+                                    "blocked" | "error" | "working" | "running"
+                                ) {
                                     dot_color
                                 } else {
                                     t.text_faint
@@ -13427,7 +13439,7 @@ impl WorkspaceView {
             let dot_color = match item.state.as_str() {
                 "blocked" => t.blocked,
                 "error" => t.error,
-                "working" => t.working,
+                "working" | "running" => t.working,
                 "done" => t.online,
                 "idle" => t.text_dim,
                 _ => t.text_faint,
@@ -17265,6 +17277,46 @@ fn find_pane_in_direction(
         .or_else(|| best_fallback.map(|(_, id)| id.to_string()))
 }
 
+/// Return true if a terminal pane without an explicit OSC 7501 `program_status` is actively
+/// running a non-shell foreground command (e.g. `cargo`, `ssh`, `python`, `vim`, `make`).
+/// Idle interactive shells (`zsh`, `bash`, `fish`, `powershell`, `cmd`, etc.) and exited panes return false.
+fn is_running_shell_command(meta: Option<&BlockMeta>, program: &str) -> bool {
+    let Some(m) = meta else {
+        return false;
+    };
+    if m.exited {
+        return false;
+    }
+    let clean = program
+        .trim()
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    let clean = clean.strip_suffix(".exe").unwrap_or(&clean);
+    if clean.is_empty() {
+        return false;
+    }
+    !matches!(
+        clean,
+        "zsh"
+            | "bash"
+            | "sh"
+            | "fish"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "nu"
+            | "nushell"
+            | "pwsh"
+            | "powershell"
+            | "cmd"
+            | "login"
+            | "su"
+            | "terminal"
+    )
+}
+
 /// Match a sidebar session against a whitespace-tokenized search query across host label,
 /// session name, tab titles, pane titles, running programs/agents, cwds, and detected Git repos/branches.
 fn session_matches_filter(host: &HostSnapshot, session: &SessionSummary, query: &str) -> bool {
@@ -17573,5 +17625,29 @@ mod tests {
         assert!(AppAction::FocusPaneDown.macos_default_shortcuts().is_empty());
         assert!(AppAction::FocusPaneLeft.macos_default_shortcuts().is_empty());
         assert!(AppAction::FocusPaneRight.macos_default_shortcuts().is_empty());
+    }
+
+    #[test]
+    fn detects_running_shell_commands_versus_idle_shells() {
+        let idle_zsh = BlockMeta {
+            process: Some("zsh".into()),
+            ..Default::default()
+        };
+        assert!(!is_running_shell_command(Some(&idle_zsh), "zsh"));
+        assert!(!is_running_shell_command(Some(&idle_zsh), "-zsh"));
+        assert!(!is_running_shell_command(Some(&idle_zsh), "powershell.exe"));
+
+        let running_cargo = BlockMeta {
+            process: Some("cargo".into()),
+            ..Default::default()
+        };
+        assert!(is_running_shell_command(Some(&running_cargo), "cargo"));
+
+        let exited_cargo = BlockMeta {
+            process: Some("cargo".into()),
+            exited: true,
+            ..Default::default()
+        };
+        assert!(!is_running_shell_command(Some(&exited_cargo), "cargo"));
     }
 }
