@@ -454,6 +454,12 @@ pub enum AppAction {
     ClearTerminal,
     ClosePane,
     CloseTab,
+    NextPane,
+    PrevPane,
+    FocusPaneUp,
+    FocusPaneDown,
+    FocusPaneLeft,
+    FocusPaneRight,
     NextTab,
     PrevTab,
     SelectTab1,
@@ -491,6 +497,12 @@ impl AppAction {
         Self::ClearTerminal,
         Self::ClosePane,
         Self::CloseTab,
+        Self::NextPane,
+        Self::PrevPane,
+        Self::FocusPaneUp,
+        Self::FocusPaneDown,
+        Self::FocusPaneLeft,
+        Self::FocusPaneRight,
         Self::NextTab,
         Self::PrevTab,
         Self::SelectTab1,
@@ -534,6 +546,12 @@ impl AppAction {
             Self::ClearTerminal => "clear_terminal",
             Self::ClosePane => "close_pane",
             Self::CloseTab => "close_tab",
+            Self::NextPane => "next_pane",
+            Self::PrevPane => "prev_pane",
+            Self::FocusPaneUp => "focus_pane_up",
+            Self::FocusPaneDown => "focus_pane_down",
+            Self::FocusPaneLeft => "focus_pane_left",
+            Self::FocusPaneRight => "focus_pane_right",
             Self::NextTab => "next_tab",
             Self::PrevTab => "prev_tab",
             Self::SelectTab1 => "select_tab_1",
@@ -575,6 +593,12 @@ impl AppAction {
             Self::ClearTerminal => "Clear Terminal",
             Self::ClosePane => "Close Pane",
             Self::CloseTab => "Close Tab",
+            Self::NextPane => "Next Pane",
+            Self::PrevPane => "Previous Pane",
+            Self::FocusPaneUp => "Focus Pane Up",
+            Self::FocusPaneDown => "Focus Pane Down",
+            Self::FocusPaneLeft => "Focus Pane Left",
+            Self::FocusPaneRight => "Focus Pane Right",
             Self::NextTab => "Next Tab",
             Self::PrevTab => "Previous Tab",
             Self::SelectTab1 => "Switch to Tab 1",
@@ -615,6 +639,12 @@ impl AppAction {
             | Self::RenamePane
             | Self::ClosePane
             | Self::CloseTab
+            | Self::NextPane
+            | Self::PrevPane
+            | Self::FocusPaneUp
+            | Self::FocusPaneDown
+            | Self::FocusPaneLeft
+            | Self::FocusPaneRight
             | Self::NextTab
             | Self::PrevTab
             | Self::SelectTab1
@@ -671,6 +701,12 @@ impl AppAction {
             Self::ClearTerminal => &["cmd+k"],
             Self::ClosePane => &["cmd+w"],
             Self::CloseTab => &["cmd+shift+w"],
+            Self::NextPane => &["cmd+]"],
+            Self::PrevPane => &["cmd+["],
+            Self::FocusPaneUp => &[],
+            Self::FocusPaneDown => &[],
+            Self::FocusPaneLeft => &[],
+            Self::FocusPaneRight => &[],
             Self::NextTab => &["cmd+shift+]"],
             Self::PrevTab => &["cmd+shift+["],
             Self::SelectTab1 => &["cmd+1"],
@@ -714,6 +750,12 @@ impl AppAction {
                 Self::ClearTerminal => &["ctrl+shift+k"],
                 Self::ClosePane => &["ctrl+shift+w"],
                 Self::CloseTab => &["ctrl+alt+w"],
+                Self::NextPane => &["ctrl+alt+]"],
+                Self::PrevPane => &["ctrl+alt+["],
+                Self::FocusPaneUp => &[],
+                Self::FocusPaneDown => &[],
+                Self::FocusPaneLeft => &[],
+                Self::FocusPaneRight => &[],
                 Self::NextTab => &["ctrl+tab"],
                 Self::PrevTab => &["ctrl+shift+tab"],
                 Self::SelectTab1 => &["ctrl+1"],
@@ -752,6 +794,12 @@ impl AppAction {
                 Self::ClearTerminal => &["alt+k"],
                 Self::ClosePane => &["alt+w"],
                 Self::CloseTab => &["alt+shift+w"],
+                Self::NextPane => &["alt+]"],
+                Self::PrevPane => &["alt+["],
+                Self::FocusPaneUp => &[],
+                Self::FocusPaneDown => &[],
+                Self::FocusPaneLeft => &[],
+                Self::FocusPaneRight => &[],
                 Self::NextTab => &["alt+shift+]"],
                 Self::PrevTab => &["alt+shift+["],
                 Self::SelectTab1 => &["alt+1"],

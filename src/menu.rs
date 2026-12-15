@@ -28,6 +28,8 @@ actions!(
         ClearTerminal,
         ClosePane,
         CloseTab,
+        NextPane,
+        PrevPane,
         NextTab,
         PrevTab,
         FontIncrease,
@@ -137,6 +139,9 @@ pub fn apply_menus(lang: Lang, cx: &mut App) {
             items: vec![
                 MenuItem::action(lang.pick("Minimize", "最小化"), Minimize),
                 MenuItem::action(lang.pick("Zoom", "缩放"), ZoomWindow),
+                MenuItem::separator(),
+                MenuItem::action(lang.pick("Previous Pane", "上一个窗格"), PrevPane),
+                MenuItem::action(lang.pick("Next Pane", "下一个窗格"), NextPane),
                 MenuItem::separator(),
                 MenuItem::action(lang.pick("Previous Tab", "上一个标签页"), PrevTab),
                 MenuItem::action(lang.pick("Next Tab", "下一个标签页"), NextTab),

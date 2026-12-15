@@ -3695,6 +3695,89 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn navigate_pane_cycle(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let (Some(hid), Some(sid)) = (
+            self.selected_host_id.clone(),
+            self.selected_session_id.clone(),
+        ) else {
+            return;
+        };
+        let active_win = self
+            .snapshots
+            .iter()
+            .find(|h| h.config.id == hid)
+            .and_then(|h| h.views.get(&sid))
+            .and_then(|v| {
+                self.selected_window_id
+                    .as_deref()
+                    .and_then(|wid| v.windows.iter().find(|w| w.window_id == wid))
+                    .or_else(|| v.windows.first())
+            })
+            .cloned();
+        let Some(win) = active_win else {
+            return;
+        };
+        let cur_bid = self
+            .focused_block_id
+            .as_deref()
+            .or(win.focused_block_id.as_deref());
+        if let Some(target_bid) = cycle_window_pane(&win, cur_bid, forward) {
+            if let Some(zoomed) = win.zoomed_block_id.as_deref() {
+                if zoomed != target_bid {
+                    self.backend.send(HostCommand::ZoomBlock {
+                        host_id: hid.clone(),
+                        session_id: sid.clone(),
+                        block_id: zoomed.to_string(),
+                    });
+                }
+            }
+            self.focus_pane(hid, sid, win.window_id, target_bid, cx);
+        }
+    }
+
+    fn navigate_pane_direction(&mut self, dir: PaneFocusDirection, cx: &mut Context<Self>) {
+        let (Some(hid), Some(sid)) = (
+            self.selected_host_id.clone(),
+            self.selected_session_id.clone(),
+        ) else {
+            return;
+        };
+        let active_win = self
+            .snapshots
+            .iter()
+            .find(|h| h.config.id == hid)
+            .and_then(|h| h.views.get(&sid))
+            .and_then(|v| {
+                self.selected_window_id
+                    .as_deref()
+                    .and_then(|wid| v.windows.iter().find(|w| w.window_id == wid))
+                    .or_else(|| v.windows.first())
+            })
+            .cloned();
+        let Some(win) = active_win else {
+            return;
+        };
+        let Some(cur_bid) = self
+            .focused_block_id
+            .as_deref()
+            .or(win.focused_block_id.as_deref())
+        else {
+            return;
+        };
+        if let Some(target_bid) = find_pane_in_direction(&win, cur_bid, dir) {
+            if let Some(zoomed) = win.zoomed_block_id.as_deref() {
+                if zoomed != target_bid {
+                    self.backend.send(HostCommand::ZoomBlock {
+                        host_id: hid.clone(),
+                        session_id: sid.clone(),
+                        block_id: zoomed.to_string(),
+                    });
+                }
+            }
+            self.focus_pane(hid, sid, win.window_id, target_bid, cx);
+        }
+    }
+
     fn focus_pane(&mut self, host_id: String, session_id: String, window_id: String, block_id: String, cx: &mut Context<Self>) {
         self.hovered_pane_wt_menu = None;
         self.pending_restore = None;
@@ -5290,6 +5373,21 @@ impl WorkspaceView {
                 ) {
                     self.close_window_animated(hid, sid, wid, "Tab".into(), String::new(), cx);
                 }
+            }
+            AppAction::NextPane | AppAction::PrevPane => {
+                self.navigate_pane_cycle(action == AppAction::NextPane, cx);
+            }
+            AppAction::FocusPaneUp => {
+                self.navigate_pane_direction(PaneFocusDirection::Up, cx);
+            }
+            AppAction::FocusPaneDown => {
+                self.navigate_pane_direction(PaneFocusDirection::Down, cx);
+            }
+            AppAction::FocusPaneLeft => {
+                self.navigate_pane_direction(PaneFocusDirection::Left, cx);
+            }
+            AppAction::FocusPaneRight => {
+                self.navigate_pane_direction(PaneFocusDirection::Right, cx);
             }
             AppAction::NextTab | AppAction::PrevTab => {
                 if let (Some(hid), Some(sid)) = (self.selected_host_id.as_deref(), self.selected_session_id.as_deref()) {
@@ -16832,6 +16930,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &menu::ClearTerminal, w, cx| this.run_action(AppAction::ClearTerminal, w, cx)))
             .on_action(cx.listener(|this, _: &menu::ClosePane, w, cx| this.run_action(AppAction::ClosePane, w, cx)))
             .on_action(cx.listener(|this, _: &menu::CloseTab, w, cx| this.run_action(AppAction::CloseTab, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::NextPane, w, cx| this.run_action(AppAction::NextPane, w, cx)))
+            .on_action(cx.listener(|this, _: &menu::PrevPane, w, cx| this.run_action(AppAction::PrevPane, w, cx)))
             .on_action(cx.listener(|this, _: &menu::NextTab, w, cx| this.run_action(AppAction::NextTab, w, cx)))
             .on_action(cx.listener(|this, _: &menu::PrevTab, w, cx| this.run_action(AppAction::PrevTab, w, cx)))
             .on_action(cx.listener(|this, _: &menu::FontIncrease, w, cx| this.run_action(AppAction::FontIncrease, w, cx)))
@@ -16993,6 +17093,173 @@ impl Render for WorkspaceView {
                 el.child(shield)
             })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneFocusDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+fn collect_layout_leaf_rects(
+    node: &LayoutNode,
+    bounds: [f64; 4],
+    terminal_ids: &HashSet<&str>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<(String, [f64; 4])>,
+) {
+    if let Some(split) = &node.split {
+        let ratio = split.ratio.clamp(0.05, 0.95);
+        let [x, y, w, h] = bounds;
+        let (before_bounds, after_bounds) = if split.direction == "horizontal" {
+            let bw = w * ratio;
+            ([x, y, bw, h], [x + bw, y, w - bw, h])
+        } else {
+            let bh = h * ratio;
+            ([x, y, w, bh], [x, y + bh, w, h - bh])
+        };
+        collect_layout_leaf_rects(&split.before, before_bounds, terminal_ids, seen, out);
+        collect_layout_leaf_rects(&split.after, after_bounds, terminal_ids, seen, out);
+    } else if let Some(bid) = &node.block_id {
+        if terminal_ids.contains(bid.as_str()) && seen.insert(bid.clone()) {
+            out.push((bid.clone(), bounds));
+        }
+    }
+}
+
+/// Collect every visible terminal pane in `win` alongside its normalized `[x, y, w, h]` rectangle
+/// in visual traversal order (tiled split leaves first, then floating panes).
+fn collect_window_pane_rects(win: &WindowView) -> Vec<(String, [f64; 4])> {
+    let terminal_blocks = win.terminal_blocks();
+    let terminal_ids: HashSet<&str> = terminal_blocks
+        .iter()
+        .map(|b| b.block_id.as_str())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<(String, [f64; 4])> = Vec::with_capacity(terminal_blocks.len());
+
+    if let Some(layout) = win.tiled_layout() {
+        collect_layout_leaf_rects(layout, [0.0, 0.0, 1.0, 1.0], &terminal_ids, &mut seen, &mut out);
+    }
+    for layer in win.floating_layers() {
+        let bounds = layer.normalized_bounds();
+        if let Some(ref layout) = layer.layout {
+            collect_layout_leaf_rects(layout, bounds, &terminal_ids, &mut seen, &mut out);
+        } else {
+            for b in &layer.blocks {
+                if b.is_terminal() && seen.insert(b.block_id.clone()) {
+                    out.push((b.block_id.clone(), bounds));
+                }
+            }
+        }
+    }
+    for b in terminal_blocks {
+        if seen.insert(b.block_id.clone()) {
+            out.push((b.block_id.clone(), [0.0, 0.0, 1.0, 1.0]));
+        }
+    }
+    out
+}
+
+/// Cycle to the next (`forward = true`) or previous (`forward = false`) terminal pane in `win`.
+fn cycle_window_pane(
+    win: &WindowView,
+    current_block_id: Option<&str>,
+    forward: bool,
+) -> Option<String> {
+    let panes = collect_window_pane_rects(win);
+    if panes.len() <= 1 {
+        return None;
+    }
+    let cur = current_block_id
+        .and_then(|bid| panes.iter().position(|(id, _)| id == bid))
+        .unwrap_or(0);
+    let next = if forward {
+        (cur + 1) % panes.len()
+    } else {
+        (cur + panes.len() - 1) % panes.len()
+    };
+    Some(panes[next].0.clone())
+}
+
+/// Find the closest neighbor pane in `dir` relative to `current_block_id` using computed split
+/// geometry (works identically for both Rex and `herdr-core` tiled and floating panes).
+fn find_pane_in_direction(
+    win: &WindowView,
+    current_block_id: &str,
+    dir: PaneFocusDirection,
+) -> Option<String> {
+    let panes = collect_window_pane_rects(win);
+    if panes.len() <= 1 {
+        return None;
+    }
+    let (_, cur) = panes.iter().find(|(id, _)| id == current_block_id)?;
+    let (cl, ct, cr, cb) = (cur[0], cur[1], cur[0] + cur[2], cur[1] + cur[3]);
+    let (cmx, cmy) = (cur[0] + cur[2] * 0.5, cur[1] + cur[3] * 0.5);
+
+    let mut best_aligned: Option<(f64, f64, &str)> = None;
+    let mut best_fallback: Option<(f64, &str)> = None;
+
+    for (bid, rect) in &panes {
+        if bid == current_block_id {
+            continue;
+        }
+        let (l, t, r, b) = (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]);
+        let (mx, my) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        let dx = mx - cmx;
+        let dy = my - cmy;
+
+        let (primary_delta, perp_delta, edge_gap, perp_overlap) = match dir {
+            PaneFocusDirection::Left => (
+                -dx,
+                dy.abs(),
+                cl - r,
+                cb.min(b) - ct.max(t),
+            ),
+            PaneFocusDirection::Right => (
+                dx,
+                dy.abs(),
+                l - cr,
+                cb.min(b) - ct.max(t),
+            ),
+            PaneFocusDirection::Up => (
+                -dy,
+                dx.abs(),
+                ct - b,
+                cr.min(r) - cl.max(l),
+            ),
+            PaneFocusDirection::Down => (
+                dy,
+                dx.abs(),
+                t - cb,
+                cr.min(r) - cl.max(l),
+            ),
+        };
+
+        // Tier 0: strictly on the requested side with perpendicular band overlap (adjacent split neighbors)
+        if edge_gap >= -1e-3 && perp_overlap > 1e-3 {
+            let gap = edge_gap.max(0.0);
+            let better = match best_aligned {
+                None => true,
+                Some((bg, bp, _)) => gap + 1e-4 < bg || ((gap - bg).abs() <= 1e-4 && perp_delta < bp),
+            };
+            if better {
+                best_aligned = Some((gap, perp_delta, bid.as_str()));
+            }
+        } else if primary_delta > 1e-4 && primary_delta >= perp_delta * 0.5 {
+            // Tier 1: fallback for floating or non-overlapping diagonal panes in the directional cone
+            let dist = (dx * dx + dy * dy).sqrt();
+            if best_fallback.is_none_or(|(bd, _)| dist < bd) {
+                best_fallback = Some((dist, bid.as_str()));
+            }
+        }
+    }
+
+    best_aligned
+        .map(|(_, _, id)| id.to_string())
+        .or_else(|| best_fallback.map(|(_, id)| id.to_string()))
 }
 
 /// Match a sidebar session against a whitespace-tokenized search query across host label,
@@ -17226,5 +17493,82 @@ mod tests {
         assert!(session_matches_filter(&snap, s, "claude"));
         assert!(session_matches_filter(&snap, s, "/home/dev"));
         assert!(!session_matches_filter(&snap, s, "nonexistent"));
+    }
+
+    #[test]
+    fn cycles_and_focuses_panes_directionally_across_splits() {
+        use crate::rex::protocol::{BlockInfo, Layer, LayoutSplit};
+
+        // Layout: [ p1 (left 50%) | p2 (right-top 50%) / p3 (right-bottom 50%) ]
+        let leaf = |id: &str| LayoutNode {
+            rect: vec![0.0, 0.0, 1.0, 1.0],
+            split_id: None,
+            block_id: Some(id.into()),
+            split: None,
+        };
+        let right_split = LayoutNode {
+            rect: vec![0.0, 0.0, 1.0, 1.0],
+            split_id: Some("s-v".into()),
+            block_id: None,
+            split: Some(LayoutSplit {
+                direction: "vertical".into(),
+                ratio: 0.5,
+                before: Box::new(leaf("p2")),
+                after: Box::new(leaf("p3")),
+            }),
+        };
+        let root_split = LayoutNode {
+            rect: vec![0.0, 0.0, 1.0, 1.0],
+            split_id: Some("s-h".into()),
+            block_id: None,
+            split: Some(LayoutSplit {
+                direction: "horizontal".into(),
+                ratio: 0.5,
+                before: Box::new(leaf("p1")),
+                after: Box::new(right_split),
+            }),
+        };
+        let win = WindowView {
+            window_id: "w1".into(),
+            label: None,
+            focused_block_id: Some("p1".into()),
+            zoomed_block_id: None,
+            layers: vec![Layer {
+                kind: "tiled".into(),
+                layout: Some(root_split),
+                blocks: vec![
+                    BlockInfo { block_id: "p1".into(), ..Default::default() },
+                    BlockInfo { block_id: "p2".into(), ..Default::default() },
+                    BlockInfo { block_id: "p3".into(), ..Default::default() },
+                ],
+                ..Default::default()
+            }],
+        };
+
+        // Cycling forward (Cmd+]) and backward (Cmd+[) wraps around cleanly
+        assert_eq!(cycle_window_pane(&win, Some("p1"), true).as_deref(), Some("p2"));
+        assert_eq!(cycle_window_pane(&win, Some("p2"), true).as_deref(), Some("p3"));
+        assert_eq!(cycle_window_pane(&win, Some("p3"), true).as_deref(), Some("p1"));
+        assert_eq!(cycle_window_pane(&win, Some("p1"), false).as_deref(), Some("p3"));
+        assert_eq!(cycle_window_pane(&win, Some("p3"), false).as_deref(), Some("p2"));
+
+        // Directional focus
+        assert_eq!(find_pane_in_direction(&win, "p2", PaneFocusDirection::Down).as_deref(), Some("p3"));
+        assert_eq!(find_pane_in_direction(&win, "p3", PaneFocusDirection::Up).as_deref(), Some("p2"));
+        assert_eq!(find_pane_in_direction(&win, "p2", PaneFocusDirection::Left).as_deref(), Some("p1"));
+        assert_eq!(find_pane_in_direction(&win, "p3", PaneFocusDirection::Left).as_deref(), Some("p1"));
+        assert!(find_pane_in_direction(&win, "p1", PaneFocusDirection::Right).is_some());
+        assert_eq!(find_pane_in_direction(&win, "p1", PaneFocusDirection::Left), None);
+        assert_eq!(find_pane_in_direction(&win, "p2", PaneFocusDirection::Up), None);
+        assert_eq!(find_pane_in_direction(&win, "p3", PaneFocusDirection::Down), None);
+
+        // Shortcut verification: Cmd+[ / Cmd+] map to PrevPane / NextPane without colliding with Cmd+Shift+[ / Cmd+Shift+],
+        // and directional focus actions default to empty shortcuts.
+        assert_eq!(AppAction::PrevPane.macos_default_shortcuts(), &["cmd+["]);
+        assert_eq!(AppAction::NextPane.macos_default_shortcuts(), &["cmd+]"]);
+        assert!(AppAction::FocusPaneUp.macos_default_shortcuts().is_empty());
+        assert!(AppAction::FocusPaneDown.macos_default_shortcuts().is_empty());
+        assert!(AppAction::FocusPaneLeft.macos_default_shortcuts().is_empty());
+        assert!(AppAction::FocusPaneRight.macos_default_shortcuts().is_empty());
     }
 }
