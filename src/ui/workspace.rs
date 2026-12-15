@@ -27,9 +27,10 @@ use crate::ui::glyphs::{
 use crate::ui::i18n::Lang;
 use crate::ui::icons::{
     hover_tooltip, icon_alert, icon_arrow_down, icon_arrow_up, icon_close, icon_command,
-    icon_edit, icon_eye, icon_float, icon_git_branch, icon_globe, icon_laptop, icon_new_float,
-    icon_pin, icon_plus, icon_refresh, icon_search, icon_settings, icon_sidebar, icon_split_down,
-    icon_split_right, icon_sun, icon_win_close, icon_win_maximize, icon_win_minimize, icon_zoom,
+    icon_edit, icon_eye, icon_filter, icon_float, icon_git_branch, icon_globe, icon_laptop,
+    icon_new_float, icon_pin, icon_plus, icon_refresh, icon_search, icon_settings, icon_sidebar,
+    icon_split_down, icon_split_right, icon_sun, icon_win_close, icon_win_maximize,
+    icon_win_minimize, icon_zoom,
 };
 use crate::ui::terminal_view::TerminalView;
 use crate::ui::theme::{
@@ -1893,7 +1894,7 @@ impl WorkspaceView {
         let modal_focus = cx.focus_handle();
         let initial_lang = Lang::resolve(&config.language);
         let filter_placeholder: SharedString = initial_lang
-            .pick("Filter sessions…", "过滤会话…")
+            .pick("Filter", "过滤")
             .into();
         let ws_filter_change = cx.entity().downgrade();
         let ws_filter_cancel = ws_filter_change.clone();
@@ -3927,9 +3928,9 @@ impl WorkspaceView {
     fn sync_sidebar_filter_placeholder(&mut self, cx: &mut Context<Self>) {
         let lang = self.lang();
         let placeholder: SharedString = match self.pinned_sidebar_panel {
-            Some(PinnedSidebarPanel::Waiting) => lang.pick("Filter activity…", "过滤活动与状态…").into(),
-            Some(PinnedSidebarPanel::Git) => lang.pick("Filter repos & branches…", "过滤工程与分支…").into(),
-            None => lang.pick("Filter sessions…", "过滤会话…").into(),
+            Some(PinnedSidebarPanel::Waiting) => lang.pick("Filter activity", "过滤状态").into(),
+            Some(PinnedSidebarPanel::Git) => lang.pick("Filter repos", "过滤工程").into(),
+            None => lang.pick("Filter", "过滤").into(),
         };
         self.sidebar_filter_input.update(cx, |inp, cx| {
             inp.placeholder = placeholder;
@@ -6906,12 +6907,6 @@ impl WorkspaceView {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if this.sidebar_hovered != *hovered {
-                    this.sidebar_hovered = *hovered;
-                    cx.notify();
-                }
-            }))
             // Top bar matching Rex.app button placement:
             // macOS:         [traffic lights] [sidebar]        [eye] [branch] [⌘]
             // Windows/Linux: [dino] [sidebar]                  [eye] [branch] [⌘]
@@ -7093,69 +7088,60 @@ impl WorkspaceView {
             )
             // Main sidebar area: Hosts → Sessions list OR pinned Activity / Git panel
             .child(main_sidebar_body)
-            // Bottom bar: [Settings] [hover-revealed filter input] [Hosts]
+            // Bottom bar (Rex-style): [Filter button -> hover-expanded pill]   [Hosts] [Settings]
             .child(
                 div()
-                    .h(px(38.0))
-                    .pl(px(12.0))
+                    .id("sidebar-footer")
+                    .h(px(40.0))
+                    .pl(px(10.0))
                     .pr(px(4.0))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("footer-settings")
-                            .flex_shrink_0()
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded(px(7.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                            .tooltip(hover_tooltip(
-                                lang.pick("Settings", "设置"),
-                                sc_settings,
-                                t,
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings(SettingsTab::General, window, cx);
-                            }))
-                            .child(icon_settings(t.text_dim)),
-                    )
-                    // Middle slot: hover-revealed filter input (or update badge when idle & unhovered)
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if this.sidebar_hovered != *hovered {
+                            this.sidebar_hovered = *hovered;
+                            cx.notify();
+                        }
+                    }))
+                    // Left slot: compact Filter icon button at rest; expands into Rex-style pill input on footer hover / focus / active query
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
                             .flex()
                             .items_center()
+                            .gap(px(6.0))
                             .when(show_filter_bar, |el| {
+                                let pill_bg = if t.dark {
+                                    rgba((t.pane_bg << 8) | 0xD8)
+                                } else {
+                                    rgba(0x0000000D)
+                                };
                                 el.child(
                                     div()
                                         .id("sidebar-filter-bar")
                                         .w_full()
-                                        .h(px(26.0))
-                                        .px(px(7.0))
-                                        .rounded(px(7.0))
-                                        .bg(rgb(t.pane_bg))
+                                        .h(px(28.0))
+                                        .px(px(8.0))
+                                        .rounded(px(999.0))
+                                        .bg(pill_bg)
                                         .border_1()
-                                        .border_color(rgb(if filter_focused || has_filter_query {
-                                            t.accent
+                                        .border_color(if filter_focused || has_filter_query {
+                                            rgb(t.accent)
                                         } else {
-                                            t.border_subtle
-                                        }))
+                                            rgb(t.border_subtle)
+                                        })
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.0))
-                                        .child(icon_search(
+                                        .gap(px(6.0))
+                                        .child(icon_filter(
                                             if filter_focused || has_filter_query {
                                                 t.accent
                                             } else {
-                                                t.text_faint
+                                                t.text_dim
                                             },
-                                            11.5,
+                                            15.0,
                                         ))
                                         .child(
                                             div()
@@ -7168,8 +7154,8 @@ impl WorkspaceView {
                                                 div()
                                                     .id("sidebar-filter-clear")
                                                     .flex_shrink_0()
-                                                    .w(px(15.0))
-                                                    .h(px(15.0))
+                                                    .w(px(16.0))
+                                                    .h(px(16.0))
                                                     .rounded(px(999.0))
                                                     .flex()
                                                     .items_center()
@@ -7188,7 +7174,32 @@ impl WorkspaceView {
                                 )
                             })
                             .when(!show_filter_bar, |el| {
-                                el.when_some(
+                                el.child(
+                                    div()
+                                        .id("footer-filter-btn")
+                                        .flex_shrink_0()
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(999.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                        .tooltip(hover_tooltip(
+                                            lang.pick("Filter", "过滤"),
+                                            None,
+                                            t,
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.sidebar_hovered = true;
+                                            let focus = this.sidebar_filter_input.read(cx).focus_handle.clone();
+                                            window.focus(&focus, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(icon_filter(t.text_dim, 15.5)),
+                                )
+                                .when_some(
                                     match &self.update_status {
                                         UpdateStatus::Available(u) => Some(u.version.clone()),
                                         _ => None,
@@ -7222,27 +7233,57 @@ impl WorkspaceView {
                                 )
                             }),
                     )
+                    // Right side: Hosts (globe) + Settings (gear at the far right)
                     .child(
                         div()
-                            .id("footer-hosts")
                             .flex_shrink_0()
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded(px(7.0))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                            .tooltip(hover_tooltip(
-                                lang.pick("Manage Hosts", "管理主机"),
-                                sc_hosts,
-                                t,
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings(SettingsTab::Hosts, window, cx);
-                            }))
-                            .child(icon_globe(t.text_dim, 14.5)),
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id("footer-hosts")
+                                    .flex_shrink_0()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(7.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .tooltip(hover_tooltip(
+                                        lang.pick("Manage Hosts", "管理主机"),
+                                        sc_hosts,
+                                        t,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings(SettingsTab::Hosts, window, cx);
+                                    }))
+                                    .child(icon_globe(t.text_dim, 14.5)),
+                            )
+                            .child(
+                                div()
+                                    .id("footer-settings")
+                                    .flex_shrink_0()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(7.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .tooltip(hover_tooltip(
+                                        lang.pick("Settings", "设置"),
+                                        sc_settings,
+                                        t,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings(SettingsTab::General, window, cx);
+                                    }))
+                                    .child(icon_settings(t.text_dim)),
+                            ),
                     ),
             );
 

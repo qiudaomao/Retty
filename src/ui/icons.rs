@@ -52,6 +52,8 @@ const SVG_EDIT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" h
 
 const SVG_SEARCH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.2" cy="7.2" r="4.3"/><line x1="10.5" y1="10.5" x2="13.5" y2="13.5"/></svg>"#;
 
+const SVG_FILTER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.8"/><line x1="4.8" y1="6" x2="11.2" y2="6"/><line x1="5.8" y1="8.2" x2="10.2" y2="8.2"/><line x1="6.9" y1="10.4" x2="9.1" y2="10.4"/></svg>"#;
+
 const SVG_ARROW_UP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 9.8 8 6.2 11.5 9.8"/></svg>"#;
 
 const SVG_ARROW_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="4.5 6.2 8 9.8 11.5 6.2"/></svg>"#;
@@ -149,6 +151,10 @@ pub fn icon_edit(color: u32, size_px: f32) -> impl IntoElement {
 
 pub fn icon_search(color: u32, size_px: f32) -> impl IntoElement {
     svg_icon(SVG_SEARCH, size_px, color)
+}
+
+pub fn icon_filter(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_FILTER, size_px, color)
 }
 
 pub fn icon_arrow_up(color: u32, size_px: f32) -> impl IntoElement {
