@@ -308,6 +308,17 @@ pub struct AppConfig {
     /// Optional GitHub PAT for private release repositories (falls back to `GITHUB_TOKEN`/`gh auth token`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_token: Option<String>,
+    /// Per-host default shell profile ID (e.g. `"cmd"`, `"pwsh"`, `"wsl:Ubuntu"`, `"zsh"`).
+    /// Absent => use the backend server's default shell.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub host_default_shells: HashMap<String, String>,
+    /// Send a native OS notification when an agent becomes `blocked` (waiting for input/approval)
+    /// while Retty is unfocused.
+    #[serde(default = "default_true")]
+    pub notify_on_blocked: bool,
+    /// Send a native OS notification when an agent finishes (`done`) while Retty is unfocused.
+    #[serde(default)]
+    pub notify_on_done: bool,
 }
 
 fn deserialize_keybindings<'de, D>(deserializer: D) -> Result<HashMap<String, Vec<String>>, D::Error>
@@ -433,6 +444,9 @@ impl Default for AppConfig {
             update_ignore_tls_errors: false,
             update_proxy: None,
             github_token: None,
+            host_default_shells: HashMap::new(),
+            notify_on_blocked: true,
+            notify_on_done: false,
         }
     }
 }

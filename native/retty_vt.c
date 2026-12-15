@@ -74,6 +74,7 @@ typedef struct {
     uint8_t  cursor_blinking;
     uint8_t  viewport_active;
     uint32_t scrollback_rows;
+    uint32_t viewport_offset;
     uint32_t default_fg_rgb;
     uint32_t default_bg_rgb;
     uint32_t cursor_rgb;
@@ -346,6 +347,90 @@ void retty_term_scroll_bottom(RettyTerm* term) {
     term->render_hold_captured = false;
     GhosttyTerminalScrollViewport sv = {.tag = GHOSTTY_SCROLL_VIEWPORT_BOTTOM};
     ghostty_terminal_scroll_viewport(term->terminal, sv);
+}
+
+static bool viewport_top_screen_y(GhosttyTerminal terminal, uint32_t* out_y);
+
+void retty_term_scroll_to_offset(RettyTerm* term, uint32_t target_top_row) {
+    if (!term || !term->terminal) return;
+    size_t sb_rows = 0;
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, &sb_rows);
+    if (target_top_row >= (uint32_t)sb_rows) {
+        retty_term_scroll_bottom(term);
+        return;
+    }
+    uint32_t cur_top = (uint32_t)sb_rows;
+    if (!viewport_top_screen_y(term->terminal, &cur_top)) return;
+    int64_t delta = (int64_t)target_top_row - (int64_t)cur_top;
+    if (delta != 0) {
+        retty_term_scroll_delta(term, (int32_t)delta);
+    }
+}
+
+size_t retty_term_hyperlink_at(
+    RettyTerm* term,
+    uint16_t col,
+    uint16_t row,
+    uint8_t* out_buf,
+    size_t out_cap,
+    uint16_t* out_start_col,
+    uint16_t* out_end_col
+) {
+    if (!term || !term->terminal || !out_buf || out_cap == 0) return 0;
+    uint16_t cols = 0, rows = 0;
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols);
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+    if (col >= cols || row >= rows) return 0;
+
+    GhosttyPoint pt = {
+        .tag = GHOSTTY_POINT_TAG_VIEWPORT,
+        .value = {.coordinate = {.x = col, .y = row}},
+    };
+    GhosttyGridRef ref = {0};
+    if (ghostty_terminal_grid_ref(term->terminal, pt, &ref) != GHOSTTY_SUCCESS) return 0;
+    size_t len = 0;
+    if (ghostty_grid_ref_hyperlink_uri(&ref, out_buf, out_cap, &len) != GHOSTTY_SUCCESS || len == 0) {
+        return 0;
+    }
+
+    uint16_t sc = col;
+    uint16_t ec = col;
+    uint8_t probe[2048];
+    if (len <= sizeof(probe)) {
+        while (sc > 0) {
+            GhosttyPoint p = {
+                .tag = GHOSTTY_POINT_TAG_VIEWPORT,
+                .value = {.coordinate = {.x = (uint16_t)(sc - 1), .y = row}},
+            };
+            GhosttyGridRef r = {0};
+            size_t plen = 0;
+            if (ghostty_terminal_grid_ref(term->terminal, p, &r) == GHOSTTY_SUCCESS &&
+                ghostty_grid_ref_hyperlink_uri(&r, probe, sizeof(probe), &plen) == GHOSTTY_SUCCESS &&
+                plen == len && memcmp(probe, out_buf, len) == 0) {
+                sc--;
+            } else {
+                break;
+            }
+        }
+        while ((uint16_t)(ec + 1) < cols) {
+            GhosttyPoint p = {
+                .tag = GHOSTTY_POINT_TAG_VIEWPORT,
+                .value = {.coordinate = {.x = (uint16_t)(ec + 1), .y = row}},
+            };
+            GhosttyGridRef r = {0};
+            size_t plen = 0;
+            if (ghostty_terminal_grid_ref(term->terminal, p, &r) == GHOSTTY_SUCCESS &&
+                ghostty_grid_ref_hyperlink_uri(&r, probe, sizeof(probe), &plen) == GHOSTTY_SUCCESS &&
+                plen == len && memcmp(probe, out_buf, len) == 0) {
+                ec++;
+            } else {
+                break;
+            }
+        }
+    }
+    if (out_start_col) *out_start_col = sc;
+    if (out_end_col) *out_end_col = ec;
+    return len;
 }
 
 bool retty_term_is_render_held(RettyTerm* term) {
@@ -974,6 +1059,8 @@ bool retty_term_render(RettyTerm* term, RettyFrame* out) {
     size_t sb_rows = 0;
     ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE, &active_vp);
     ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, &sb_rows);
+    uint32_t vp_top = (uint32_t)sb_rows;
+    viewport_top_screen_y(term->terminal, &vp_top);
 
     term->utf8_len = 0;
     memset(term->cells, 0, total * sizeof(RettyCell));
@@ -1120,6 +1207,7 @@ bool retty_term_render(RettyTerm* term, RettyFrame* out) {
     out->cursor_blinking = cursor_blink ? 1 : 0;
     out->viewport_active = active_vp ? 1 : 0;
     out->scrollback_rows = (uint32_t)sb_rows;
+    out->viewport_offset = vp_top;
     out->cells = term->cells;
     out->cell_count = total;
     out->utf8 = term->utf8;

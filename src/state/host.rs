@@ -24,6 +24,10 @@ use crate::rex::data::{
 use crate::rex::upload::{
     sanitize_upload_filename, upload_to_rex_terminal, upload_via_ssh_fallback, UploadFile,
 };
+use crate::shells::{
+    probe_local_shells, probe_remote_shells_via_herdr, probe_remote_shells_via_rex_http,
+    probe_remote_shells_via_ssh, HostShellCatalog, ShellProfile,
+};
 use crate::ui::theme::TerminalThemeSpec;
 use crate::rex::protocol::{
     status_rank, AttachResult, BootstrapResult, ClientListResult, ClientRecord, ProcessResult,
@@ -234,6 +238,8 @@ pub struct HostSnapshot {
     pub git_repos: HashMap<String, GitRepoWorktrees>,
     /// Normalized `cwd` -> `Some(repo_key)` (or `None` for non-git dirs) for fast UI lookup.
     pub cwd_to_repo: HashMap<String, Option<String>>,
+    /// Discovered OS and available shell / WSL profiles on this host (local or remote).
+    pub shell_catalog: HostShellCatalog,
 }
 
 impl HostSnapshot {
@@ -251,6 +257,7 @@ impl HostSnapshot {
             clients: HashMap::new(),
             git_repos: HashMap::new(),
             cwd_to_repo: HashMap::new(),
+            shell_catalog: HostShellCatalog::default(),
         }
     }
 
@@ -445,9 +452,11 @@ pub enum HostCommand {
     DiscoverRemotes { from_host_id: Option<String> },
     /// Push the active terminal theme & dark/light scheme to all running terminal processes (Rex `set_theme` & herdr-core `FACTS`).
     ApplyTerminalTheme { theme: TerminalThemeSpec },
-    NewSession { host_id: String, label: Option<String> },
-    NewWindow { host_id: String, session_id: String, anchor_block_id: Option<String> },
-    NewWindowAtCwd { host_id: String, session_id: String, cwd: String },
+    /// Re-query available shells and WSL distros on a local or remote host.
+    RefreshShellProfiles { host_id: String },
+    NewSession { host_id: String, label: Option<String>, shell: Option<ShellProfile> },
+    NewWindow { host_id: String, session_id: String, anchor_block_id: Option<String>, shell: Option<ShellProfile> },
+    NewWindowAtCwd { host_id: String, session_id: String, cwd: String, shell: Option<ShellProfile> },
     CreateWorktree {
         request_id: u64,
         host_id: String,
@@ -472,6 +481,7 @@ pub enum HostCommand {
         session_id: String,
         window_id: Option<String>,
         anchor_block_id: Option<String>,
+        shell: Option<ShellProfile>,
     },
     FloatBlock {
         host_id: String,
@@ -487,7 +497,7 @@ pub enum HostCommand {
     },
     RaiseLayer { host_id: String, session_id: String, layer_id: String },
     ResizeLayer { host_id: String, session_id: String, layer_id: String, bounds: [f64; 4] },
-    SplitBlock { host_id: String, session_id: String, anchor_block_id: String, direction: String },
+    SplitBlock { host_id: String, session_id: String, anchor_block_id: String, direction: String, shell: Option<ShellProfile> },
     CloseBlock { host_id: String, session_id: String, block_id: String },
     CloseWindow { host_id: String, session_id: String, window_id: String },
     CloseSession { host_id: String, session_id: String },
@@ -1197,6 +1207,7 @@ impl Backend {
                                     h.views = views;
                                 });
                                 b.spawn_refresh_clients(host_id.clone(), client.clone());
+                                b.spawn_probe_shell_catalog(host_id.clone());
                                 b.bump_host_terminals_gen(&host_id);
                                 for v in view_list {
                                     b.spawn_refresh_meta(host_id.clone(), client.clone(), v, true);
@@ -1518,6 +1529,55 @@ impl Backend {
         }
     }
 
+    fn spawn_probe_shell_catalog(self: &Arc<Self>, host_id: String) {
+        let b = self.clone();
+        self.rt.spawn(async move {
+            let snap = b
+                .snapshots()
+                .into_iter()
+                .find(|h| h.config.id == host_id);
+            let Some(snap) = snap else { return };
+            let url = snap.config.url.clone();
+            let transport_url = snap.config.transport_url();
+            let backend = snap.config.backend;
+            let sample_block = snap
+                .views
+                .iter()
+                .find_map(|(sid, view)| {
+                    view.windows
+                        .first()
+                        .and_then(|w| w.terminal_blocks().first().copied())
+                        .map(|blk| (sid.clone(), blk.block_id.clone()))
+                });
+
+            let catalog = if url.starts_with("local://") {
+                probe_local_shells().await
+            } else if backend == HostBackend::HerdrCore {
+                if let Some(rt) = b.herdr_for(&host_id).await {
+                    if let Some(c) = rt.client.lock().await.clone() {
+                        probe_remote_shells_via_herdr(&c).await
+                    } else {
+                        HostShellCatalog::default()
+                    }
+                } else {
+                    HostShellCatalog::default()
+                }
+            } else if let Some(ssh_target) = transport_url.strip_prefix("ssh://") {
+                probe_remote_shells_via_ssh(ssh_target).await
+            } else if let Some(c) = b.client_for(&host_id).await {
+                probe_remote_shells_via_rex_http(&c, sample_block).await
+            } else {
+                HostShellCatalog::default()
+            };
+
+            if !catalog.profiles.is_empty() || catalog.probed {
+                b.update_host(&host_id, |h| {
+                    h.shell_catalog = catalog;
+                });
+            }
+        });
+    }
+
     fn spawn_refresh_clients(self: &Arc<Self>, host_id: String, client: ControlClient) {
         let b = self.clone();
         self.rt.spawn(async move {
@@ -1721,6 +1781,7 @@ impl Backend {
                                     &HashSet::new(),
                                 )
                                 .await;
+                                b.spawn_probe_shell_catalog(host_id.clone());
 
                                 loop {
                                     tokio::select! {
@@ -3017,13 +3078,17 @@ impl Backend {
                     }
                 }
             }
-            HostCommand::NewSession { host_id, label } => {
+            HostCommand::RefreshShellProfiles { host_id } => {
+                self.spawn_probe_shell_catalog(host_id);
+            }
+            HostCommand::NewSession { host_id, label, shell } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         let theme = self.current_theme_spec();
+                        let argv = shell.as_ref().map(|s| s.herdr_argv()).unwrap_or_default();
                         let guard = PendingCreateGuard::acquire(&rt.pending_creates);
-                        match c.run_shell(None, 100, 32, Some(theme)).await {
+                        match c.run_shell_with_argv(None, &argv, 100, 32, Some(theme)).await {
                             Ok(mut term) => {
                                 if term.state.is_empty() {
                                     term.state = "live".to_string();
@@ -3058,8 +3123,9 @@ impl Backend {
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
+                    let block_obj = build_rex_shell_block_obj(None, shell.as_ref());
                     let mut p = json!({
-                        "initial_windows": [{ "layout": { "block": { "flavor": SHELL_FLAVOR } } }]
+                        "initial_windows": [{ "layout": { "block": block_obj } }]
                     });
                     if let Some(lbl) = label.filter(|s| !s.trim().is_empty()) {
                         p["label"] = Value::String(lbl);
@@ -3067,7 +3133,7 @@ impl Backend {
                     let _ = c.call("session.create", Some(p)).await;
                 }
             }
-            HostCommand::NewWindow { host_id, session_id, anchor_block_id } => {
+            HostCommand::NewWindow { host_id, session_id, anchor_block_id, shell } => {
                 let cwd = self
                     .resolve_block_cwd(&host_id, &session_id, anchor_block_id.as_deref())
                     .await;
@@ -3080,8 +3146,12 @@ impl Backend {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         let theme = self.current_theme_spec();
+                        let argv = shell.as_ref().map(|s| s.herdr_argv()).unwrap_or_default();
                         let guard = PendingCreateGuard::acquire(&rt.pending_creates);
-                        match c.run_shell(cwd.as_deref(), init_cols, init_rows, Some(theme)).await {
+                        match c
+                            .run_shell_with_argv(cwd.as_deref(), &argv, init_cols, init_rows, Some(theme))
+                            .await
+                        {
                             Ok(mut term) => {
                                 if term.state.is_empty() {
                                     term.state = "live".to_string();
@@ -3130,10 +3200,7 @@ impl Backend {
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
-                    let mut block_obj = json!({ "flavor": SHELL_FLAVOR });
-                    if let Some(dir) = cwd.as_deref().filter(|s| !s.is_empty()) {
-                        block_obj["options"] = json!({ "cwd": dir });
-                    }
+                    let block_obj = build_rex_shell_block_obj(cwd.as_deref(), shell.as_ref());
                     let _ = c
                         .call(
                             "session.new_window",
@@ -3146,14 +3213,15 @@ impl Backend {
                         .await;
                 }
             }
-            HostCommand::NewWindowAtCwd { host_id, session_id, cwd } => {
+            HostCommand::NewWindowAtCwd { host_id, session_id, cwd, shell } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         let theme = self.current_theme_spec();
+                        let argv = shell.as_ref().map(|s| s.herdr_argv()).unwrap_or_default();
                         let guard = PendingCreateGuard::acquire(&rt.pending_creates);
                         let dir = (!cwd.trim().is_empty()).then_some(cwd.as_str());
-                        match c.run_shell(dir, 100, 32, Some(theme)).await {
+                        match c.run_shell_with_argv(dir, &argv, 100, 32, Some(theme)).await {
                             Ok(mut term) => {
                                 if term.state.is_empty() {
                                     term.state = "live".to_string();
@@ -3202,10 +3270,7 @@ impl Backend {
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
-                    let mut block_obj = json!({ "flavor": SHELL_FLAVOR });
-                    if !cwd.trim().is_empty() {
-                        block_obj["options"] = json!({ "cwd": cwd });
-                    }
+                    let block_obj = build_rex_shell_block_obj(Some(cwd.as_str()), shell.as_ref());
                     let _ = c
                         .call(
                             "session.new_window",
@@ -3242,6 +3307,7 @@ impl Backend {
                                 host_id: host_id.clone(),
                                 session_id,
                                 cwd: target_path,
+                                shell: None,
                             });
                         }
                         self.set_worktree_op(WorktreeOpResult {
@@ -3316,6 +3382,7 @@ impl Backend {
                 session_id,
                 window_id,
                 anchor_block_id,
+                shell,
             } => {
                 let cwd = self
                     .resolve_block_cwd(&host_id, &session_id, anchor_block_id.as_deref())
@@ -3331,8 +3398,12 @@ impl Backend {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         let theme = self.current_theme_spec();
+                        let argv = shell.as_ref().map(|s| s.herdr_argv()).unwrap_or_default();
                         let guard = PendingCreateGuard::acquire(&rt.pending_creates);
-                        match c.run_shell(cwd.as_deref(), init_cols, init_rows, Some(theme)).await {
+                        match c
+                            .run_shell_with_argv(cwd.as_deref(), &argv, init_cols, init_rows, Some(theme))
+                            .await
+                        {
                             Ok(mut term) => {
                                 if term.state.is_empty() {
                                     term.state = "live".to_string();
@@ -3390,10 +3461,7 @@ impl Backend {
                                 .map(|w| w.window_id.clone())
                         })
                     });
-                    let mut block_obj = json!({ "flavor": SHELL_FLAVOR });
-                    if let Some(dir) = cwd.as_deref().filter(|s| !s.is_empty()) {
-                        block_obj["options"] = json!({ "cwd": dir });
-                    }
+                    let block_obj = build_rex_shell_block_obj(cwd.as_deref(), shell.as_ref());
                     if let Some(wid) = target_wid {
                         let _ = c
                             .call(
@@ -3596,7 +3664,7 @@ impl Backend {
                         .await;
                 }
             }
-            HostCommand::SplitBlock { host_id, session_id, anchor_block_id, direction } => {
+            HostCommand::SplitBlock { host_id, session_id, anchor_block_id, direction, shell } => {
                 let cwd = self
                     .resolve_block_cwd(&host_id, &session_id, Some(&anchor_block_id))
                     .await;
@@ -3615,8 +3683,12 @@ impl Backend {
                     let client = rt.client.lock().await.clone();
                     if let Some(c) = client {
                         let theme = self.current_theme_spec();
+                        let argv = shell.as_ref().map(|s| s.herdr_argv()).unwrap_or_default();
                         let guard = PendingCreateGuard::acquire(&rt.pending_creates);
-                        match c.run_shell(cwd.as_deref(), init_cols, init_rows, Some(theme)).await {
+                        match c
+                            .run_shell_with_argv(cwd.as_deref(), &argv, init_cols, init_rows, Some(theme))
+                            .await
+                        {
                             Ok(mut term) => {
                                 if term.state.is_empty() {
                                     term.state = "live".to_string();
@@ -3660,10 +3732,7 @@ impl Backend {
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
-                    let mut block_obj = json!({ "flavor": SHELL_FLAVOR });
-                    if let Some(dir) = cwd.as_deref().filter(|s| !s.is_empty()) {
-                        block_obj["options"] = json!({ "cwd": dir });
-                    }
+                    let block_obj = build_rex_shell_block_obj(cwd.as_deref(), shell.as_ref());
                     let _ = c
                         .call(
                             "session.new_split",
@@ -4805,6 +4874,21 @@ impl Backend {
     }
 }
 
+fn build_rex_shell_block_obj(cwd: Option<&str>, shell: Option<&ShellProfile>) -> Value {
+    let mut block_obj = json!({ "flavor": SHELL_FLAVOR });
+    let mut opts = serde_json::Map::new();
+    if let Some(dir) = cwd.filter(|s| !s.trim().is_empty()) {
+        opts.insert("cwd".to_string(), Value::String(dir.to_string()));
+    }
+    if let Some(sh) = shell {
+        sh.apply_to_rex_options(&mut opts);
+    }
+    if !opts.is_empty() {
+        block_obj["options"] = Value::Object(opts);
+    }
+    block_obj
+}
+
 fn save_local_upload(name: &str, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
     let dir = local_uploads_dir();
     std::fs::create_dir_all(&dir)?;
@@ -5796,6 +5880,7 @@ mod tests {
         backend.send(HostCommand::NewSession {
             host_id: host_id.clone(),
             label: Some("TestHC".into()),
+            shell: None,
         });
 
         let mut new_sid = None;
@@ -5867,6 +5952,7 @@ mod tests {
             session_id: sid.clone(),
             anchor_block_id: bid.clone(),
             direction: "horizontal".into(),
+            shell: None,
         });
 
         let mut split_bid = None;

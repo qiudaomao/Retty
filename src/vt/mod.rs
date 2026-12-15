@@ -73,6 +73,7 @@ pub struct RenderedFrame {
     pub cursor_style: u8,
     pub viewport_active: bool,
     pub scrollback_rows: u32,
+    pub viewport_offset: u32,
     pub default_fg: u32,
     pub default_bg: u32,
     pub cursor_rgb: u32,
@@ -97,6 +98,7 @@ impl Default for RenderedFrame {
             cursor_style: 1,
             viewport_active: true,
             scrollback_rows: 0,
+            viewport_offset: 0,
             default_fg: 0xE6E8EC,
             default_bg: 0x17181B,
             cursor_rgb: 0x5B9BF8,
@@ -208,6 +210,37 @@ impl VtTerminal {
 
     pub fn scroll_bottom(&mut self) {
         unsafe { ffi::retty_term_scroll_bottom(self.ptr) };
+    }
+
+    pub fn scroll_to_offset(&mut self, top_row: u32) {
+        unsafe { ffi::retty_term_scroll_to_offset(self.ptr, top_row) };
+    }
+
+    /// Query the OSC 8 hyperlink URI and inclusive `[start_col, end_col]` span at viewport `(col, row)`.
+    pub fn hyperlink_at(&self, col: u16, row: u16) -> Option<(u16, u16, String)> {
+        let mut buf = [0u8; 2048];
+        let mut sc = col;
+        let mut ec = col;
+        let n = unsafe {
+            ffi::retty_term_hyperlink_at(
+                self.ptr,
+                col,
+                row,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut sc,
+                &mut ec,
+            )
+        };
+        if n == 0 {
+            return None;
+        }
+        let uri = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+        if uri.is_empty() {
+            None
+        } else {
+            Some((sc, ec, uri))
+        }
     }
 
     pub fn is_render_held(&self) -> bool {
@@ -378,6 +411,7 @@ impl VtTerminal {
             cursor_style: raw.cursor_style,
             viewport_active: raw.viewport_active != 0,
             scrollback_rows: raw.scrollback_rows,
+            viewport_offset: raw.viewport_offset,
             default_fg: raw.default_fg_rgb,
             default_bg: raw.default_bg_rgb,
             cursor_rgb: raw.cursor_rgb,
@@ -698,5 +732,31 @@ mod tests {
         term.selection_clear();
         assert!(term.render().expect("cleared").selection.is_none());
         assert!(term.selection_text().is_none());
+    }
+
+    #[test]
+    fn osc8_hyperlink_and_scroll_to_offset() {
+        let mut term = VtTerminal::new(60, 4).expect("create libghostty terminal");
+        term.write(b"See \x1b]8;;https://example.com/docs\x1b\\Docs Link\x1b]8;;\x1b\\ now\r\n");
+        let (sc, ec, uri) = term.hyperlink_at(6, 0).expect("expected OSC 8 hyperlink");
+        assert_eq!(uri, "https://example.com/docs");
+        assert_eq!((sc, ec), (4, 12));
+        assert!(term.hyperlink_at(0, 0).is_none());
+
+        for i in 0..16 {
+            term.write(format!("scroll_line_{i:02}\r\n").as_bytes());
+        }
+        let bottom = term.render().expect("bottom");
+        assert!(bottom.scrollback_rows >= 10);
+        assert_eq!(bottom.viewport_offset, bottom.scrollback_rows);
+
+        term.scroll_to_offset(2);
+        let top = term.render().expect("scrolled to row 2");
+        assert_eq!(top.viewport_offset, 2);
+        assert!(!top.viewport_active);
+
+        term.scroll_to_offset(top.scrollback_rows);
+        let back = term.render().expect("back to bottom");
+        assert!(back.viewport_active);
     }
 }

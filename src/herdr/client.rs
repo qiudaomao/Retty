@@ -397,6 +397,35 @@ impl HerdrClient {
             .ok_or_else(|| anyhow!("terminal.put returned no path"))
     }
 
+    /// Run a one-shot command on the `herdr-core` machine without a PTY (`machine.exec`).
+    /// Returns `(exit_code, stdout_bytes)`.
+    pub async fn exec_command(&self, argv: &[&str], timeout_secs: u64) -> Result<(i32, Vec<u8>)> {
+        use base64::Engine;
+        let argv_vec: Vec<Value> = argv.iter().map(|s| Value::String((*s).to_string())).collect();
+        let val = self
+            .call(
+                "machine.exec",
+                json!({
+                    "argv": argv_vec,
+                    "timeout": timeout_secs.max(1),
+                }),
+            )
+            .await?;
+        let code = val
+            .get("exit_code")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(-1) as i32;
+        let stdout = if let Some(b64) = val.get("stdout_base64").or_else(|| val.get("stdout")).and_then(|v| v.as_str()) {
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap_or_else(|_| b64.as_bytes().to_vec())
+        } else {
+            Vec::new()
+        };
+        Ok((code, stdout))
+    }
+
+    #[allow(dead_code)]
     pub async fn run_shell(
         &self,
         cwd: Option<&str>,
@@ -404,9 +433,23 @@ impl HerdrClient {
         rows: u16,
         display: Option<crate::ui::theme::TerminalThemeSpec>,
     ) -> Result<HcTerminal> {
+        self.run_shell_with_argv(cwd, &[], cols, rows, display).await
+    }
+
+    pub async fn run_shell_with_argv(
+        &self,
+        cwd: Option<&str>,
+        argv: &[String],
+        cols: u16,
+        rows: u16,
+        display: Option<crate::ui::theme::TerminalThemeSpec>,
+    ) -> Result<HcTerminal> {
         let mut params = json!({
             "size": { "cols": cols.max(10), "rows": rows.max(4) },
         });
+        if !argv.is_empty() {
+            params["argv"] = Value::Array(argv.iter().cloned().map(Value::String).collect());
+        }
         if let Some(dir) = cwd.filter(|s| !s.trim().is_empty()) {
             params["cwd"] = Value::String(dir.to_string());
         }

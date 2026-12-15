@@ -84,6 +84,7 @@ pub struct RettyFrame {
     pub cursor_blinking: u8,
     pub viewport_active: u8,
     pub scrollback_rows: u32,
+    pub viewport_offset: u32,
     pub default_fg_rgb: u32,
     pub default_bg_rgb: u32,
     pub cursor_rgb: u32,
@@ -107,6 +108,7 @@ impl Default for RettyFrame {
             cursor_blinking: 0,
             viewport_active: 1,
             scrollback_rows: 0,
+            viewport_offset: 0,
             default_fg_rgb: 0xE6E8EC,
             default_bg_rgb: 0x17181B,
             cursor_rgb: 0x5B9BF8,
@@ -140,6 +142,16 @@ extern "C" {
     pub fn retty_term_reset(term: *mut c_void);
     pub fn retty_term_scroll_delta(term: *mut c_void, delta_lines: i32);
     pub fn retty_term_scroll_bottom(term: *mut c_void);
+    pub fn retty_term_scroll_to_offset(term: *mut c_void, target_top_row: u32);
+    pub fn retty_term_hyperlink_at(
+        term: *mut c_void,
+        col: u16,
+        row: u16,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_start_col: *mut u16,
+        out_end_col: *mut u16,
+    ) -> usize;
     pub fn retty_term_is_render_held(term: *mut c_void) -> bool;
     pub fn retty_term_render_hold_gen(term: *mut c_void) -> u64;
     pub fn retty_term_release_render_hold(term: *mut c_void);

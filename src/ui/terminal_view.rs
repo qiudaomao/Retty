@@ -74,10 +74,19 @@ fn resolve_effective_mono_font(preferred: &str, window: &Window) -> SharedString
     SharedString::from(crate::config::default_font_family())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HoveredLink {
+    row: u16,
+    col_start: u16,
+    col_end: u16,
+    url: String,
+}
+
 #[derive(Clone, Copy, Default)]
 struct CanvasMetrics {
     origin_x: f32,
     origin_y: f32,
+    canvas_height: f32,
     cell_w: f32,
     cell_h: f32,
     scale_factor: f32,
@@ -150,6 +159,10 @@ pub struct TerminalView {
     drag_pointer_pos: Option<Point<Pixels>>,
     autoscroll_delta: i32,
     autoscroll_task: Option<Task<()>>,
+    /// Active Cmd/Ctrl-hovered OSC 8 or plain-text URL span.
+    hovered_link: Option<HoveredLink>,
+    /// Whether the user is currently dragging the right-edge scrollback thumb.
+    scrollbar_dragging: bool,
     /// In-progress IME composition (e.g. Chinese Pinyin preedit), drawn underlined at the cursor.
     marked_text: Option<String>,
 
@@ -203,6 +216,8 @@ impl TerminalView {
             drag_pointer_pos: None,
             autoscroll_delta: 0,
             autoscroll_task: None,
+            hovered_link: None,
+            scrollbar_dragging: false,
             marked_text: None,
             kitty_cache: HashMap::new(),
         }
@@ -289,6 +304,7 @@ impl TerminalView {
         }
         self.state.scroll_bottom();
         self.state.selection_clear();
+        self.hovered_link = None;
         self.backend.send(HostCommand::AttachFiles {
             host_id: self.host_id.clone(),
             session_id: self.session_id.clone(),
@@ -416,7 +432,62 @@ impl TerminalView {
         }
     }
 
+    fn link_modifier_held(mods: &Modifiers) -> bool {
+        if cfg!(target_os = "macos") {
+            mods.platform && !mods.control && !mods.alt
+        } else {
+            mods.control && !mods.alt && !mods.platform
+        }
+    }
+
+    fn resolve_link_at(&self, col: u16, abs_row: u16) -> Option<HoveredLink> {
+        if let Some((sc, ec, url)) = self.state.hyperlink_at(col, abs_row) {
+            return Some(HoveredLink {
+                row: abs_row,
+                col_start: sc,
+                col_end: ec,
+                url,
+            });
+        }
+        let frame = self.state.snapshot_frame();
+        if abs_row >= frame.rows || col >= frame.cols {
+            return None;
+        }
+        let (sc, ec, url) = detect_url_in_frame_row(&frame, abs_row, col)?;
+        Some(HoveredLink {
+            row: abs_row,
+            col_start: sc,
+            col_end: ec,
+            url,
+        })
+    }
+
+    fn scrub_scrollbar_to(&self, y_px: f32) {
+        let frame = self.state.snapshot_frame();
+        if frame.scrollback_rows == 0 {
+            return;
+        }
+        let m_h = self.metrics.canvas_height.max(40.0);
+        let track_top = self.metrics.origin_y + 8.0;
+        let track_h = (m_h - 16.0).max(24.0);
+        let total = frame.scrollback_rows as f32 + frame.rows.max(1) as f32;
+        let thumb_h = (track_h * (frame.rows.max(1) as f32 / total)).clamp(20.0, track_h);
+        let scrollable = (track_h - thumb_h).max(1.0);
+        let frac = ((y_px - track_top - thumb_h * 0.5) / scrollable).clamp(0.0, 1.0);
+        let target = (frac * frame.scrollback_rows as f32).round() as u32;
+        self.state.scroll_to_offset(target);
+    }
+
     fn handle_mouse_down(&mut self, button: MouseButton, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if button == MouseButton::Left && Self::link_modifier_held(&ev.modifiers) {
+            let (_, _, col, row) = self.metrics.hit_test(ev.position);
+            let abs_row = row.saturating_add(self.metrics.row_start);
+            if let Some(link) = self.resolve_link_at(col, abs_row) {
+                cx.open_url(&link.url);
+                cx.stop_propagation();
+                return;
+            }
+        }
         window.focus(&self.focus_handle, cx);
         self.backend.mark_seen(&self.host_id, &self.block_id);
         // Clicking the terminal takes over ownership & immediately fits to Retty's local pane size.
@@ -524,6 +595,11 @@ impl TerminalView {
 
     fn handle_mouse_up(&mut self, button: MouseButton, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let was_pressed = self.pressed_button.take();
+        if self.scrollbar_dragging && button == MouseButton::Left {
+            self.scrollbar_dragging = false;
+            cx.notify();
+            return;
+        }
         if self.state.mouse_tracking() && !ev.modifiers.shift {
             self.send_mouse_to_terminal(1, Self::ghostty_button(button), &ev.modifiers, false, ev.position);
         } else if self.selecting && was_pressed == Some(MouseButton::Left) {
@@ -533,7 +609,33 @@ impl TerminalView {
     }
 
     fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.scrollbar_dragging {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                self.scrub_scrollbar_to(f32::from(ev.position.y));
+                cx.notify();
+            } else {
+                self.scrollbar_dragging = false;
+                cx.notify();
+            }
+            return;
+        }
         let any_pressed = ev.pressed_button.is_some() || self.pressed_button.is_some();
+        if !any_pressed && !self.selecting {
+            let next_link = if Self::link_modifier_held(&ev.modifiers) {
+                let (_, _, col, row) = self.metrics.hit_test(ev.position);
+                let abs_row = row.saturating_add(self.metrics.row_start);
+                self.resolve_link_at(col, abs_row)
+            } else {
+                None
+            };
+            if next_link != self.hovered_link {
+                self.hovered_link = next_link;
+                cx.notify();
+            }
+        } else if self.hovered_link.is_some() {
+            self.hovered_link = None;
+            cx.notify();
+        }
         if self.state.mouse_tracking() && !ev.modifiers.shift {
             let btn = ev
                 .pressed_button
@@ -606,6 +708,7 @@ impl TerminalView {
 
         self.state.scroll_bottom();
         self.state.selection_clear();
+        self.hovered_link = None;
 
         let (gkey, unshifted) = map_gpui_key(&ks.key);
         let mods = Self::mods_bits(&ks.modifiers);
@@ -703,6 +806,7 @@ impl TerminalView {
                 });
             }
         } else {
+            self.hovered_link = None;
             self.state.scroll_delta(whole);
             if self.selecting {
                 let pos = self.drag_pointer_pos.unwrap_or(event.position);
@@ -951,6 +1055,13 @@ impl Render for TerminalView {
         let window_active = window.is_window_active();
         let is_focused = window_active && (self.focus_handle.is_focused(window) || self.focused_pane);
         let scrolled_back = !frame.viewport_active && frame.scrollback_rows > 0;
+        let show_scrollbar = frame.scrollback_rows > 0 && !self.state.is_alt_screen();
+        let frame_sb_rows = frame.scrollback_rows;
+        let frame_vp_offset = frame.viewport_offset;
+        let frame_rows = frame.rows;
+        let scrollbar_dragging = self.scrollbar_dragging;
+        let hovered_link = self.hovered_link.clone();
+        let hovered_link_for_paint = hovered_link.clone();
         let selection = frame.selection;
         let marked_text = self.marked_text.clone();
         let focus_handle_for_ime = self.focus_handle.clone();
@@ -1022,6 +1133,7 @@ impl Render for TerminalView {
             .id(SharedString::from(format!("term-{}-{}", self.host_id, self.block_id)))
             .relative()
             .size_full()
+            .when(hovered_link.is_some(), |el| el.cursor_pointer())
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
@@ -1095,6 +1207,7 @@ impl Render for TerminalView {
                         let m = CanvasMetrics {
                             origin_x: f32::from(canvas_bounds.origin.x),
                             origin_y: f32::from(canvas_bounds.origin.y),
+                            canvas_height: f32::from(canvas_bounds.size.height),
                             cell_w,
                             cell_h,
                             scale_factor,
@@ -1339,6 +1452,24 @@ impl Render for TerminalView {
                             // 2b. Kitty Graphics ABOVE_TEXT (layer 2)
                             paint_kitty_layer(&kitty_draw, 2, ox, oy, cell_w, cell_h, row_start, window);
 
+                            // 2c. Cmd/Ctrl-hovered hyperlink underline
+                            if let Some(ref link) = hovered_link_for_paint {
+                                if link.row >= row_start && link.row < row_end {
+                                    let c0 = link.col_start.min(visible_cols.saturating_sub(1));
+                                    let c1 = link.col_end.min(visible_cols.saturating_sub(1));
+                                    if c1 >= c0 {
+                                        let y = oy + (link.row - row_start) as f32 * cell_h + cell_h - 1.5;
+                                        window.paint_quad(fill(
+                                            bounds(
+                                                point(px(ox + c0 as f32 * cell_w), px(y)),
+                                                size(px((c1 - c0 + 1) as f32 * cell_w), px(1.5)),
+                                            ),
+                                            rgb(theme.accent),
+                                        ));
+                                    }
+                                }
+                            }
+
                             // 3. Cursor + live IME preedit overlay
                             if frame.cursor_visible
                                 && frame.cursor_x < visible_cols
@@ -1518,13 +1649,82 @@ impl Render for TerminalView {
                         ),
                 )
             })
+            .when_some(hovered_link, |el, link| {
+                let display_url = if link.url.chars().count() > 76 {
+                    let prefix: String = link.url.chars().take(73).collect();
+                    format!("{prefix}…")
+                } else {
+                    link.url.clone()
+                };
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(8.0))
+                        .left(px(10.0))
+                        .max_w(px(520.0))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(pill_bg)
+                        .border_1()
+                        .border_color(rgb(theme.border_subtle))
+                        .shadow_xs()
+                        .text_size(px(11.0))
+                        .text_color(rgb(theme.text))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(format!("↗ {display_url}")),
+                )
+            })
+            .when(show_scrollbar, |el| {
+                let m_h = self.metrics.canvas_height.max(40.0);
+                let track_h = (m_h - 16.0).max(24.0);
+                let sb_rows = frame_sb_rows.max(1);
+                let total = sb_rows as f32 + frame_rows.max(1) as f32;
+                let thumb_h = (track_h * (frame_rows.max(1) as f32 / total)).clamp(20.0, track_h);
+                let scrollable = (track_h - thumb_h).max(0.0);
+                let frac = (frame_vp_offset as f32 / sb_rows as f32).clamp(0.0, 1.0);
+                let thumb_top = 8.0 + frac * scrollable;
+                let thumb_idle = rgba((theme.text_dim << 8) | if scrollbar_dragging { 0x9C } else { 0x4C });
+                let thumb_hover = rgba((theme.text_dim << 8) | 0xA8);
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("term-sb-{}", self.block_id)))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(1.0))
+                        .w(px(12.0))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.scrollbar_dragging = true;
+                                this.scrub_scrollbar_to(f32::from(ev.position.y));
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(3.0))
+                                .top(px(thumb_top))
+                                .w(px(if scrollbar_dragging { 5.5 } else { 4.0 }))
+                                .h(px(thumb_h))
+                                .rounded(px(999.0))
+                                .bg(thumb_idle)
+                                .hover(move |s| s.w(px(5.5)).bg(thumb_hover)),
+                        ),
+                )
+            })
             .when(scrolled_back, |el| {
                 el.child(
                     div()
                         .id("jump-bottom")
                         .absolute()
                         .bottom(px(12.0))
-                        .right(px(14.0))
+                        .right(px(18.0))
                         .px(px(10.0))
                         .py(px(5.0))
                         .rounded(px(999.0))
@@ -1535,6 +1735,7 @@ impl Render for TerminalView {
                         .text_color(rgb(theme.text))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(theme.accent)).text_color(rgb(0xFFFFFF)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.scroll_bottom();
                             cx.notify();
@@ -1711,4 +1912,136 @@ fn map_gpui_key(key: &str) -> (u32, u32) {
         _ => 0,
     };
     (gkey, unshifted)
+}
+
+/// Detect a plain-text URL (`https://`, `http://`, `file://`, `mailto:`) covering `target_col`
+/// on `row` of `frame`, accurately mapping character byte offsets back to cell columns even
+/// when wide CJK/emoji cells precede the URL.
+fn detect_url_in_frame_row(
+    frame: &crate::vt::RenderedFrame,
+    row: u16,
+    target_col: u16,
+) -> Option<(u16, u16, String)> {
+    let mut text = String::with_capacity(frame.cols as usize);
+    let mut byte_to_col: Vec<u16> = Vec::with_capacity(frame.cols as usize);
+    let mut col = 0u16;
+    while col < frame.cols {
+        let Some(c) = frame.cell(col, row) else { break };
+        if (c.flags & RETTY_FLAG_SPACER_TAIL) != 0 {
+            col += 1;
+            continue;
+        }
+        let s = frame.cell_str(c);
+        if s.is_empty() {
+            text.push(' ');
+            byte_to_col.push(col);
+        } else {
+            text.push_str(s);
+            for _ in 0..s.len() {
+                byte_to_col.push(col);
+            }
+        }
+        col += if (c.flags & RETTY_FLAG_WIDE) != 0 { 2 } else { 1 };
+    }
+    detect_url_at_col_with_map(&text, &byte_to_col, target_col)
+}
+
+fn detect_url_at_col_with_map(
+    text: &str,
+    byte_to_col: &[u16],
+    target_col: u16,
+) -> Option<(u16, u16, String)> {
+    const SCHEMES: &[&str] = &["https://", "http://", "file://", "mailto:"];
+    let bytes = text.as_bytes();
+    let mut search_from = 0usize;
+    while search_from < text.len() {
+        let mut best: Option<(usize, &str)> = None;
+        for &scheme in SCHEMES {
+            if let Some(rel) = text[search_from..].find(scheme) {
+                let pos = search_from + rel;
+                if best.is_none_or(|(b, _)| pos < b) {
+                    best = Some((pos, scheme));
+                }
+            }
+        }
+        let Some((start, scheme)) = best else { break };
+        // Scan until whitespace or hard delimiter
+        let mut end = start + scheme.len();
+        while end < bytes.len() {
+            let ch = text[end..].chars().next().unwrap();
+            if ch.is_whitespace()
+                || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '\u{0000}'..='\u{001f}')
+            {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        // Trim trailing sentence punctuation while preserving balanced parentheses/brackets
+        while end > start + scheme.len() {
+            let last = text[start..end].chars().next_back().unwrap();
+            let trim = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' => {
+                    let s = &text[start..end];
+                    s.matches(')').count() > s.matches('(').count()
+                }
+                ']' => {
+                    let s = &text[start..end];
+                    s.matches(']').count() > s.matches('[').count()
+                }
+                '}' => {
+                    let s = &text[start..end];
+                    s.matches('}').count() > s.matches('{').count()
+                }
+                _ => false,
+            };
+            if trim {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if end > start + scheme.len() {
+            let sc = *byte_to_col.get(start)?;
+            let ec = *byte_to_col.get(end.saturating_sub(1))?;
+            if target_col >= sc && target_col <= ec {
+                return Some((sc, ec, text[start..end].to_string()));
+            }
+        }
+        search_from = end.max(start + 1);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detect_ascii(line: &str, col: u16) -> Option<(u16, u16, String)> {
+        let map: Vec<u16> = (0..line.len() as u16).collect();
+        detect_url_at_col_with_map(line, &map, col)
+    }
+
+    #[test]
+    fn detects_plain_urls_with_punctuation_and_balanced_parens() {
+        let line = "Visit https://en.wikipedia.org/wiki/Rust_(programming_language).";
+        let (sc, ec, url) = detect_ascii(line, 12).expect("url");
+        assert_eq!(url, "https://en.wikipedia.org/wiki/Rust_(programming_language)");
+        assert_eq!((sc, ec), (6, 62));
+
+        let wrapped = "(see http://localhost:3000/api?a=1&b=2,)";
+        let (_, _, url2) = detect_ascii(wrapped, 10).expect("wrapped url");
+        assert_eq!(url2, "http://localhost:3000/api?a=1&b=2");
+
+        assert!(detect_ascii(line, 2).is_none());
+    }
+
+    #[test]
+    fn detects_file_and_mailto_urls() {
+        let line = "open file:///tmp/report.html or mailto:dev@example.com;";
+        let (_, _, u1) = detect_ascii(line, 10).expect("file url");
+        assert_eq!(u1, "file:///tmp/report.html");
+        let (_, _, u2) = detect_ascii(line, 36).expect("mailto url");
+        assert_eq!(u2, "mailto:dev@example.com");
+    }
 }

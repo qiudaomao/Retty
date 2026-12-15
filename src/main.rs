@@ -5,13 +5,16 @@ mod discovery;
 mod git;
 mod herdr;
 mod menu;
+mod notify;
 mod onboarding;
 mod rex;
+mod shells;
 mod ssh;
 mod state;
 mod ui;
 mod updater;
 mod vt;
+mod window_state;
 
 use crate::config::AppConfig;
 use crate::state::host::Backend;
@@ -19,7 +22,7 @@ use crate::ui::i18n::Lang;
 use crate::ui::theme::Theme;
 use crate::ui::workspace::WorkspaceView;
 use gpui::{
-    point, px, size, App, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    point, px, App, TitlebarOptions, WindowBackgroundAppearance,
     WindowDecorations, WindowOptions, prelude::*,
 };
 
@@ -61,9 +64,10 @@ fn main() {
             menu::init_app_menu_handlers(cx);
             menu::apply_menus(lang, cx);
 
-            let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
+            let (initial_bounds, initial_display) = window_state::initial_window_bounds(cx);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(initial_bounds),
+                display_id: initial_display,
                 window_background: if cfg!(target_os = "windows") {
                     WindowBackgroundAppearance::MicaBackdrop
                 } else {

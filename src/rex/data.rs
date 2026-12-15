@@ -282,6 +282,17 @@ impl LiveTerminalState {
         self.rerender();
     }
 
+    pub fn scroll_to_offset(&self, top_row: u32) {
+        if let Ok(mut vt) = self.vt.lock() {
+            vt.scroll_to_offset(top_row);
+        }
+        self.rerender();
+    }
+
+    pub fn hyperlink_at(&self, col: u16, row: u16) -> Option<(u16, u16, String)> {
+        self.vt.lock().ok()?.hyperlink_at(col, row)
+    }
+
     pub fn selection_begin(&self, col: u16, row: u16, granularity: u8) {
         if let Ok(mut vt) = self.vt.lock() {
             vt.selection_begin(col, row, granularity);

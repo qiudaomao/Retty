@@ -10,6 +10,7 @@ use crate::onboarding::{
     start_local_rex, LocalDaemonProbe,
 };
 use crate::rex::protocol::{status_rank, LayoutNode, SessionSummary, WindowView};
+use crate::shells::{RemoteOs, ShellProfile};
 use crate::state::host::{
     block_title, block_title_with_label, custom_block_label, custom_window_label, display_program,
     format_relative_time, now_epoch_ms, pretty_path, program_name, representative_block,
@@ -554,41 +555,57 @@ fn render_working_icon_effect(
     left_px: f32,
     top_px: f32,
     size_px: f32,
+    animated: bool,
 ) -> Option<AnyElement> {
     let duration_ms = match effect {
         WorkingIconEffect::Comet => 1450,
         WorkingIconEffect::Breathe => 1900,
         WorkingIconEffect::Off => return None,
     };
-    Some(
-        div()
-            .absolute()
-            .left(px(left_px))
-            .top(px(top_px))
-            .w(px(size_px))
-            .h(px(size_px))
-            .with_animation(
-                anim_id,
-                Animation::new(Duration::from_millis(duration_ms)).repeat(),
-                move |wrap, delta| {
-                    wrap.child(
-                        canvas(
-                            |_, _, _| {},
-                            move |rect, _, window, _| match effect {
-                                WorkingIconEffect::Comet => {
-                                    paint_working_icon_comet(rect, delta, color_rgb, is_dark, window);
-                                }
-                                WorkingIconEffect::Breathe => {
-                                    paint_working_icon_breathe(rect, delta, color_rgb, is_dark, window);
-                                }
-                                WorkingIconEffect::Off => {}
-                            },
-                        )
-                        .size_full(),
-                    )
-                },
+    let base = div()
+        .absolute()
+        .left(px(left_px))
+        .top(px(top_px))
+        .w(px(size_px))
+        .h(px(size_px));
+    if !animated {
+        // Window is unfocused: paint a static subtle halo with zero CADisplayLink / animation ticks.
+        return Some(
+            base.child(
+                canvas(
+                    |_, _, _| {},
+                    move |rect, _, window, _| {
+                        paint_working_icon_breathe(rect, 0.35, color_rgb, is_dark, window);
+                    },
+                )
+                .size_full(),
             )
             .into_any_element(),
+        );
+    }
+    Some(
+        base.with_animation(
+            anim_id,
+            Animation::new(Duration::from_millis(duration_ms)).repeat(),
+            move |wrap, delta| {
+                wrap.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |rect, _, window, _| match effect {
+                            WorkingIconEffect::Comet => {
+                                paint_working_icon_comet(rect, delta, color_rgb, is_dark, window);
+                            }
+                            WorkingIconEffect::Breathe => {
+                                paint_working_icon_breathe(rect, delta, color_rgb, is_dark, window);
+                            }
+                            WorkingIconEffect::Off => {}
+                        },
+                    )
+                    .size_full(),
+                )
+            },
+        )
+        .into_any_element(),
     )
 }
 #[cfg(target_os = "macos")]
@@ -1809,6 +1826,9 @@ pub struct WorkspaceView {
     about_open: bool,
     settings_open: Option<SettingsTab>,
     language_dropdown_open: bool,
+    shell_picker_open: bool,
+    last_window_active: bool,
+    window_save_task: Option<gpui::Task<()>>,
     add_host_popup: Option<AddHostPopupTab>,
     editing_host_id: Option<String>,
     host_form: Option<HostFormState>,
@@ -1861,7 +1881,9 @@ impl WorkspaceView {
         // Keep keyboard input focus on the active terminal pane whenever the window
         // regains activation or finishes a titlebar drag/move/resize without an overlay open.
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            let active = window.is_window_active();
+            this.last_window_active = active;
+            if active {
                 this.mark_active_window_seen();
                 if !this.has_blocking_overlay()
                     && !this.is_sidebar_filter_focused(window, cx)
@@ -1870,10 +1892,12 @@ impl WorkspaceView {
                     this.focus_active_terminal_if_idle(window, cx);
                 }
             }
+            cx.notify();
         })
         .detach();
 
         cx.observe_window_bounds(window, |this, window, cx| {
+            this.window_save_task = crate::window_state::schedule_save(window, cx);
             if window.is_window_active()
                 && !this.has_blocking_overlay()
                 && !this.is_sidebar_filter_focused(window, cx)
@@ -2056,6 +2080,9 @@ impl WorkspaceView {
             about_open: false,
             settings_open: None,
             language_dropdown_open: false,
+            shell_picker_open: false,
+            last_window_active: window.is_window_active(),
+            window_save_task: None,
             add_host_popup: None,
             editing_host_id: None,
             host_form: None,
@@ -2328,9 +2355,11 @@ impl WorkspaceView {
                                 .hover(|s| s.opacity(0.9))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.pending_focus_new_session = Some(hid.clone());
+                                    let shell = this.default_shell_for_host(&hid);
                                     this.backend.send(HostCommand::NewSession {
                                         host_id: hid.clone(),
                                         label: None,
+                                        shell,
                                     });
                                     cx.notify();
                                 }))
@@ -2939,6 +2968,56 @@ impl WorkspaceView {
             let hid = &h.config.id;
             let first_load = !self.seeded_hosts.contains(hid);
             let prev_host = prev.iter().find(|p| p.config.id == *hid);
+
+            if !first_load
+                && !self.last_window_active
+                && (self.config.notify_on_blocked || self.config.notify_on_done)
+            {
+                let lang = self.lang();
+                for (bid, meta) in &h.blocks {
+                    let cur_top = meta.top_status();
+                    let cur_state = cur_top.map(|s| s.state.as_str());
+                    let prev_state = prev_host
+                        .and_then(|ph| ph.blocks.get(bid))
+                        .and_then(|pm| pm.top_status())
+                        .map(|s| s.state.as_str());
+                    if cur_state != prev_state {
+                        let should_notify = match cur_state {
+                            Some("blocked") => self.config.notify_on_blocked,
+                            Some("done") => self.config.notify_on_done,
+                            _ => false,
+                        };
+                        if should_notify {
+                            let sess_lbl = h
+                                .sessions
+                                .iter()
+                                .find(|s| s.session_id == meta.session_id)
+                                .map(|s| s.label.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("Default");
+                            let title = format!("{} · {}", h.config.label, sess_lbl);
+                            let default_msg = if cur_state == Some("blocked") {
+                                lang.pick("Agent needs your input", "Agent 等待你的确认")
+                            } else {
+                                lang.pick("Task completed", "任务已完成")
+                            };
+                            let detail = cur_top
+                                .and_then(|s| s.title.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(default_msg);
+                            let prog = display_program(Some(meta));
+                            let body = if prog.is_empty() {
+                                detail.to_string()
+                            } else {
+                                format!("{prog}: {detail}")
+                            };
+                            let key = format!("{hid}:{bid}:{}", cur_state.unwrap_or(""));
+                            crate::notify::send_desktop_notification(&key, &title, &body);
+                        }
+                    }
+                }
+            }
 
             let current_sids: HashSet<String> = h.sessions.iter().map(|s| s.session_id.clone()).collect();
             for s in &h.sessions {
@@ -5257,22 +5336,26 @@ impl WorkspaceView {
             AppAction::ToggleSidebar => self.toggle_sidebar(cx),
             AppAction::NewTab => {
                 if let (Some(hid), Some(sid)) = (self.selected_host_id.clone(), self.selected_session_id.clone()) {
+                    let shell = self.default_shell_for_host(&hid);
                     self.pending_focus_new_window = Some((hid.clone(), sid.clone()));
                     self.backend.send(HostCommand::NewWindow {
                         host_id: hid,
                         session_id: sid,
                         anchor_block_id: self.focused_block_id.clone(),
+                        shell,
                     });
                 }
             }
             AppAction::NewFloatingPane => {
                 if let (Some(hid), Some(sid)) = (self.selected_host_id.clone(), self.selected_session_id.clone()) {
+                    let shell = self.default_shell_for_host(&hid);
                     self.pending_focus_new_block = Some((hid.clone(), sid.clone()));
                     self.backend.send(HostCommand::NewFloatingPane {
                         host_id: hid,
                         session_id: sid,
                         window_id: self.selected_window_id.clone(),
                         anchor_block_id: self.focused_block_id.clone(),
+                        shell,
                     });
                 }
             }
@@ -5319,12 +5402,14 @@ impl WorkspaceView {
                     self.focused_block_id.clone(),
                 ) {
                     let dir = if action == AppAction::SplitDown { "vertical" } else { "horizontal" };
+                    let shell = self.default_shell_for_host(&hid);
                     self.pending_focus_new_block = Some((hid.clone(), sid.clone()));
                     self.backend.send(HostCommand::SplitBlock {
                         host_id: hid,
                         session_id: sid,
                         anchor_block_id: bid,
                         direction: dir.into(),
+                        shell,
                     });
                 }
             }
@@ -5456,10 +5541,12 @@ impl WorkspaceView {
                         .map(|h| h.config.id.clone())
                 });
                 if let Some(hid) = target_host {
+                    let shell = self.default_shell_for_host(&hid);
                     self.pending_focus_new_session = Some(hid.clone());
                     self.backend.send(HostCommand::NewSession {
                         host_id: hid,
                         label: None,
+                        shell,
                     });
                 }
             }
@@ -5655,6 +5742,12 @@ impl WorkspaceView {
         }
         if self.hovered_pane_wt_menu.is_some() && ks.key.eq_ignore_ascii_case("escape") {
             self.hovered_pane_wt_menu = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if self.shell_picker_open && ks.key.eq_ignore_ascii_case("escape") {
+            self.shell_picker_open = false;
             cx.notify();
             cx.stop_propagation();
             return;
@@ -6166,6 +6259,7 @@ impl WorkspaceView {
         let filter_query = self.sidebar_filter_query.clone();
         let has_filter_query = !filter_query.trim().is_empty();
         let filter_focused = self.is_sidebar_filter_focused(window, cx);
+        let window_active = window.is_window_active();
         let show_filter_bar = self.sidebar_filter_hovered || filter_focused || has_filter_query;
         if show_filter_bar != self.sidebar_filter_was_shown {
             self.sidebar_filter_was_shown = show_filter_bar;
@@ -6657,26 +6751,28 @@ impl WorkspaceView {
                                     )
                                 })
                                 .when(session_any_working, |el| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .w(px(16.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(t.working))
-                                            .child("···")
-                                            .with_animation(
-                                                SharedString::from(format!("work-pulse-{hid}-{sid}")),
-                                                Animation::new(Duration::from_millis(1200)).repeat(),
-                                                |el, delta| {
-                                                    let alpha = 0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
-                                                    el.opacity(alpha)
-                                                },
-                                            ),
-                                    )
+                                    let dots = div()
+                                        .flex_shrink_0()
+                                        .w(px(16.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(t.working))
+                                        .child("···");
+                                    if window_active {
+                                        el.child(dots.with_animation(
+                                            SharedString::from(format!("work-pulse-{hid}-{sid}")),
+                                            Animation::new(Duration::from_millis(1200)).repeat(),
+                                            |el, delta| {
+                                                let alpha = 0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
+                                                el.opacity(alpha)
+                                            },
+                                        ))
+                                    } else {
+                                        el.child(dots.opacity(0.65))
+                                    }
                                 })
                                 .when(win_count > 0, |el| {
                                     el.child(
@@ -6911,10 +7007,12 @@ impl WorkspaceView {
                                             cx.stop_propagation();
                                             if is_online {
                                                 this.expand_host(hid_btn.clone(), cx);
+                                                let shell = this.default_shell_for_host(&hid_btn);
                                                 this.pending_focus_new_session = Some(hid_btn.clone());
                                                 this.backend.send(HostCommand::NewSession {
                                                     host_id: hid_btn.clone(),
                                                     label: None,
+                                                    shell,
                                                 });
                                             } else {
                                                 this.backend.send(HostCommand::Reconnect {
@@ -7405,6 +7503,8 @@ impl WorkspaceView {
             || (cfg!(target_os = "linux")
                 && matches!(window.window_decorations(), gpui::Decorations::Client { .. }));
         let is_maximized = window.is_maximized();
+        let window_active = window.is_window_active();
+        let shell_picker_open = self.shell_picker_open;
         let hov_wid = self.hovered_tab_id.clone();
 
         // Rex-style unified capsule tab bar colors over frosted glass backdrop:
@@ -7804,23 +7904,25 @@ impl WorkspaceView {
                                                     )
                                                 })
                                                 .when(tab_any_working, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .text_size(px(10.5))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(rgb(t.working))
-                                                            .child("···")
-                                                            .with_animation(
-                                                                SharedString::from(format!("tab-work-pulse-{wid}")),
-                                                                Animation::new(Duration::from_millis(1200)).repeat(),
-                                                                |el, delta| {
-                                                                    let alpha = 0.35
-                                                                        + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
-                                                                    el.opacity(alpha)
-                                                                },
-                                                            ),
-                                                    )
+                                                    let dots = div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(t.working))
+                                                        .child("···");
+                                                    if window_active {
+                                                        el.child(dots.with_animation(
+                                                            SharedString::from(format!("tab-work-pulse-{wid}")),
+                                                            Animation::new(Duration::from_millis(1200)).repeat(),
+                                                            |el, delta| {
+                                                                let alpha = 0.35
+                                                                    + 0.65 * (delta * std::f32::consts::TAU).sin().abs();
+                                                                el.opacity(alpha)
+                                                            },
+                                                        ))
+                                                    } else {
+                                                        el.child(dots.opacity(0.65))
+                                                    }
                                                 })
                                                 .child(
                                                     div()
@@ -8002,17 +8104,56 @@ impl WorkspaceView {
                                     });
                                 }
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.shell_picker_open = !this.shell_picker_open;
+                                    cx.notify();
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, _, _| {
+                                let shell = this.default_shell_for_host(&hid_new);
                                 this.pending_focus_new_window =
                                     Some((hid_new.clone(), sid_new.clone()));
                                 this.backend.send(HostCommand::NewWindow {
                                     host_id: hid_new.clone(),
                                     session_id: sid_new.clone(),
                                     anchor_block_id: this.focused_block_id.clone(),
+                                    shell,
                                 });
                             }))
                             .child(icon_plus(t.text_dim, 14.5))
                     })
+                    .child(
+                        div()
+                            .id("shell-picker-btn")
+                            .w(px(20.0))
+                            .h(px(28.0))
+                            .rounded(px(999.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .when(shell_picker_open, |el| el.bg(rgb(t.tab_hover_bg)))
+                            .hover(move |s| s.bg(rgb(t.tab_hover_bg)))
+                            .tooltip(hover_tooltip(
+                                lang.pick("Choose Shell / WSL", "选择 Shell / WSL"),
+                                None,
+                                t,
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.shell_picker_open = !this.shell_picker_open;
+                                cx.notify();
+                            }))
+                            .child(icon_arrow_down(
+                                if shell_picker_open { t.text } else { t.text_dim },
+                                11.5,
+                            )),
+                    )
                     .child({
                         let hid_flt = hid.clone();
                         let sid_flt = sid.clone();
@@ -8033,6 +8174,7 @@ impl WorkspaceView {
                                 t,
                             ))
                             .on_click(cx.listener(move |this, _, _, _| {
+                                let shell = this.default_shell_for_host(&hid_flt);
                                 this.pending_focus_new_block =
                                     Some((hid_flt.clone(), sid_flt.clone()));
                                 this.backend.send(HostCommand::NewFloatingPane {
@@ -8040,6 +8182,7 @@ impl WorkspaceView {
                                     session_id: sid_flt.clone(),
                                     window_id: this.selected_window_id.clone(),
                                     anchor_block_id: this.focused_block_id.clone(),
+                                    shell,
                                 });
                             }))
                             .child(icon_new_float(t.text_dim))
@@ -8607,6 +8750,7 @@ impl WorkspaceView {
                 PANE_CORNER_ICON_INSET - 3.0,
                 PANE_CORNER_ICON_INSET - 3.0,
                 PANE_CORNER_ICON_SIZE + 6.0,
+                self.last_window_active,
             )
         } else {
             None
@@ -8620,6 +8764,7 @@ impl WorkspaceView {
                 -3.0,
                 -3.0,
                 26.0,
+                self.last_window_active,
             )
         } else {
             None
@@ -9148,6 +9293,7 @@ impl WorkspaceView {
                                 t,
                                 true,
                                 cx.listener(move |this, _, _, _| {
+                                    let shell = this.default_shell_for_host(&hid_split_h);
                                     this.pending_focus_new_block =
                                         Some((hid_split_h.clone(), sid_split_h.clone()));
                                     this.backend.send(HostCommand::SplitBlock {
@@ -9155,6 +9301,7 @@ impl WorkspaceView {
                                         session_id: sid_split_h.clone(),
                                         anchor_block_id: bid_split_h.clone(),
                                         direction: "horizontal".into(),
+                                        shell,
                                     });
                                 }),
                             ))
@@ -9166,6 +9313,7 @@ impl WorkspaceView {
                                 t,
                                 true,
                                 cx.listener(move |this, _, _, _| {
+                                    let shell = this.default_shell_for_host(&hid_split_v);
                                     this.pending_focus_new_block =
                                         Some((hid_split_v.clone(), sid_split_v.clone()));
                                     this.backend.send(HostCommand::SplitBlock {
@@ -9173,6 +9321,7 @@ impl WorkspaceView {
                                         session_id: sid_split_v.clone(),
                                         anchor_block_id: bid_split_v.clone(),
                                         direction: "vertical".into(),
+                                        shell,
                                     });
                                 }),
                             ))
@@ -9745,6 +9894,142 @@ impl WorkspaceView {
                                             ),
                                     ),
                             )
+                            // Desktop Notifications card
+                            .child({
+                                let notify_blocked = self.config.notify_on_blocked;
+                                let notify_done = self.config.notify_on_done;
+                                div()
+                                    .w_full()
+                                    .p(px(12.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(t.text))
+                                                            .child(lang.pick(
+                                                                "Notify when agent needs input",
+                                                                "Agent 等待确认时发送系统通知",
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(t.text_dim))
+                                                            .child(lang.pick(
+                                                                "Send a desktop notification when unfocused and an agent asks a question",
+                                                                "窗口处于后台时，Agent 提问或需要审批时弹出桌面通知",
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("toggle-notify-blocked")
+                                                    .w(px(40.0))
+                                                    .h(px(22.0))
+                                                    .p(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgb(if notify_blocked { t.accent } else { t.sidebar_active }))
+                                                    .border_1()
+                                                    .border_color(rgb(if notify_blocked { t.accent } else { t.border }))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(notify_blocked, |el| el.justify_end())
+                                                    .when(!notify_blocked, |el| el.justify_start())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.config.notify_on_blocked = !this.config.notify_on_blocked;
+                                                        let _ = this.config.save();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .w(px(16.0))
+                                                            .h(px(16.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(rgb(0xFFFFFF))
+                                                            .shadow_xs(),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(div().w_full().h(px(1.0)).bg(rgb(t.border_subtle)))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(t.text))
+                                                            .child(lang.pick(
+                                                                "Notify when task completes",
+                                                                "任务完成时发送系统通知",
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(t.text_dim))
+                                                            .child(lang.pick(
+                                                                "Send a desktop notification when unfocused and an agent finishes",
+                                                                "窗口处于后台时，Agent 完成任务时弹出桌面通知",
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("toggle-notify-done")
+                                                    .w(px(40.0))
+                                                    .h(px(22.0))
+                                                    .p(px(2.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgb(if notify_done { t.accent } else { t.sidebar_active }))
+                                                    .border_1()
+                                                    .border_color(rgb(if notify_done { t.accent } else { t.border }))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(notify_done, |el| el.justify_end())
+                                                    .when(!notify_done, |el| el.justify_start())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.config.notify_on_done = !this.config.notify_on_done;
+                                                        let _ = this.config.save();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .w(px(16.0))
+                                                            .h(px(16.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(rgb(0xFFFFFF))
+                                                            .shadow_xs(),
+                                                    ),
+                                            ),
+                                    )
+                            })
                             // Software Update (GitHub OTA) card
                             .child({
                                 let auto_update = self.config.auto_check_updates;
@@ -13437,10 +13722,12 @@ impl WorkspaceView {
                                         } else {
                                             this.pending_focus_new_window =
                                                 Some((hid_click.clone(), sid_click.clone()));
+                                            let shell = this.default_shell_for_host(&hid_click);
                                             this.backend.send(HostCommand::NewWindowAtCwd {
                                                 host_id: hid_click.clone(),
                                                 session_id: sid_click.clone(),
                                                 cwd: path_click.clone(),
+                                                shell,
                                             });
                                         }
                                         cx.notify();
@@ -14232,10 +14519,12 @@ impl WorkspaceView {
                                                 } else {
                                                     this.pending_focus_new_window =
                                                         Some((hid_click.clone(), sid_click.clone()));
+                                                    let shell = this.default_shell_for_host(&hid_click);
                                                     this.backend.send(HostCommand::NewWindowAtCwd {
                                                         host_id: hid_click.clone(),
                                                         session_id: sid_click.clone(),
                                                         cwd: path_click.clone(),
+                                                        shell,
                                                     });
                                                 }
                                                 cx.notify();
@@ -14535,10 +14824,12 @@ impl WorkspaceView {
                                     this.select_session(hid_wt.clone(), sid_wt.clone(), cx);
                                     this.pending_focus_new_window =
                                         Some((hid_wt.clone(), sid_wt.clone()));
+                                    let shell = this.default_shell_for_host(&hid_wt);
                                     this.backend.send(HostCommand::NewWindowAtCwd {
                                         host_id: hid_wt.clone(),
                                         session_id: sid_wt.clone(),
                                         cwd: path_wt.clone(),
+                                        shell,
                                     });
                                     cx.notify();
                                 }
@@ -14628,10 +14919,12 @@ impl WorkspaceView {
                                                 );
                                                 this.pending_focus_new_window =
                                                     Some((hid_new_tab.clone(), sid_new_tab.clone()));
+                                                let shell = this.default_shell_for_host(&hid_new_tab);
                                                 this.backend.send(HostCommand::NewWindowAtCwd {
                                                     host_id: hid_new_tab.clone(),
                                                     session_id: sid_new_tab.clone(),
                                                     cwd: path_new_tab.clone(),
+                                                    shell,
                                                 });
                                                 cx.notify();
                                             }))
@@ -14804,6 +15097,127 @@ impl WorkspaceView {
         let selected_idx = self.action_selected_idx.min(items.len().saturating_sub(1));
         let recording = self.recording_shortcut;
         let conflict = self.shortcut_conflict.clone();
+        let q_low = self.action_query.trim().to_ascii_lowercase();
+        let active_shell_target: Option<(String, String, Vec<ShellProfile>)> =
+            if let (Some(hid), Some(sid)) = (
+                self.selected_host_id.clone(),
+                self.selected_session_id.clone(),
+            ) {
+                self.snapshots
+                    .iter()
+                    .find(|h| h.config.id == hid)
+                    .map(|h| {
+                        let matched: Vec<ShellProfile> = h
+                            .shell_catalog
+                            .profiles
+                            .iter()
+                            .filter(|p| {
+                                if q_low.is_empty() {
+                                    true
+                                } else {
+                                    let hay = format!(
+                                        "new tab shell {} {} {}",
+                                        p.label.to_ascii_lowercase(),
+                                        p.id.to_ascii_lowercase(),
+                                        p.short_tag()
+                                    );
+                                    q_low.split_whitespace().all(|tok| hay.contains(tok))
+                                }
+                            })
+                            .cloned()
+                            .collect();
+                        (hid, sid, matched)
+                    })
+                    .filter(|(_, _, list)| !list.is_empty())
+            } else {
+                None
+            };
+        let shell_action_rows: Vec<AnyElement> =
+            if let Some((hid_sh, sid_sh, profiles)) = active_shell_target {
+                let mut rows: Vec<AnyElement> = Vec::with_capacity(profiles.len() + 1);
+                rows.push(
+                    div()
+                        .px(px(10.0))
+                        .pt(px(8.0))
+                        .pb(px(3.0))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.text_faint))
+                        .child(lang.pick("SHELLS ON THIS HOST", "当前主机可用 Shell"))
+                        .into_any_element(),
+                );
+                for (sidx, prof) in profiles.into_iter().enumerate() {
+                    let hid_p = hid_sh.clone();
+                    let sid_p = sid_sh.clone();
+                    let tag = prof.short_tag();
+                    let lbl = prof.label.clone();
+                    rows.push(
+                        div()
+                            .id(SharedString::from(format!("act-shell-{sidx}")))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(9.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.action_menu_open = false;
+                                this.pending_focus_new_window = Some((hid_p.clone(), sid_p.clone()));
+                                this.backend.send(HostCommand::NewWindow {
+                                    host_id: hid_p.clone(),
+                                    session_id: sid_p.clone(),
+                                    anchor_block_id: this.focused_block_id.clone(),
+                                    shell: Some(prof.clone()),
+                                });
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .w(px(30.0))
+                                            .h(px(18.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(t.sidebar_active))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.accent))
+                                            .child(tag),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(rgb(t.text))
+                                            .child(if lang == Lang::Zh {
+                                                format!("新建标签页 · {lbl}")
+                                            } else {
+                                                format!("New Tab · {lbl}")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(t.text_faint))
+                                    .child("Shell"),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                rows
+            } else {
+                Vec::new()
+            };
+        let has_shell_rows = !shell_action_rows.is_empty();
 
         div()
             .id("action-menu-backdrop")
@@ -14989,7 +15403,7 @@ impl WorkspaceView {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .when(items.is_empty(), |el| {
+                            .when(items.is_empty() && !has_shell_rows, |el| {
                                 el.child(
                                     div()
                                         .py(px(24.0))
@@ -15208,7 +15622,8 @@ impl WorkspaceView {
                                                     .into_any_element()
                                             }),
                                     )
-                            })),
+                            }))
+                            .children(shell_action_rows),
                     )
                     // Footer with multi-shortcut editing hint + Reset defaults
                     .child(
@@ -15603,11 +16018,13 @@ impl WorkspaceView {
                         t,
                         Box::new(cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
+                            let shell = this.default_shell_for_host(&hid_n);
                             this.pending_focus_new_window = Some((hid_n.clone(), sid_n.clone()));
                             this.backend.send(HostCommand::NewWindow {
                                 host_id: hid_n.clone(),
                                 session_id: sid_n.clone(),
                                 anchor_block_id: this.focused_block_id.clone(),
+                                shell,
                             });
                             cx.notify();
                         })),
@@ -15694,10 +16111,12 @@ impl WorkspaceView {
                             this.context_menu = None;
                             this.select_session(hid_open.clone(), sid_open.clone(), cx);
                             this.pending_focus_new_window = Some((hid_open.clone(), sid_open.clone()));
+                            let shell = this.default_shell_for_host(&hid_open);
                             this.backend.send(HostCommand::NewWindowAtCwd {
                                 host_id: hid_open.clone(),
                                 session_id: sid_open.clone(),
                                 cwd: path_open.clone(),
+                                shell,
                             });
                             cx.notify();
                         })),
@@ -15909,12 +16328,14 @@ impl WorkspaceView {
                         t,
                         Box::new(cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
+                            let shell = this.default_shell_for_host(&hid_sh);
                             this.pending_focus_new_block = Some((hid_sh.clone(), sid_sh.clone()));
                             this.backend.send(HostCommand::SplitBlock {
                                 host_id: hid_sh.clone(),
                                 session_id: sid_sh.clone(),
                                 anchor_block_id: bid_sh.clone(),
                                 direction: "horizontal".into(),
+                                shell,
                             });
                             cx.notify();
                         })),
@@ -15927,12 +16348,14 @@ impl WorkspaceView {
                         t,
                         Box::new(cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
+                            let shell = this.default_shell_for_host(&hid_sv);
                             this.pending_focus_new_block = Some((hid_sv.clone(), sid_sv.clone()));
                             this.backend.send(HostCommand::SplitBlock {
                                 host_id: hid_sv.clone(),
                                 session_id: sid_sv.clone(),
                                 anchor_block_id: bid_sv.clone(),
                                 direction: "vertical".into(),
+                                shell,
                             });
                             cx.notify();
                         })),
@@ -16594,6 +17017,383 @@ fn pane_icon_btn(
 }
 
 impl WorkspaceView {
+    fn default_shell_for_host(&self, host_id: &str) -> Option<ShellProfile> {
+        let prof_id = self.config.host_default_shells.get(host_id)?;
+        self.snapshots
+            .iter()
+            .find(|h| h.config.id == host_id)
+            .and_then(|h| h.shell_catalog.find(prof_id))
+            .cloned()
+    }
+
+    fn render_shell_picker_popover(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let is_windows = cfg!(target_os = "windows")
+            || (cfg!(target_os = "linux")
+                && matches!(window.window_decorations(), gpui::Decorations::Client { .. }));
+        let active_host = self
+            .selected_host_id
+            .as_deref()
+            .and_then(|hid| self.snapshots.iter().find(|h| h.config.id == hid))
+            .cloned();
+        let active_sid = self.selected_session_id.clone();
+        let right_offset = if is_windows { 148.0 } else { 44.0 };
+
+        div()
+            .id("shell-picker-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.shell_picker_open = false;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.shell_picker_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("shell-picker-card")
+                    .absolute()
+                    .top(px(44.0))
+                    .right(px(right_offset))
+                    .w(px(270.0))
+                    .max_h(px(380.0))
+                    .rounded(px(12.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when_some(active_host, |card, host| {
+                        let hid = host.config.id.clone();
+                        let hid_ref = hid.clone();
+                        let os_tag = match host.shell_catalog.os {
+                            RemoteOs::Windows => "Windows",
+                            RemoteOs::MacOs => "macOS",
+                            RemoteOs::Linux => "Linux",
+                            RemoteOs::Unknown => "",
+                        };
+                        let cur_default = self.config.host_default_shells.get(&hid).cloned();
+                        let profiles = host.shell_catalog.profiles.clone();
+                        let probed = host.shell_catalog.probed;
+                        let hid_srv = hid.clone();
+                        let sid_srv = active_sid.clone();
+                        let srv_is_default = cur_default.is_none();
+                        let hid_clr = hid.clone();
+
+                        card.child(
+                            div()
+                                .px(px(11.0))
+                                .py(px(8.0))
+                                .border_b_1()
+                                .border_color(rgb(t.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(t.text))
+                                                .truncate()
+                                                .child(lang.pick("New Tab Shell", "新建标签页 Shell")),
+                                        )
+                                        .when(!os_tag.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(t.sidebar_hover))
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(os_tag),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("shell-picker-refresh")
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                        .tooltip(hover_tooltip(
+                                            lang.pick("Refresh Shells", "刷新可用 Shell"),
+                                            None,
+                                            t,
+                                        ))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.backend.send(HostCommand::RefreshShellProfiles {
+                                                host_id: hid_ref.clone(),
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(icon_refresh(t.text_dim, 12.0)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("shell-picker-list")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .p(px(6.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                // Server default shell row
+                                .child(
+                                    div()
+                                        .id("shell-opt-default")
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.shell_picker_open = false;
+                                            if let Some(ref sid) = sid_srv {
+                                                this.pending_focus_new_window =
+                                                    Some((hid_srv.clone(), sid.clone()));
+                                                this.backend.send(HostCommand::NewWindow {
+                                                    host_id: hid_srv.clone(),
+                                                    session_id: sid.clone(),
+                                                    anchor_block_id: this.focused_block_id.clone(),
+                                                    shell: None,
+                                                });
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(28.0))
+                                                        .h(px(18.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(rgb(t.sidebar_active))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(t.text_dim))
+                                                        .child("auto"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(rgb(t.text))
+                                                        .child(lang.pick("Host Default", "主机默认")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("shell-pin-default")
+                                                .px(px(5.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .bg(if srv_is_default {
+                                                    rgba(t.accent_soft)
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(if srv_is_default {
+                                                    t.accent
+                                                } else {
+                                                    t.text_faint
+                                                }))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.config.host_default_shells.remove(&hid_clr);
+                                                    let _ = this.config.save();
+                                                    cx.notify();
+                                                }))
+                                                .child(if srv_is_default {
+                                                    lang.pick("Default", "默认")
+                                                } else {
+                                                    lang.pick("Set", "设为默认")
+                                                }),
+                                        ),
+                                )
+                                .children(profiles.iter().enumerate().map(|(idx, prof)| {
+                                    let is_def = cur_default.as_deref() == Some(prof.id.as_str());
+                                    let hid_p = hid.clone();
+                                    let sid_p = active_sid.clone();
+                                    let prof_launch = prof.clone();
+                                    let hid_pin = hid.clone();
+                                    let pid_pin = prof.id.clone();
+                                    let tag = prof.short_tag();
+                                    let label = prof.label.clone();
+
+                                    div()
+                                        .id(SharedString::from(format!("shell-opt-{idx}")))
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.shell_picker_open = false;
+                                            if let Some(ref sid) = sid_p {
+                                                this.pending_focus_new_window =
+                                                    Some((hid_p.clone(), sid.clone()));
+                                                this.backend.send(HostCommand::NewWindow {
+                                                    host_id: hid_p.clone(),
+                                                    session_id: sid.clone(),
+                                                    anchor_block_id: this.focused_block_id.clone(),
+                                                    shell: Some(prof_launch.clone()),
+                                                });
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .w(px(28.0))
+                                                        .h(px(18.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(rgb(t.sidebar_active))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(t.accent))
+                                                        .child(tag),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .text_size(px(12.0))
+                                                        .text_color(rgb(t.text))
+                                                        .truncate()
+                                                        .child(label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("shell-pin-{idx}")))
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .bg(if is_def {
+                                                    rgba(t.accent_soft)
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(if is_def {
+                                                    t.accent
+                                                } else {
+                                                    t.text_faint
+                                                }))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if this
+                                                        .config
+                                                        .host_default_shells
+                                                        .get(&hid_pin)
+                                                        .map(String::as_str)
+                                                        == Some(pid_pin.as_str())
+                                                    {
+                                                        this.config.host_default_shells.remove(&hid_pin);
+                                                    } else {
+                                                        this.config
+                                                            .host_default_shells
+                                                            .insert(hid_pin.clone(), pid_pin.clone());
+                                                    }
+                                                    let _ = this.config.save();
+                                                    cx.notify();
+                                                }))
+                                                .child(if is_def {
+                                                    lang.pick("Default", "默认")
+                                                } else {
+                                                    lang.pick("Set", "设为默认")
+                                                }),
+                                        )
+                                }))
+                                .when(profiles.is_empty(), |list| {
+                                    list.child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(10.0))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(t.text_faint))
+                                            .child(if probed {
+                                                lang.pick(
+                                                    "No extra shells detected — click refresh",
+                                                    "未检测到其他 Shell，可点击右上角刷新",
+                                                )
+                                            } else {
+                                                lang.pick(
+                                                    "Detecting installed shells…",
+                                                    "正在探测主机可用 Shell…",
+                                                )
+                                            }),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+    }
+
     fn has_blocking_overlay(&self) -> bool {
         self.settings_open.is_some()
             || self.about_open
@@ -16601,6 +17401,7 @@ impl WorkspaceView {
             || self.action_menu_open
             || self.waiting_open
             || self.git_popover_open
+            || self.shell_picker_open
             || self.context_menu.is_some()
             || self.rename_dialog.is_some()
             || self.worktree_modal.is_some()
@@ -16768,6 +17569,7 @@ impl Focusable for WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.last_window_active = window.is_window_active();
         let t = self.theme;
         let lang = self.lang();
         let is_windows = cfg!(target_os = "windows")
@@ -17202,6 +18004,9 @@ impl Render for WorkspaceView {
             })
             .when(self.waiting_open, |el| el.child(self.render_waiting_popover(cx)))
             .when(self.git_popover_open, |el| el.child(self.render_git_popover(cx)))
+            .when(self.shell_picker_open, |el| {
+                el.child(self.render_shell_picker_popover(window, cx))
+            })
             .when(self.action_menu_open, |el| el.child(self.render_action_menu(cx)))
             .when_some(self.settings_open, |el, tab| el.child(self.render_settings_modal(tab, cx)))
             .when(self.about_open, |el| el.child(self.render_about_modal(cx)))
