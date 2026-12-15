@@ -20,7 +20,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "antigravity" => Some(GlyphSpec { name: "antigravity", png: include_bytes!("../../assets/glyphs/rex_glyph_antigravity.png"), colored: false, card_bg: Some(0x3888F8), card_fg: Some(0xFFFFFF) }),
         "apple-container" => Some(GlyphSpec { name: "apple-container", png: include_bytes!("../../assets/glyphs/rex_glyph_apple_container.png"), colored: false, card_bg: Some(0x777B8F), card_fg: Some(0xFFFFFF) }),
         "azure" => Some(GlyphSpec { name: "azure", png: include_bytes!("../../assets/glyphs/rex_glyph_azure.png"), colored: false, card_bg: Some(0x0078D4), card_fg: Some(0xFFFFFF) }),
-        "bash" => Some(GlyphSpec { name: "bash", png: include_bytes!("../../assets/glyphs/rex_glyph_bash.png"), colored: false, card_bg: Some(0x4EAA25), card_fg: Some(0xFFFFFF) }),
+        "bash" => Some(GlyphSpec { name: "bash", png: include_bytes!("../../assets/glyphs/rex_glyph_bash.png"), colored: false, card_bg: Some(0x2B2D31), card_fg: Some(0xFFFFFF) }),
         "bat" => Some(GlyphSpec { name: "bat", png: include_bytes!("../../assets/glyphs/rex_glyph_bat.png"), colored: false, card_bg: Some(0x31369E), card_fg: Some(0xFFFFFF) }),
         "bazel" => Some(GlyphSpec { name: "bazel", png: include_bytes!("../../assets/glyphs/rex_glyph_bazel.png"), colored: false, card_bg: Some(0x43A047), card_fg: Some(0xFFFFFF) }),
         "boundary" => Some(GlyphSpec { name: "boundary", png: include_bytes!("../../assets/glyphs/rex_glyph_boundary.png"), colored: false, card_bg: Some(0xEC585D), card_fg: Some(0xFFFFFF) }),
@@ -53,7 +53,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "elixir" => Some(GlyphSpec { name: "elixir", png: include_bytes!("../../assets/glyphs/rex_glyph_elixir.png"), colored: false, card_bg: Some(0x8847B9), card_fg: Some(0xFFFFFF) }),
         "emacs" => Some(GlyphSpec { name: "emacs", png: include_bytes!("../../assets/glyphs/rex_glyph_emacs.png"), colored: false, card_bg: Some(0x7F5AB6), card_fg: Some(0xFFFFFF) }),
         "expo" => Some(GlyphSpec { name: "expo", png: include_bytes!("../../assets/glyphs/rex_glyph_expo.png"), colored: false, card_bg: Some(0x1C2024), card_fg: Some(0xFFFFFF) }),
-        "fish" => Some(GlyphSpec { name: "fish", png: include_bytes!("../../assets/glyphs/rex_glyph_fish.png"), colored: false, card_bg: Some(0x34C534), card_fg: Some(0xFFFFFF) }),
+        "fish" => Some(GlyphSpec { name: "fish", png: include_bytes!("../../assets/glyphs/rex_glyph_fish.png"), colored: false, card_bg: Some(0x2B2D31), card_fg: Some(0xFFFFFF) }),
         "flutter" => Some(GlyphSpec { name: "flutter", png: include_bytes!("../../assets/glyphs/rex_glyph_flutter.png"), colored: false, card_bg: Some(0x02569B), card_fg: Some(0xFFFFFF) }),
         "fx" => Some(GlyphSpec { name: "fx", png: include_bytes!("../../assets/glyphs/rex_glyph_fx.png"), colored: false, card_bg: Some(0x1E1E1E), card_fg: Some(0xF5C542) }),
         "gemini" => Some(GlyphSpec { name: "gemini", png: include_bytes!("../../assets/glyphs/rex_glyph_gemini.png"), colored: false, card_bg: Some(0x8E75B2), card_fg: Some(0xFFFFFF) }),
@@ -94,7 +94,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "nix" => Some(GlyphSpec { name: "nix", png: include_bytes!("../../assets/glyphs/rex_glyph_nix.png"), colored: false, card_bg: Some(0x5277C3), card_fg: Some(0xFFFFFF) }),
         "node" => Some(GlyphSpec { name: "node", png: include_bytes!("../../assets/glyphs/rex_glyph_node.png"), colored: false, card_bg: Some(0x5FA04E), card_fg: Some(0xFFFFFF) }),
         "nomad" => Some(GlyphSpec { name: "nomad", png: include_bytes!("../../assets/glyphs/rex_glyph_nomad.png"), colored: false, card_bg: Some(0x00CA8E), card_fg: Some(0xFFFFFF) }),
-        "nushell" => Some(GlyphSpec { name: "nushell", png: include_bytes!("../../assets/glyphs/rex_glyph_nushell.png"), colored: false, card_bg: Some(0x4E9A06), card_fg: Some(0xFFFFFF) }),
+        "nushell" => Some(GlyphSpec { name: "nushell", png: include_bytes!("../../assets/glyphs/rex_glyph_nushell.png"), colored: false, card_bg: Some(0x2B2D31), card_fg: Some(0xFFFFFF) }),
         "ollama" => Some(GlyphSpec { name: "ollama", png: include_bytes!("../../assets/glyphs/rex_glyph_ollama.png"), colored: false, card_bg: Some(0x000000), card_fg: Some(0xFFFFFF) }),
         "openclaw" => Some(GlyphSpec { name: "openclaw", png: include_bytes!("../../assets/glyphs/rex_glyph_openclaw.png"), colored: false, card_bg: Some(0xC83030), card_fg: Some(0xFFFFFF) }),
         "opencode" => Some(GlyphSpec { name: "opencode", png: include_bytes!("../../assets/glyphs/rex_glyph_opencode.png"), colored: false, card_bg: Some(0x000000), card_fg: Some(0xFFFFFF) }),
@@ -110,7 +110,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "proto" => Some(GlyphSpec { name: "proto", png: include_bytes!("../../assets/glyphs/rex_glyph_proto.png"), colored: false, card_bg: Some(0x6F53F3), card_fg: Some(0xFFFFFF) }),
         "proton-drive" => Some(GlyphSpec { name: "proton-drive", png: include_bytes!("../../assets/glyphs/rex_glyph_proton_drive.png"), colored: false, card_bg: Some(0xEB508D), card_fg: Some(0xFFFFFF) }),
         "proton-pass" => Some(GlyphSpec { name: "proton-pass", png: include_bytes!("../../assets/glyphs/rex_glyph_proton_pass.png"), colored: false, card_bg: Some(0x6D4AFF), card_fg: Some(0xFFFFFF) }),
-        "pwsh" => Some(GlyphSpec { name: "pwsh", png: include_bytes!("../../assets/glyphs/rex_glyph_pwsh.png"), colored: false, card_bg: Some(0x1D63C6), card_fg: Some(0xFFFFFF) }),
+        "pwsh" => Some(GlyphSpec { name: "pwsh", png: include_bytes!("../../assets/glyphs/rex_glyph_pwsh.png"), colored: false, card_bg: Some(0x2B2D31), card_fg: Some(0xFFFFFF) }),
         "python" => Some(GlyphSpec { name: "python", png: include_bytes!("../../assets/glyphs/rex_glyph_python.png"), colored: false, card_bg: Some(0x3776AB), card_fg: Some(0xFFFFFF) }),
         "railway" => Some(GlyphSpec { name: "railway", png: include_bytes!("../../assets/glyphs/rex_glyph_railway.png"), colored: false, card_bg: Some(0x0B0D0E), card_fg: Some(0xFFFFFF) }),
         "rclone" => Some(GlyphSpec { name: "rclone", png: include_bytes!("../../assets/glyphs/rex_glyph_rclone.png"), colored: false, card_bg: Some(0x3F79AD), card_fg: Some(0xFFFFFF) }),
@@ -143,7 +143,7 @@ fn lookup_spec(name: &str) -> Option<GlyphSpec> {
         "yazi" => Some(GlyphSpec { name: "yazi", png: include_bytes!("../../assets/glyphs/rex_glyph_yazi.png"), colored: true, card_bg: Some(0x1E1E1E), card_fg: Some(0xFFFFFF) }),
         "zellij" => Some(GlyphSpec { name: "zellij", png: include_bytes!("../../assets/glyphs/rex_glyph_zellij.png"), colored: true, card_bg: Some(0x181924), card_fg: Some(0xFFFFFF) }),
         "zig" => Some(GlyphSpec { name: "zig", png: include_bytes!("../../assets/glyphs/rex_glyph_zig.png"), colored: false, card_bg: Some(0xF7A41D), card_fg: Some(0x000000) }),
-        "zsh" => Some(GlyphSpec { name: "zsh", png: include_bytes!("../../assets/glyphs/rex_glyph_zsh.png"), colored: false, card_bg: Some(0xF15A24), card_fg: Some(0xFFFFFF) }),
+        "zsh" => Some(GlyphSpec { name: "zsh", png: include_bytes!("../../assets/glyphs/rex_glyph_zsh.png"), colored: false, card_bg: Some(0x2B2D31), card_fg: Some(0xFFFFFF) }),
         _ => None,
     }
 }
@@ -589,7 +589,6 @@ pub fn program_accent_color(program: &str, dark: bool, fallback_rgb: u32) -> u32
         "tmux" => Some(0x1BB91F),
         "herdr" => Some(0xEA7B3C),
         "zellij" => Some(0x7DA6C7),
-        "pwsh" => Some(0x3B82F6),
         _ => None,
     };
     if let Some(c) = explicit {
