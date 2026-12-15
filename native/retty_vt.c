@@ -564,7 +564,8 @@ static bool compute_granularity_selection_at_viewport(
     GhosttyGridRef ref = {0};
     if (ghostty_terminal_grid_ref(terminal, pt, &ref) != GHOSTTY_SUCCESS) return false;
 
-    *out_sel = (GhosttySelection)GHOSTTY_INIT_SIZED(GhosttySelection);
+    GhosttySelection init = GHOSTTY_INIT_SIZED(GhosttySelection);
+    *out_sel = init;
     if (granularity == 1) {
         GhosttyTerminalSelectWordOptions opts = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectWordOptions);
         opts.ref = ref;
