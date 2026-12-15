@@ -1440,6 +1440,24 @@ mod tests {
         assert_eq!(def.windows.len(), 1);
         assert_eq!(def.windows[0].layout.block_id.as_deref(), Some("t1f"));
 
+        // Verify `to_rex_views()` tags ONLY Sheprd sessions and stays silent for `herdr-app` / fallback
+        let (summaries, _) = merged.to_rex_views();
+        let tags: Vec<(&str, Option<&str>)> = summaries
+            .iter()
+            .map(|s| (s.label.as_str(), s.sync_tag.as_deref()))
+            .collect();
+        assert_eq!(
+            tags,
+            vec![
+                ("techreview", Some("sheprd")),
+                ("bonito", Some("sheprd")),
+                ("memEater", None),
+                ("labeled", None),
+                ("Session 2", None),
+                ("Default", None),
+            ]
+        );
+
         // Verify block_owners survived
         assert_eq!(
             merged.block_owners.get("t10").map(String::as_str),

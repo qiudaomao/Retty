@@ -6542,6 +6542,7 @@ impl WorkspaceView {
                             let is_entering = self.entering_sessions.contains(&(hid.clone(), sid.clone()));
                             let drag_sub = lang.pick("Drop to reorder session", "拖动以调整会话顺序");
 
+                            let sync_tag = session.sync_tag.clone();
                             let row = div()
                                 .id(SharedString::from(format!("sess-{hid}-{sid}")))
                                 .h(px(32.0))
@@ -6631,6 +6632,28 @@ impl WorkspaceView {
                                         .truncate()
                                         .child(label),
                                 )
+                                .when_some(sync_tag, |el, tag| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .h(px(15.0))
+                                            .px(px(4.5))
+                                            .rounded(px(4.0))
+                                            .bg(if is_sel {
+                                                rgba((t.accent << 8) | 0x24)
+                                            } else {
+                                                rgba((t.accent << 8) | 0x14)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(9.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.accent))
+                                            .opacity(0.88)
+                                            .child(tag),
+                                    )
+                                })
                                 .when(session_any_working, |el| {
                                     el.child(
                                         div()
@@ -17477,6 +17500,10 @@ fn session_matches_filter(host: &HostSnapshot, session: &SessionSummary, query: 
         hay.push_str("default");
     } else {
         hay.push_str(&session.label);
+    }
+    if let Some(tag) = session.sync_tag.as_deref() {
+        hay.push(' ');
+        hay.push_str(tag);
     }
     if let Some(view) = host.views.get(&session.session_id) {
         for w in &view.windows {

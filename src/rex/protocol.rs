@@ -13,6 +13,10 @@ pub struct SessionSummary {
     pub session_id: String,
     #[serde(default)]
     pub label: String,
+    /// Optional subtle protocol sync badge shown in the sidebar (e.g. `"sheprd"` for
+    /// `herdr-core` sessions synced to `sheprd.spaces`; `None` for official `herdr-app` / Rex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_tag: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

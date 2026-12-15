@@ -796,6 +796,8 @@ impl HerdrHostLayout {
             summaries.push(SessionSummary {
                 session_id: sess.session_id.clone(),
                 label: sess.label.clone(),
+                sync_tag: (sess.origin == HerdrSessionOrigin::Sheprd)
+                    .then(|| "sheprd".to_string()),
             });
 
             let windows: Vec<WindowView> = sess
