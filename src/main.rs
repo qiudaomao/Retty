@@ -29,6 +29,7 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 #[cfg(target_os = "macos")]
 extern "C" {
     fn retty_macos_set_app_icon(png_bytes: *const u8, len: usize);
+    fn retty_macos_install_activation_hooks();
 }
 
 fn main() {
@@ -41,12 +42,20 @@ fn main() {
     let lang = Lang::resolve(&config.language);
     let backend = Backend::start(config.clone(), initial_theme.terminal_spec());
 
-    gpui_platform::application()
-        .with_quit_mode(gpui::QuitMode::LastWindowClosed)
-        .run(move |cx: &mut App| {
+    let app = gpui_platform::application().with_quit_mode(gpui::QuitMode::LastWindowClosed);
+    app.on_reopen(|cx| {
+        cx.activate(true);
+        if let Some(win) = cx.windows().into_iter().next() {
+            let _ = win.update(cx, |_, window, _| {
+                window.activate_window();
+            });
+        }
+    });
+    app.run(move |cx: &mut App| {
             #[cfg(target_os = "macos")]
             unsafe {
                 retty_macos_set_app_icon(APP_ICON_PNG.as_ptr(), APP_ICON_PNG.len());
+                retty_macos_install_activation_hooks();
             }
 
             menu::init_app_menu_handlers(cx);
