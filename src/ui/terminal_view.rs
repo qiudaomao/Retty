@@ -74,14 +74,6 @@ fn resolve_effective_mono_font(preferred: &str, window: &Window) -> SharedString
     SharedString::from(crate::config::default_font_family())
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SelectionGranularity {
-    #[default]
-    Char,
-    Word,
-    Line,
-}
-
 #[derive(Clone, Copy, Default)]
 struct CanvasMetrics {
     origin_x: f32,
@@ -106,6 +98,22 @@ impl CanvasMetrics {
         let col = ((local_x / cw).floor() as u16).min(self.fit_cols.saturating_sub(1));
         let row = ((local_y / ch).floor() as u16).min(self.fit_rows.saturating_sub(1));
         (local_x, local_y, col, row)
+    }
+
+    /// Return signed viewport scroll delta (negative = up into history, positive = down) when
+    /// dragging above the top edge or below the bottom edge of the terminal grid.
+    fn edge_autoscroll_delta(&self, pos: Point<Pixels>) -> i32 {
+        let ch = self.cell_h.max(12.0);
+        let top = self.origin_y + self.pad_y;
+        let bot = top + self.fit_rows as f32 * ch;
+        let y = f32::from(pos.y);
+        if y < top {
+            -(((top - y) / ch).ceil() as i32).clamp(1, 5)
+        } else if y > bot {
+            (((y - bot) / ch).ceil() as i32).clamp(1, 5)
+        } else {
+            0
+        }
     }
 }
 
@@ -138,11 +146,10 @@ pub struct TerminalView {
     metrics: CanvasMetrics,
     scroll_accum: f32,
     pressed_button: Option<MouseButton>,
-    selection: Option<((u16, u16), (u16, u16))>,
-    selection_granularity: SelectionGranularity,
-    selection_anchor_range: Option<((u16, u16), (u16, u16))>,
-    selection_explicit: bool,
     selecting: bool,
+    drag_pointer_pos: Option<Point<Pixels>>,
+    autoscroll_delta: i32,
+    autoscroll_task: Option<Task<()>>,
     /// In-progress IME composition (e.g. Chinese Pinyin preedit), drawn underlined at the cursor.
     marked_text: Option<String>,
 
@@ -192,23 +199,17 @@ impl TerminalView {
             metrics: CanvasMetrics::default(),
             scroll_accum: 0.0,
             pressed_button: None,
-            selection: None,
-            selection_granularity: SelectionGranularity::Char,
-            selection_anchor_range: None,
-            selection_explicit: false,
             selecting: false,
+            drag_pointer_pos: None,
+            autoscroll_delta: 0,
+            autoscroll_task: None,
             marked_text: None,
             kitty_cache: HashMap::new(),
         }
     }
 
     pub fn selected_text_single_line(&self) -> Option<String> {
-        let (a, b) = self.selection?;
-        if a == b && !self.selection_explicit {
-            return None;
-        }
-        let frame = self.state.snapshot_frame();
-        let text = frame.range_text(a, b);
+        let text = self.state.selection_text()?;
         let trimmed = text.trim();
         if trimmed.is_empty() || trimmed.contains('\n') {
             None
@@ -218,11 +219,10 @@ impl TerminalView {
     }
 
     pub fn copy_to_clipboard(&self, cx: &mut Context<Self>) {
-        let frame = self.state.snapshot_frame();
-        let text = if let Some((a, b)) = self.selection {
-            frame.range_text(a, b)
+        let text = if let Some(sel_text) = self.state.selection_text() {
+            sel_text
         } else {
-            frame.plain_text()
+            self.state.snapshot_frame().plain_text()
         };
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
     }
@@ -250,7 +250,7 @@ impl TerminalView {
             if let ClipboardEntry::Image(img) = entry {
                 if let Some((name, bytes)) = normalize_clipboard_image(img) {
                     self.state.scroll_bottom();
-                    self.selection = None;
+                    self.state.selection_clear();
                     self.backend.send(HostCommand::AttachFiles {
                         host_id: self.host_id.clone(),
                         session_id: self.session_id.clone(),
@@ -267,7 +267,7 @@ impl TerminalView {
         if let Some(text) = item.text() {
             if !text.is_empty() {
                 self.state.scroll_bottom();
-                self.selection = None;
+                self.state.selection_clear();
                 self.backend.send(HostCommand::PasteBlock {
                     host_id: self.host_id.clone(),
                     session_id: self.session_id.clone(),
@@ -288,7 +288,7 @@ impl TerminalView {
             return;
         }
         self.state.scroll_bottom();
-        self.selection = None;
+        self.state.selection_clear();
         self.backend.send(HostCommand::AttachFiles {
             host_id: self.host_id.clone(),
             session_id: self.session_id.clone(),
@@ -440,13 +440,13 @@ impl TerminalView {
         self.pressed_button = Some(button);
 
         if self.state.mouse_tracking() && !ev.modifiers.shift {
-            self.selection = None;
-            self.selection_anchor_range = None;
-            self.selection_granularity = SelectionGranularity::Char;
-            self.selection_explicit = false;
+            self.stop_selection_autoscroll();
+            self.state.selection_clear();
             self.selecting = false;
+            self.drag_pointer_pos = None;
             self.send_mouse_to_terminal(0, Self::ghostty_button(button), &ev.modifiers, true, ev.position);
         } else if button == MouseButton::Left {
+            self.stop_selection_autoscroll();
             let (_, _, col, row) = self.metrics.hit_test(ev.position);
             let abs_row = row.saturating_add(self.metrics.row_start);
             let click_phase = if ev.click_count <= 1 {
@@ -454,54 +454,70 @@ impl TerminalView {
             } else {
                 ((ev.click_count - 1) % 3) + 1
             };
-            match click_phase {
-                2 => {
-                    if let Some((ws, we)) = self.state.select_word_viewport(col, abs_row) {
-                        self.selection = Some((ws, we));
-                        self.selection_anchor_range = Some((ws, we));
-                        self.selection_granularity = SelectionGranularity::Word;
-                        self.selection_explicit = true;
-                    } else {
-                        self.selection = Some(((col, abs_row), (col, abs_row)));
-                        self.selection_anchor_range = None;
-                        self.selection_granularity = SelectionGranularity::Char;
-                        self.selection_explicit = false;
-                    }
-                }
-                3 => {
-                    let range = self.state.select_line_viewport(col, abs_row).unwrap_or_else(|| {
-                        let last_col = self.metrics.fit_cols.saturating_sub(1);
-                        ((0, abs_row), (last_col, abs_row))
-                    });
-                    self.selection = Some(range);
-                    self.selection_anchor_range = Some(range);
-                    self.selection_granularity = SelectionGranularity::Line;
-                    self.selection_explicit = true;
-                }
-                _ => {
-                    self.selection = Some(((col, abs_row), (col, abs_row)));
-                    self.selection_anchor_range = None;
-                    self.selection_granularity = SelectionGranularity::Char;
-                    self.selection_explicit = false;
-                }
-            }
+            let granularity: u8 = match click_phase {
+                2 => 1, // Word
+                3 => 2, // Line
+                _ => 0, // Char
+            };
+            self.state.selection_begin(col, abs_row, granularity);
             self.selecting = true;
+            self.drag_pointer_pos = Some(ev.position);
             cx.notify();
         }
     }
 
-    fn finish_selection(&mut self, cx: &mut Context<Self>) {
-        self.selecting = false;
-        if let Some((a, b)) = self.selection {
-            if a == b && !self.selection_explicit {
-                self.selection = None;
-            } else if self.copy_on_select {
-                let frame = self.state.snapshot_frame();
-                let text = frame.range_text(a, b);
-                if !text.is_empty() {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+    fn stop_selection_autoscroll(&mut self) {
+        self.autoscroll_delta = 0;
+        self.autoscroll_task = None;
+    }
+
+    fn ensure_selection_autoscroll(&mut self, cx: &mut Context<Self>) {
+        if self.autoscroll_delta == 0 {
+            self.autoscroll_task = None;
+            return;
+        }
+        if self.autoscroll_task.is_some() {
+            return;
+        }
+        self.autoscroll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if !view.selecting || view.autoscroll_delta == 0 {
+                            view.autoscroll_task = None;
+                            return false;
+                        }
+                        let delta = view.autoscroll_delta;
+                        view.state.scroll_delta(delta);
+                        if let Some(pos) = view.drag_pointer_pos {
+                            let (_, _, col, row) = view.metrics.hit_test(pos);
+                            let abs_row = row.saturating_add(view.metrics.row_start);
+                            view.state.selection_update(col, abs_row);
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
                 }
             }
+        }));
+    }
+
+    fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        self.selecting = false;
+        self.drag_pointer_pos = None;
+        self.stop_selection_autoscroll();
+        if let Some(text) = self.state.selection_text() {
+            if self.copy_on_select && !text.is_empty() {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            }
+        } else {
+            self.state.selection_clear();
         }
     }
 
@@ -526,40 +542,13 @@ impl TerminalView {
             self.send_mouse_to_terminal(2, btn, &ev.modifiers, any_pressed, ev.position);
         } else if self.selecting {
             if ev.pressed_button == Some(MouseButton::Left) {
+                self.drag_pointer_pos = Some(ev.position);
                 let (_, _, col, row) = self.metrics.hit_test(ev.position);
                 let abs_row = row.saturating_add(self.metrics.row_start);
-                match self.selection_granularity {
-                    SelectionGranularity::Char => {
-                        if let Some((anchor, _)) = self.selection {
-                            self.selection = Some((anchor, (col, abs_row)));
-                            cx.notify();
-                        }
-                    }
-                    SelectionGranularity::Word => {
-                        if let Some((a0, a1)) = self.selection_anchor_range {
-                            let (t0, t1) = self
-                                .state
-                                .select_word_viewport(col, abs_row)
-                                .unwrap_or(((col, abs_row), (col, abs_row)));
-                            let start = if (t0.1, t0.0) < (a0.1, a0.0) { t0 } else { a0 };
-                            let end = if (t1.1, t1.0) > (a1.1, a1.0) { t1 } else { a1 };
-                            self.selection = Some((start, end));
-                            cx.notify();
-                        }
-                    }
-                    SelectionGranularity::Line => {
-                        if let Some((a0, a1)) = self.selection_anchor_range {
-                            let (t0, t1) = self.state.select_line_viewport(col, abs_row).unwrap_or_else(|| {
-                                let last_col = self.metrics.fit_cols.saturating_sub(1);
-                                ((0, abs_row), (last_col, abs_row))
-                            });
-                            let start = if (t0.1, t0.0) < (a0.1, a0.0) { t0 } else { a0 };
-                            let end = if (t1.1, t1.0) > (a1.1, a1.0) { t1 } else { a1 };
-                            self.selection = Some((start, end));
-                            cx.notify();
-                        }
-                    }
-                }
+                self.state.selection_update(col, abs_row);
+                self.autoscroll_delta = self.metrics.edge_autoscroll_delta(ev.position);
+                self.ensure_selection_autoscroll(cx);
+                cx.notify();
             } else {
                 // Mouse button was released outside the terminal bounds — finalize & copy if enabled.
                 self.pressed_button = None;
@@ -615,7 +604,7 @@ impl TerminalView {
         }
 
         self.state.scroll_bottom();
-        self.selection = None;
+        self.state.selection_clear();
 
         let (gkey, unshifted) = map_gpui_key(&ks.key);
         let mods = Self::mods_bits(&ks.modifiers);
@@ -714,6 +703,12 @@ impl TerminalView {
             }
         } else {
             self.state.scroll_delta(whole);
+            if self.selecting {
+                let pos = self.drag_pointer_pos.unwrap_or(event.position);
+                let (_, _, col, row) = self.metrics.hit_test(pos);
+                let abs_row = row.saturating_add(self.metrics.row_start);
+                self.state.selection_update(col, abs_row);
+            }
             cx.notify();
         }
     }
@@ -889,7 +884,7 @@ impl EntityInputHandler for TerminalView {
         self.marked_text = None;
         if !text.is_empty() {
             self.state.scroll_bottom();
-            self.selection = None;
+            self.state.selection_clear();
             self.send_bytes(text.as_bytes());
         }
         cx.notify();
@@ -955,8 +950,7 @@ impl Render for TerminalView {
         let window_active = window.is_window_active();
         let is_focused = window_active && (self.focus_handle.is_focused(window) || self.focused_pane);
         let scrolled_back = !frame.viewport_active && frame.scrollback_rows > 0;
-        let selection = self.selection;
-        let selection_explicit = self.selection_explicit;
+        let selection = frame.selection;
         let marked_text = self.marked_text.clone();
         let focus_handle_for_ime = self.focus_handle.clone();
         let entity = cx.entity().clone();
@@ -1041,6 +1035,10 @@ impl Render for TerminalView {
                 cx.listener(|this, ev, w, cx| this.handle_mouse_down(MouseButton::Middle, ev, w, cx)),
             )
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev, w, cx| this.handle_mouse_up(MouseButton::Left, ev, w, cx)),
+            )
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, ev, w, cx| this.handle_mouse_up(MouseButton::Left, ev, w, cx)),
             )
@@ -1218,29 +1216,27 @@ impl Render for TerminalView {
                                 }
                             }
 
-                            // 1d. Drag / multi-click text selection highlight
+                            // 1d. Drag / multi-click text selection highlight (scrollback-pinned via libghostty-vt)
                             if row_end > row_start {
                                 if let Some((a, b)) = selection {
-                                    if a != b || selection_explicit {
-                                        let ((sc, sr), (ec, er)) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
-                                        let sel_color: Hsla = rgba((theme.accent << 8) | 0x44).into();
-                                        for row in sr.max(row_start)..=er.min(row_end.saturating_sub(1)) {
-                                            let c0 = if row == sr { sc } else { 0 };
-                                            let c1 = if row == er {
-                                                ec.min(visible_cols.saturating_sub(1))
-                                            } else {
-                                                visible_cols.saturating_sub(1)
-                                            };
-                                            if c1 >= c0 {
-                                                let y = oy + (row - row_start) as f32 * cell_h;
-                                                window.paint_quad(fill(
-                                                    bounds(
-                                                        point(px(ox + c0 as f32 * cell_w), px(y)),
-                                                        size(px((c1 - c0 + 1) as f32 * cell_w), px(cell_h)),
-                                                    ),
-                                                    sel_color,
-                                                ));
-                                            }
+                                    let ((sc, sr), (ec, er)) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
+                                    let sel_color: Hsla = rgba((theme.accent << 8) | 0x44).into();
+                                    for row in sr.max(row_start)..=er.min(row_end.saturating_sub(1)) {
+                                        let c0 = if row == sr { sc } else { 0 };
+                                        let c1 = if row == er {
+                                            ec.min(visible_cols.saturating_sub(1))
+                                        } else {
+                                            visible_cols.saturating_sub(1)
+                                        };
+                                        if c1 >= c0 {
+                                            let y = oy + (row - row_start) as f32 * cell_h;
+                                            window.paint_quad(fill(
+                                                bounds(
+                                                    point(px(ox + c0 as f32 * cell_w), px(y)),
+                                                    size(px((c1 - c0 + 1) as f32 * cell_w), px(cell_h)),
+                                                ),
+                                                sel_color,
+                                            ));
                                         }
                                     }
                                 }

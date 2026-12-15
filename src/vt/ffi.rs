@@ -161,6 +161,26 @@ extern "C" {
         out_ec: *mut u16,
         out_er: *mut u16,
     ) -> bool;
+    pub fn retty_term_selection_begin(
+        term: *mut c_void,
+        col: u16,
+        row: u16,
+        granularity: u8,
+    ) -> bool;
+    pub fn retty_term_selection_update(term: *mut c_void, col: u16, row: u16) -> bool;
+    pub fn retty_term_selection_clear(term: *mut c_void);
+    pub fn retty_term_selection_viewport_range(
+        term: *mut c_void,
+        out_sc: *mut u16,
+        out_sr: *mut u16,
+        out_ec: *mut u16,
+        out_er: *mut u16,
+    ) -> bool;
+    pub fn retty_term_selection_text(
+        term: *mut c_void,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) -> bool;
     pub fn retty_term_search_set(term: *mut c_void, needle: *const u8, len: usize);
     pub fn retty_term_search_step(term: *mut c_void, next: bool) -> bool;
     pub fn retty_term_search_state(term: *mut c_void, out: *mut RettySearchState) -> bool;

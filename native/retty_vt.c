@@ -118,6 +118,15 @@ typedef struct {
     bool render_held;
     bool render_hold_captured;
     uint64_t render_hold_gen;
+
+    uint8_t sel_granularity; // 0=char, 1=word, 2=line
+    bool sel_explicit;       // true for word/line multi-click (1-cell highlight allowed)
+    bool sel_dragged;        // true once drag moved away from anchor
+    bool sel_has_anchor;     // screen-coord anchor range for word/line drag expansion
+    GhosttyPointCoordinate sel_anchor_start;
+    GhosttyPointCoordinate sel_anchor_end;
+    uint8_t* sel_text_buf;
+    size_t sel_text_cap;
 } RettyTerm;
 
 // Rust-supplied PNG decoder callback for Kitty Graphics Protocol (f=100).
@@ -299,6 +308,7 @@ void retty_term_free(RettyTerm* term) {
     free(term->images);
     free(term->search_sel_buf);
     free(term->search_matches);
+    free(term->sel_text_buf);
     free(term);
 }
 
@@ -314,6 +324,10 @@ void retty_term_resize(RettyTerm* term, uint16_t cols, uint16_t rows, uint32_t c
 
 void retty_term_reset(RettyTerm* term) {
     if (!term) return;
+    term->sel_granularity = 0;
+    term->sel_explicit = false;
+    term->sel_dragged = false;
+    term->sel_has_anchor = false;
     ghostty_terminal_reset(term->terminal);
 }
 
@@ -487,6 +501,271 @@ bool retty_term_select_line_viewport(
     uint32_t vp_top = 0;
     if (!viewport_top_screen_y(term->terminal, &vp_top)) return false;
     return selection_to_viewport_range(term->terminal, cols, rows, vp_top, &sel, out_sc, out_sr, out_ec, out_er);
+}
+
+static int cmp_screen_coord(GhosttyPointCoordinate a, GhosttyPointCoordinate b) {
+    if (a.y < b.y) return -1;
+    if (a.y > b.y) return 1;
+    if (a.x < b.x) return -1;
+    if (a.x > b.x) return 1;
+    return 0;
+}
+
+static bool grid_ref_from_screen_coord(
+    GhosttyTerminal terminal,
+    GhosttyPointCoordinate coord,
+    GhosttyGridRef* out_ref
+) {
+    GhosttyPoint pt = {
+        .tag = GHOSTTY_POINT_TAG_SCREEN,
+        .value = {.coordinate = coord},
+    };
+    return ghostty_terminal_grid_ref(terminal, pt, out_ref) == GHOSTTY_SUCCESS;
+}
+
+static bool selection_to_ordered_screen_coords(
+    GhosttyTerminal terminal,
+    const GhosttySelection* sel,
+    GhosttyPointCoordinate* out_s,
+    GhosttyPointCoordinate* out_e
+) {
+    GhosttyPointCoordinate s = {0}, e = {0};
+    if (ghostty_terminal_point_from_grid_ref(terminal, &sel->start, GHOSTTY_POINT_TAG_SCREEN, &s) != GHOSTTY_SUCCESS ||
+        ghostty_terminal_point_from_grid_ref(terminal, &sel->end, GHOSTTY_POINT_TAG_SCREEN, &e) != GHOSTTY_SUCCESS) {
+        return false;
+    }
+    if (cmp_screen_coord(s, e) > 0) {
+        GhosttyPointCoordinate tmp = s;
+        s = e;
+        e = tmp;
+    }
+    *out_s = s;
+    *out_e = e;
+    return true;
+}
+
+static bool compute_granularity_selection_at_viewport(
+    GhosttyTerminal terminal,
+    uint16_t cols,
+    uint16_t rows,
+    uint16_t col,
+    uint16_t row,
+    uint8_t granularity,
+    GhosttySelection* out_sel
+) {
+    if (cols == 0 || rows == 0) return false;
+    if (col >= cols) col = (uint16_t)(cols - 1);
+    if (row >= rows) row = (uint16_t)(rows - 1);
+
+    GhosttyPoint pt = {
+        .tag = GHOSTTY_POINT_TAG_VIEWPORT,
+        .value = {.coordinate = {.x = col, .y = row}},
+    };
+    GhosttyGridRef ref = {0};
+    if (ghostty_terminal_grid_ref(terminal, pt, &ref) != GHOSTTY_SUCCESS) return false;
+
+    *out_sel = (GhosttySelection)GHOSTTY_INIT_SIZED(GhosttySelection);
+    if (granularity == 1) {
+        GhosttyTerminalSelectWordOptions opts = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectWordOptions);
+        opts.ref = ref;
+        if (ghostty_terminal_select_word(terminal, &opts, out_sel) == GHOSTTY_SUCCESS) {
+            return true;
+        }
+    } else if (granularity == 2) {
+        GhosttyTerminalSelectLineOptions opts = GHOSTTY_INIT_SIZED(GhosttyTerminalSelectLineOptions);
+        opts.ref = ref;
+        opts.semantic_prompt_boundary = false;
+        if (ghostty_terminal_select_line(terminal, &opts, out_sel) == GHOSTTY_SUCCESS) {
+            return true;
+        }
+        GhosttyPoint p0 = {.tag = GHOSTTY_POINT_TAG_VIEWPORT, .value = {.coordinate = {.x = 0, .y = row}}};
+        GhosttyPoint p1 = {.tag = GHOSTTY_POINT_TAG_VIEWPORT, .value = {.coordinate = {.x = (uint16_t)(cols - 1), .y = row}}};
+        if (ghostty_terminal_grid_ref(terminal, p0, &out_sel->start) == GHOSTTY_SUCCESS &&
+            ghostty_terminal_grid_ref(terminal, p1, &out_sel->end) == GHOSTTY_SUCCESS) {
+            out_sel->rectangle = false;
+            return true;
+        }
+    }
+    out_sel->start = ref;
+    out_sel->end = ref;
+    out_sel->rectangle = false;
+    return true;
+}
+
+bool retty_term_selection_begin(RettyTerm* term, uint16_t col, uint16_t row, uint8_t granularity) {
+    if (!term || !term->terminal) return false;
+    uint16_t cols = 0, rows = 0;
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols);
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+    if (cols == 0 || rows == 0) return false;
+
+    GhosttySelection sel = GHOSTTY_INIT_SIZED(GhosttySelection);
+    if (!compute_granularity_selection_at_viewport(term->terminal, cols, rows, col, row, granularity, &sel)) {
+        return false;
+    }
+
+    term->sel_granularity = granularity;
+    term->sel_dragged = false;
+    term->sel_explicit = (granularity == 1 || granularity == 2);
+    term->sel_has_anchor = false;
+    if (granularity == 1 || granularity == 2) {
+        GhosttyPointCoordinate as = {0}, ae = {0};
+        if (selection_to_ordered_screen_coords(term->terminal, &sel, &as, &ae)) {
+            term->sel_anchor_start = as;
+            term->sel_anchor_end = ae;
+            term->sel_has_anchor = true;
+        }
+    }
+
+    return ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, &sel) == GHOSTTY_SUCCESS;
+}
+
+bool retty_term_selection_update(RettyTerm* term, uint16_t col, uint16_t row) {
+    if (!term || !term->terminal) return false;
+    uint16_t cols = 0, rows = 0;
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols);
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+    if (cols == 0 || rows == 0) return false;
+    if (col >= cols) col = (uint16_t)(cols - 1);
+    if (row >= rows) row = (uint16_t)(rows - 1);
+
+    if (term->sel_granularity == 0 || !term->sel_has_anchor) {
+        GhosttySelection cur = GHOSTTY_INIT_SIZED(GhosttySelection);
+        if (ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &cur) != GHOSTTY_SUCCESS) {
+            return false;
+        }
+        GhosttyPoint pt = {
+            .tag = GHOSTTY_POINT_TAG_VIEWPORT,
+            .value = {.coordinate = {.x = col, .y = row}},
+        };
+        GhosttyGridRef end_ref = {0};
+        if (ghostty_terminal_grid_ref(term->terminal, pt, &end_ref) != GHOSTTY_SUCCESS) {
+            return false;
+        }
+        GhosttyPointCoordinate s_scr = {0}, e_scr = {0};
+        if (ghostty_terminal_point_from_grid_ref(term->terminal, &cur.start, GHOSTTY_POINT_TAG_SCREEN, &s_scr) == GHOSTTY_SUCCESS &&
+            ghostty_terminal_point_from_grid_ref(term->terminal, &end_ref, GHOSTTY_POINT_TAG_SCREEN, &e_scr) == GHOSTTY_SUCCESS) {
+            if (cmp_screen_coord(s_scr, e_scr) != 0) {
+                term->sel_dragged = true;
+            }
+        }
+        cur.end = end_ref;
+        cur.rectangle = false;
+        return ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, &cur) == GHOSTTY_SUCCESS;
+    }
+
+    GhosttySelection target = GHOSTTY_INIT_SIZED(GhosttySelection);
+    if (!compute_granularity_selection_at_viewport(term->terminal, cols, rows, col, row, term->sel_granularity, &target)) {
+        return false;
+    }
+    GhosttyPointCoordinate ts = {0}, te = {0};
+    if (!selection_to_ordered_screen_coords(term->terminal, &target, &ts, &te)) {
+        return false;
+    }
+    GhosttyPointCoordinate us = cmp_screen_coord(ts, term->sel_anchor_start) < 0 ? ts : term->sel_anchor_start;
+    GhosttyPointCoordinate ue = cmp_screen_coord(te, term->sel_anchor_end) > 0 ? te : term->sel_anchor_end;
+
+    GhosttySelection combined = GHOSTTY_INIT_SIZED(GhosttySelection);
+    if (!grid_ref_from_screen_coord(term->terminal, us, &combined.start) ||
+        !grid_ref_from_screen_coord(term->terminal, ue, &combined.end)) {
+        return false;
+    }
+    combined.rectangle = false;
+    term->sel_dragged = true;
+    return ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, &combined) == GHOSTTY_SUCCESS;
+}
+
+void retty_term_selection_clear(RettyTerm* term) {
+    if (!term || !term->terminal) return;
+    ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_SELECTION, NULL);
+    term->sel_granularity = 0;
+    term->sel_explicit = false;
+    term->sel_dragged = false;
+    term->sel_has_anchor = false;
+}
+
+bool retty_term_selection_viewport_range(
+    RettyTerm* term,
+    uint16_t* out_sc,
+    uint16_t* out_sr,
+    uint16_t* out_ec,
+    uint16_t* out_er
+) {
+    if (!term || !term->terminal || !out_sc || !out_sr || !out_ec || !out_er) return false;
+    if (!term->sel_explicit && !term->sel_dragged) return false;
+    GhosttySelection sel = GHOSTTY_INIT_SIZED(GhosttySelection);
+    if (ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &sel) != GHOSTTY_SUCCESS) {
+        return false;
+    }
+    uint16_t cols = 0, rows = 0;
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_COLS, &cols);
+    ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+    uint32_t vp_top = 0;
+    if (!viewport_top_screen_y(term->terminal, &vp_top)) return false;
+    return selection_to_viewport_range(term->terminal, cols, rows, vp_top, &sel, out_sc, out_sr, out_ec, out_er);
+}
+
+bool retty_term_selection_text(RettyTerm* term, const uint8_t** out_ptr, size_t* out_len) {
+    if (!term || !term->terminal || !out_ptr || !out_len) return false;
+    *out_ptr = NULL;
+    *out_len = 0;
+    if (!term->sel_explicit && !term->sel_dragged) return false;
+
+    GhosttySelection sel = GHOSTTY_INIT_SIZED(GhosttySelection);
+    if (ghostty_terminal_get(term->terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &sel) != GHOSTTY_SUCCESS) {
+        return false;
+    }
+    // Ensure start <= end before formatting
+    GhosttyPointCoordinate s_scr = {0}, e_scr = {0};
+    if (ghostty_terminal_point_from_grid_ref(term->terminal, &sel.start, GHOSTTY_POINT_TAG_SCREEN, &s_scr) == GHOSTTY_SUCCESS &&
+        ghostty_terminal_point_from_grid_ref(term->terminal, &sel.end, GHOSTTY_POINT_TAG_SCREEN, &e_scr) == GHOSTTY_SUCCESS &&
+        cmp_screen_coord(s_scr, e_scr) > 0) {
+        GhosttyGridRef tmp = sel.start;
+        sel.start = sel.end;
+        sel.end = tmp;
+    }
+
+    GhosttyFormatterTerminalOptions opts = GHOSTTY_INIT_SIZED(GhosttyFormatterTerminalOptions);
+    opts.emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+    opts.unwrap = true;
+    opts.trim = true;
+    opts.selection = &sel;
+
+    GhosttyFormatter fmt = NULL;
+    if (ghostty_formatter_terminal_new(NULL, &fmt, term->terminal, opts) != GHOSTTY_SUCCESS || !fmt) {
+        return false;
+    }
+
+    size_t needed = 0;
+    GhosttyResult r = ghostty_formatter_format_buf(fmt, NULL, 0, &needed);
+    if (r != GHOSTTY_SUCCESS && r != GHOSTTY_OUT_OF_SPACE) {
+        ghostty_formatter_free(fmt);
+        return false;
+    }
+    if (needed == 0) {
+        ghostty_formatter_free(fmt);
+        return false;
+    }
+    if (needed > term->sel_text_cap) {
+        size_t next = term->sel_text_cap ? term->sel_text_cap * 2 : 4096;
+        while (next < needed) next *= 2;
+        uint8_t* grown = (uint8_t*)realloc(term->sel_text_buf, next);
+        if (!grown) {
+            ghostty_formatter_free(fmt);
+            return false;
+        }
+        term->sel_text_buf = grown;
+        term->sel_text_cap = next;
+    }
+    size_t written = 0;
+    r = ghostty_formatter_format_buf(fmt, term->sel_text_buf, term->sel_text_cap, &written);
+    ghostty_formatter_free(fmt);
+    if (r != GHOSTTY_SUCCESS || written == 0) {
+        return false;
+    }
+    *out_ptr = term->sel_text_buf;
+    *out_len = written;
+    return true;
 }
 
 static bool append_search_match(RettyTerm* term, const RettySearchMatch* m) {

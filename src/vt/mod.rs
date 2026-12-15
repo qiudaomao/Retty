@@ -82,6 +82,8 @@ pub struct RenderedFrame {
     pub search_total: u32,
     pub search_selected: Option<u32>,
     pub search_matches: Vec<RettySearchMatch>,
+    /// Active pinned scrollback selection projected onto the current viewport `((sc, sr), (ec, er))`.
+    pub selection: Option<((u16, u16), (u16, u16))>,
 }
 
 impl Default for RenderedFrame {
@@ -104,6 +106,7 @@ impl Default for RenderedFrame {
             search_total: 0,
             search_selected: None,
             search_matches: Vec::new(),
+            selection: None,
         }
     }
 }
@@ -239,6 +242,39 @@ impl VtTerminal {
         ok.then_some(((sc, sr), (ec, er)))
     }
 
+    pub fn selection_begin(&mut self, col: u16, row: u16, granularity: u8) -> bool {
+        unsafe { ffi::retty_term_selection_begin(self.ptr, col, row, granularity) }
+    }
+
+    pub fn selection_update(&mut self, col: u16, row: u16) -> bool {
+        unsafe { ffi::retty_term_selection_update(self.ptr, col, row) }
+    }
+
+    pub fn selection_clear(&mut self) {
+        unsafe { ffi::retty_term_selection_clear(self.ptr) };
+    }
+
+    pub fn selection_viewport_range(&self) -> Option<((u16, u16), (u16, u16))> {
+        let (mut sc, mut sr, mut ec, mut er) = (0u16, 0u16, 0u16, 0u16);
+        let ok = unsafe {
+            ffi::retty_term_selection_viewport_range(
+                self.ptr, &mut sc, &mut sr, &mut ec, &mut er,
+            )
+        };
+        ok.then_some(((sc, sr), (ec, er)))
+    }
+
+    pub fn selection_text(&mut self) -> Option<String> {
+        let mut ptr: *const u8 = std::ptr::null();
+        let mut len: usize = 0;
+        let ok = unsafe { ffi::retty_term_selection_text(self.ptr, &mut ptr, &mut len) };
+        if !ok || ptr.is_null() || len == 0 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
     pub fn search_set(&mut self, query: &str) {
         let bytes = query.as_bytes();
         unsafe { ffi::retty_term_search_set(self.ptr, bytes.as_ptr(), bytes.len()) };
@@ -332,6 +368,7 @@ impl VtTerminal {
             unsafe { std::slice::from_raw_parts(raw.images, raw.image_count) }.to_vec()
         };
         let (search_total, search_selected, search_matches) = self.search_snapshot();
+        let selection = self.selection_viewport_range();
         Some(RenderedFrame {
             cols: raw.cols,
             rows: raw.rows,
@@ -350,6 +387,7 @@ impl VtTerminal {
             search_total,
             search_selected,
             search_matches,
+            selection,
         })
     }
 
@@ -616,5 +654,49 @@ mod tests {
         let f3 = term.render().expect("render cleared");
         assert_eq!(f3.search_total, 0);
         assert!(f3.search_matches.is_empty());
+    }
+
+    #[test]
+    fn scrollback_pinned_selection_tracks_scroll_and_extracts_multi_screen_text() {
+        let mut term = VtTerminal::new(40, 4).expect("create libghostty terminal");
+        for i in 0..20 {
+            term.write(format!("line_{i:02}_payload\r\n").as_bytes());
+        }
+        term.write(b"line_20_tail");
+
+        // Begin selection at bottom visible row (`line_20_tail`), scroll up 12 lines, extend to top row
+        let bottom_frame = term.render().expect("bottom frame");
+        let last_row = bottom_frame.rows - 1;
+        assert!(term.selection_begin(11, last_row, 0));
+        // Bare click without drag should not highlight yet
+        assert!(term.render().expect("after bare click").selection.is_none());
+
+        term.scroll_delta(-12);
+        assert!(term.selection_update(0, 0));
+
+        // Selection is now spanning multiple screens: viewport projection starts at (0, 0) and clips to bottom
+        let scrolled = term.render().expect("scrolled frame");
+        assert_eq!(scrolled.selection, Some(((0, 0), (39, last_row))));
+
+        // Extracted full text includes lines across the entire multi-screen range (including off-screen bottom!)
+        let text = term.selection_text().expect("multi-screen selection text");
+        assert!(text.contains("line_20_tail"), "expected bottom anchor line in {text:?}");
+        assert!(text.contains("line_10_payload"), "expected intermediate off-screen line in {text:?}");
+        assert!(text.contains("line_05_payload"), "expected top scrolled line in {text:?}");
+
+        // Scrolling up 2 lines shifts the selection top from row 0 -> row 2 (moves with text!)
+        term.scroll_delta(-2);
+        let shifted = term.render().expect("shifted frame");
+        let ((sc, sr), _) = shifted.selection.expect("shifted selection visible");
+        assert_eq!((sc, sr), (0, 2));
+
+        // Scrolling up 2 more lines pushes the selection completely below the 4-row viewport
+        term.scroll_delta(-2);
+        assert!(term.render().expect("offscreen frame").selection.is_none());
+
+        // Clearing selection removes both viewport highlight and extracted text
+        term.selection_clear();
+        assert!(term.render().expect("cleared").selection.is_none());
+        assert!(term.selection_text().is_none());
     }
 }

@@ -282,12 +282,29 @@ impl LiveTerminalState {
         self.rerender();
     }
 
-    pub fn select_word_viewport(&self, col: u16, row: u16) -> Option<((u16, u16), (u16, u16))> {
-        self.vt.lock().ok()?.select_word_viewport(col, row)
+    pub fn selection_begin(&self, col: u16, row: u16, granularity: u8) {
+        if let Ok(mut vt) = self.vt.lock() {
+            vt.selection_begin(col, row, granularity);
+        }
+        self.rerender();
     }
 
-    pub fn select_line_viewport(&self, col: u16, row: u16) -> Option<((u16, u16), (u16, u16))> {
-        self.vt.lock().ok()?.select_line_viewport(col, row)
+    pub fn selection_update(&self, col: u16, row: u16) {
+        if let Ok(mut vt) = self.vt.lock() {
+            vt.selection_update(col, row);
+        }
+        self.rerender();
+    }
+
+    pub fn selection_clear(&self) {
+        if let Ok(mut vt) = self.vt.lock() {
+            vt.selection_clear();
+        }
+        self.rerender();
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        self.vt.lock().ok()?.selection_text()
     }
 
     pub fn search_set(&self, query: &str) {
