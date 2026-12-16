@@ -1201,7 +1201,7 @@ impl WorkspaceView {
                                 t,
                                 can_zoom,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.zoom_anim_gen = this.zoom_anim_gen.wrapping_add(1);
+                                    this.trigger_zoom_anim();
                                     this.backend.send(HostCommand::ZoomBlock {
                                         host_id: hid_zoom.clone(),
                                         session_id: sid_zoom.clone(),

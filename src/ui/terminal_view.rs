@@ -699,17 +699,19 @@ impl TerminalView {
     }
 
     fn handle_mouse_up(&mut self, button: MouseButton, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let was_pressed = self.pressed_button.take();
+        let _was_pressed = self.pressed_button.take();
         if self.scrollbar_dragging && button == MouseButton::Left {
             self.scrollbar_dragging = false;
             cx.notify();
             return;
         }
-        if self.state.mouse_tracking() && !ev.modifiers.shift {
-            self.send_mouse_to_terminal(1, Self::ghostty_button(button), &ev.modifiers, false, ev.position);
-        } else if self.selecting && was_pressed == Some(MouseButton::Left) {
+        // Once a native selection gesture has started (including Shift+drag in mouse-tracking TUIs),
+        // always finalize & copy it on left-button release even if Shift was released first.
+        if self.selecting && button == MouseButton::Left {
             self.finish_selection(cx);
             cx.notify();
+        } else if self.state.mouse_tracking() && !ev.modifiers.shift {
+            self.send_mouse_to_terminal(1, Self::ghostty_button(button), &ev.modifiers, false, ev.position);
         }
     }
 
@@ -741,14 +743,7 @@ impl TerminalView {
             self.hovered_link = None;
             cx.notify();
         }
-        if self.state.mouse_tracking() && !ev.modifiers.shift {
-            let btn = ev
-                .pressed_button
-                .or(self.pressed_button)
-                .map(Self::ghostty_button)
-                .unwrap_or(0);
-            self.send_mouse_to_terminal(2, btn, &ev.modifiers, any_pressed, ev.position);
-        } else if self.selecting {
+        if self.selecting {
             if ev.pressed_button == Some(MouseButton::Left) {
                 self.drag_pointer_pos = Some(ev.position);
                 let (_, _, col, row) = self.metrics.hit_test(ev.position);
@@ -763,6 +758,13 @@ impl TerminalView {
                 self.finish_selection(cx);
                 cx.notify();
             }
+        } else if self.state.mouse_tracking() && !ev.modifiers.shift {
+            let btn = ev
+                .pressed_button
+                .or(self.pressed_button)
+                .map(Self::ghostty_button)
+                .unwrap_or(0);
+            self.send_mouse_to_terminal(2, btn, &ev.modifiers, any_pressed, ev.position);
         }
     }
 

@@ -93,6 +93,7 @@ pub struct WorkspaceView {
 
     sidebar_open: bool,
     sidebar_anim_gen: usize,
+    sidebar_anim_until: Option<std::time::Instant>,
     pinned_sidebar_panel: Option<PinnedSidebarPanel>,
     sidebar_filter_hovered: bool,
     sidebar_filter_was_shown: bool,
@@ -162,6 +163,7 @@ pub struct WorkspaceView {
 
     last_zoomed: HashMap<(String, String), Option<String>>, // (host_id, window_id) -> zoomed_block_id
     zoom_anim_gen: usize,
+    zoom_anim_until: Option<std::time::Instant>,
 
     // Interactive floating pane drag (move / bottom-right resize) + split divider drag + 5-zone pane drop
     floating_drag: Option<FloatingDragState>,
@@ -399,15 +401,27 @@ impl WorkspaceView {
                 }
                 let state = this.update(cx, |view, cx| {
                     if !view.window_visible {
+                        // Drain any OSC 52 writes while hidden so stale clipboard writes never fire later.
+                        for (hid, bid) in &batch {
+                            if let Some(term) = view.terminals.get(&(hid.clone(), bid.clone())) {
+                                let _ = term.read(cx).state.take_clipboard_write();
+                            }
+                        }
                         return (view.last_window_active, false, false);
                     }
                     let mut notified_any = false;
                     for (hid, bid) in &batch {
                         if view.is_block_in_active_window(hid, bid) {
                             if let Some(term) = view.terminals.get(&(hid.clone(), bid.clone())).cloned() {
+                                if let Some(clip) = term.read(cx).state.take_clipboard_write() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(clip));
+                                }
                                 term.update(cx, |_, cx| cx.notify());
                                 notified_any = true;
                             }
+                        } else if let Some(term) = view.terminals.get(&(hid.clone(), bid.clone())) {
+                            // Discard background-tab OSC 52 writes so inactive panes cannot hijack the clipboard.
+                            let _ = term.read(cx).state.take_clipboard_write();
                         }
                     }
                     (view.last_window_active, true, notified_any)
@@ -444,6 +458,7 @@ impl WorkspaceView {
             window_focused_block: HashMap::new(),
             sidebar_open,
             sidebar_anim_gen: 0,
+            sidebar_anim_until: None,
             pinned_sidebar_panel: None,
             sidebar_filter_hovered: false,
             sidebar_filter_was_shown: false,
@@ -494,6 +509,7 @@ impl WorkspaceView {
             move_anim_seq: 0,
             last_zoomed: HashMap::new(),
             zoom_anim_gen: 0,
+            zoom_anim_until: None,
             floating_drag: None,
             split_drag: None,
             pane_drop_preview: None,
@@ -598,6 +614,16 @@ impl WorkspaceView {
 }
 
 impl WorkspaceView {
+    pub(super) fn trigger_zoom_anim(&mut self) {
+        self.zoom_anim_gen = self.zoom_anim_gen.wrapping_add(1);
+        self.zoom_anim_until = Some(std::time::Instant::now() + Duration::from_millis(240));
+    }
+
+    pub(super) fn trigger_sidebar_anim(&mut self) {
+        self.sidebar_anim_gen = self.sidebar_anim_gen.wrapping_add(1);
+        self.sidebar_anim_until = Some(std::time::Instant::now() + Duration::from_millis(230));
+    }
+
     pub(super) fn has_modal_covering_workspace(&self) -> bool {
         self.settings_open.is_some()
             || self.about_open
@@ -993,7 +1019,17 @@ impl Render for WorkspaceView {
             };
 
             let zoom_gen = self.zoom_anim_gen;
-            let animated_body: AnyElement = if zoom_gen > 0 && self.should_animate(window) {
+            let zoom_anim_active = match self.zoom_anim_until {
+                Some(until) if std::time::Instant::now() < until => {
+                    zoom_gen > 0 && self.should_animate(window)
+                }
+                Some(_) => {
+                    self.zoom_anim_until = None;
+                    false
+                }
+                None => false,
+            };
+            let animated_body: AnyElement = if zoom_anim_active {
                 div()
                     .size_full()
                     .child(body)

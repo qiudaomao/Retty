@@ -282,6 +282,19 @@ impl VtTerminal {
         unsafe { ffi::retty_term_is_kitty_transfer_active(self.ptr) }
     }
 
+    /// Take the latest pending clipboard write emitted via OSC 52 / OSC 1337 / OSC 5522.
+    pub fn take_clipboard_write(&mut self) -> Option<String> {
+        let mut ptr: *const u8 = std::ptr::null();
+        let mut len: usize = 0;
+        let ok = unsafe { ffi::retty_term_take_clipboard_write(self.ptr, &mut ptr, &mut len) };
+        if !ok || ptr.is_null() || len == 0 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        if text.is_empty() { None } else { Some(text) }
+    }
+
     pub fn render_hold_gen(&self) -> u64 {
         unsafe { ffi::retty_term_render_hold_gen(self.ptr) }
     }
@@ -919,5 +932,36 @@ mod tests {
             .expect("snapshotted Frame 1 BGRA pixels must remain available mid-replacement");
         assert_eq!((px.width, px.height), (2, 2));
         assert_eq!(&px.bgra[0..4], &[0, 0, 255, 255]); // Red in BGRA8!
+    }
+
+    #[test]
+    fn decodes_osc52_clipboard_writes_bel_st_utf8_and_chunked() {
+        let mut term = VtTerminal::new(80, 24).expect("create terminal");
+        assert_eq!(term.take_clipboard_write(), None);
+
+        // OSC 52 with BEL terminator
+        term.write(b"\x1b]52;c;aGVsbG8gd29ybGQ=\x07");
+        assert_eq!(term.take_clipboard_write().as_deref(), Some("hello world"));
+        assert_eq!(term.take_clipboard_write(), None);
+
+        // OSC 52 with ST terminator and UTF-8 Chinese text ("你好世界")
+        let zh_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "你好世界".as_bytes(),
+        );
+        let st_seq = format!("\x1b]52;c;{zh_b64}\x1b\\");
+        term.write(st_seq.as_bytes());
+        assert_eq!(term.take_clipboard_write().as_deref(), Some("你好世界"));
+
+        // OSC 52 split across two VT chunks with empty clipboard target (`;`)
+        // base64("split test") == "c3BsaXQgdGVzdA=="
+        term.write(b"\x1b]52;;c3BsaXQg");
+        assert_eq!(term.take_clipboard_write(), None);
+        term.write(b"dGVzdA==\x07");
+        assert_eq!(term.take_clipboard_write().as_deref(), Some("split test"));
+
+        // OSC 52 read query (`?`) must NOT produce a clipboard write
+        term.write(b"\x1b]52;c;?\x07");
+        assert_eq!(term.take_clipboard_write(), None);
     }
 }

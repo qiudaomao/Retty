@@ -291,6 +291,8 @@ pub struct LiveTerminalState {
     pub upload_status: Mutex<Option<String>>,
     /// Active search query persisted across snapshot restores.
     pub search_query: Mutex<String>,
+    /// Latest pending clipboard text emitted by the running TUI via OSC 52 / OSC 1337 / OSC 5522.
+    pub pending_clipboard: Mutex<Option<String>>,
 }
 
 impl LiveTerminalState {
@@ -316,6 +318,7 @@ impl LiveTerminalState {
             mouse_tracking_cached: AtomicBool::new(mouse_init),
             upload_status: Mutex::new(None),
             search_query: Mutex::new(String::new()),
+            pending_clipboard: Mutex::new(None),
         })
     }
 
@@ -331,6 +334,19 @@ impl LiveTerminalState {
 
     pub fn bump_stream_gen(&self) {
         self.stream_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn push_clipboard_write(&self, text: String) {
+        if !text.is_empty() {
+            if let Ok(mut slot) = self.pending_clipboard.lock() {
+                *slot = Some(text);
+            }
+            self.notify_dirty();
+        }
+    }
+
+    pub fn take_clipboard_write(&self) -> Option<String> {
+        self.pending_clipboard.lock().ok().and_then(|mut s| s.take())
     }
 
     pub fn set_desired_size(&self, cols: u16, rows: u16) {
@@ -837,6 +853,9 @@ pub async fn run_block_stream<F, Fut>(
                                         }
                                         if let Some(vt) = vt_guard.as_mut() {
                                             vt.write(bytes);
+                                            if let Some(clip) = vt.take_clipboard_write() {
+                                                state.push_clipboard_write(clip);
+                                            }
                                         }
                                         changed = true;
                                     }

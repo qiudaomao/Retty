@@ -5829,6 +5829,9 @@ async fn run_herdr_terminal_stream(
 
                                     if let Ok(mut vt) = state.vt.lock() {
                                         vt.write(&bytes);
+                                        if let Some(clip) = vt.take_clipboard_write() {
+                                            state.push_clipboard_write(clip);
+                                        }
                                         while drained_packets < STREAM_DRAIN_MAX_PACKETS
                                             && drained_bytes < STREAM_DRAIN_MAX_BYTES
                                         {
@@ -5837,6 +5840,9 @@ async fn run_herdr_terminal_stream(
                                                     drained_packets += 1;
                                                     drained_bytes += more.len();
                                                     vt.write(&more);
+                                                    if let Some(clip) = vt.take_clipboard_write() {
+                                                        state.push_clipboard_write(clip);
+                                                    }
                                                 }
                                                 Ok(ChannelPacket::Resize { cols: c, rows: r }) => {
                                                     pending_resize = Some((c, r));

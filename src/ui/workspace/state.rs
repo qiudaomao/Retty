@@ -230,7 +230,7 @@ impl WorkspaceView {
         }
 
         if zoom_changed {
-            self.zoom_anim_gen = self.zoom_anim_gen.wrapping_add(1);
+            self.trigger_zoom_anim();
         }
         for (hid, bid) in moved_block_ids {
             self.mark_block_moved(hid, bid, cx);
@@ -1002,7 +1002,7 @@ impl WorkspaceView {
 
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
-        self.sidebar_anim_gen = self.sidebar_anim_gen.wrapping_add(1);
+        self.trigger_sidebar_anim();
         self.config.sidebar_open = self.sidebar_open;
         let _ = self.config.save();
         cx.notify();
@@ -1133,7 +1133,7 @@ impl WorkspaceView {
         self.hovered_pane_wt_menu = None;
         if !self.sidebar_open {
             self.sidebar_open = true;
-            self.sidebar_anim_gen = self.sidebar_anim_gen.wrapping_add(1);
+            self.trigger_sidebar_anim();
             self.config.sidebar_open = true;
             let _ = self.config.save();
         }
@@ -2517,7 +2517,7 @@ impl WorkspaceView {
                     self.selected_session_id.clone(),
                     self.focused_block_id.clone(),
                 ) {
-                    self.zoom_anim_gen = self.zoom_anim_gen.wrapping_add(1);
+                    self.trigger_zoom_anim();
                     self.backend.send(HostCommand::ZoomBlock {
                         host_id: hid,
                         session_id: sid,

@@ -1222,8 +1222,18 @@ impl WorkspaceView {
                     ),
             );
 
+        let sidebar_anim_active = match self.sidebar_anim_until {
+            Some(until) if std::time::Instant::now() < until => {
+                self.sidebar_anim_gen > 0 && window_visible
+            }
+            Some(_) => {
+                self.sidebar_anim_until = None;
+                false
+            }
+            None => false,
+        };
         let wrap = div().h_full().overflow_hidden().child(inner);
-        if window_visible {
+        if sidebar_anim_active {
             wrap.with_animation(
                 anim_id,
                 Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),

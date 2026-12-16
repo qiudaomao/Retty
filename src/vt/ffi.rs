@@ -159,6 +159,11 @@ extern "C" {
     ) -> usize;
     pub fn retty_term_is_render_held(term: *mut c_void) -> bool;
     pub fn retty_term_is_kitty_transfer_active(term: *mut c_void) -> bool;
+    pub fn retty_term_take_clipboard_write(
+        term: *mut c_void,
+        out_ptr: *mut *const u8,
+        out_len: *mut usize,
+    ) -> bool;
     pub fn retty_term_render_hold_gen(term: *mut c_void) -> u64;
     pub fn retty_term_release_render_hold(term: *mut c_void);
     pub fn retty_term_select_word_viewport(

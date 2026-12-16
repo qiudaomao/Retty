@@ -153,6 +153,11 @@ typedef struct RettyTerm {
     GhosttyPointCoordinate sel_anchor_end;
     uint8_t* sel_text_buf;
     size_t sel_text_cap;
+
+    uint8_t* clipboard_buf;
+    size_t clipboard_len;
+    size_t clipboard_cap;
+    bool clipboard_pending;
 } RettyTerm;
 
 // Rust-supplied PNG decoder callback for Kitty Graphics Protocol (f=100).
@@ -262,6 +267,71 @@ static bool append_image_placement(RettyTerm* term, const RettyImagePlacement* p
 }
 
 static void capture_kitty_snapshots_from_render(RettyTerm* term);
+
+static bool is_text_plain_mime(GhosttyString mime) {
+    if (!mime.ptr || mime.len == 0) return true;
+    static const char kPrefix[] = "text/plain";
+    const size_t kPrefixLen = sizeof(kPrefix) - 1;
+    if (mime.len < kPrefixLen) return false;
+    for (size_t i = 0; i < kPrefixLen; i++) {
+        uint8_t c = mime.ptr[i];
+        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c - 'A' + 'a');
+        if (c != (uint8_t)kPrefix[i]) return false;
+    }
+    return mime.len == kPrefixLen || mime.ptr[kPrefixLen] == ';';
+}
+
+#define RETTY_MAX_CLIPBOARD_WRITE_BYTES (4u * 1024u * 1024u)
+
+static void on_clipboard_write(
+    GhosttyTerminal terminal,
+    void* userdata,
+    const GhosttyClipboardWrite* write
+) {
+    (void)terminal;
+    RettyTerm* term = (RettyTerm*)userdata;
+    if (!write) return;
+    GhosttyClipboardWriteReply rep = {
+        .size = sizeof(rep),
+        .result = GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS,
+        .remember = write->can_remember,
+    };
+    if (term && write->contents && write->contents_len > 0) {
+        const GhosttyClipboardContent* chosen = NULL;
+        for (size_t i = 0; i < write->contents_len; i++) {
+            const GhosttyClipboardContent* c = &write->contents[i];
+            if (is_text_plain_mime(c->mime)) {
+                chosen = c;
+                break;
+            }
+        }
+        if (chosen && chosen->data.ptr && chosen->data.len > 0) {
+            if (chosen->data.len <= RETTY_MAX_CLIPBOARD_WRITE_BYTES) {
+                if (chosen->data.len > term->clipboard_cap) {
+                    uint8_t* grown = (uint8_t*)realloc(term->clipboard_buf, chosen->data.len);
+                    if (grown) {
+                        term->clipboard_buf = grown;
+                        term->clipboard_cap = chosen->data.len;
+                    }
+                }
+                if (term->clipboard_buf && term->clipboard_cap >= chosen->data.len) {
+                    memcpy(term->clipboard_buf, chosen->data.ptr, chosen->data.len);
+                    term->clipboard_len = chosen->data.len;
+                    term->clipboard_pending = true;
+                } else {
+                    rep.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_IO_ERROR;
+                    rep.remember = false;
+                }
+            } else {
+                rep.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA;
+                rep.remember = false;
+            }
+        }
+    }
+    if (write->reply) {
+        write->reply(write, &rep);
+    }
+}
 
 static void on_render_hold(GhosttyTerminal terminal, void* userdata, bool held) {
     RettyTerm* term = (RettyTerm*)userdata;
@@ -402,6 +472,7 @@ static RettyTerm* wrap_terminal(GhosttyTerminal t, uint32_t scrollback_lines) {
     if (ghostty_render_state_image_iterator_new(NULL, &term->render_images) != GHOSTTY_SUCCESS) term->render_images = NULL;
     ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_USERDATA, term);
     ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, (const void*)on_render_hold);
+    ghostty_terminal_set(t, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, (const void*)on_clipboard_write);
     GhosttyTerminalModeConfig sync_cfg = {
         .mode = GHOSTTY_MODE_SYNC_OUTPUT,
         .value = false,
@@ -436,6 +507,7 @@ void retty_term_free(RettyTerm* term) {
     if (term->render) ghostty_render_state_free(term->render);
     if (term->search) ghostty_search_free(term->search);
     if (term->terminal) {
+        ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, NULL);
         ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, NULL);
         ghostty_terminal_set(term->terminal, GHOSTTY_TERMINAL_OPT_USERDATA, NULL);
         ghostty_terminal_free(term->terminal);
@@ -449,6 +521,7 @@ void retty_term_free(RettyTerm* term) {
     free(term->search_sel_buf);
     free(term->search_matches);
     free(term->sel_text_buf);
+    free(term->clipboard_buf);
     free(term);
 }
 
@@ -456,6 +529,18 @@ void retty_term_write(RettyTerm* term, const uint8_t* data, size_t len) {
     if (!term || !data || len == 0) return;
     scan_kitty_transfer(term, data, len);
     ghostty_terminal_vt_write(term->terminal, data, len);
+}
+
+bool retty_term_take_clipboard_write(
+    RettyTerm* term,
+    const uint8_t** out_ptr,
+    size_t* out_len
+) {
+    if (!term || !term->clipboard_pending) return false;
+    term->clipboard_pending = false;
+    if (out_ptr) *out_ptr = term->clipboard_buf;
+    if (out_len) *out_len = term->clipboard_len;
+    return true;
 }
 
 bool retty_term_is_kitty_transfer_active(RettyTerm* term) {
@@ -491,6 +576,8 @@ void retty_term_reset(RettyTerm* term) {
     term->kitty_scan_state = 0;
     term->kitty_cur_more = false;
     term->kitty_transfer_active = false;
+    term->clipboard_len = 0;
+    term->clipboard_pending = false;
     for (size_t i = 0; i < RETTY_MAX_KITTY_SNAPSHOTS; i++) {
         term->kitty_snaps[i].used = false;
     }
