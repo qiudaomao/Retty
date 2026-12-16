@@ -2,7 +2,7 @@
 ; Build via: scripts\build-windows-installer.ps1
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.4"
+  #define MyAppVersion "0.1.5"
 #endif
 #ifndef MyAppArch
   #define MyAppArch "x86_64"
