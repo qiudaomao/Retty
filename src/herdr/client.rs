@@ -466,8 +466,28 @@ impl HerdrClient {
 
     pub async fn kill_and_rm(&self, address: &str) -> Result<()> {
         let _ = self.call("terminal.kill", json!({ "terminal": address })).await;
-        let _ = self.call("terminal.rm", json!({ "terminal": address })).await;
+        // `terminal.kill` delivers SIGHUP asynchronously and `terminal.rm` only accepts finished
+        // terminals; retry briefly so the closed terminal is cleanly removed instead of lingering
+        // in `herdr-core` as a finished zombie.
+        for attempt in 0..6 {
+            match self.call("terminal.rm", json!({ "terminal": address })).await {
+                Ok(_) => break,
+                Err(err) => {
+                    let msg = err.to_string().to_ascii_lowercase();
+                    if msg.contains("not found") || msg.contains("no such") || msg.contains("unknown") {
+                        break;
+                    }
+                    if attempt < 5 {
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    pub async fn rm_finished(&self, address: &str) {
+        let _ = self.call("terminal.rm", json!({ "terminal": address })).await;
     }
 
     pub async fn attach_terminal(
