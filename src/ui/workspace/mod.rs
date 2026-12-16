@@ -856,6 +856,7 @@ impl Focusable for WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::glyphs::set_render_scale_factor(window.scale_factor());
         self.last_window_active = window.is_window_active();
         self.window_visible = window.is_visible();
         let needs_anim_clock = self.has_visible_working_animation(window);

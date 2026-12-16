@@ -46,7 +46,8 @@ pub struct DragGhostView {
 }
 
 impl Render for DragGhostView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::glyphs::set_render_scale_factor(window.scale_factor());
         let t = self.theme;
         div()
             .px(px(11.0))

@@ -1,8 +1,129 @@
 // Auto-synced from Chompy's RexGlyphs (CC0 / MIT / ISC; see assets/glyphs/GLYPH-LICENSES.txt).
 use gpui::{div, img, px, rgb, rgba, IntoElement, ParentElement, RenderImage, Styled};
+use image::imageops::FilterType;
 use smallvec::SmallVec;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+static RENDER_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+/// Record the active window's display scale factor (`window.scale_factor()`) so cached glyph
+/// bitmaps are pre-downscaled to exact physical pixels for 1x, 1.25x, 1.5x, 2x, etc.
+pub fn set_render_scale_factor(scale: f32) {
+    let clamped = if scale.is_finite() && (0.5..=8.0).contains(&scale) {
+        scale
+    } else {
+        1.0
+    };
+    RENDER_SCALE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Active display scale factor used when rasterizing/downscaling glyph bitmaps.
+pub fn render_scale_factor() -> f32 {
+    f32::from_bits(RENDER_SCALE_BITS.load(Ordering::Relaxed))
+}
+
+/// Pick a glyph's logical pixel size inside `container_px`.
+/// On low-DPI displays (`scale < 1.5`), snaps parity to match `container_px` so centering
+/// `(container_px - glyph_px) / 2` lands on an exact integer pixel with zero 0.5px blur.
+fn snap_glyph_px(container_px: f32, ratio: f32, scale: f32) -> f32 {
+    let mut g = (container_px * ratio).round().max(8.0);
+    if scale < 1.5 {
+        let c_int = container_px.round() as i32;
+        let g_int = g as i32;
+        if (c_int - g_int).rem_euclid(2) != 0 {
+            if g + 1.0 <= container_px - 2.0 {
+                g += 1.0;
+            } else if g > 8.0 {
+                g -= 1.0;
+            }
+        }
+    }
+    g
+}
+
+fn target_phys_px(logical_px: f32, scale: f32) -> u32 {
+    (logical_px * scale.max(1.0)).round().clamp(8.0, 256.0) as u32
+}
+
+/// Premultiplied-alpha Lanczos3 resize into GPUI BGRA pixel order, avoiding dark edge fringes
+/// and eliminating GPUI's un-mipmapped multi-x GPU bilinear undersampling.
+fn resize_colored_to_bgra(decoded: &image::RgbaImage, target_px: u32) -> Option<image::RgbaImage> {
+    let (w, h) = decoded.dimensions();
+    if target_px >= w && target_px >= h {
+        let mut pixels = decoded.as_raw().clone();
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        return image::RgbaImage::from_raw(w, h, pixels);
+    }
+    let mut premul = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for px in decoded.as_raw().chunks_exact(4) {
+        let a = px[3] as u32;
+        premul.push(((px[0] as u32 * a + 127) / 255) as u8);
+        premul.push(((px[1] as u32 * a + 127) / 255) as u8);
+        premul.push(((px[2] as u32 * a + 127) / 255) as u8);
+        premul.push(px[3]);
+    }
+    let premul_img = image::RgbaImage::from_raw(w, h, premul)?;
+    let resized = image::imageops::resize(&premul_img, target_px, target_px, FilterType::Lanczos3);
+    let mut pixels = resized.into_raw();
+    for px in pixels.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else {
+            let r = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            let g = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            let b = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[0] = b;
+            px[1] = g;
+            px[2] = r;
+        }
+    }
+    image::RgbaImage::from_raw(target_px, target_px, pixels)
+}
+
+/// Resize a monochrome template glyph's alpha mask with Lanczos3 and apply `tint_rgb` in BGRA order.
+/// At small 1x physical sizes (`<= 18px`), applies a gentle gamma lift so thin 1px strokes remain
+/// crisp and bright instead of fading to dim gray.
+fn resize_monochrome_to_bgra(
+    decoded: &image::RgbaImage,
+    target_px: u32,
+    tint_rgb: u32,
+) -> Option<image::RgbaImage> {
+    let (w, h) = decoded.dimensions();
+    let tr = ((tint_rgb >> 16) & 0xFF) as u8;
+    let tg = ((tint_rgb >> 8) & 0xFF) as u8;
+    let tb = (tint_rgb & 0xFF) as u8;
+
+    let (out_w, out_h, alpha_bytes): (u32, u32, Vec<u8>) = if target_px < w || target_px < h {
+        let alpha_raw: Vec<u8> = decoded.as_raw().chunks_exact(4).map(|px| px[3]).collect();
+        let alpha_img = image::GrayImage::from_raw(w, h, alpha_raw)?;
+        let resized = image::imageops::resize(&alpha_img, target_px, target_px, FilterType::Lanczos3);
+        (target_px, target_px, resized.into_raw())
+    } else {
+        (w, h, decoded.as_raw().chunks_exact(4).map(|px| px[3]).collect())
+    };
+
+    let boost_thin_strokes = out_w <= 18;
+    let mut pixels = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
+    for a in alpha_bytes {
+        let out_a = if boost_thin_strokes && a > 0 && a < 255 {
+            ((a as f32 / 255.0).powf(0.82) * 255.0).round().clamp(0.0, 255.0) as u8
+        } else {
+            a
+        };
+        pixels.push(tb);
+        pixels.push(tg);
+        pixels.push(tr);
+        pixels.push(out_a);
+    }
+    image::RgbaImage::from_raw(out_w, out_h, pixels)
+}
 
 #[derive(Clone, Copy)]
 pub struct GlyphSpec {
@@ -391,53 +512,55 @@ pub fn resolve_glyph_name(program: &str) -> Option<&'static str> {
     lookup_spec(aliased).map(|s| s.name)
 }
 
-fn cached_glyph_image(spec: GlyphSpec, tint_rgb: u32) -> Option<Arc<RenderImage>> {
-    static CACHE: OnceLock<Mutex<HashMap<(&'static str, u32), Arc<RenderImage>>>> = OnceLock::new();
+fn cached_glyph_image_at_size(
+    spec: GlyphSpec,
+    tint_rgb: u32,
+    target_px: u32,
+) -> Option<Arc<RenderImage>> {
+    static CACHE: OnceLock<Mutex<HashMap<(&'static str, u32, u32), Arc<RenderImage>>>> =
+        OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let tint_key = if spec.colored { 0xFFFF_FFFF } else { tint_rgb };
+    let size_key = target_px.clamp(8, 256);
     if let Ok(map) = cache.lock() {
-        if let Some(hit) = map.get(&(spec.name, tint_key)) {
+        if let Some(hit) = map.get(&(spec.name, tint_key, size_key)) {
             return Some(hit.clone());
         }
     }
-    let decoded = image::load_from_memory_with_format(spec.png, image::ImageFormat::Png).ok()?.to_rgba8();
-    let (w, h) = decoded.dimensions();
-    let mut pixels = decoded.into_raw();
-    let tr = ((tint_rgb >> 16) & 0xFF) as u32;
-    let tg = ((tint_rgb >> 8) & 0xFF) as u32;
-    let tb = (tint_rgb & 0xFF) as u32;
-    // Convert RGBA -> BGRA (GPUI RenderImage pixel order) and apply SrcIn tint for monochrome template glyphs
-    for px in pixels.chunks_exact_mut(4) {
-        let a = px[3];
-        if spec.colored {
-            px.swap(0, 2);
-        } else {
-            px[0] = tb as u8;
-            px[1] = tg as u8;
-            px[2] = tr as u8;
-            px[3] = a;
-        }
-    }
-    let buf = image::RgbaImage::from_raw(w, h, pixels)?;
+    let decoded = image::load_from_memory_with_format(spec.png, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let buf = if spec.colored {
+        resize_colored_to_bgra(&decoded, size_key)?
+    } else {
+        resize_monochrome_to_bgra(&decoded, size_key, tint_rgb)?
+    };
     let ri = Arc::new(RenderImage::new(SmallVec::from_elem(image::Frame::new(buf), 1)));
     if let Ok(mut map) = cache.lock() {
-        map.insert((spec.name, tint_key), ri.clone());
+        map.insert((spec.name, tint_key, size_key), ri.clone());
     }
     Some(ri)
 }
 
+fn cached_glyph_image(spec: GlyphSpec, tint_rgb: u32, logical_px: f32) -> Option<Arc<RenderImage>> {
+    let target_px = target_phys_px(logical_px, render_scale_factor());
+    cached_glyph_image_at_size(spec, tint_rgb, target_px)
+}
+
 /// Render a standalone monochrome template glyph (e.g. `"github"`) tinted to `tint_rgb`, without a card tile.
 pub fn rex_tinted_glyph(name: &str, size_px: f32, tint_rgb: u32) -> impl IntoElement {
+    let scale = render_scale_factor();
+    let snapped_size = if scale < 1.5 { size_px.round() } else { size_px };
     let mut wrap = div()
-        .w(px(size_px))
-        .h(px(size_px))
+        .w(px(snapped_size))
+        .h(px(snapped_size))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center();
     if let Some(spec) = lookup_spec(name) {
-        if let Some(ri) = cached_glyph_image(spec, tint_rgb) {
-            wrap = wrap.child(img(ri).w(px(size_px)).h(px(size_px)));
+        if let Some(ri) = cached_glyph_image(spec, tint_rgb, snapped_size) {
+            wrap = wrap.child(img(ri).w(px(snapped_size)).h(px(snapped_size)));
         }
     }
     wrap
@@ -450,6 +573,7 @@ pub fn rex_program_icon(
     plain_tile_bg: u32,
     plain_tile_fg: u32,
 ) -> impl IntoElement {
+    let scale = render_scale_factor();
     let resolved = resolve_glyph_name(program);
     let terminal_spec = lookup_spec("terminal").unwrap();
     let (spec, bg, fg) = match resolved.and_then(lookup_spec) {
@@ -460,18 +584,19 @@ pub fn rex_program_icon(
         ),
         None => (terminal_spec, plain_tile_bg, plain_tile_fg),
     };
-    let glyph_px = (size_px * 0.68).round();
-    let radius = (size_px * 0.27).max(3.5);
+    let tile_px = if scale < 1.5 { size_px.round() } else { size_px };
+    let glyph_px = snap_glyph_px(tile_px, 0.68, scale);
+    let radius = (tile_px * 0.27).max(3.5);
     let mut tile = div()
-        .w(px(size_px))
-        .h(px(size_px))
+        .w(px(tile_px))
+        .h(px(tile_px))
         .rounded(px(radius))
         .bg(rgb(bg))
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0();
-    if let Some(ri) = cached_glyph_image(spec, fg) {
+    if let Some(ri) = cached_glyph_image(spec, fg, glyph_px) {
         tile = tile.child(img(ri).w(px(glyph_px)).h(px(glyph_px)));
     }
     tile
@@ -487,6 +612,7 @@ pub fn rex_pane_corner_icon(
     plain_tile_fg: u32,
     status_badge_rgb: Option<u32>,
 ) -> impl IntoElement {
+    let scale = render_scale_factor();
     let resolved = resolve_glyph_name(program);
     let terminal_spec = lookup_spec("terminal").unwrap();
     let (spec, bg, fg) = match resolved.and_then(lookup_spec) {
@@ -497,19 +623,28 @@ pub fn rex_pane_corner_icon(
         ),
         None => (terminal_spec, plain_tile_bg, plain_tile_fg),
     };
-    let glyph_px = (size_px * 0.64).round();
-    let radius = (size_px * 0.27).clamp(5.0, 7.0);
-    let badge_outer = (size_px * 0.41).clamp(8.5, 10.5);
-    let badge_inner = (badge_outer - 3.2).max(5.2);
-    let badge_offset = -(badge_outer * 0.22);
+    let tile_px = if scale < 1.5 { size_px.round() } else { size_px };
+    let glyph_px = snap_glyph_px(tile_px, 0.64, scale);
+    let radius = (tile_px * 0.27).clamp(5.0, 7.0);
+    let (badge_outer, badge_inner, badge_offset) = if scale < 1.5 {
+        let outer = (tile_px * 0.41).clamp(8.0, 10.0).round();
+        let inner = (outer - 4.0).max(4.0);
+        let off = -(outer * 0.22).round();
+        (outer, inner, off)
+    } else {
+        let outer = (tile_px * 0.41).clamp(8.5, 10.5);
+        let inner = (outer - 3.2).max(5.2);
+        let off = -(outer * 0.22);
+        (outer, inner, off)
+    };
     let rim_border = if dark { 0xFFFFFF24 } else { 0x0000001A };
     let badge_ring_bg = if dark { 0x26282E } else { 0xFFFFFF };
     let badge_ring_border = if dark { 0xFFFFFF22 } else { 0x00000018 };
 
     let mut tile = div()
         .relative()
-        .w(px(size_px))
-        .h(px(size_px))
+        .w(px(tile_px))
+        .h(px(tile_px))
         .rounded(px(radius))
         .bg(rgb(bg))
         .border_1()
@@ -534,7 +669,7 @@ pub fn rex_pane_corner_icon(
         .items_center()
         .justify_center()
         .flex_shrink_0();
-    if let Some(ri) = cached_glyph_image(spec, fg) {
+    if let Some(ri) = cached_glyph_image(spec, fg, glyph_px) {
         tile = tile.child(img(ri).w(px(glyph_px)).h(px(glyph_px)));
     }
     if let Some(dot_rgb) = status_badge_rgb {
@@ -671,6 +806,7 @@ pub fn rex_session_card_icon(
     plain_tile_bg: u32,
     plain_tile_fg: u32,
 ) -> impl IntoElement {
+    let scale = render_scale_factor();
     let resolved = resolve_glyph_name(program);
     let terminal_spec = lookup_spec("terminal").unwrap();
     let (spec, bg, fg) = match resolved.and_then(lookup_spec) {
@@ -681,18 +817,20 @@ pub fn rex_session_card_icon(
         ),
         None => (terminal_spec, plain_tile_bg, plain_tile_fg),
     };
-    let glyph_px = (h_px * 0.72).round().max(8.0);
-    let radius = (h_px * 0.34).max(3.8);
+    let card_w = if scale < 1.5 { w_px.round() } else { w_px };
+    let card_h = if scale < 1.5 { h_px.round() } else { h_px };
+    let glyph_px = snap_glyph_px(card_h, 0.72, scale);
+    let radius = (card_h * 0.34).max(3.8);
     let mut tile = div()
-        .w(px(w_px))
-        .h(px(h_px))
+        .w(px(card_w))
+        .h(px(card_h))
         .rounded(px(radius))
         .bg(rgb(bg))
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0();
-    if let Some(ri) = cached_glyph_image(spec, fg) {
+    if let Some(ri) = cached_glyph_image(spec, fg, glyph_px) {
         tile = tile.child(img(ri).w(px(glyph_px)).h(px(glyph_px)));
     }
     tile
@@ -863,16 +1001,24 @@ pub fn rex_vertical_stacked_icons(
 ) -> impl IntoElement {
     const MAX_VERTICAL_STACK: usize = 3;
     let picked = select_session_stack_by_activity(candidates, MAX_VERTICAL_STACK);
+    let scale = render_scale_factor();
+    let low_dpi = scale < 1.5;
     // Rex card bezel: crisp white frame + soft hairline border on light theme, subtle elevated rim on dark.
     let bezel_bg = if dark { 0x353840 } else { 0xFFFFFF };
     let bezel_border = if dark { 0xFFFFFF24 } else { 0x00000022 };
     let badge_outer = 10.0f32;
-    let badge_inner = 6.8f32;
+    let badge_inner = if low_dpi { 6.0f32 } else { 6.8f32 };
 
     if picked.len() == 1 {
-        let card_w = (slot_w - 3.5).clamp(19.0, 24.5);
-        let card_h = (card_w * 0.72).round();
-        let pad = 0.65f32;
+        let (card_w, card_h, pad) = if low_dpi {
+            let cw = ((slot_w - 4.0).clamp(18.0, 24.0) / 2.0).round() * 2.0;
+            let ch = ((cw * 0.75) / 2.0).round() * 2.0;
+            (cw, ch, 1.0f32)
+        } else {
+            let cw = (slot_w - 3.5).clamp(19.0, 24.5);
+            let ch = (cw * 0.72).round();
+            (cw, ch, 0.65f32)
+        };
         let border = 1.0f32;
         let outer_w = card_w + (pad + border) * 2.0;
         let outer_h = card_h + (pad + border) * 2.0;
@@ -907,11 +1053,17 @@ pub fn rex_vertical_stacked_icons(
                     )),
             );
         if let Some(dot_rgb) = status_badge_rgb {
+            let badge_top = if low_dpi { -2.0 } else { -2.5 };
+            let badge_left = if low_dpi {
+                (front_left + outer_w - 8.0).round()
+            } else {
+                front_left + outer_w - 7.5
+            };
             wrap = wrap.child(
                 div()
                     .absolute()
-                    .top(px(-2.5))
-                    .left(px(front_left + outer_w - 7.5))
+                    .top(px(badge_top))
+                    .left(px(badge_left))
                     .w(px(badge_outer))
                     .h(px(badge_outer))
                     .rounded(px(999.0))
@@ -933,13 +1085,17 @@ pub fn rex_vertical_stacked_icons(
     }
 
     let count = picked.len();
-    let pad = 0.6f32;
     let border = 1.0f32;
-    let step_y = if count == 2 { 4.2f32 } else { 3.8f32 };
-    let front_w = (slot_w - (pad + border) * 2.0 - 0.5).clamp(19.0, 24.5);
-    let front_h = if count == 2 { 17.0f32 } else { 16.0f32 };
-    let taper_w = 2.6f32; // 1.3px inset per side for each card tucked behind
-    let taper_h = 1.4f32;
+    let (pad, step_y, front_w, front_h, taper_w, taper_h) = if low_dpi {
+        let fw = ((slot_w - 4.0).clamp(18.0, 24.0) / 2.0).round() * 2.0;
+        (1.0f32, 4.0f32, fw, 16.0f32, 2.0f32, 2.0f32)
+    } else {
+        let pad = 0.6f32;
+        let step_y = if count == 2 { 4.2f32 } else { 3.8f32 };
+        let fw = (slot_w - (pad + border) * 2.0 - 0.5).clamp(19.0, 24.5);
+        let fh = if count == 2 { 17.0f32 } else { 16.0f32 };
+        (pad, step_y, fw, fh, 2.6f32, 1.4f32)
+    };
     let front_outer_w = front_w + (pad + border) * 2.0;
     let front_outer_h = front_h + (pad + border) * 2.0;
     let front_top = (count - 1) as f32 * step_y;
@@ -958,7 +1114,11 @@ pub fn rex_vertical_stacked_icons(
         let outer_w = card_w + (pad + border) * 2.0;
         let outer_h = card_h + (pad + border) * 2.0;
         let top = (count - 1 - idx) as f32 * step_y;
-        let left = ((slot_w - outer_w) * 0.5).max(0.0);
+        let left = if low_dpi {
+            ((slot_w - outer_w) * 0.5).round().max(0.0)
+        } else {
+            ((slot_w - outer_w) * 0.5).max(0.0)
+        };
         let radius = (card_h * 0.34 + pad + border).max(4.8);
         stack = stack.child(
             div()
@@ -1053,22 +1213,26 @@ pub fn rex_stacked_icons(
         picked.push(String::new());
     }
 
-    let badge_outer = 8.5f32;
-    let badge_inner = 5.5f32;
+    let scale = render_scale_factor();
+    let low_dpi = scale < 1.5;
+    let tile_px = if low_dpi { size_px.round() } else { size_px };
+    let badge_outer = if low_dpi { 8.0f32 } else { 8.5f32 };
+    let badge_inner = if low_dpi { 6.0f32 } else { 5.5f32 };
 
     if picked.len() == 1 {
         let mut single = div()
             .relative()
-            .w(px(size_px))
-            .h(px(size_px))
+            .w(px(tile_px))
+            .h(px(tile_px))
             .flex_shrink_0()
-            .child(rex_program_icon(&picked[0], size_px, plain_tile_bg, plain_tile_fg));
+            .child(rex_program_icon(&picked[0], tile_px, plain_tile_bg, plain_tile_fg));
         if let Some(dot_rgb) = status_badge_rgb {
+            let badge_off = if low_dpi { -2.0 } else { -2.5 };
             single = single.child(
                 div()
                     .absolute()
-                    .top(px(-2.5))
-                    .right(px(-2.5))
+                    .top(px(badge_off))
+                    .right(px(badge_off))
                     .w(px(badge_outer))
                     .h(px(badge_outer))
                     .rounded(px(999.0))
@@ -1089,11 +1253,11 @@ pub fn rex_stacked_icons(
         return single;
     }
 
-    let step = (size_px * 0.34).round().max(5.0);
-    let ring = 0.75f32;
-    let outer = size_px + ring * 2.0;
+    let step = (tile_px * 0.34).round().max(5.0);
+    let ring = if low_dpi { 1.0f32 } else { 0.75f32 };
+    let outer = tile_px + ring * 2.0;
     let total_w = outer + step * (picked.len() - 1) as f32;
-    let radius = (size_px * 0.27 + ring).max(4.0);
+    let radius = (tile_px * 0.27 + ring).max(4.0);
 
     // Draw back-to-front so the primary (leftmost) icon sits cleanly on top
     let mut stack = div()
@@ -1115,7 +1279,7 @@ pub fn rex_stacked_icons(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(rex_program_icon(&picked[idx], size_px, plain_tile_bg, plain_tile_fg)),
+                .child(rex_program_icon(&picked[idx], tile_px, plain_tile_bg, plain_tile_fg)),
         );
     }
     if let Some(dot_rgb) = status_badge_rgb {
@@ -1146,41 +1310,43 @@ pub fn rex_stacked_icons(
 
 const RETTY_DINO_PNG: &[u8] = include_bytes!("../../assets/retty_dino.png");
 
-fn cached_retty_dino_image() -> Option<Arc<RenderImage>> {
-    static CACHE: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            let decoded =
-                image::load_from_memory_with_format(RETTY_DINO_PNG, image::ImageFormat::Png)
-                    .ok()?
-                    .to_rgba8();
-            let (w, h) = decoded.dimensions();
-            let mut pixels = decoded.into_raw();
-            // Convert RGBA -> BGRA for GPUI RenderImage while keeping full alpha transparency.
-            for px in pixels.chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
-            let buf = image::RgbaImage::from_raw(w, h, pixels)?;
-            Some(Arc::new(RenderImage::new(SmallVec::from_elem(
-                image::Frame::new(buf),
-                1,
-            ))))
-        })
-        .clone()
+fn cached_retty_dino_image(logical_px: f32) -> Option<Arc<RenderImage>> {
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<RenderImage>>>> = OnceLock::new();
+    let target_px = target_phys_px(logical_px, render_scale_factor());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(&target_px) {
+            return Some(hit.clone());
+        }
+    }
+    let decoded = image::load_from_memory_with_format(RETTY_DINO_PNG, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let buf = resize_colored_to_bgra(&decoded, target_px)?;
+    let ri = Arc::new(RenderImage::new(SmallVec::from_elem(
+        image::Frame::new(buf),
+        1,
+    )));
+    if let Ok(mut map) = cache.lock() {
+        map.insert(target_px, ri.clone());
+    }
+    Some(ri)
 }
 
 /// Render Retty's standalone transparent triceratops head mark (no background tile),
 /// displayed to the left of the sidebar toggle button on Windows and Linux.
 pub fn retty_dino_icon(size_px: f32) -> impl IntoElement {
+    let scale = render_scale_factor();
+    let snapped = if scale < 1.5 { size_px.round() } else { size_px };
     let mut wrap = div()
-        .w(px(size_px))
-        .h(px(size_px))
+        .w(px(snapped))
+        .h(px(snapped))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center();
-    if let Some(ri) = cached_retty_dino_image() {
-        wrap = wrap.child(img(ri).w(px(size_px)).h(px(size_px)));
+    if let Some(ri) = cached_retty_dino_image(snapped) {
+        wrap = wrap.child(img(ri).w(px(snapped)).h(px(snapped)));
     }
     wrap
 }
@@ -1191,7 +1357,18 @@ mod tests {
 
     #[test]
     fn resolves_and_decodes_major_agent_and_process_glyphs() {
-        assert!(cached_retty_dino_image().is_some());
+        set_render_scale_factor(1.0);
+        assert!(cached_retty_dino_image(20.0).is_some());
+        set_render_scale_factor(2.0);
+        assert!(cached_retty_dino_image(20.0).is_some());
+        assert_eq!(snap_glyph_px(24.0, 0.64, 1.0), 16.0);
+        assert_eq!(snap_glyph_px(20.0, 0.64, 1.0), 14.0);
+        assert_eq!(snap_glyph_px(19.0, 0.68, 1.0), 13.0);
+        assert_eq!(snap_glyph_px(18.0, 0.72, 1.0), 14.0);
+        assert_eq!(snap_glyph_px(16.0, 0.72, 1.0), 12.0);
+        assert_eq!(target_phys_px(13.0, 1.0), 13);
+        assert_eq!(target_phys_px(13.0, 2.0), 26);
+        assert_eq!(target_phys_px(16.0, 1.5), 24);
         assert_eq!(program_accent_color("claude", true, 0x3B82F6), 0xD97757);
         assert_eq!(program_accent_color("antigravity", false, 0x3B82F6), 0x3888F8);
         assert_eq!(program_accent_color("hermes", true, 0x3B82F6), 0x7460FF);
@@ -1290,7 +1467,11 @@ mod tests {
         assert_eq!(resolve_glyph_name("unknown-tool-xyz"), None);
         for name in ["claude", "antigravity", "opencode", "codex", "gemini", "hermes", "neovim", "node", "python", "cargo", "rust", "leaf", "ssh", "android", "tmux", "herdr", "zellij", "bash", "zsh", "fish", "nushell", "pwsh", "cmd", "terminal", "btop", "docker"] {
             let spec = lookup_spec(name).expect(name);
-            assert!(cached_glyph_image(spec, spec.card_fg.unwrap_or(0xFFFFFF)).is_some(), "failed to decode {name}");
+            for phys_px in [13u32, 26u32] {
+                let ri = cached_glyph_image_at_size(spec, spec.card_fg.unwrap_or(0xFFFFFF), phys_px)
+                    .unwrap_or_else(|| panic!("failed to decode {name} at {phys_px}px"));
+                assert_eq!(ri.size(0), gpui::size(gpui::DevicePixels(phys_px as i32), gpui::DevicePixels(phys_px as i32)));
+            }
         }
     }
 
