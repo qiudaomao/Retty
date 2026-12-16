@@ -200,6 +200,18 @@ impl HcTerminal {
         self.state == "live"
     }
 
+    /// True if this terminal belongs to a federated remote peer machine proxied through the
+    /// connected `herdr-core` daemon (addresses carry a `<machine>/` prefix, e.g. `gvpve/t1y`).
+    /// Retty connects to each host independently, so each host entry only owns its local terminals.
+    pub fn is_federated_remote(&self) -> bool {
+        self.address.contains('/')
+    }
+
+    /// True if this terminal is live AND owned directly by the connected `herdr-core` host.
+    pub fn is_local_live(&self) -> bool {
+        self.is_live() && !self.is_federated_remote()
+    }
+
     /// Last turn marked seen across Herdr clients via `labels["herdr.seen"]`, if set.
     pub fn herdr_seen_turn(&self) -> Option<u64> {
         self.labels

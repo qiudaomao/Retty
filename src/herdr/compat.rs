@@ -130,6 +130,16 @@ impl HerdrAppNode {
         }
         false
     }
+
+    fn has_federated_remote_terminals(&self) -> bool {
+        if let Some(addr) = self.terminal_addr() {
+            return addr.contains('/');
+        }
+        if let Some(children) = &self.children {
+            return children.iter().any(Self::has_federated_remote_terminals);
+        }
+        false
+    }
 }
 
 // ============================================================================
@@ -579,10 +589,14 @@ pub fn merge_herdr_docs(
     prev_layout: &HerdrHostLayout,
     live_terminals: &[HcTerminal],
 ) -> HerdrHostLayout {
-    let live_set: HashSet<&str> = live_terminals.iter().map(|t| t.address.as_str()).collect();
-    let term_by_addr: HashMap<&str, &HcTerminal> = live_terminals
+    let local_live: Vec<&HcTerminal> = live_terminals
         .iter()
-        .map(|t| (t.address.as_str(), t))
+        .filter(|t| !t.is_federated_remote())
+        .collect();
+    let live_set: HashSet<&str> = local_live.iter().map(|t| t.address.as_str()).collect();
+    let term_by_addr: HashMap<&str, &HcTerminal> = local_live
+        .iter()
+        .map(|t| (t.address.as_str(), *t))
         .collect();
 
     // Snapshot previous UI state (active tab, focused/zoomed pane, floating layers) so remote
@@ -858,7 +872,7 @@ pub fn merge_herdr_docs(
     }
 
     // 3. Official `herdr.space` (+ optional `herdr.tab`) label adoption on unclaimed live terminals
-    for term in live_terminals {
+    for &term in &local_live {
         if !unclaimed.contains(term.address.as_str()) {
             continue;
         }
@@ -998,8 +1012,9 @@ pub fn merge_herdr_docs(
 
     // 5. Fallback `"Default"` (`hc-default`) for any remaining truly unmapped live terminals
     //    (e.g. `hc run` from CLI) so nothing live is ever invisible in Retty.
-    let mut leftover: Vec<&HcTerminal> = live_terminals
+    let mut leftover: Vec<&HcTerminal> = local_live
         .iter()
+        .copied()
         .filter(|t| unclaimed.contains(t.address.as_str()))
         .collect();
     if !leftover.is_empty() {
@@ -1102,16 +1117,16 @@ pub fn apply_layout_to_herdr_app_doc(
 
     let mut out_spaces: Vec<HerdrAppSpace> = Vec::new();
 
-    // Preserve any existing space in `herdr-app` that has non-terminal/mod blocks and wasn't removed
+    // Preserve any existing space in `herdr-app` that has non-terminal/mod blocks or federated
+    // remote-machine terminals (e.g. `gvpve/t1y`) and wasn't explicitly removed.
     for prev_sp in &prev_doc.spaces {
         if ha_ids.contains(prev_sp.id.as_str()) || removed_session_ids.contains(&prev_sp.id) {
             continue;
         }
-        let has_non_term = prev_sp
-            .tabs
-            .iter()
-            .any(|t| t.root.has_non_terminal_blocks());
-        if has_non_term {
+        let preserve = prev_sp.tabs.iter().any(|t| {
+            t.root.has_non_terminal_blocks() || t.root.has_federated_remote_terminals()
+        });
+        if preserve {
             out_spaces.push(prev_sp.clone());
         }
     }
@@ -1622,5 +1637,63 @@ mod tests {
         assert_eq!(ids, vec!["space-empty", "space-b"]);
         assert_eq!(next.tabs.len(), 1);
         assert_eq!(next.tabs[0].workspace_id, "space-b");
+    }
+
+    #[test]
+    fn excludes_federated_remote_terminals_from_host_layout_while_preserving_herdr_app_doc() {
+        let local_t = mk_term("t1", "/Users/zfu/local", &[]);
+        let remote_t = mk_term("gvpve/t1y", "/local/mnt/workspace/zfu", &[("where", "Session 1 / 1")]);
+        assert!(local_t.is_local_live());
+        assert!(remote_t.is_live());
+        assert!(remote_t.is_federated_remote());
+        assert!(!remote_t.is_local_live());
+
+        // `herdr-app` doc on `mini` has a space referencing federated remote `gvpve/t1y`
+        let ha_doc: HerdrAppDoc = serde_json::from_value(json!({
+            "spaces": [
+                {
+                    "id": "sp-remote",
+                    "name": "GV Remote",
+                    "folder": "/local/mnt/workspace/zfu",
+                    "tabs": [{
+                        "id": "tb-remote",
+                        "name": "",
+                        "root": {
+                            "type": "row",
+                            "id": "tb-remote",
+                            "children": [{
+                                "type": "block",
+                                "id": "p-remote",
+                                "content": { "terminal": "gvpve/t1y" }
+                            }]
+                        }
+                    }]
+                }
+            ]
+        }))
+        .unwrap();
+
+        // Merging on `mini` must completely exclude `gvpve/t1y` from `mini`'s own sessions
+        let live_mixed = vec![local_t.clone(), remote_t];
+        let layout = merge_herdr_docs(None, Some(&ha_doc), &HerdrHostLayout::default(), &live_mixed);
+        let all_blocks: Vec<String> = layout
+            .sessions
+            .iter()
+            .flat_map(|s| s.windows.iter())
+            .flat_map(|w| w.layout.leaves().into_iter().map(|(b, _)| b))
+            .collect();
+        assert_eq!(all_blocks, vec!["t1"]);
+
+        // Writing `mini`'s local layout back to `herdr-app` must still preserve `Herdr.app`'s
+        // remote-machine space `sp-remote` untouched.
+        let mut live_map = HashMap::new();
+        live_map.insert(local_t.address.clone(), local_t);
+        let written = apply_layout_to_herdr_app_doc(
+            Some(&ha_doc),
+            &layout,
+            &live_map,
+            &HashSet::new(),
+        );
+        assert!(written.spaces.iter().any(|s| s.id == "sp-remote"));
     }
 }

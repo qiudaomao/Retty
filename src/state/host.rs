@@ -1874,7 +1874,7 @@ impl Backend {
                                     let mut map = runtime.terminals.lock().await;
                                     map.clear();
                                     for t in sub.terminals {
-                                        if t.is_live() {
+                                        if t.is_local_live() {
                                             map.insert(t.address.clone(), t);
                                         }
                                     }
@@ -2030,7 +2030,7 @@ impl Backend {
 
         let live_terms: Vec<HcTerminal> = {
             let map = runtime.terminals.lock().await;
-            let mut list: Vec<HcTerminal> = map.values().filter(|t| t.is_live()).cloned().collect();
+            let mut list: Vec<HcTerminal> = map.values().filter(|t| t.is_local_live()).cloned().collect();
             list.sort_by(|a, b| sort_herdr_addr(&a.address, &b.address));
             list
         };
@@ -2150,7 +2150,7 @@ impl Backend {
         if updated {
             let live_terms: Vec<HcTerminal> = {
                 let map = runtime.terminals.lock().await;
-                let mut list: Vec<HcTerminal> = map.values().filter(|t| t.is_live()).cloned().collect();
+                let mut list: Vec<HcTerminal> = map.values().filter(|t| t.is_local_live()).cloned().collect();
                 list.sort_by(|a, b| sort_herdr_addr(&a.address, &b.address));
                 list
             };
@@ -2354,7 +2354,7 @@ impl Backend {
                     let mut map = runtime.terminals.lock().await;
                     map.clear();
                     for t in terminals {
-                        if t.is_live() {
+                        if t.is_local_live() {
                             map.insert(t.address.clone(), t);
                         }
                     }
@@ -2401,7 +2401,7 @@ impl Backend {
                 match event_type.as_str() {
                     "created" => {
                         if let Ok(t) = serde_json::from_value::<HcTerminal>(data) {
-                            if t.is_live() {
+                            if t.is_local_live() {
                                 map.insert(t.address.clone(), t);
                                 if runtime.doc_supported.load(std::sync::atomic::Ordering::Relaxed)
                                     && runtime
@@ -2541,9 +2541,11 @@ impl Backend {
                     "restarted" => {
                         if let Some(addr) = terminal {
                             if let Ok(t) = serde_json::from_value::<HcTerminal>(data) {
-                                map.insert(addr, t);
-                                dirty = true;
-                                layout_changed = true;
+                                if t.is_local_live() {
+                                    map.insert(addr, t);
+                                    dirty = true;
+                                    layout_changed = true;
+                                }
                             }
                         }
                     }
@@ -2620,7 +2622,7 @@ impl Backend {
     ) {
         let terms_snapshot: Vec<HcTerminal> = {
             let map = runtime.terminals.lock().await;
-            let mut list: Vec<HcTerminal> = map.values().filter(|t| t.is_live()).cloned().collect();
+            let mut list: Vec<HcTerminal> = map.values().filter(|t| t.is_local_live()).cloned().collect();
             list.sort_by(|a, b| sort_herdr_addr(&a.address, &b.address));
             list
         };
