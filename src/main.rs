@@ -1,20 +1,14 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
-mod config;
-mod discovery;
-mod git;
-mod herdr;
-mod image_preview;
+pub(crate) use retty_core::{
+    config, discovery, git, herdr, image_preview, rex, shells, ssh, state, vt,
+};
+
 mod menu;
 mod notify;
 mod onboarding;
-mod rex;
-mod shells;
-mod ssh;
-mod state;
 mod ui;
 mod updater;
-mod vt;
 mod window_state;
 
 use crate::config::AppConfig;

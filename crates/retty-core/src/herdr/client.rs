@@ -431,7 +431,7 @@ impl HerdrClient {
         cwd: Option<&str>,
         cols: u16,
         rows: u16,
-        display: Option<crate::ui::theme::TerminalThemeSpec>,
+        display: Option<crate::theme::TerminalThemeSpec>,
     ) -> Result<HcTerminal> {
         self.run_shell_with_argv(cwd, &[], cols, rows, display).await
     }
@@ -442,7 +442,7 @@ impl HerdrClient {
         argv: &[String],
         cols: u16,
         rows: u16,
-        display: Option<crate::ui::theme::TerminalThemeSpec>,
+        display: Option<crate::theme::TerminalThemeSpec>,
     ) -> Result<HcTerminal> {
         let mut params = json!({
             "size": { "cols": cols.max(10), "rows": rows.max(4) },
@@ -496,7 +496,7 @@ impl HerdrClient {
         cols: u16,
         rows: u16,
         history: usize,
-        display: Option<crate::ui::theme::TerminalThemeSpec>,
+        display: Option<crate::theme::TerminalThemeSpec>,
     ) -> Result<AttachedHerdrTerminal> {
         let mut params = json!({
             "terminal": address,
@@ -548,7 +548,7 @@ impl HerdrClient {
             .send(Frame::resize(channel, cols.max(2), rows.max(2)));
     }
 
-    pub fn send_facts(&self, channel: u32, theme: crate::ui::theme::TerminalThemeSpec) {
+    pub fn send_facts(&self, channel: u32, theme: crate::theme::TerminalThemeSpec) {
         let payload = serde_json::to_vec(&json!({
             "fg": theme.fg_hex(),
             "bg": theme.bg_hex(),
@@ -869,10 +869,24 @@ async fn open_local_herdr() -> Result<BoxedHerdrIo> {
     }))
 }
 
+const REMOTE_HERDR_CONNECT_CMD: &str =
+    "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
+     if command -v hc >/dev/null 2>&1; then exec hc connect; \
+     elif command -v herdr-core >/dev/null 2>&1; then exec herdr-core connect; \
+     else echo 'herdr-core/hc not found on remote PATH' >&2; exit 127; fi";
+
 async fn open_ssh_herdr(
     ssh_target_raw: &str,
 ) -> Result<(BoxedHerdrIo, Option<tokio::process::ChildStderr>)> {
-    let (ssh_target, jump_host) = crate::config::split_ssh_authority_and_jump(ssh_target_raw);
+    #[cfg(feature = "mobile-ssh")]
+    {
+        let stream = crate::ssh_russh::exec_stream(ssh_target_raw, REMOTE_HERDR_CONNECT_CMD).await?;
+        return Ok((Box::pin(stream), None));
+    }
+
+    #[cfg(not(feature = "mobile-ssh"))]
+    {
+        let (ssh_target, jump_host) = crate::config::split_ssh_authority_and_jump(ssh_target_raw);
     let (user, host, port) = parse_ssh_target(ssh_target)?;
     let mut cmd = Command::new("ssh");
     cmd.arg("-T")
@@ -917,12 +931,7 @@ async fn open_ssh_herdr(
         Some(u) => format!("{u}@{host}"),
         None => host,
     };
-    cmd.arg(&dest).arg(
-        "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
-         if command -v hc >/dev/null 2>&1; then exec hc connect; \
-         elif command -v herdr-core >/dev/null 2>&1; then exec herdr-core connect; \
-         else echo 'herdr-core/hc not found on remote PATH' >&2; exit 127; fi",
-    );
+    cmd.arg(&dest).arg(REMOTE_HERDR_CONNECT_CMD);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -950,8 +959,10 @@ async fn open_ssh_herdr(
         }),
         stderr,
     ))
+    }
 }
 
+#[cfg(not(feature = "mobile-ssh"))]
 fn parse_ssh_target(raw: &str) -> Result<(Option<String>, String, Option<u16>)> {
     let trimmed = raw.trim().trim_end_matches('/');
     let (user, hostport) = match trimmed.split_once('@') {
@@ -1028,7 +1039,7 @@ mod tests {
             .expect("attach terminal");
         client.send_facts(
             attached.channel,
-            crate::ui::theme::Theme::REX_LIGHT.terminal_spec(),
+            crate::theme::Theme::REX_LIGHT.terminal_spec(),
         );
         client.send_resize(attached.channel, 100, 30);
         // Wait briefly for Windows PowerShell/ConPTY prompt initialization if needed
@@ -1148,8 +1159,8 @@ mod tests {
 
         // Shell enables DEC mode 2031 and prints the unsolicited CSI ? 997 color-scheme report it receives!
         let cmd = r#"stty -echo raw; printf '\033[?2031hREADY\r\n'; dd bs=32 count=1 2>/dev/null | cat -v; printf '\r\nEND\r\n'; exit 0"#;
-        let dark = crate::ui::theme::Theme::REX_DARK.terminal_spec();
-        let light = crate::ui::theme::Theme::GITHUB_LIGHT.terminal_spec();
+        let dark = crate::theme::Theme::REX_DARK.terminal_spec();
+        let light = crate::theme::Theme::GITHUB_LIGHT.terminal_spec();
         let created = client
             .call(
                 "terminal.run",

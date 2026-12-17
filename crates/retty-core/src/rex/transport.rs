@@ -240,11 +240,22 @@ const REMOTE_DIAL_STDIO_CMD: &str = concat!(
     "echo \"rex was not found on this machine\" >&2; exit 127'"
 );
 
-/// Connect to a remote Rex server over SSH using the platform's OpenSSH client (`ssh` on macOS/Linux,
-/// `ssh.exe` on Windows), which automatically honors `~/.ssh/config`, `ssh-agent`, ProxyJump (`-J`), and
-/// Tailscale SSH. On Unix, uses `ControlMaster=auto` so every tab/pane shares a single SSH connection.
+/// Connect to a remote Rex server over SSH.
+/// On mobile (`mobile-ssh` feature), uses in-process `russh`; on desktop, uses OpenSSH (`ssh`).
 async fn connect_ssh_ws(ssh_authority_raw: &str, path: &str, subprotocol: &str) -> Result<RexWebSocket> {
-    let (ssh_authority, jump_host) = crate::config::split_ssh_authority_and_jump(ssh_authority_raw);
+    #[cfg(feature = "mobile-ssh")]
+    {
+        let stream = crate::ssh_russh::exec_stream(ssh_authority_raw, REMOTE_DIAL_STDIO_CMD).await?;
+        let req = ws_request(&format!("ws://127.0.0.1:7297{path}"), "127.0.0.1:7297", subprotocol)?;
+        let (ws, _) = tokio_tungstenite::client_async_with_config(req, stream, Some(unlimited_ws_config()))
+            .await
+            .map_err(|err| anyhow!("SSH ssh://{ssh_authority_raw}: {err}"))?;
+        return Ok(Box::pin(ws));
+    }
+
+    #[cfg(not(feature = "mobile-ssh"))]
+    {
+        let (ssh_authority, jump_host) = crate::config::split_ssh_authority_and_jump(ssh_authority_raw);
     let target = format!("ssh://{ssh_authority}");
     let mut cmd = Command::new("ssh");
     cmd.args([
@@ -312,6 +323,7 @@ async fn connect_ssh_ws(ssh_authority_raw: &str, path: &str, subprotocol: &str) 
                 Err(anyhow!("SSH {target}: {err}"))
             }
         }
+    }
     }
 }
 

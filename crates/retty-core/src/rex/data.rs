@@ -412,6 +412,7 @@ impl LiveTerminalState {
     }
 
     pub fn set_status(&self, st: StreamStatus) {
+        log::info!("Rex stream status -> {:?}", st);
         if let Ok(mut s) = self.status.lock() {
             *s = st;
         }

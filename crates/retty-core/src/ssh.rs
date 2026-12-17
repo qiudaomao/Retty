@@ -86,7 +86,47 @@ pub fn set_host_auth(cfg: &HostConfig) {
     set_host_auth_raw(&transport_url, if auth.has_any_password() { Some(auth) } else { None });
 }
 
-/// Clear any stored in-memory SSH credentials for a transport URL.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostSshKey {
+    pub private_key_pem: String,
+    pub passphrase: Option<String>,
+}
+
+fn key_store() -> &'static Mutex<HashMap<String, HostSshKey>> {
+    static STORE: OnceLock<Mutex<HashMap<String, HostSshKey>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Register or clear an in-memory SSH private key (PEM / OpenSSH format) for a host transport URL.
+/// Keys are kept strictly in memory and never serialized to plaintext config files.
+pub fn set_host_private_key(transport_url: &str, key: Option<HostSshKey>) {
+    let Some(canonical) = canonical_ssh_key(transport_url) else {
+        return;
+    };
+    if let Ok(mut map) = key_store().lock() {
+        match key.filter(|k| !k.private_key_pem.trim().is_empty()) {
+            Some(k) => {
+                map.insert(canonical, k);
+            }
+            None => {
+                map.remove(&canonical);
+            }
+        }
+    }
+}
+
+/// Look up an in-memory SSH private key for a raw `ssh_authority` (with optional `?jump=...`).
+pub fn lookup_host_private_key(ssh_authority_raw: &str) -> Option<HostSshKey> {
+    let key = canonical_ssh_key(ssh_authority_raw)?;
+    let map = key_store().lock().ok()?;
+    if let Some(k) = map.get(&key) {
+        return Some(k.clone());
+    }
+    let (auth_part, _) = crate::config::split_ssh_authority_and_jump(&key);
+    map.get(auth_part).cloned()
+}
+
+/// Clear any stored in-memory SSH password/jump credentials for a transport URL.
 pub fn clear_host_auth(transport_url: &str) {
     set_host_auth_raw(transport_url, None);
 }

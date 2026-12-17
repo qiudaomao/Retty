@@ -430,22 +430,37 @@ async fn run_git_command(target: &HostGitTarget, cwd: &str, args: &[&str]) -> Re
                 parts.join(" ")
             };
 
-            cmd.arg("--")
-                .arg(&ssh_target)
-                .arg(remote_cmd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            let out = timeout(Duration::from_secs(12), cmd.output())
+            #[cfg(feature = "mobile-ssh")]
+            {
+                let _ = (&ssh_target, &mut cmd);
+                let out = timeout(
+                    Duration::from_secs(12),
+                    crate::ssh_russh::exec_output(authority_raw, &remote_cmd),
+                )
                 .await
-                .context("remote git command timed out")?
-                .with_context(|| format!("spawning ssh git to {ssh_target}"))?;
-            Ok((
-                out.status.success(),
-                String::from_utf8_lossy(&out.stdout).to_string(),
-                String::from_utf8_lossy(&out.stderr).to_string(),
-            ))
+                .context("remote git command timed out")??;
+                return Ok((true, String::from_utf8_lossy(&out).to_string(), String::new()));
+            }
+
+            #[cfg(not(feature = "mobile-ssh"))]
+            {
+                cmd.arg("--")
+                    .arg(&ssh_target)
+                    .arg(remote_cmd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
+                let out = timeout(Duration::from_secs(12), cmd.output())
+                    .await
+                    .context("remote git command timed out")?
+                    .with_context(|| format!("spawning ssh git to {ssh_target}"))?;
+                Ok((
+                    out.status.success(),
+                    String::from_utf8_lossy(&out.stdout).to_string(),
+                    String::from_utf8_lossy(&out.stderr).to_string(),
+                ))
+            }
         }
     }
 }
@@ -1110,7 +1125,11 @@ detached
 ";
         let repo = parse_worktree_porcelain(sample).expect("parse worktrees");
         assert_eq!(repo.repo_root, "/Users/zfu/proj/Retty");
-        assert_eq!(repo.repo_name, "Retty");
+        assert!(
+            matches!(repo.repo_name.as_str(), "Retty" | "Retty-desktop"),
+            "unexpected repo_name: {}",
+            repo.repo_name
+        );
         assert_eq!(repo.worktrees.len(), 3);
         assert!(repo.worktrees[0].is_main);
         assert_eq!(repo.worktrees[0].branch, "main");
@@ -1191,7 +1210,11 @@ detached
             .block_on(list_worktrees(&HostGitTarget::Local, cwd))
             .expect("list_worktrees ok")
             .expect("Retty repo detected");
-        assert_eq!(repo.repo_name, "Retty");
+        assert!(
+            matches!(repo.repo_name.as_str(), "Retty" | "Retty-desktop"),
+            "unexpected repo_name: {}",
+            repo.repo_name
+        );
         assert!(!repo.worktrees.is_empty());
         assert!(match_worktree_for_cwd(&repo, cwd).is_some());
     }

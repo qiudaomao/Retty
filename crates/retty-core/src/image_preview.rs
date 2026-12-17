@@ -7,15 +7,19 @@
 
 use crate::herdr::client::HerdrClient;
 use anyhow::{anyhow, Context as _, Result};
+#[cfg(feature = "gpui")]
 use gpui::RenderImage;
+#[cfg(feature = "gpui")]
 use smallvec::SmallVec;
 use std::path::PathBuf;
 use std::process::Stdio;
+#[cfg(feature = "gpui")]
 use std::sync::Arc;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 
 pub const MAX_PREVIEW_BYTES: usize = 25 * 1024 * 1024; // 25 MiB
+#[cfg(feature = "gpui")]
 const MAX_TEXTURE_DIM: u32 = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +31,7 @@ pub enum ImagePreviewSource {
     },
 }
 
+#[cfg(feature = "gpui")]
 #[derive(Clone)]
 pub struct DecodedImagePreview {
     pub image: Arc<RenderImage>,
@@ -169,6 +174,7 @@ pub fn format_byte_size(bytes: usize) -> String {
 }
 
 /// Decode raw image bytes into a GPU-ready BGRA8 `RenderImage` (downscaling if larger than 4096px).
+#[cfg(feature = "gpui")]
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImagePreview> {
     if bytes.is_empty() {
         return Err(anyhow!("Image file is empty"));
@@ -396,6 +402,89 @@ pub async fn fetch_remote_image_via_herdr(
 }
 
 /// Read an image file from a remote SSH Rex host (reusing SSH mux & askpass/jump config).
+#[cfg(feature = "mobile-ssh")]
+pub async fn fetch_remote_image_via_ssh(
+    ssh_target_raw: &str,
+    resolved_path: &str,
+) -> Result<Vec<u8>> {
+    let max_b64_bytes = (MAX_PREVIEW_BYTES * 4) / 3 + 1024 * 1024;
+    if looks_like_windows_path(resolved_path) {
+        let encoded = encode_ps_utf16le_base64(&windows_read_b64_ps_script(resolved_path));
+        let cmd = format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}");
+        let (code, stdout, stderr) = timeout(
+            Duration::from_secs(20),
+            crate::ssh_russh::exec_output_with_status(ssh_target_raw, &cmd, max_b64_bytes),
+        )
+        .await
+        .map_err(|_| anyhow!("Timed out reading remote image over SSH"))??;
+        return match code {
+            Some(0) | None if !stdout.is_empty() => decode_base64_output(&stdout),
+            Some(2) => Err(anyhow!("Remote file not found: {resolved_path}")),
+            Some(3) => Err(anyhow!("Remote image exceeds 25 MB preview limit")),
+            _ => {
+                let err_txt = String::from_utf8_lossy(&stderr).trim().to_string();
+                Err(anyhow!(
+                    "{}",
+                    if err_txt.is_empty() {
+                        format!("SSH image read failed (exit {code:?})")
+                    } else {
+                        err_txt
+                    }
+                ))
+            }
+        };
+    }
+
+    let quoted = single_quote_posix(resolved_path);
+    let unix_cmd = format!(
+        "p={quoted}; case \"$p\" in \"~/\"*) p=\"$HOME/${{p#\\~/}}\" ;; esac; \
+         [ -f \"$p\" ] || exit 2; \
+         sz=$(wc -c < \"$p\" | tr -d ' '); [ \"$sz\" -le {MAX_PREVIEW_BYTES} ] || exit 3; \
+         cat -- \"$p\""
+    );
+    let (code, stdout, stderr) = timeout(
+        Duration::from_secs(20),
+        crate::ssh_russh::exec_output_with_status(ssh_target_raw, &unix_cmd, MAX_PREVIEW_BYTES),
+    )
+    .await
+    .map_err(|_| anyhow!("Timed out reading remote image over SSH"))??;
+    match code {
+        Some(0) => {
+            if stdout.len() > MAX_PREVIEW_BYTES {
+                return Err(anyhow!("Remote image exceeds 25 MB preview limit"));
+            }
+            Ok(stdout)
+        }
+        Some(2) => Err(anyhow!("Remote file not found: {resolved_path}")),
+        Some(3) => Err(anyhow!("Remote image exceeds 25 MB preview limit")),
+        _ => {
+            // Fallback for Windows OpenSSH target with a relative path
+            let encoded = encode_ps_utf16le_base64(&windows_read_b64_ps_script(resolved_path));
+            let wcmd =
+                format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}");
+            if let Ok(Ok((Some(0), wout, _))) = timeout(
+                Duration::from_secs(20),
+                crate::ssh_russh::exec_output_with_status(ssh_target_raw, &wcmd, max_b64_bytes),
+            )
+            .await
+            {
+                return decode_base64_output(&wout);
+            }
+            let err_txt = String::from_utf8_lossy(&stderr).trim().to_string();
+            Err(anyhow!(
+                "{}",
+                if err_txt.is_empty() {
+                    format!("SSH image read failed (exit {code:?})")
+                } else {
+                    err_txt
+                }
+            ))
+        }
+    }
+}
+
+/// Read an image file from a remote SSH Rex host (reusing SSH mux & askpass/jump config).
+#[cfg(not(feature = "mobile-ssh"))]
 pub async fn fetch_remote_image_via_ssh(
     ssh_target_raw: &str,
     resolved_path: &str,
@@ -541,6 +630,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "gpui")]
     #[test]
     fn decodes_png_bytes_to_render_image() {
         let img = image::RgbaImage::from_pixel(2, 3, image::Rgba([255, 0, 128, 255]));

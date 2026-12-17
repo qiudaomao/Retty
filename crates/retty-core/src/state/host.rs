@@ -28,7 +28,7 @@ use crate::shells::{
     probe_local_shells, probe_remote_shells_via_herdr, probe_remote_shells_via_rex_http,
     probe_remote_shells_via_ssh, HostShellCatalog, ShellProfile,
 };
-use crate::ui::theme::TerminalThemeSpec;
+use crate::theme::TerminalThemeSpec;
 use crate::rex::protocol::{
     status_rank, AttachResult, BootstrapResult, ClientListResult, ClientRecord, ProcessResult,
     ProgramStatus, ProgramStatusList, PwdResult, RemoteHostList, SessionList, SessionSummary,
@@ -912,7 +912,7 @@ impl Backend {
         self.default_theme
             .read()
             .map(|t| *t)
-            .unwrap_or_else(|_| crate::ui::theme::Theme::REX_DARK.terminal_spec())
+            .unwrap_or_else(|_| crate::theme::Theme::REX_DARK.terminal_spec())
     }
 
     pub fn send(&self, cmd: HostCommand) {
@@ -2938,10 +2938,14 @@ impl Backend {
                     if let Some(old_url) = prev_transport_url {
                         crate::ssh::clear_host_auth(&old_url);
                         crate::ssh::clear_ssh_control_sockets(&old_url);
+                        #[cfg(feature = "mobile-ssh")]
+                        crate::ssh_russh::clear_pooled_session(&old_url).await;
                     }
                     crate::ssh::set_host_auth(&config);
                     if needs_reconnect {
                         crate::ssh::clear_ssh_control_sockets(&config.transport_url());
+                        #[cfg(feature = "mobile-ssh")]
+                        crate::ssh_russh::clear_pooled_session(&config.transport_url()).await;
                         if let Some(rh) = self.running_hosts.lock().await.remove(&config.id) {
                             let _ = rh.cancel.send(true);
                         }
@@ -6037,7 +6041,7 @@ mod tests {
             ..AppConfig::default()
         };
 
-        let backend = Backend::start(cfg, crate::ui::theme::Theme::REX_DARK.terminal_spec());
+        let backend = Backend::start(cfg, crate::theme::Theme::REX_DARK.terminal_spec());
 
         // 1. Wait for host to come online and populate existing local herdr-core terminals
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -6251,7 +6255,7 @@ mod tests {
             hosts,
             ..AppConfig::default()
         };
-        let backend = Backend::start(cfg, crate::ui::theme::Theme::REX_DARK.terminal_spec());
+        let backend = Backend::start(cfg, crate::theme::Theme::REX_DARK.terminal_spec());
 
         // Wait for local Rex (and local herdr-core if installed) to come online
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);

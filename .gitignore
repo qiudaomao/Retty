@@ -1,2 +1,5 @@
 /target/
 .DS_Store
+/native/android-*/
+/native/ios-*/
+/dist/

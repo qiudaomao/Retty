@@ -1,0 +1,50 @@
+[package]
+name = "retty-core"
+version = "0.1.7"
+edition = "2021"
+license = "Apache-2.0"
+description = "Shared GPUI-free core engine for Retty (libghostty-vt, Rex, herdr-core, SSH, and workspace state)"
+
+[features]
+default = []
+gpui = ["dep:gpui"]
+mobile-ssh = ["dep:russh"]
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+base64 = "0.22"
+dirs = "6"
+futures-util = "0.3"
+http = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "ico", "bmp", "tiff"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smallvec = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "process", "sync", "time", "macros"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+gpui = { version = "0.3.0", optional = true }
+russh = { version = "0.66", optional = true, default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+
+[build-dependencies]
+cc = "1"

@@ -973,6 +973,7 @@ impl Shortcut {
         caps
     }
 
+    #[cfg(feature = "gpui")]
     pub fn matches_keystroke(&self, ks: &gpui::Keystroke) -> bool {
         let raw_k = ks.key.to_ascii_lowercase();
         // On macOS, GPUI collapses Shift+symbol keystrokes into the shifted symbol with
@@ -995,6 +996,7 @@ impl Shortcut {
     }
 
     /// Build a recordable shortcut from a GPUI keystroke (requires at least one modifier or F-key).
+    #[cfg(feature = "gpui")]
     pub fn from_keystroke(ks: &gpui::Keystroke) -> Option<Self> {
         let raw_key = ks.key.to_ascii_lowercase();
         if matches!(
@@ -1023,6 +1025,7 @@ impl Shortcut {
 }
 
 /// Map a shifted US-QWERTY symbol produced by GPUI on macOS back to its base key.
+#[cfg(feature = "gpui")]
 fn unshifted_symbol(key: &str) -> Option<&'static str> {
     match key {
         "{" => Some("["),
@@ -1140,6 +1143,7 @@ impl AppConfig {
         self.keybindings.insert(action.id().to_string(), Vec::new());
     }
 
+    #[cfg(feature = "gpui")]
     pub fn match_action(&self, ks: &gpui::Keystroke) -> Option<AppAction> {
         AppAction::ALL.iter().copied().find(|&action| {
             self.shortcuts_for(action)
@@ -1169,7 +1173,7 @@ impl AppConfig {
                 }
                 // Migrate legacy single `theme` field into separate light_theme / dark_theme
                 if let Some(legacy) = cfg.theme.take() {
-                    let th = crate::ui::theme::Theme::by_name(&legacy);
+                    let th = crate::theme::Theme::by_name(&legacy);
                     if th.dark {
                         cfg.dark_theme = th.id.to_string();
                     } else {
@@ -1539,18 +1543,19 @@ mod tests {
         assert_eq!(cfg.transport_url(), "ssh://ml@10.0.1.5?jump=ops@bastion");
 
         // Separate light & dark themes resolve cleanly across appearance modes
-        let t_light = crate::ui::theme::Theme::resolve("auto", "github-light", "tokyo-night", false);
-        let t_dark = crate::ui::theme::Theme::resolve("auto", "github-light", "tokyo-night", true);
+        let t_light = crate::theme::Theme::resolve("auto", "github-light", "tokyo-night", false);
+        let t_dark = crate::theme::Theme::resolve("auto", "github-light", "tokyo-night", true);
         assert_eq!(t_light.id, "github-light");
         assert!(!t_light.dark);
         assert_eq!(t_dark.id, "tokyo-night");
         assert!(t_dark.dark);
         assert_eq!(
-            crate::ui::theme::Theme::resolve("light", "catppuccin-latte", "gruvbox-dark", true).id,
+            crate::theme::Theme::resolve("light", "catppuccin-latte", "gruvbox-dark", true).id,
             "catppuccin-latte"
         );
     }
 
+    #[cfg(feature = "gpui")]
     #[test]
     fn matches_macos_shifted_brackets_and_action_menu_shortcuts() {
         let cfg = AppConfig::default();
