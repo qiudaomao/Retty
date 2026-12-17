@@ -687,11 +687,34 @@ fn apply_staged_update(staging_dir: &Path, work_dir: &Path, current_exe: &Path) 
         String::new()
     };
 
+    let mut icon_refresh = String::new();
+    for (fname, size_dir) in [
+        ("icon-512.png", "512x512"),
+        ("icon-256.png", "256x256"),
+        ("icon-128.png", "128x128"),
+    ] {
+        if let Some(icon_src) = find_entry_named(staging_dir, fname, false) {
+            icon_refresh.push_str(&format!(
+                "mkdir -p \"${{XDG_DATA_HOME:-$HOME/.local/share}}/icons/hicolor/{size_dir}/apps\" && \
+                 cp -f {src} \"${{XDG_DATA_HOME:-$HOME/.local/share}}/icons/hicolor/{size_dir}/apps/com.retty.app.png\" 2>/dev/null || true\n",
+                src = sh_quote(&icon_src.to_string_lossy()),
+            ));
+        }
+    }
+    if !icon_refresh.is_empty() {
+        icon_refresh.push_str(
+            "HICOLOR=\"${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor\"\n\
+             [ -f \"$HICOLOR/index.theme\" ] || ([ -f /usr/share/icons/hicolor/index.theme ] && cp -f /usr/share/icons/hicolor/index.theme \"$HICOLOR/index.theme\" 2>/dev/null || true)\n\
+             for c in gtk-update-icon-cache gtk-update-icon-cache-3.0 gtk4-update-icon-cache; do command -v \"$c\" >/dev/null 2>&1 && \"$c\" -f -t \"$HICOLOR\" 2>/dev/null && break; done || true\n",
+        );
+    }
+
     let script = format!(
         "PID={pid}\n\
          while kill -0 \"$PID\" 2>/dev/null; do sleep 0.15; done\n\
          cp -f {src} {dst}.new && chmod 755 {dst}.new && mv -f {dst}.new {dst}\n\
          {so_line}\
+         {icon_refresh}\
          nohup {dst} >/dev/null 2>&1 </dev/null &\n\
          rm -rf {work}\n",
         src = sh_quote(&src_bin.to_string_lossy()),

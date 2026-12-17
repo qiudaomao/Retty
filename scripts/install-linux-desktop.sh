@@ -1,9 +1,29 @@
 #!/bin/bash
-# Install Retty binary, icon, and XDG desktop entry for the current Linux user.
+# Install Retty binary, icons, and XDG desktop entry for the current Linux user.
+# Works both from a git checkout (./scripts/install-linux-desktop.sh) and from
+# an extracted GitHub release tarball (./install.sh).
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BIN_SRC="${1:-$ROOT/target/release/Retty}"
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -f "$SCRIPT_DIR/Retty" ] || [ -f "$SCRIPT_DIR/assets/icon-512.png" ]; then
+  ROOT="$SCRIPT_DIR"
+else
+  ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+fi
+
+if [ -n "${1:-}" ]; then
+  BIN_SRC="$1"
+elif [ -f "$ROOT/Retty" ]; then
+  BIN_SRC="$ROOT/Retty"
+else
+  BIN_SRC="$ROOT/target/release/Retty"
+fi
+
+if [ ! -f "$BIN_SRC" ]; then
+  echo "ERROR: Retty binary not found at $BIN_SRC" >&2
+  exit 1
+fi
+
 BIN_DIR="$HOME/.local/bin"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 HICOLOR_DIR="$DATA_HOME/icons/hicolor"
@@ -17,6 +37,7 @@ fi
 
 resize_icon() {
   local src="$1" size="$2" dst="$3"
+  [ -f "$src" ] || return 1
   if command -v magick >/dev/null 2>&1; then
     magick "$src" -resize "${size}x${size}" "$dst"
   elif command -v convert >/dev/null 2>&1; then
@@ -28,26 +49,38 @@ resize_icon() {
   fi
 }
 
+ICON_SRC_FULL=""
+if [ -f "$ROOT/assets/icon.png" ]; then
+  ICON_SRC_FULL="$ROOT/assets/icon.png"
+elif [ -f "$ROOT/assets/icon-512.png" ]; then
+  ICON_SRC_FULL="$ROOT/assets/icon-512.png"
+fi
+
 # Install a properly sized 512x512 icon into hicolor/512x512/apps (never a mismatched 1024x1024 PNG).
 if [ -f "$ROOT/assets/icon-512.png" ]; then
   mkdir -p "$HICOLOR_DIR/512x512/apps"
   install -m 644 "$ROOT/assets/icon-512.png" "$HICOLOR_DIR/512x512/apps/com.retty.app.png"
-elif mkdir -p "$HICOLOR_DIR/512x512/apps" && resize_icon "$ROOT/assets/icon.png" 512 "$HICOLOR_DIR/512x512/apps/com.retty.app.png"; then
+elif [ -n "$ICON_SRC_FULL" ] && mkdir -p "$HICOLOR_DIR/512x512/apps" && resize_icon "$ICON_SRC_FULL" 512 "$HICOLOR_DIR/512x512/apps/com.retty.app.png"; then
   chmod 644 "$HICOLOR_DIR/512x512/apps/com.retty.app.png"
-else
+elif [ -f "$ROOT/assets/icon.png" ]; then
   # Fallback to matching 1024x1024 directory if no pre-sized icon or resizer is available.
   mkdir -p "$HICOLOR_DIR/1024x1024/apps"
   install -m 644 "$ROOT/assets/icon.png" "$HICOLOR_DIR/1024x1024/apps/com.retty.app.png"
 fi
 
-# Also populate smaller hicolor sizes when an image resizer is available.
+# Also populate smaller hicolor sizes from pre-bundled icons or via an available image resizer.
 for size in 256 128; do
-  mkdir -p "$HICOLOR_DIR/${size}x${size}/apps"
-  if resize_icon "$ROOT/assets/icon.png" "$size" "$HICOLOR_DIR/${size}x${size}/apps/com.retty.app.png" 2>/dev/null; then
-    chmod 644 "$HICOLOR_DIR/${size}x${size}/apps/com.retty.app.png"
-  else
-    rmdir "$HICOLOR_DIR/${size}x${size}/apps" 2>/dev/null || true
-    rmdir "$HICOLOR_DIR/${size}x${size}" 2>/dev/null || true
+  if [ -f "$ROOT/assets/icon-${size}.png" ]; then
+    mkdir -p "$HICOLOR_DIR/${size}x${size}/apps"
+    install -m 644 "$ROOT/assets/icon-${size}.png" "$HICOLOR_DIR/${size}x${size}/apps/com.retty.app.png"
+  elif [ -n "$ICON_SRC_FULL" ]; then
+    mkdir -p "$HICOLOR_DIR/${size}x${size}/apps"
+    if resize_icon "$ICON_SRC_FULL" "$size" "$HICOLOR_DIR/${size}x${size}/apps/com.retty.app.png" 2>/dev/null; then
+      chmod 644 "$HICOLOR_DIR/${size}x${size}/apps/com.retty.app.png"
+    else
+      rmdir "$HICOLOR_DIR/${size}x${size}/apps" 2>/dev/null || true
+      rmdir "$HICOLOR_DIR/${size}x${size}" 2>/dev/null || true
+    fi
   fi
 done
 

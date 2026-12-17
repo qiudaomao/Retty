@@ -101,7 +101,8 @@ jobs:
             libx11-dev libx11-xcb-dev libwayland-dev \
             libfontconfig1-dev libfreetype6-dev \
             libssl-dev libvulkan-dev libasound2-dev \
-            libsqlite3-dev libdbus-1-dev
+            libsqlite3-dev libdbus-1-dev \
+            python3-pil
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-11-03
@@ -114,19 +115,91 @@ jobs:
         run: ./scripts/build-libghostty-linux.sh
       - name: Build release binary
         run: cargo build --release
-      - name: Package Retty-linux-x86_64.tar.gz
+      - name: Package Retty-linux-x86_64.tar.gz & .deb
         run: |
-          mkdir -p dist/stage
+          VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          mkdir -p dist/stage/assets
           cp target/release/Retty dist/stage/Retty
           chmod 755 dist/stage/Retty
           if [ -f target/release/libghostty_vt.so ]; then
             cp target/release/libghostty_vt.so dist/stage/libghostty_vt.so
           fi
+          cp scripts/install-linux-desktop.sh dist/stage/install.sh
+          chmod 755 dist/stage/install.sh
+          cp assets/icon-512.png dist/stage/assets/icon-512.png
+          python3 -c '
+          from PIL import Image
+          im = Image.open("assets/icon.png")
+          for sz in (256, 128):
+              im.resize((sz, sz), Image.LANCZOS).save(f"dist/stage/assets/icon-{sz}.png")
+          '
           tar -czf dist/Retty-linux-x86_64.tar.gz -C dist/stage .
+
+          # Build Debian/Ubuntu .deb package with desktop entry, hicolor icons, and icon cache hooks
+          DEB_ROOT="dist/deb"
+          rm -rf "$DEB_ROOT"
+          mkdir -p \
+            "$DEB_ROOT/DEBIAN" \
+            "$DEB_ROOT/usr/bin" \
+            "$DEB_ROOT/usr/share/applications" \
+            "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps" \
+            "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" \
+            "$DEB_ROOT/usr/share/icons/hicolor/128x128/apps"
+
+          install -m 755 target/release/Retty "$DEB_ROOT/usr/bin/Retty"
+          if [ -f target/release/libghostty_vt.so ]; then
+            mkdir -p "$DEB_ROOT/usr/lib"
+            install -m 755 target/release/libghostty_vt.so "$DEB_ROOT/usr/lib/libghostty_vt.so"
+          fi
+          install -m 644 dist/stage/assets/icon-512.png "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/com.retty.app.png"
+          install -m 644 dist/stage/assets/icon-256.png "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/com.retty.app.png"
+          install -m 644 dist/stage/assets/icon-128.png "$DEB_ROOT/usr/share/icons/hicolor/128x128/apps/com.retty.app.png"
+
+          cat > "$DEB_ROOT/usr/share/applications/com.retty.app.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Retty
+          Comment=Cross-platform GPUI + libghostty-vt Rex & herdr-core terminal client
+          Exec=/usr/bin/Retty
+          Icon=com.retty.app
+          Terminal=false
+          Categories=System;TerminalEmulator;Development;
+          StartupWMClass=com.retty.app
+          DESKTOP
+          chmod 644 "$DEB_ROOT/usr/share/applications/com.retty.app.desktop"
+
+          cat > "$DEB_ROOT/DEBIAN/control" <<CONTROL
+          Package: retty
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Retty <https://github.com/qiudaomao/Retty>
+          Description: Cross-platform GPUI + libghostty-vt Rex & herdr-core terminal client
+          CONTROL
+
+          cat > "$DEB_ROOT/DEBIAN/postinst" <<'POSTINST'
+          #!/bin/sh
+          set -e
+          for c in gtk-update-icon-cache gtk-update-icon-cache-3.0 gtk4-update-icon-cache; do
+            if command -v "$c" >/dev/null 2>&1; then
+              "$c" -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+              break
+            fi
+          done
+          update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+          POSTINST
+          chmod 755 "$DEB_ROOT/DEBIAN/postinst"
+          cp "$DEB_ROOT/DEBIAN/postinst" "$DEB_ROOT/DEBIAN/postrm"
+          chmod 755 "$DEB_ROOT/DEBIAN/postrm"
+
+          dpkg-deb --root-owner-group --build "$DEB_ROOT" dist/Retty-linux-x86_64.deb
       - uses: actions/upload-artifact@v4
         with:
           name: Retty-linux-x86_64
-          path: dist/Retty-linux-x86_64.tar.gz
+          path: |
+            dist/Retty-linux-x86_64.tar.gz
+            dist/Retty-linux-x86_64.deb
 
   publish-release:
     if: github.ref == 'refs/heads/release'
@@ -166,4 +239,5 @@ jobs:
             artifacts/Retty-windows-x86_64.zip
             artifacts/Retty-windows-x86_64-setup.exe
             artifacts/Retty-linux-x86_64.tar.gz
+            artifacts/Retty-linux-x86_64.deb
             artifacts/SHA256SUMS.txt

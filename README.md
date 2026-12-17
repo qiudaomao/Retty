@@ -105,6 +105,20 @@ To build a Windows installer (`dist\Retty-windows-x86_64-setup.exe`, requires In
 
 ### Linux (Wayland & X11)
 
+**Prebuilt Release (`.deb` or `.tar.gz`):**
+
+- **Debian / Ubuntu / Pop!_OS / Mint:** download `Retty-linux-x86_64.deb` from [Releases](https://github.com/qiudaomao/Retty/releases) and install:
+  ```sh
+  sudo apt install ./Retty-linux-x86_64.deb
+  ```
+- **Other Linux distros:** extract `Retty-linux-x86_64.tar.gz` and run the bundled installer (installs `~/.local/bin/Retty`, `hicolor` icons, `.desktop` entry, and refreshes icon caches):
+  ```sh
+  mkdir -p /tmp/retty && tar -xzf Retty-linux-x86_64.tar.gz -C /tmp/retty
+  /tmp/retty/install.sh
+  ```
+
+**Build from source:**
+
 Build `libghostty_vt.a` with Zig via `scripts/build-libghostty-linux.sh`, then build and install the binary + desktop entry:
 
 ```sh
