@@ -665,6 +665,7 @@ pub struct Backend {
     discovering: Arc<RwLock<bool>>,
     git_probes: Arc<std::sync::Mutex<HashMap<(String, String), GitProbeEntry>>>,
     last_worktree_op: Arc<std::sync::Mutex<Option<WorktreeOpResult>>>,
+    pub rex_fs: Arc<crate::rex::fs::RexFsPool>,
 }
 
 impl Backend {
@@ -702,6 +703,7 @@ impl Backend {
             discovering: Arc::new(RwLock::new(false)),
             git_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             last_worktree_op: Arc::new(std::sync::Mutex::new(None)),
+            rex_fs: Arc::new(crate::rex::fs::RexFsPool::new()),
         });
 
         // Register SSH credentials (target + multi-hop jump passwords) in memory and start host loops
@@ -1114,14 +1116,44 @@ impl Backend {
                                 .ok_or_else(|| anyhow::anyhow!("herdr-core host is offline"))?;
                             crate::image_preview::fetch_remote_image_via_herdr(&client, &resolved)
                                 .await?
+                        } else if let Some((base_url, sid, bid, true)) = b.rex_fs_anchor(&host_id) {
+                            let (_, _, data) = b
+                                .rex_fs
+                                .download_file(
+                                    &host_id,
+                                    &base_url,
+                                    &sid,
+                                    &bid,
+                                    &resolved,
+                                    25 * 1024 * 1024,
+                                    false,
+                                    None,
+                                )
+                                .await?;
+                            data
                         } else if let Some(ssh_target) =
                             snap.config.transport_url().strip_prefix("ssh://")
                         {
                             crate::image_preview::fetch_remote_image_via_ssh(ssh_target, &resolved)
                                 .await?
+                        } else if let Some((base_url, sid, bid, _)) = b.rex_fs_anchor(&host_id) {
+                            let (_, _, data) = b
+                                .rex_fs
+                                .download_file(
+                                    &host_id,
+                                    &base_url,
+                                    &sid,
+                                    &bid,
+                                    &resolved,
+                                    25 * 1024 * 1024,
+                                    false,
+                                    None,
+                                )
+                                .await?;
+                            data
                         } else {
                             return Err(anyhow::anyhow!(
-                                "Remote file preview requires SSH or herdr-core transport"
+                                "Remote file preview requires SSH, Rex WebSocket, or herdr-core transport"
                             ));
                         };
                         Ok((bytes, resolved))
@@ -1132,6 +1164,35 @@ impl Backend {
             let _ = tx.send(res).await;
         });
         rx
+    }
+
+    /// Returns `(base_url, session_id, block_id, is_direct_ws)` for an online Rex host so
+    /// callers can invoke Rex API rev-13 `list_dir` / `download_begin` over WebSocket.
+    /// `is_direct_ws` is true for `ws://`, `wss://`, `http://`, and `https://` (e.g. Tailscale).
+    pub fn rex_fs_anchor(&self, host_id: &str) -> Option<(String, String, String, bool)> {
+        let snap = self
+            .snapshots()
+            .into_iter()
+            .find(|h| h.config.id == host_id)?;
+        if snap.config.backend != HostBackend::Rex {
+            return None;
+        }
+        let base_url = if !snap.active_url.trim().is_empty() {
+            snap.active_url.clone()
+        } else {
+            snap.config.transport_url()
+        };
+        let is_direct_ws = base_url.starts_with("ws://")
+            || base_url.starts_with("wss://")
+            || base_url.starts_with("http://")
+            || base_url.starts_with("https://");
+        let (sid, bid) = snap
+            .blocks
+            .iter()
+            .find(|(_, m)| !m.session_id.is_empty() && !m.exited)
+            .or_else(|| snap.blocks.iter().find(|(_, m)| !m.session_id.is_empty()))
+            .map(|(bid, m)| (m.session_id.clone(), bid.clone()))?;
+        Some((base_url, sid, bid, is_direct_ws))
     }
 
     /// Returns true if `host_id` refers to the local machine (`local://` or `unix://`).

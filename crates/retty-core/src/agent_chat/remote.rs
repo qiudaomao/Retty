@@ -52,8 +52,9 @@ impl TranscriptTailCache {
 ///
 /// Transport dispatch:
 /// - **Local desktop (macOS / Windows / Linux):** Pure-Rust `std::fs` scan (zero shell or Python dependency).
+/// - **Direct Rex WebSocket (`ws://` / `wss://` / `http(s)://`, e.g. Tailscale):** Native Rex rev-13 `list_dir` + `download_begin` (zero SSH).
 /// - **Remote Windows (`RemoteOs::Windows`):** PowerShell `-EncodedCommand` over SSH / `herdr-core`.
-/// - **Remote POSIX (Linux / macOS):** `sh` + `python3`/`python` over SSH / `herdr-core`.
+/// - **Remote POSIX (Linux / macOS):** `sh` + `python3`/`python` over SSH / `herdr-core` (with Rex WebSocket fallback).
 pub async fn discover_host_sessions(
     backend: &Arc<Backend>,
     host_id: &str,
@@ -83,10 +84,26 @@ pub async fn discover_host_sessions(
         .map_err(|e| anyhow!("Local session discovery task failed: {e}"))?;
     }
 
+    // Direct WebSocket / Tailscale Rex host (ws://, wss://, http://, https://) -> zero SSH!
+    if let Some((base_url, sid, bid, true)) = backend.rex_fs_anchor(host_id) {
+        return discover_rex_ws_sessions(
+            &backend.rex_fs,
+            host_id,
+            &base_url,
+            &sid,
+            &bid,
+            cwd,
+            agent_hint,
+            pane_title,
+            screen_fingerprints,
+        )
+        .await;
+    }
+
     let is_windows_remote = backend.host_remote_os(host_id) == crate::shells::RemoteOs::Windows
         || cwd.is_some_and(looks_like_windows_path);
     if is_windows_remote {
-        return discover_remote_windows_sessions(
+        let win_res = discover_remote_windows_sessions(
             backend,
             host_id,
             cwd,
@@ -95,6 +112,27 @@ pub async fn discover_host_sessions(
             screen_fingerprints,
         )
         .await;
+        return match win_res {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
+                    discover_rex_ws_sessions(
+                        &backend.rex_fs,
+                        host_id,
+                        &base_url,
+                        &sid,
+                        &bid,
+                        cwd,
+                        agent_hint,
+                        pane_title,
+                        screen_fingerprints,
+                    )
+                    .await
+                } else {
+                    Err(err)
+                }
+            }
+        };
     }
 
     let cwd_arg = cwd.unwrap_or("");
@@ -104,7 +142,7 @@ pub async fn discover_host_sessions(
     };
     let title_arg = pane_title.unwrap_or("");
     let fp_json = serde_json::to_string(screen_fingerprints).unwrap_or_else(|_| "[]".to_string());
-    let (code, stdout) = backend
+    let shell_res = backend
         .exec_host_shell(
             host_id,
             DISCOVER_SESSIONS_SH,
@@ -112,8 +150,42 @@ pub async fn discover_host_sessions(
             12,
             512 * 1024,
         )
-        .await?;
+        .await;
+    let (code, stdout) = match shell_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
+                return discover_rex_ws_sessions(
+                    &backend.rex_fs,
+                    host_id,
+                    &base_url,
+                    &sid,
+                    &bid,
+                    cwd,
+                    agent_hint,
+                    pane_title,
+                    screen_fingerprints,
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
     if code != 0 && stdout.is_empty() {
+        if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
+            return discover_rex_ws_sessions(
+                &backend.rex_fs,
+                host_id,
+                &base_url,
+                &sid,
+                &bid,
+                cwd,
+                agent_hint,
+                pane_title,
+                screen_fingerprints,
+            )
+            .await;
+        }
         return Err(anyhow!("Session discovery failed on host (exit {code})"));
     }
     let text = String::from_utf8_lossy(&stdout);
@@ -182,10 +254,22 @@ pub async fn fetch_transcript_snapshot(
 
         if let Some(res) = local_result {
             res
+        } else if let Some((base_url, sid, bid, true)) = backend.rex_fs_anchor(host_id) {
+            tail_rex_ws_file(
+                &backend.rex_fs,
+                host_id,
+                &base_url,
+                &sid,
+                &bid,
+                session_path,
+                prev_offset,
+                MAX_INITIAL_BYTES,
+            )
+            .await?
         } else if backend.host_remote_os(host_id) == crate::shells::RemoteOs::Windows
             || looks_like_windows_path(session_path)
         {
-            tail_remote_windows_file(
+            match tail_remote_windows_file(
                 backend,
                 host_id,
                 session_path,
@@ -193,13 +277,33 @@ pub async fn fetch_transcript_snapshot(
                 MAX_INITIAL_BYTES,
                 MAX_CHUNK_BYTES,
             )
-            .await?
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
+                        tail_rex_ws_file(
+                            &backend.rex_fs,
+                            host_id,
+                            &base_url,
+                            &sid,
+                            &bid,
+                            session_path,
+                            prev_offset,
+                            MAX_INITIAL_BYTES,
+                        )
+                        .await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
         } else {
             let offset_str = prev_offset.to_string();
             let max_init_str = MAX_INITIAL_BYTES.to_string();
             let max_chunk_str = MAX_CHUNK_BYTES.to_string();
 
-            let (code, stdout) = backend
+            let shell_res = backend
                 .exec_host_shell(
                     host_id,
                     TAIL_TRANSCRIPT_SH,
@@ -207,25 +311,47 @@ pub async fn fetch_transcript_snapshot(
                     12,
                     MAX_CHUNK_BYTES * 2,
                 )
-                .await?;
-            if code != 0 {
-                return Err(anyhow!(
-                    "Transcript read failed (exit {code}) for {session_path}"
-                ));
+                .await;
+            match shell_res {
+                Ok((0, stdout)) => {
+                    let resp: TailResponse = serde_json::from_slice(&stdout)
+                        .context("Failed to decode transcript tail response")?;
+
+                    let chunk = if resp.data_b64.is_empty() {
+                        String::new()
+                    } else {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(resp.data_b64.trim())
+                            .context("Failed to decode base64 transcript chunk")?;
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    };
+                    (resp.file_bytes, resp.reset, chunk)
+                }
+                other => {
+                    if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
+                        tail_rex_ws_file(
+                            &backend.rex_fs,
+                            host_id,
+                            &base_url,
+                            &sid,
+                            &bid,
+                            session_path,
+                            prev_offset,
+                            MAX_INITIAL_BYTES,
+                        )
+                        .await?
+                    } else {
+                        match other {
+                            Ok((code, _)) => {
+                                return Err(anyhow!(
+                                    "Transcript read failed (exit {code}) for {session_path}"
+                                ));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
             }
-
-            let resp: TailResponse = serde_json::from_slice(&stdout)
-                .context("Failed to decode transcript tail response")?;
-
-            let chunk = if resp.data_b64.is_empty() {
-                String::new()
-            } else {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(resp.data_b64.trim())
-                    .context("Failed to decode base64 transcript chunk")?;
-                String::from_utf8_lossy(&bytes).into_owned()
-            };
-            (resp.file_bytes, resp.reset, chunk)
         }
     };
 
@@ -1469,6 +1595,676 @@ ConvertTo-Json @{{ file_bytes = $newOffset; reset = $reset; data_b64 = $b64 }} -
     Ok((resp.file_bytes, resp.reset, chunk))
 }
 
+// ============================================================================
+// Native Rex WebSocket Discovery & Tailing (`ws://` / `wss://` / Tailscale)
+// ============================================================================
+
+fn encode_claude_project_slug(cwd: &str) -> String {
+    cwd.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn parse_iso_timestamp_ms(s: &str) -> Option<u64> {
+    // Parse basic RFC3339 prefix `YYYY-MM-DDTHH:MM:SS` -> rough monotonic epoch ms for sorting
+    let bytes = s.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let y: u64 = s.get(0..4)?.parse().ok()?;
+    let mo: u64 = s.get(5..7)?.parse().ok()?;
+    let d: u64 = s.get(8..10)?.parse().ok()?;
+    let h: u64 = s.get(11..13)?.parse().ok()?;
+    let mi: u64 = s.get(14..16)?.parse().ok()?;
+    let sec: u64 = s.get(17..19)?.parse().ok()?;
+    let days = (y.saturating_sub(1970)) * 365 + mo * 30 + d;
+    Some((((days * 24 + h) * 60 + mi) * 60 + sec) * 1000)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn discover_rex_ws_sessions(
+    fs: &crate::rex::fs::RexFsPool,
+    host_id: &str,
+    base_url: &str,
+    session_id: &str,
+    block_id: &str,
+    cwd: Option<&str>,
+    agent_hint: AgentKind,
+    pane_title: Option<&str>,
+    screen_fingerprints: &[String],
+) -> Result<Vec<AgentSessionCandidate>> {
+    use crate::rex::fs::join_rex_path;
+
+    let target_cwd = cwd.unwrap_or("").trim();
+    let title_low = pane_title.unwrap_or("").trim().to_ascii_lowercase();
+    let fps_low: Vec<String> = screen_fingerprints
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.chars().count() >= 6)
+        .take(10)
+        .collect();
+
+    struct Scored {
+        cand: AgentSessionCandidate,
+        cwd_rank: i32,
+        score: i64,
+        tail_lower: String,
+    }
+    let mut found: Vec<Scored> = Vec::new();
+
+    let want_claude = matches!(agent_hint, AgentKind::Claude | AgentKind::Unknown);
+    let want_codex = matches!(agent_hint, AgentKind::Codex | AgentKind::Unknown);
+    let want_agy = matches!(agent_hint, AgentKind::Agy | AgentKind::Unknown);
+
+    // 1. Claude Code: ~/.claude/projects/*/*.jsonl
+    if want_claude {
+        if let Ok(proj_res) = fs
+            .list_dir(host_id, base_url, session_id, block_id, "~/.claude/projects", false, None)
+            .await
+        {
+            if proj_res.status == "ok" {
+                let target_slug = if target_cwd.is_empty() {
+                    String::new()
+                } else {
+                    encode_claude_project_slug(target_cwd).to_ascii_lowercase()
+                };
+                let mut proj_dirs: Vec<String> = proj_res
+                    .entries
+                    .into_iter()
+                    .filter(|e| !e.file && !e.name.starts_with('.'))
+                    .map(|e| e.name)
+                    .collect();
+                proj_dirs.sort_by_key(|name| {
+                    let nl = name.to_ascii_lowercase();
+                    if !target_slug.is_empty() && nl == target_slug {
+                        0
+                    } else if !target_slug.is_empty() && (nl.contains(&target_slug) || target_slug.contains(&nl)) {
+                        1
+                    } else {
+                        2
+                    }
+                });
+                let base_proj = if proj_res.path.is_empty() {
+                    "~/.claude/projects".to_string()
+                } else {
+                    proj_res.path
+                };
+                for dname in proj_dirs.into_iter().take(6) {
+                    let pdir = join_rex_path(&base_proj, &dname);
+                    if let Ok(files_res) = fs
+                        .list_dir(host_id, base_url, session_id, block_id, &pdir, true, None)
+                        .await
+                    {
+                        if files_res.status != "ok" {
+                            continue;
+                        }
+                        let dir_abs = if files_res.path.is_empty() {
+                            pdir
+                        } else {
+                            files_res.path
+                        };
+                        let jsonl_files: Vec<_> = files_res
+                            .entries
+                            .into_iter()
+                            .filter(|e| e.file && e.name.ends_with(".jsonl"))
+                            .take(10)
+                            .collect();
+                        for ent in jsonl_files {
+                            let fpath = join_rex_path(&dir_abs, &ent.name);
+                            let Ok((size, truncated, tail_bytes)) = fs
+                                .download_file(
+                                    host_id,
+                                    base_url,
+                                    session_id,
+                                    block_id,
+                                    &fpath,
+                                    96 * 1024,
+                                    true,
+                                    None,
+                                )
+                                .await
+                            else {
+                                continue;
+                            };
+                            if size == 0 {
+                                continue;
+                            }
+                            let text = String::from_utf8_lossy(&tail_bytes);
+                            let mut cand_cwd: Option<String> = None;
+                            let mut title = String::new();
+                            let mut mod_ms = 0u64;
+                            let mut decoded_parts = Vec::new();
+                            for line in text.lines() {
+                                let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                                    continue;
+                                };
+                                if let Some(ts) = v.get("timestamp").and_then(|x| x.as_str()).and_then(parse_iso_timestamp_ms) {
+                                    mod_ms = mod_ms.max(ts);
+                                }
+                                if cand_cwd.is_none() {
+                                    if let Some(c) = v.get("cwd").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                        cand_cwd = Some(c.to_string());
+                                    }
+                                }
+                                if v.get("type").and_then(|x| x.as_str()) == Some("ai-title") {
+                                    if let Some(t) = v.get("aiTitle").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                                        title = first_line_clean(t, 64);
+                                    }
+                                } else if title.is_empty() && v.get("type").and_then(|x| x.as_str()) == Some("user") {
+                                    if let Some(s) = v.pointer("/message/content").and_then(|x| x.as_str()) {
+                                        let clean = first_line_clean(s, 64);
+                                        if !clean.is_empty() && !clean.starts_with('<') {
+                                            title = clean;
+                                        }
+                                    }
+                                }
+                                if !fps_low.is_empty() {
+                                    collect_json_strings(&v, &mut decoded_parts, 0);
+                                }
+                            }
+                            if truncated && (cand_cwd.is_none() || title.is_empty()) {
+                                if let Ok((_, _, head_bytes)) = fs
+                                    .download_file(
+                                        host_id,
+                                        base_url,
+                                        session_id,
+                                        block_id,
+                                        &fpath,
+                                        24 * 1024,
+                                        false,
+                                        None,
+                                    )
+                                    .await
+                                {
+                                    for line in String::from_utf8_lossy(&head_bytes).lines() {
+                                        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                                            continue;
+                                        };
+                                        if cand_cwd.is_none() {
+                                            if let Some(c) = v.get("cwd").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                                cand_cwd = Some(c.to_string());
+                                            }
+                                        }
+                                        if title.is_empty() && v.get("type").and_then(|x| x.as_str()) == Some("user") {
+                                            if let Some(s) = v.pointer("/message/content").and_then(|x| x.as_str()) {
+                                                let clean = first_line_clean(s, 64);
+                                                if !clean.is_empty() && !clean.starts_with('<') {
+                                                    title = clean;
+                                                }
+                                            }
+                                        }
+                                        if cand_cwd.is_some() && !title.is_empty() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let id = ent.name.trim_end_matches(".jsonl").to_string();
+                            if cand_cwd.is_none() && !target_cwd.is_empty() {
+                        let norm_target = normalize_path_for_compare(target_cwd);
+                        let norm_tail = text.replace("\\\\", "/").replace('\\', "/");
+                        let matched = if cfg!(windows) || looks_like_windows_path(target_cwd) {
+                            norm_tail.to_ascii_lowercase().contains(&norm_target)
+                        } else {
+                            norm_tail.contains(&norm_target)
+                        };
+                        if matched {
+                            cand_cwd = Some(target_cwd.to_string());
+                        }
+                    }
+                    let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+                            found.push(Scored {
+                                cand: AgentSessionCandidate {
+                                    id,
+                                    agent: AgentKind::Claude,
+                                    path: fpath,
+                                    title: if title.is_empty() { "Claude Code".into() } else { title },
+                                    cwd: cand_cwd,
+                                    modified_ms: mod_ms,
+                                    file_bytes: size,
+                                    cwd_match: cwd_rank > 0,
+                                },
+                                cwd_rank,
+                                score: 0,
+                                tail_lower: decoded_parts.join("\n").to_ascii_lowercase(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Codex: ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
+    if want_codex {
+        if let Ok(years_res) = fs
+            .list_dir(host_id, base_url, session_id, block_id, "~/.codex/sessions", false, None)
+            .await
+        {
+            if years_res.status == "ok" {
+                let base_codex = if years_res.path.is_empty() {
+                    "~/.codex/sessions".to_string()
+                } else {
+                    years_res.path
+                };
+                let mut years: Vec<String> = years_res
+                    .entries
+                    .into_iter()
+                    .filter(|e| !e.file)
+                    .map(|e| e.name)
+                    .collect();
+                years.sort();
+                years.reverse();
+                let mut codex_files: Vec<String> = Vec::new();
+                'codex_walk: for y in years.into_iter().take(2) {
+                    let yp = join_rex_path(&base_codex, &y);
+                    let Ok(mres) = fs.list_dir(host_id, base_url, session_id, block_id, &yp, false, None).await else {
+                        continue;
+                    };
+                    let mut months: Vec<String> = mres.entries.into_iter().filter(|e| !e.file).map(|e| e.name).collect();
+                    months.sort();
+                    months.reverse();
+                    for m in months.into_iter().take(2) {
+                        let mp = join_rex_path(&yp, &m);
+                        let Ok(dres) = fs.list_dir(host_id, base_url, session_id, block_id, &mp, false, None).await else {
+                            continue;
+                        };
+                        let mut days: Vec<String> = dres.entries.into_iter().filter(|e| !e.file).map(|e| e.name).collect();
+                        days.sort();
+                        days.reverse();
+                        for d in days.into_iter().take(4) {
+                            let dp = join_rex_path(&mp, &d);
+                            let Ok(fres) = fs.list_dir(host_id, base_url, session_id, block_id, &dp, true, None).await else {
+                                continue;
+                            };
+                            let mut files: Vec<String> = fres
+                                .entries
+                                .into_iter()
+                                .filter(|e| e.file && e.name.ends_with(".jsonl"))
+                                .map(|e| e.name)
+                                .collect();
+                            files.sort();
+                            files.reverse();
+                            for f in files {
+                                codex_files.push(join_rex_path(&dp, &f));
+                                if codex_files.len() >= 12 {
+                                    break 'codex_walk;
+                                }
+                            }
+                        }
+                    }
+                }
+                for fpath in codex_files {
+                    let Ok((size, truncated, head_bytes)) = fs
+                        .download_file(host_id, base_url, session_id, block_id, &fpath, 64 * 1024, false, None)
+                        .await
+                    else {
+                        continue;
+                    };
+                    if size == 0 {
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&head_bytes);
+                    let mut cand_cwd: Option<String> = None;
+                    let mut title = String::new();
+                    let mut sid = fpath
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or("codex")
+                        .trim_end_matches(".jsonl")
+                        .to_string();
+                    let mut mod_ms = 0u64;
+                    let mut decoded_parts = Vec::new();
+                    for line in text.lines() {
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                            continue;
+                        };
+                        if let Some(ts) = v.get("timestamp").and_then(|x| x.as_str()).and_then(parse_iso_timestamp_ms) {
+                            mod_ms = mod_ms.max(ts);
+                        }
+                        let rtype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                        if rtype == "session_meta" {
+                            if let Some(c) = v.pointer("/payload/cwd").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                cand_cwd = Some(c.to_string());
+                            }
+                            if let Some(id) = v.pointer("/payload/id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                sid = id.to_string();
+                            }
+                        } else if rtype == "turn_context" && cand_cwd.is_none() {
+                            if let Some(c) = v.pointer("/payload/cwd").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                cand_cwd = Some(c.to_string());
+                            }
+                        } else if rtype == "event_msg"
+                            && title.is_empty()
+                            && v.pointer("/payload/type").and_then(|x| x.as_str()) == Some("user_message")
+                        {
+                            if let Some(m) = v
+                                .pointer("/payload/message")
+                                .or_else(|| v.pointer("/payload/text"))
+                                .and_then(|x| x.as_str())
+                            {
+                                title = first_line_clean(m, 64);
+                            }
+                        }
+                        if !fps_low.is_empty() && !truncated {
+                            collect_json_strings(&v, &mut decoded_parts, 0);
+                        }
+                    }
+                    if cand_cwd.is_none() && !target_cwd.is_empty() {
+                        let norm_target = normalize_path_for_compare(target_cwd);
+                        let norm_tail = text.replace("\\\\", "/").replace('\\', "/");
+                        let matched = if cfg!(windows) || looks_like_windows_path(target_cwd) {
+                            norm_tail.to_ascii_lowercase().contains(&norm_target)
+                        } else {
+                            norm_tail.contains(&norm_target)
+                        };
+                        if matched {
+                            cand_cwd = Some(target_cwd.to_string());
+                        }
+                    }
+                    let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+                    if truncated && (!fps_low.is_empty() || cwd_rank > 0) {
+                        if let Ok((_, _, tail_bytes)) = fs
+                            .download_file(host_id, base_url, session_id, block_id, &fpath, 48 * 1024, true, None)
+                            .await
+                        {
+                            for line in String::from_utf8_lossy(&tail_bytes).lines() {
+                                let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                                    continue;
+                                };
+                                if let Some(ts) = v.get("timestamp").and_then(|x| x.as_str()).and_then(parse_iso_timestamp_ms) {
+                                    mod_ms = mod_ms.max(ts);
+                                }
+                                if !fps_low.is_empty() {
+                                    collect_json_strings(&v, &mut decoded_parts, 0);
+                                }
+                            }
+                        }
+                    }
+                    found.push(Scored {
+                        cand: AgentSessionCandidate {
+                            id: sid,
+                            agent: AgentKind::Codex,
+                            path: fpath,
+                            title: if title.is_empty() { "Codex".into() } else { title },
+                            cwd: cand_cwd,
+                            modified_ms: mod_ms,
+                            file_bytes: size,
+                            cwd_match: cwd_rank > 0,
+                        },
+                        cwd_rank,
+                        score: 0,
+                        tail_lower: decoded_parts.join("\n").to_ascii_lowercase(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Antigravity CLI (`agy`): ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl
+    if want_agy {
+        if let Ok(brain_res) = fs
+            .list_dir(
+                host_id,
+                base_url,
+                session_id,
+                block_id,
+                "~/.gemini/antigravity-cli/brain",
+                false,
+                None,
+            )
+            .await
+        {
+            if brain_res.status == "ok" {
+                let base_brain = if brain_res.path.is_empty() {
+                    "~/.gemini/antigravity-cli/brain".to_string()
+                } else {
+                    brain_res.path
+                };
+                for ent in brain_res
+                    .entries
+                    .into_iter()
+                    .filter(|e| !e.file && !e.name.starts_with('.'))
+                    .take(20)
+                {
+                    let conv_dir = join_rex_path(&base_brain, &ent.name);
+                    let sys_dir = join_rex_path(&conv_dir, ".system_generated");
+                    let logs_dir = join_rex_path(&sys_dir, "logs");
+                    let tpath = join_rex_path(&logs_dir, "transcript.jsonl");
+                    let Ok((size, truncated, tail_bytes)) = fs
+                        .download_file(
+                            host_id,
+                            base_url,
+                            session_id,
+                            block_id,
+                            &tpath,
+                            96 * 1024,
+                            true,
+                            None,
+                        )
+                        .await
+                    else {
+                        continue;
+                    };
+                    if size == 0 {
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&tail_bytes);
+                    let mut title = String::new();
+                    let mut cand_cwd: Option<String> = None;
+                    let mut mod_ms = 0u64;
+                    let mut decoded_parts = Vec::new();
+                    for line in text.lines() {
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                            continue;
+                        };
+                        if let Some(ts) = v.get("created_at").and_then(|x| x.as_str()).and_then(parse_iso_timestamp_ms) {
+                            mod_ms = mod_ms.max(ts);
+                        }
+                        if title.is_empty() && v.get("type").and_then(|x| x.as_str()) == Some("USER_INPUT") {
+                            if let Some(raw) = v.get("content").and_then(|x| x.as_str()) {
+                                let body = if let Some(start) = raw.find("<USER_REQUEST>") {
+                                    let after = &raw[start + "<USER_REQUEST>".len()..];
+                                    after.split("</USER_REQUEST>").next().unwrap_or(after)
+                                } else {
+                                    raw
+                                };
+                                title = first_line_clean(body, 64);
+                            }
+                        }
+                        if cand_cwd.is_none() {
+                            if let Some(raw) = v.get("content").and_then(|x| x.as_str()) {
+                                for marker in ["Command Working Directory:", "Active Workspaces:"] {
+                                    if let Some(pos) = raw.find(marker) {
+                                        let after = &raw[pos + marker.len()..];
+                                        for l in after.lines().take(3) {
+                                            let t = l.trim().trim_start_matches('-').trim();
+                                            if t.starts_with('/') || looks_like_windows_path(t) {
+                                                cand_cwd = Some(t.to_string());
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !fps_low.is_empty() {
+                            collect_json_strings(&v, &mut decoded_parts, 0);
+                        }
+                    }
+                    if truncated && (cand_cwd.is_none() || title.is_empty()) {
+                        if let Ok((_, _, head_bytes)) = fs
+                            .download_file(
+                                host_id,
+                                base_url,
+                                session_id,
+                                block_id,
+                                &tpath,
+                                24 * 1024,
+                                false,
+                                None,
+                            )
+                            .await
+                        {
+                            for line in String::from_utf8_lossy(&head_bytes).lines() {
+                                let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                                    continue;
+                                };
+                                if title.is_empty() && v.get("type").and_then(|x| x.as_str()) == Some("USER_INPUT") {
+                                    if let Some(raw) = v.get("content").and_then(|x| x.as_str()) {
+                                        let body = if let Some(start) = raw.find("<USER_REQUEST>") {
+                                            let after = &raw[start + "<USER_REQUEST>".len()..];
+                                            after.split("</USER_REQUEST>").next().unwrap_or(after)
+                                        } else {
+                                            raw
+                                        };
+                                        title = first_line_clean(body, 64);
+                                    }
+                                }
+                                if cand_cwd.is_none() {
+                                    if let Some(raw) = v.get("content").and_then(|x| x.as_str()) {
+                                        for marker in ["Command Working Directory:", "Active Workspaces:"] {
+                                            if let Some(pos) = raw.find(marker) {
+                                                let after = &raw[pos + marker.len()..];
+                                                for l in after.lines().take(3) {
+                                                    let t = l.trim().trim_start_matches('-').trim();
+                                                    if t.starts_with('/') || looks_like_windows_path(t) {
+                                                        cand_cwd = Some(t.to_string());
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if cand_cwd.is_some() && !title.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if cand_cwd.is_none() && !target_cwd.is_empty() {
+                        let norm_target = normalize_path_for_compare(target_cwd);
+                        let norm_tail = text.replace("\\\\", "/").replace('\\', "/");
+                        let matched = if cfg!(windows) || looks_like_windows_path(target_cwd) {
+                            norm_tail.to_ascii_lowercase().contains(&norm_target)
+                        } else {
+                            norm_tail.contains(&norm_target)
+                        };
+                        if matched {
+                            cand_cwd = Some(target_cwd.to_string());
+                        }
+                    }
+                    let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+                    found.push(Scored {
+                        cand: AgentSessionCandidate {
+                            id: ent.name,
+                            agent: AgentKind::Agy,
+                            path: tpath,
+                            title: if title.is_empty() { "Antigravity".into() } else { title },
+                            cwd: cand_cwd,
+                            modified_ms: mod_ms,
+                            file_bytes: size,
+                            cwd_match: cwd_rank > 0,
+                        },
+                        cwd_rank,
+                        score: 0,
+                        tail_lower: decoded_parts.join("\n").to_ascii_lowercase(),
+                    });
+                }
+            }
+        }
+    }
+
+    for item in &mut found {
+        let mut score = 0i64;
+        if agent_hint != AgentKind::Unknown && item.cand.agent == agent_hint {
+            score += 400;
+        }
+        score += match item.cwd_rank {
+            2 => 260,
+            1 => 110,
+            _ => 0,
+        };
+        if !title_low.is_empty() {
+            let ct = item.cand.title.to_ascii_lowercase();
+            if ct.len() >= 4 && (title_low.contains(&ct) || ct.contains(&title_low)) {
+                score += 180;
+            }
+        }
+        if !fps_low.is_empty() && !item.tail_lower.is_empty() {
+            let hits = fps_low
+                .iter()
+                .filter(|fp| item.tail_lower.contains(fp.as_str()))
+                .count() as i64;
+            score += hits * 200;
+        }
+        item.score = score;
+    }
+
+    found.sort_by(|a, b| (b.score, b.cand.modified_ms).cmp(&(a.score, a.cand.modified_ms)));
+    Ok(found.into_iter().take(15).map(|s| s.cand).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn tail_rex_ws_file(
+    fs: &crate::rex::fs::RexFsPool,
+    host_id: &str,
+    base_url: &str,
+    session_id: &str,
+    block_id: &str,
+    session_path: &str,
+    prev_offset: u64,
+    max_init: usize,
+) -> Result<(u64, bool, String)> {
+    let skip_eq = (prev_offset > 0).then_some(prev_offset);
+    let (total_bytes, truncated, buf) = fs
+        .download_file(
+            host_id,
+            base_url,
+            session_id,
+            block_id,
+            session_path,
+            max_init,
+            true,
+            skip_eq,
+        )
+        .await?;
+
+    if buf.is_empty() && total_bytes == prev_offset {
+        return Ok((total_bytes, false, String::new()));
+    }
+
+    let mut slice: &[u8] = &buf;
+    if truncated {
+        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            slice = &slice[nl + 1..];
+        }
+    }
+    let usable = if let Some(last_nl) = slice.iter().rposition(|&b| b == b'\n') {
+        &slice[..=last_nl]
+    } else if serde_json::from_slice::<serde_json::Value>(slice).is_ok() {
+        slice
+    } else {
+        &[]
+    };
+
+    // Because Rex `download_begin` streams the file (keeping last `max_init`), always return
+    // `reset = true` so `fetch_transcript_snapshot` cleanly replaces the buffer without duplication.
+    Ok((
+        total_bytes,
+        true,
+        String::from_utf8_lossy(usable).into_owned(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1543,5 +2339,99 @@ mod tests {
         assert!(off2 > off1);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn live_rex_ws_agent_chat_discovery_and_tail() {
+        let Some(sock) = crate::rex::transport::discover_local_rex_socket() else {
+            return;
+        };
+        let url = format!("unix://{}", sock.display());
+        let (ctrl, _ev, _cl) = match crate::rex::control::ControlClient::connect(&url, None).await {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let list: crate::rex::protocol::SessionList = match ctrl.call_as("session.list", None).await {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let Some(sess) = list.sessions.first() else {
+            return;
+        };
+        let attach: crate::rex::protocol::AttachResult = match ctrl
+            .call_as(
+                "session.attach",
+                Some(serde_json::json!({ "session_id": sess.session_id })),
+            )
+            .await
+        {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+        let Some(block_id) = attach
+            .view
+            .windows
+            .iter()
+            .flat_map(|w| w.terminal_blocks())
+            .next()
+            .map(|b| b.block_id.clone())
+        else {
+            return;
+        };
+
+        let pool = crate::rex::fs::RexFsPool::new();
+        let sessions = discover_rex_ws_sessions(
+            &pool,
+            "local-rex-ws-test",
+            &url,
+            &sess.session_id,
+            &block_id,
+            Some("/Users/zfu/proj/android_proj/retty"),
+            AgentKind::Unknown,
+            None,
+            &[],
+        )
+        .await
+        .expect("discover_rex_ws_sessions");
+        eprintln!("rex ws discovered {} sessions", sessions.len());
+        if let Some(first) = sessions.first() {
+            eprintln!(
+                "top session: {:?} {} ({} bytes) cwd={:?}",
+                first.agent, first.title, first.file_bytes, first.cwd
+            );
+            let (off1, reset1, chunk1) = tail_rex_ws_file(
+                &pool,
+                "local-rex-ws-test",
+                &url,
+                &sess.session_id,
+                &block_id,
+                &first.path,
+                0,
+                64 * 1024,
+            )
+            .await
+            .expect("tail_rex_ws_file initial");
+            assert!(reset1);
+            assert!(off1 > 0);
+            assert!(!chunk1.is_empty());
+
+            // Poll again at same offset -> zero-transfer skip when unchanged
+            let (off2, reset2, chunk2) = tail_rex_ws_file(
+                &pool,
+                "local-rex-ws-test",
+                &url,
+                &sess.session_id,
+                &block_id,
+                &first.path,
+                off1,
+                64 * 1024,
+            )
+            .await
+            .expect("tail_rex_ws_file unchanged");
+            if off2 == off1 {
+                assert!(!reset2);
+                assert!(chunk2.is_empty());
+            }
+        }
     }
 }
