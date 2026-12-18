@@ -2185,7 +2185,7 @@ fn make_text_run(
 /// Convert a GPUI clipboard image into a standard `(filename, bytes)` ready for saving or uploading.
 /// TIFF / BMP images (common on macOS/Windows clipboards) are transcoded to PNG so coding agents
 /// (Claude Code, OpenCode, Codex, etc.) can always inspect them natively.
-fn normalize_clipboard_image(img: &gpui::Image) -> Option<(String, Vec<u8>)> {
+pub(crate) fn normalize_clipboard_image(img: &gpui::Image) -> Option<(String, Vec<u8>)> {
     if img.bytes.is_empty() {
         return None;
     }

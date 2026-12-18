@@ -12,9 +12,10 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-const MAX_INITIAL_BYTES: usize = 1_500_000;
-const MAX_CHUNK_BYTES: usize = 2_000_000;
-const MAX_CACHED_BUFFER_BYTES: usize = 4_000_000;
+const MAX_LOCAL_INITIAL_BYTES: usize = 12_000_000;
+const MAX_INITIAL_BYTES: usize = 4_000_000;
+const MAX_CHUNK_BYTES: usize = 4_000_000;
+const MAX_CACHED_BUFFER_BYTES: usize = 16_000_000;
 
 /// In-memory incremental tail cache keyed by `(host_id, session_path)`.
 #[derive(Default)]
@@ -168,6 +169,18 @@ pub async fn discover_host_sessions(
                 )
                 .await;
             }
+            if let Ok(win) = discover_remote_windows_sessions(
+                backend,
+                host_id,
+                cwd,
+                agent_hint,
+                pane_title,
+                screen_fingerprints,
+            )
+            .await
+            {
+                return Ok(win);
+            }
             return Err(err);
         }
     };
@@ -185,6 +198,18 @@ pub async fn discover_host_sessions(
                 screen_fingerprints,
             )
             .await;
+        }
+        if let Ok(win) = discover_remote_windows_sessions(
+            backend,
+            host_id,
+            cwd,
+            agent_hint,
+            pane_title,
+            screen_fingerprints,
+        )
+        .await
+        {
+            return Ok(win);
         }
         return Err(anyhow!("Session discovery failed on host (exit {code})"));
     }
@@ -241,7 +266,12 @@ pub async fn fetch_transcript_snapshot(
             let path_owned = session_path.to_string();
             Some(
                 tokio::task::spawn_blocking(move || {
-                    tail_local_file(&path_owned, prev_offset, MAX_INITIAL_BYTES, MAX_CHUNK_BYTES)
+                    tail_local_file(
+                        &path_owned,
+                        prev_offset,
+                        MAX_LOCAL_INITIAL_BYTES,
+                        MAX_LOCAL_INITIAL_BYTES,
+                    )
                 })
                 .await
                 .map_err(|e| anyhow!("Local transcript tail task failed: {e}"))??,
@@ -1175,7 +1205,8 @@ pub(crate) fn discover_local_sessions_in_home(
         for (mod_ms, bytes, conv_id, p) in files.into_iter().take(40) {
             let mut title = String::new();
             let mut cand_cwd: Option<String> = None;
-            for line in read_head_lines(&p, 65_536) {
+            let head_lines = read_head_lines(&p, 65_536);
+            for line in &head_lines {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
                     continue;
                 };
@@ -1205,6 +1236,18 @@ pub(crate) fn discover_local_sessions_in_home(
                             }
                         }
                     }
+                }
+            }
+            if cand_cwd.is_none() && !target_cwd.is_empty() {
+                let norm_target = normalize_path_for_compare(target_cwd);
+                let joined = head_lines.join("\n").replace("\\\\", "/").replace('\\', "/");
+                let matched = if cfg!(windows) || looks_like_windows_path(target_cwd) {
+                    joined.to_ascii_lowercase().contains(&norm_target)
+                } else {
+                    joined.contains(&norm_target)
+                };
+                if matched {
+                    cand_cwd = Some(target_cwd.to_string());
                 }
             }
             let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);

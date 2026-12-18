@@ -547,8 +547,9 @@ impl WorkspaceView {
                                         );
                                     }),
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_session(hid_click.clone(), sid_click.clone(), cx);
+                                    this.focus_active_terminal_after_switch(window, cx);
                                 }))
                                 .child(vertical_session_badges(
                                     &session_icon_candidates,
@@ -1087,7 +1088,7 @@ impl WorkspaceView {
                                                     },
                                                 ),
                                             )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 if this.selected_host_id.as_deref()
                                                     != Some(hid_sel.as_str())
                                                     || this.selected_session_id.as_deref()
@@ -1100,6 +1101,7 @@ impl WorkspaceView {
                                                     );
                                                 }
                                                 this.select_window(wid_sel.clone(), cx);
+                                                this.focus_active_terminal_after_switch(window, cx);
                                             }))
                                             .child(stacked_program_badges(
                                                 &pane_programs,

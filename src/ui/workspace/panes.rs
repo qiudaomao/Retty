@@ -719,12 +719,22 @@ impl WorkspaceView {
                 );
                 let files = paths.0.to_vec();
                 let in_chat = this.is_agent_chat_active(&hid_file_drop, &bid_file_drop);
-                term_for_file_drop.update(cx, |tv, cx| {
-                    if !in_chat {
-                        window.focus(&tv.focus_handle, cx);
+                if in_chat {
+                    if let Some(chat) = this
+                        .agent_chats
+                        .get(&(hid_file_drop.clone(), bid_file_drop.clone()))
+                        .cloned()
+                    {
+                        chat.update(cx, |cv, cx| {
+                            cv.stage_local_paths(files, cx);
+                        });
                     }
-                    tv.attach_external_paths(files, cx);
-                });
+                } else {
+                    term_for_file_drop.update(cx, |tv, cx| {
+                        window.focus(&tv.focus_handle, cx);
+                        tv.attach_external_paths(files, cx);
+                    });
+                }
             }))
             .on_drop(cx.listener(move |this, drag: &DragPane, _, cx| {
                 let preview = this.pane_drop_preview.take();
@@ -1323,7 +1333,14 @@ impl WorkspaceView {
                             .min_h(px(0.0))
                             .w_full()
                             .overflow_hidden()
-                            .child(div().absolute().inset_0().size_full().child(chat_el))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full()
+                                    .px(px(1.0))
+                                    .child(chat_el),
+                            )
                             .into_any_element()
                     } else {
                         terminal_entity.into_any_element()

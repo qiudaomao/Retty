@@ -1786,6 +1786,51 @@ impl Backend {
         });
     }
 
+    /// Upload/stage `attachments` into the pane's underlying PTY (via local save, Rex WebSocket
+    /// upload, `herdr-core` `terminal.put`, or SSH fallback), then paste optional `text` and press Enter.
+    pub fn agent_chat_send_prompt_with_attachments(
+        self: &Arc<Self>,
+        host_id: String,
+        session_id: String,
+        block_id: String,
+        text: String,
+        attachments: Vec<FileAttachment>,
+    ) {
+        if attachments.is_empty() {
+            if !text.trim().is_empty() {
+                self.agent_chat_send_prompt(host_id, session_id, block_id, text);
+            }
+            return;
+        }
+        let b = self.clone();
+        self.rt.spawn(async move {
+            b.handle_attach_files(
+                host_id.clone(),
+                session_id.clone(),
+                block_id.clone(),
+                attachments,
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                b.send(HostCommand::PasteBlock {
+                    host_id: host_id.clone(),
+                    session_id: session_id.clone(),
+                    block_id: block_id.clone(),
+                    text: format!(" {trimmed}"),
+                });
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            b.send(HostCommand::WriteBlock {
+                host_id,
+                session_id,
+                block_id,
+                text: "\r".to_string(),
+            });
+        });
+    }
+
     pub fn mark_seen(self: &Arc<Self>, host_id: &str, block_id: &str) {
         let mut changed = false;
         let mut is_herdr = false;

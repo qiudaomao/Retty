@@ -28,6 +28,7 @@ pub(super) struct TextInputView {
     pub(super) on_shift_submit: Option<Box<dyn Fn(String, &mut Window, &mut gpui::App)>>,
     pub(super) on_cancel: Option<Box<dyn Fn(&mut Window, &mut gpui::App)>>,
     pub(super) on_tab: Option<Box<dyn Fn(bool, &mut Window, &mut gpui::App)>>,
+    pub(super) on_paste: Option<Box<dyn Fn(&mut Window, &mut gpui::App) -> bool>>,
 }
 
 impl TextInputView {
@@ -65,6 +66,7 @@ impl TextInputView {
             on_shift_submit: None,
             on_cancel: None,
             on_tab: None,
+            on_paste: None,
         }
     }
 
@@ -267,6 +269,11 @@ impl TextInputView {
     }
 
     pub(super) fn paste_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ref cb) = self.on_paste {
+            if cb(window, cx) {
+                return;
+            }
+        }
         self.marked_text = None;
         if let Some(item) = cx.read_from_clipboard() {
             if let Some(pasted) = item.text() {

@@ -3073,7 +3073,13 @@ impl WorkspaceView {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if !paths.is_empty() {
                     let _ = this.update(cx, |view, cx| {
-                        if let Some(term) = view.terminals.get(&(host_id, block_id)).cloned() {
+                        if view.is_agent_chat_active(&host_id, &block_id) {
+                            if let Some(chat) = view.agent_chats.get(&(host_id, block_id)).cloned() {
+                                chat.update(cx, |cv, cx| {
+                                    cv.stage_local_paths(paths, cx);
+                                });
+                            }
+                        } else if let Some(term) = view.terminals.get(&(host_id, block_id)).cloned() {
                             term.update(cx, |tv, cx| {
                                 tv.attach_external_paths(paths, cx);
                             });

@@ -510,8 +510,9 @@ impl WorkspaceView {
                                                 }))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
+                                                    cx.listener(move |this, _, window, cx| {
                                                         this.select_window(wid_sel.clone(), cx);
+                                                        this.focus_active_terminal_after_switch(window, cx);
                                                     }),
                                                 )
                                                 .child(stacked_program_badges(
