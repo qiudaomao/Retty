@@ -1,8 +1,12 @@
 app-id: com.retty.app
 runtime: org.freedesktop.Platform
-runtime-version: '24.08'
+runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
 command: Retty
+
+build-options:
+  no-debuginfo: true
+  strip: false
 
 finish-args:
   # GPU-accelerated Wayland / X11 rendering (GPUI + Vulkan)

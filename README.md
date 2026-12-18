@@ -9,6 +9,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/qiudaomao/Retty/releases">Download Desktop (macOS / Windows / Linux)</a> ·
+  <a href="https://github.com/qiudaomao/retty-mobile">Retty Mobile (iOS / iPadOS / Android)</a> ·
+  <a href="https://testflight.apple.com/join/xPNerZht">iOS TestFlight</a>
+</p>
+
+<p align="center">
   <img src="docs/screen-shots/screenshot.png" alt="Retty on macOS" width="900" />
 </p>
 
@@ -134,6 +140,13 @@ cargo build --release
 # Or build & install as a local Flatpak bundle:
 ./scripts/build-flatpak.sh --install
 ```
+
+## Mobile Companion (iOS, iPadOS & Android)
+
+Looking for Retty on the go? **[Retty Mobile](https://github.com/qiudaomao/retty-mobile)** shares `crates/retty-core`, `libghostty-vt`, and pure-Rust `russh` with Retty Desktop:
+
+- **iOS & iPadOS (TestFlight):** [Join Retty Mobile on TestFlight](https://testflight.apple.com/join/xPNerZht)
+- **Android (APK Releases):** [Download from Retty Mobile Releases](https://github.com/qiudaomao/retty-mobile/releases)
 
 ## License
 

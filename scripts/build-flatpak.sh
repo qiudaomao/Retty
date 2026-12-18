@@ -10,7 +10,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_ID="com.retty.app"
-RUNTIME_VER="${FLATPAK_RUNTIME_VERSION:-24.08}"
+RUNTIME_VER="${FLATPAK_RUNTIME_VERSION:-25.08}"
 ARCH="$(uname -m)"
 BINARY=""
 OUT_BUNDLE=""

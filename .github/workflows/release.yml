@@ -103,7 +103,7 @@ jobs:
             libssl-dev libvulkan-dev libasound2-dev \
             libsqlite3-dev libdbus-1-dev \
             python3-pil \
-            flatpak flatpak-builder appstream
+            flatpak flatpak-builder elfutils appstream
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-11-03
