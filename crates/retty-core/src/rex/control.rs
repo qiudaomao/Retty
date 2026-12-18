@@ -154,6 +154,22 @@ impl ControlClient {
         let ws = connect_ws(base_url, "/api/control", CONTROL_PROTOCOL).await?;
         let (mut sink, mut stream) = ws.split();
 
+        let hello_label = {
+            let base = local_machine_label();
+            // Rex Server currently normalizes unknown platforms (including `"android"`) to `"other"`,
+            // so embed `· Android` in the client label on Android; `PeerClientInfo::display_summary`
+            // suppresses `"other"` and deduplicates `"Android"` if a newer Rex Server preserves it.
+            if cfg!(target_os = "android") && !base.to_ascii_lowercase().contains("android") {
+                if base.is_empty() {
+                    "Android".to_string()
+                } else {
+                    format!("{base} · Android")
+                }
+            } else {
+                base
+            }
+        };
+
         let mut hello = json!({
             "type": "hello",
             "api_revision": api_revision,
@@ -163,7 +179,7 @@ impl ControlClient {
                 "platform": local_platform_id(),
                 "name": "Retty",
                 "version": env!("CARGO_PKG_VERSION"),
-                "label": local_machine_label(),
+                "label": hello_label,
             }
         });
         if let Some(tok) = reconnect_token {

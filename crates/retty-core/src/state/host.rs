@@ -184,13 +184,14 @@ impl PeerClientInfo {
 
     /// Format a compact, human-readable peer label, e.g. `Retty (zfu-PC · Windows)` or `Rex (zfu-macbook-pro · macOS)`.
     pub fn display_summary(&self) -> String {
-        let platform_pretty = self.platform.as_deref().map(|p| match p.to_ascii_lowercase().as_str() {
-            "macos" | "darwin" => "macOS",
-            "windows" | "win32" => "Windows",
-            "linux" => "Linux",
-            "ios" => "iOS",
-            "android" => "Android",
-            _ => p,
+        let platform_pretty = self.platform.as_deref().and_then(|p| match p.trim().to_ascii_lowercase().as_str() {
+            "macos" | "darwin" => Some("macOS"),
+            "windows" | "win32" => Some("Windows"),
+            "linux" => Some("Linux"),
+            "ios" => Some("iOS"),
+            "android" => Some("Android"),
+            "other" | "unknown" | "" => None,
+            _ => Some(p.trim()),
         });
         let app = self
             .name
@@ -199,7 +200,11 @@ impl PeerClientInfo {
             .unwrap_or("Client");
         let label = self.label.as_deref().map(str::trim).filter(|s| !s.is_empty());
         match (label, platform_pretty) {
-            (Some(l), Some(p)) if !l.eq_ignore_ascii_case(p) && !l.eq_ignore_ascii_case(app) => {
+            (Some(l), Some(p))
+                if !l.eq_ignore_ascii_case(p)
+                    && !l.eq_ignore_ascii_case(app)
+                    && !l.to_ascii_lowercase().contains(&p.to_ascii_lowercase()) =>
+            {
                 format!("{app} ({l} · {p})")
             }
             (Some(l), _) if !l.eq_ignore_ascii_case(app) => format!("{app} ({l})"),
@@ -6466,6 +6471,30 @@ mod tests {
             kind: Some("app".into()),
         };
         assert_eq!(retty_win.display_summary(), "Retty (zfu-PC · Windows)");
+
+        let retty_android_coerced = PeerClientInfo {
+            client_id: "client:and".into(),
+            name: Some("Retty".into()),
+            label: Some("Oppo Pad mini · Android".into()),
+            platform: Some("other".into()),
+            kind: Some("app".into()),
+        };
+        assert_eq!(
+            retty_android_coerced.display_summary(),
+            "Retty (Oppo Pad mini · Android)"
+        );
+
+        let retty_android_native = PeerClientInfo {
+            client_id: "client:and2".into(),
+            name: Some("Retty".into()),
+            label: Some("Oppo Pad mini · Android".into()),
+            platform: Some("android".into()),
+            kind: Some("app".into()),
+        };
+        assert_eq!(
+            retty_android_native.display_summary(),
+            "Retty (Oppo Pad mini · Android)"
+        );
 
         let mut snap = HostSnapshot::new(HostConfig::local_default());
         snap.self_client_id = Some("client:self".into());
