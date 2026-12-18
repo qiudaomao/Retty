@@ -102,7 +102,8 @@ jobs:
             libfontconfig1-dev libfreetype6-dev \
             libssl-dev libvulkan-dev libasound2-dev \
             libsqlite3-dev libdbus-1-dev \
-            python3-pil
+            python3-pil \
+            flatpak flatpak-builder appstream
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-11-03
@@ -194,12 +195,15 @@ jobs:
           chmod 755 "$DEB_ROOT/DEBIAN/postrm"
 
           dpkg-deb --root-owner-group --build "$DEB_ROOT" dist/Retty-linux-x86_64.deb
+      - name: Package Retty-linux-x86_64.flatpak
+        run: ./scripts/build-flatpak.sh --binary target/release/Retty --out dist/Retty-linux-x86_64.flatpak
       - uses: actions/upload-artifact@v4
         with:
           name: Retty-linux-x86_64
           path: |
             dist/Retty-linux-x86_64.tar.gz
             dist/Retty-linux-x86_64.deb
+            dist/Retty-linux-x86_64.flatpak
 
   publish-release:
     if: github.ref == 'refs/heads/release'
@@ -240,4 +244,5 @@ jobs:
             artifacts/Retty-windows-x86_64-setup.exe
             artifacts/Retty-linux-x86_64.tar.gz
             artifacts/Retty-linux-x86_64.deb
+            artifacts/Retty-linux-x86_64.flatpak
             artifacts/SHA256SUMS.txt

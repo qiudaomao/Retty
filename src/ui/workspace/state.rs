@@ -1002,6 +1002,9 @@ impl WorkspaceView {
 
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
+        if self.sidebar_open {
+            self.session_switcher_open = false;
+        }
         self.trigger_sidebar_anim();
         self.config.sidebar_open = self.sidebar_open;
         let _ = self.config.save();
@@ -1130,6 +1133,7 @@ impl WorkspaceView {
         self.pinned_sidebar_panel = Some(panel);
         self.waiting_open = false;
         self.git_popover_open = false;
+        self.session_switcher_open = false;
         self.hovered_pane_wt_menu = None;
         if !self.sidebar_open {
             self.sidebar_open = true;
@@ -1215,6 +1219,7 @@ impl WorkspaceView {
         self.context_menu = None;
         self.waiting_open = false;
         self.git_popover_open = false;
+        self.session_switcher_open = false;
         self.action_menu_open = false;
         self.settings_open = None;
         self.add_host_popup = None;
@@ -1290,6 +1295,7 @@ impl WorkspaceView {
         self.hovered_pane_wt_menu = None;
         self.waiting_open = false;
         self.git_popover_open = false;
+        self.session_switcher_open = false;
         self.action_menu_open = false;
         self.context_menu = Some(ContextMenuState { position, kind });
         cx.notify();
@@ -1315,6 +1321,7 @@ impl WorkspaceView {
             || self.action_menu_open
             || self.waiting_open
             || self.git_popover_open
+            || self.session_switcher_open
             || self.floating_drag.is_some()
             || self.split_drag.is_some()
         {
@@ -1446,6 +1453,7 @@ impl WorkspaceView {
         self.context_menu = None;
         self.waiting_open = false;
         self.git_popover_open = false;
+        self.session_switcher_open = false;
         self.action_menu_open = false;
         let lang = self.lang();
         let placeholder: SharedString = match target {
@@ -2372,7 +2380,25 @@ impl WorkspaceView {
         if self.waiting_open {
             self.waiting_query.clear();
             self.git_popover_open = false;
+            self.session_switcher_open = false;
             self.action_menu_open = false;
+            self.recording_shortcut = None;
+            self.shortcut_conflict = None;
+            self.settings_open = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_session_switcher(&mut self, cx: &mut Context<Self>) {
+        self.hovered_pane_wt_menu = None;
+        self.session_switcher_open = !self.session_switcher_open;
+        if self.session_switcher_open {
+            self.session_switcher_query.clear();
+            self.waiting_open = false;
+            self.git_popover_open = false;
+            self.shell_picker_open = false;
+            self.action_menu_open = false;
+            self.context_menu = None;
             self.recording_shortcut = None;
             self.shortcut_conflict = None;
             self.settings_open = None;
@@ -2390,6 +2416,7 @@ impl WorkspaceView {
         if self.git_popover_open {
             self.git_popover_query.clear();
             self.waiting_open = false;
+            self.session_switcher_open = false;
             self.action_menu_open = false;
             self.recording_shortcut = None;
             self.shortcut_conflict = None;
@@ -2406,6 +2433,7 @@ impl WorkspaceView {
         if self.action_menu_open {
             self.waiting_open = false;
             self.git_popover_open = false;
+            self.session_switcher_open = false;
             self.settings_open = None;
             self.action_query.clear();
             self.action_selected_idx = 0;
@@ -3000,6 +3028,10 @@ impl WorkspaceView {
             self.handle_git_popover_key(ev, cx);
             return;
         }
+        if self.session_switcher_open {
+            self.handle_session_switcher_key(ev, cx);
+            return;
+        }
         if self.settings_open.is_some() {
             self.handle_settings_key(ev, cx);
             return;
@@ -3137,6 +3169,60 @@ impl WorkspaceView {
                         && !ch.chars().any(|c| c.is_control())
                     {
                         self.git_popover_query.push_str(ch);
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_session_switcher_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        cx.stop_propagation();
+        if self.config.match_action(ks) == Some(AppAction::ToggleSidebar) {
+            self.session_switcher_open = false;
+            self.toggle_sidebar(cx);
+            return;
+        }
+        let is_paste = (ks.modifiers.platform || (ks.modifiers.control && !cfg!(target_os = "macos")))
+            && ks.key.eq_ignore_ascii_case("v");
+        if is_paste {
+            if let Some(item) = cx.read_from_clipboard() {
+                if let Some(text) = item.text() {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        self.session_switcher_query.push_str(&clean);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+        match ks.key.to_ascii_lowercase().as_str() {
+            "escape" => {
+                if !self.session_switcher_query.is_empty() {
+                    self.session_switcher_query.clear();
+                } else {
+                    self.session_switcher_open = false;
+                }
+                cx.notify();
+            }
+            "backspace" => {
+                if ks.modifiers.platform || ks.modifiers.control {
+                    self.session_switcher_query.clear();
+                } else {
+                    self.session_switcher_query.pop();
+                }
+                cx.notify();
+            }
+            _ => {
+                if let Some(ch) = ks.key_char.as_deref() {
+                    if !ks.modifiers.platform
+                        && !ks.modifiers.control
+                        && !ks.modifiers.alt
+                        && !ch.chars().any(|c| c.is_control())
+                    {
+                        self.session_switcher_query.push_str(ch);
                         cx.notify();
                     }
                 }

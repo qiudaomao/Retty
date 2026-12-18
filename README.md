@@ -105,13 +105,18 @@ To build a Windows installer (`dist\Retty-windows-x86_64-setup.exe`, requires In
 
 ### Linux (Wayland & X11)
 
-**Prebuilt Release (`.deb` or `.tar.gz`):**
+**Prebuilt Release (`.flatpak`, `.deb`, or `.tar.gz`):**
 
+- **Flatpak (any distro — Fedora, Arch, Ubuntu, SteamOS, NixOS, etc.):** download `Retty-linux-x86_64.flatpak` from [Releases](https://github.com/qiudaomao/Retty/releases) and install:
+  ```sh
+  flatpak install --user ./Retty-linux-x86_64.flatpak
+  flatpak run com.retty.app
+  ```
 - **Debian / Ubuntu / Pop!_OS / Mint:** download `Retty-linux-x86_64.deb` from [Releases](https://github.com/qiudaomao/Retty/releases) and install:
   ```sh
   sudo apt install ./Retty-linux-x86_64.deb
   ```
-- **Other Linux distros:** extract `Retty-linux-x86_64.tar.gz` and run the bundled installer (installs `~/.local/bin/Retty`, `hicolor` icons, `.desktop` entry, and refreshes icon caches):
+- **Other Linux distros (`.tar.gz`):** extract `Retty-linux-x86_64.tar.gz` and run the bundled installer (installs `~/.local/bin/Retty`, `hicolor` icons, `.desktop` entry, and refreshes icon caches):
   ```sh
   mkdir -p /tmp/retty && tar -xzf Retty-linux-x86_64.tar.gz -C /tmp/retty
   /tmp/retty/install.sh
@@ -119,12 +124,15 @@ To build a Windows installer (`dist\Retty-windows-x86_64-setup.exe`, requires In
 
 **Build from source:**
 
-Build `libghostty_vt.a` with Zig via `scripts/build-libghostty-linux.sh`, then build and install the binary + desktop entry:
+Build `libghostty_vt.a` with Zig via `scripts/build-libghostty-linux.sh`, then build and install the binary + desktop entry (or package a local Flatpak bundle):
 
 ```sh
 ./scripts/build-libghostty-linux.sh
 cargo build --release
 ./scripts/install-linux-desktop.sh
+
+# Or build & install as a local Flatpak bundle:
+./scripts/build-flatpak.sh --install
 ```
 
 ## License

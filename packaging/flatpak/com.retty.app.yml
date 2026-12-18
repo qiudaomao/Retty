@@ -1,0 +1,46 @@
+app-id: com.retty.app
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: Retty
+
+finish-args:
+  # GPU-accelerated Wayland / X11 rendering (GPUI + Vulkan)
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  # Network access for remote Rex / herdr-core / SSH hosts
+  - --share=network
+  # Host SSH agent & local Rex / herdr-core sockets + ~/.ssh config/keys + file uploads
+  - --socket=ssh-auth
+  - --filesystem=xdg-run/rex:rw
+  - --filesystem=xdg-run/herdr:rw
+  - --filesystem=home
+  # Desktop notifications & optional host spawning
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.Flatpak
+  # Ensure bundled libraries in /app/lib are found by dynamic linker
+  - --env=LD_LIBRARY_PATH=/app/lib
+
+modules:
+  - name: retty
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 Retty /app/bin/Retty
+      - |
+        if [ -d extra-libs ]; then
+          mkdir -p /app/lib
+          for lib in extra-libs/*.so*; do
+            [ -e "$lib" ] || continue
+            cp -a "$lib" /app/lib/
+          done
+        fi
+      - install -Dm644 com.retty.app.desktop /app/share/applications/com.retty.app.desktop
+      - install -Dm644 com.retty.app.metainfo.xml /app/share/metainfo/com.retty.app.metainfo.xml
+      - install -Dm644 icons/icon-512.png /app/share/icons/hicolor/512x512/apps/com.retty.app.png
+      - install -Dm644 icons/icon-256.png /app/share/icons/hicolor/256x256/apps/com.retty.app.png
+      - install -Dm644 icons/icon-128.png /app/share/icons/hicolor/128x128/apps/com.retty.app.png
+    sources:
+      - type: dir
+        path: .

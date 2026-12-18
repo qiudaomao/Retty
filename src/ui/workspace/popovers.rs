@@ -2224,7 +2224,12 @@ impl WorkspaceView {
                     .id("shell-picker-card")
                     .absolute()
                     .top(px(44.0))
-                    .right(px(right_offset))
+                    .when(self.config.vertical_tabs && self.sidebar_open, |el| {
+                        el.left(px(SIDEBAR_WIDTH + 6.0))
+                    })
+                    .when(!(self.config.vertical_tabs && self.sidebar_open), |el| {
+                        el.right(px(right_offset))
+                    })
                     .w(px(270.0))
                     .max_h(px(380.0))
                     .rounded(px(12.0))
@@ -2550,6 +2555,1059 @@ impl WorkspaceView {
                                 }),
                         )
                     }),
+            )
+    }
+
+    // ---- Collapsed-Sidebar Session Switcher Popover ----
+
+    pub(super) fn render_session_switcher_popover(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let vertical_tabs = self.config.vertical_tabs;
+        let selected_hid = self.selected_host_id.clone();
+        let selected_sid = self.selected_session_id.clone();
+        let selected_wid = self.selected_window_id.clone();
+        let query = self.session_switcher_query.clone();
+        let has_query = !query.trim().is_empty();
+        let snapshots = self.snapshots.clone();
+        let sc_sidebar = self.shortcut_hint(AppAction::ToggleSidebar);
+        let sc_new_tab = self.shortcut_hint(AppAction::NewTab);
+        let sc_close_tab = self.shortcut_hint(AppAction::CloseTab);
+        let left_offset = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            110.0
+        } else {
+            42.0
+        };
+        let work_alpha = if self.should_animate(window) {
+            let delta = self.anim_phase(1200);
+            0.35 + 0.65 * (delta * std::f32::consts::TAU).sin().abs()
+        } else {
+            0.65
+        };
+        let sel_pill_bg = if t.dark { t.sidebar_active } else { t.tab_active_bg };
+        let active_pill_border = if t.dark {
+            rgba(0xFFFFFF1C)
+        } else {
+            rgba((t.border << 8) | 0xA8)
+        };
+        let vtab_rail = if t.dark {
+            rgba(0xFFFFFF18)
+        } else {
+            rgba(0x00000018)
+        };
+
+        let mut visible_hosts: Vec<(&HostSnapshot, Vec<&SessionSummary>)> =
+            Vec::with_capacity(snapshots.len());
+        for host in snapshots.iter() {
+            if has_query {
+                let matched: Vec<&SessionSummary> = host
+                    .sessions
+                    .iter()
+                    .filter(|s| session_matches_filter(host, s, &query))
+                    .collect();
+                let host_label_matches = query.split_whitespace().all(|tok| {
+                    host.config
+                        .label
+                        .to_ascii_lowercase()
+                        .contains(&tok.to_ascii_lowercase())
+                });
+                if !matched.is_empty() || (host.sessions.is_empty() && host_label_matches) {
+                    visible_hosts.push((host, matched));
+                }
+            } else {
+                visible_hosts.push((host, host.sessions.iter().collect()));
+            }
+        }
+
+        div()
+            .id("session-switcher-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.session_switcher_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(46.0))
+                    .left(px(left_offset))
+                    .w(px(340.0))
+                    .max_h(px(500.0))
+                    .rounded(px(12.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .border_b_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .child(if vertical_tabs {
+                                        lang.pick("Sessions & Tabs", "切换会话与标签页")
+                                    } else {
+                                        lang.pick("Switch Session", "切换会话")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("switcher-expand-sidebar-btn")
+                                    .h(px(24.0))
+                                    .px(px(7.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .tooltip(hover_tooltip(
+                                        lang.pick("Show Sidebar", "展开侧边栏"),
+                                        sc_sidebar,
+                                        t,
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.session_switcher_open = false;
+                                        if !this.sidebar_open {
+                                            this.toggle_sidebar(cx);
+                                        }
+                                    }))
+                                    .child(icon_sidebar(t.text_dim))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(lang.pick("Sidebar", "侧边栏")),
+                                    ),
+                            ),
+                    )
+                    // Search bar
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(rgb(t.border_subtle))
+                            .child(
+                                div()
+                                    .h(px(30.0))
+                                    .px(px(9.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(if has_query {
+                                        t.accent
+                                    } else {
+                                        t.border_subtle
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(icon_search(t.text_dim, 12.5))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(if query.is_empty() {
+                                                t.text_faint
+                                            } else {
+                                                t.text
+                                            }))
+                                            .truncate()
+                                            .child(if query.is_empty() {
+                                                if vertical_tabs {
+                                                    lang.pick(
+                                                        "Filter hosts, sessions, tabs…",
+                                                        "输入关键字过滤主机、会话、标签页…",
+                                                    )
+                                                    .to_string()
+                                                } else {
+                                                    lang.pick(
+                                                        "Filter hosts, sessions…",
+                                                        "输入关键字过滤主机、会话…",
+                                                    )
+                                                    .to_string()
+                                                }
+                                            } else {
+                                                format!("{query}▎")
+                                            }),
+                                    )
+                                    .when(!query.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .id("switcher-query-clear")
+                                                .w(px(18.0))
+                                                .h(px(18.0))
+                                                .rounded(px(999.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.session_switcher_query.clear();
+                                                    cx.notify();
+                                                }))
+                                                .child(icon_close(t.text_dim, 10.5)),
+                                        )
+                                    }),
+                            ),
+                    )
+                    // Hosts & Sessions (plus Tabs when vertical_tabs is enabled)
+                    .child(
+                        div()
+                            .id("session-switcher-scroll")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
+                            .p(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .when(visible_hosts.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .py(px(24.0))
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.text_dim))
+                                                .child(if has_query {
+                                                    lang.pick(
+                                                        "No matching sessions",
+                                                        "没有匹配的会话",
+                                                    )
+                                                } else {
+                                                    lang.pick("No hosts connected", "暂无已连接主机")
+                                                }),
+                                        )
+                                        .when(has_query, |e| {
+                                            e.child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(t.text_faint))
+                                                    .child(lang.pick(
+                                                        "Press Esc to clear filter",
+                                                        "按 Esc 清空搜索",
+                                                    )),
+                                            )
+                                        }),
+                                )
+                            })
+                            .children(visible_hosts.into_iter().enumerate().map(
+                                |(h_idx, (host, sessions))| {
+                                    let hid = host.config.id.clone();
+                                    let is_local = host.config.url.starts_with("local://");
+                                    let is_online = host.status == ConnStatus::Online;
+                                    let icon_color = match host.status {
+                                        ConnStatus::Offline => t.blocked,
+                                        ConnStatus::Connecting => t.text_faint,
+                                        ConnStatus::Online => t.text_dim,
+                                    };
+                                    let host_icon: AnyElement = match host.status {
+                                        ConnStatus::Offline => {
+                                            icon_alert(icon_color, 13.0).into_any_element()
+                                        }
+                                        _ if is_local => {
+                                            icon_laptop(icon_color, 13.0).into_any_element()
+                                        }
+                                        _ => icon_globe(icon_color, 13.0).into_any_element(),
+                                    };
+                                    let hid_act = hid.clone();
+                                    let host_lbl = host.config.label.clone();
+
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.5))
+                                        .when(h_idx > 0, |el| {
+                                            el.mt(px(4.0))
+                                                .pt(px(6.0))
+                                                .border_t_1()
+                                                .border_color(rgb(t.border_subtle))
+                                        })
+                                        // Host header
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(host_icon)
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(t.text_dim))
+                                                                .truncate()
+                                                                .child(host_lbl),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "sw-host-act-{hid_act}"
+                                                        )))
+                                                        .w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .rounded(px(5.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                        .tooltip(hover_tooltip(
+                                                            if is_online {
+                                                                lang.pick("New Session", "新建会话")
+                                                            } else {
+                                                                lang.pick("Reconnect", "重新连接")
+                                                            },
+                                                            None,
+                                                            t,
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if is_online {
+                                                                    this.session_switcher_open =
+                                                                        false;
+                                                                    let shell = this
+                                                                        .default_shell_for_host(
+                                                                            &hid_act,
+                                                                        );
+                                                                    this.pending_focus_new_session =
+                                                                        Some(hid_act.clone());
+                                                                    this.backend.send(
+                                                                        HostCommand::NewSession {
+                                                                            host_id: hid_act
+                                                                                .clone(),
+                                                                            label: None,
+                                                                            shell,
+                                                                        },
+                                                                    );
+                                                                } else {
+                                                                    this.backend.send(
+                                                                        HostCommand::Reconnect {
+                                                                            host_id: hid_act
+                                                                                .clone(),
+                                                                        },
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(if is_online {
+                                                            icon_plus(t.text_faint, 12.5)
+                                                                .into_any_element()
+                                                        } else {
+                                                            icon_refresh(t.text_faint, 12.0)
+                                                                .into_any_element()
+                                                        }),
+                                                ),
+                                        )
+                                        .when(sessions.is_empty() && !is_online, |el| {
+                                            let msg = host.error.clone().unwrap_or_else(|| {
+                                                lang.pick("Connecting…", "正在连接…").to_string()
+                                            });
+                                            el.child(
+                                                div()
+                                                    .px(px(10.0))
+                                                    .py(px(2.0))
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(
+                                                        if host.status == ConnStatus::Offline {
+                                                            t.blocked
+                                                        } else {
+                                                            t.text_faint
+                                                        },
+                                                    ))
+                                                    .truncate()
+                                                    .child(msg),
+                                            )
+                                        })
+                                        // Session rows
+                                        .children(sessions.into_iter().map(|session| {
+                                            let sid = session.session_id.clone();
+                                            let is_sel = selected_hid.as_deref()
+                                                == Some(hid.as_str())
+                                                && selected_sid.as_deref() == Some(sid.as_str());
+                                            let view = host.views.get(&sid);
+                                            let win_count =
+                                                view.map(|v| v.windows.len()).unwrap_or(0);
+                                            let active_wid_for_session = if is_sel {
+                                                selected_wid.as_deref()
+                                            } else {
+                                                view.and_then(|v| v.active_window_id.as_deref())
+                                            };
+                                            let mut session_icon_candidates: Vec<
+                                                SessionIconCandidate,
+                                            > = Vec::new();
+                                            let mut session_any_working = false;
+                                            let mut session_has_unseen = false;
+                                            let mut top_state: Option<String> = None;
+                                            let mut top_rank = 0u8;
+                                            if let Some(v) = view {
+                                                for w in &v.windows {
+                                                    let win_is_active = active_wid_for_session
+                                                        .map(|aid| aid == w.window_id)
+                                                        .unwrap_or(false);
+                                                    let win_focused_bid = if is_sel && win_is_active
+                                                    {
+                                                        self.focused_block_id
+                                                            .as_deref()
+                                                            .or(w.focused_block_id.as_deref())
+                                                    } else {
+                                                        w.focused_block_id.as_deref()
+                                                    };
+                                                    let blocks = w.terminal_blocks();
+                                                    let single = blocks.len() == 1;
+                                                    for b in blocks {
+                                                        let meta = host.blocks.get(&b.block_id);
+                                                        let mut block_unseen = false;
+                                                        if let Some(m) = meta {
+                                                            if let Some(st) = m.top_status() {
+                                                                if st.state == "working" {
+                                                                    session_any_working = true;
+                                                                }
+                                                                let r = status_rank(&st.state);
+                                                                if r > top_rank {
+                                                                    top_rank = r;
+                                                                    top_state =
+                                                                        Some(st.state.clone());
+                                                                }
+                                                            }
+                                                            let viewing_this = is_sel
+                                                                && win_is_active
+                                                                && self.focused_block_id.as_deref()
+                                                                    == Some(b.block_id.as_str());
+                                                            if m.unseen && !viewing_this {
+                                                                session_has_unseen = true;
+                                                                block_unseen = true;
+                                                            }
+                                                        }
+                                                        let st =
+                                                            meta.and_then(|m| m.primary_status());
+                                                        let status_priority =
+                                                            match st.map(|s| s.state.as_str()) {
+                                                                Some("blocked") => 5,
+                                                                Some("error") => 4,
+                                                                Some("working") => 3,
+                                                                _ if block_unseen => 2,
+                                                                Some("done" | "idle") => 1,
+                                                                _ => 0,
+                                                            };
+                                                        let last_activity_ms = meta
+                                                            .map(|m| {
+                                                                m.status_updated_ms()
+                                                                    .max(m.last_activity_ms)
+                                                            })
+                                                            .unwrap_or(0);
+                                                        let is_active = win_is_active
+                                                            && (single
+                                                                || win_focused_bid
+                                                                    == Some(b.block_id.as_str()));
+                                                        session_icon_candidates.push(
+                                                            SessionIconCandidate {
+                                                                program: program_name(meta),
+                                                                status_priority,
+                                                                last_activity_ms,
+                                                                is_active,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            let session_icon_badge = resolve_icon_status_kind(
+                                                top_state.as_deref(),
+                                                session_has_unseen,
+                                            );
+                                            let s_label = if session.label.trim().is_empty() {
+                                                "Default".to_string()
+                                            } else {
+                                                session.label.clone()
+                                            };
+                                            let sync_tag = session.sync_tag.clone();
+                                            let show_tabs =
+                                                vertical_tabs && (is_sel || has_query) && win_count > 0;
+                                            let hid_click = hid.clone();
+                                            let sid_click = sid.clone();
+                                            let hid_nt = hid.clone();
+                                            let sid_nt = sid.clone();
+                                            let sc_nt = sc_new_tab.clone();
+                                            let sc_ct = sc_close_tab.clone();
+
+                                            let sess_row = div()
+                                                .id(SharedString::from(format!(
+                                                    "sw-sess-{hid}-{sid}"
+                                                )))
+                                                .h(px(32.0))
+                                                .px(px(10.0))
+                                                .rounded(px(9.0))
+                                                .border_1()
+                                                .when(is_sel && !show_tabs, |el| {
+                                                    el.bg(rgb(sel_pill_bg))
+                                                        .border_color(active_pill_border)
+                                                        .shadow_xs()
+                                                })
+                                                .when(is_sel && show_tabs, |el| {
+                                                    el.bg(if t.dark {
+                                                        rgba(0xFFFFFF0E)
+                                                    } else {
+                                                        rgba(0x0000000A)
+                                                    })
+                                                    .border_color(rgba(0x00000000))
+                                                })
+                                                .when(!is_sel, |el| {
+                                                    el.border_color(rgba(0x00000000))
+                                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                })
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.session_switcher_open = false;
+                                                    this.select_session(
+                                                        hid_click.clone(),
+                                                        sid_click.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(vertical_session_badges(
+                                                    &session_icon_candidates,
+                                                    &t,
+                                                    session_icon_badge,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .overflow_hidden()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(if is_sel {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(rgb(if is_sel {
+                                                            t.text
+                                                        } else {
+                                                            t.text_dim
+                                                        }))
+                                                        .truncate()
+                                                        .child(s_label),
+                                                )
+                                                .when_some(sync_tag, |el, tag| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .h(px(15.0))
+                                                            .px(px(4.5))
+                                                            .rounded(px(4.0))
+                                                            .bg(rgba((t.accent << 8) | 0x1A))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(px(9.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(t.accent))
+                                                            .child(tag),
+                                                    )
+                                                })
+                                                .when(session_any_working, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .w(px(16.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(rgb(t.working))
+                                                            .opacity(work_alpha)
+                                                            .child("···"),
+                                                    )
+                                                })
+                                                .when(vertical_tabs && is_sel, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "sw-new-tab-{hid_nt}-{sid_nt}"
+                                                            )))
+                                                            .flex_shrink_0()
+                                                            .w(px(20.0))
+                                                            .h(px(20.0))
+                                                            .rounded(px(6.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.bg(rgb(t.sidebar_active))
+                                                            })
+                                                            .tooltip(hover_tooltip(
+                                                                lang.pick("New Tab", "新建标签页"),
+                                                                sc_nt.clone(),
+                                                                t,
+                                                            ))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.session_switcher_open =
+                                                                        false;
+                                                                    let shell = this
+                                                                        .default_shell_for_host(
+                                                                            &hid_nt,
+                                                                        );
+                                                                    this.pending_focus_new_window =
+                                                                        Some((
+                                                                            hid_nt.clone(),
+                                                                            sid_nt.clone(),
+                                                                        ));
+                                                                    this.backend.send(
+                                                                        HostCommand::NewWindow {
+                                                                            host_id: hid_nt.clone(),
+                                                                            session_id: sid_nt
+                                                                                .clone(),
+                                                                            anchor_block_id: this
+                                                                                .focused_block_id
+                                                                                .clone(),
+                                                                            shell,
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(icon_plus(t.text_dim, 12.0)),
+                                                    )
+                                                })
+                                                .when(!(vertical_tabs && is_sel) && win_count > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .min_w(px(22.0))
+                                                            .h(px(18.0))
+                                                            .px(px(5.0))
+                                                            .rounded(px(99.0))
+                                                            .bg(rgb(if is_sel {
+                                                                t.sidebar_bg
+                                                            } else {
+                                                                t.sidebar_hover
+                                                            }))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(px(10.0))
+                                                            .text_color(rgb(t.text_faint))
+                                                            .child(format!("{win_count}")),
+                                                    )
+                                                });
+
+                                            if show_tabs {
+                                                let windows = view
+                                                    .map(|v| v.windows.as_slice())
+                                                    .unwrap_or(&[]);
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(sess_row)
+                                                    .child(
+                                                        div()
+                                                            .ml(px(16.0))
+                                                            .pl(px(8.0))
+                                                            .mt(px(1.5))
+                                                            .mb(px(3.0))
+                                                            .border_l_1()
+                                                            .border_color(vtab_rail)
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(1.5))
+                                                            .children(
+                                                                windows.iter().enumerate().map(
+                                                                    |(w_idx, w)| {
+                                                                        let wid =
+                                                                            w.window_id.clone();
+                                                                        let is_tab_sel = is_sel
+                                                                            && (selected_wid
+                                                                                .as_deref()
+                                                                                == Some(
+                                                                                    wid.as_str(),
+                                                                                )
+                                                                                || (selected_wid
+                                                                                    .is_none()
+                                                                                    && w_idx == 0));
+                                                                        let rep_bid =
+                                                                            representative_block(
+                                                                                w,
+                                                                                &host.blocks,
+                                                                            );
+                                                                        let meta = rep_bid
+                                                                            .as_deref()
+                                                                            .and_then(|id| {
+                                                                                host.blocks.get(id)
+                                                                            });
+                                                                        let prog =
+                                                                            program_name(meta);
+                                                                        let title =
+                                                                            window_title(w, meta);
+                                                                        let (
+                                                                            tab_primary,
+                                                                            tab_subtitle,
+                                                                        ) = split_window_title_parts(
+                                                                            w, meta,
+                                                                        );
+                                                                        let term_blocks =
+                                                                            w.terminal_blocks();
+                                                                        let mut pane_programs: Vec<
+                                                                            String,
+                                                                        > = Vec::with_capacity(
+                                                                            term_blocks.len(),
+                                                                        );
+                                                                        if let Some(ref rbid) =
+                                                                            rep_bid
+                                                                        {
+                                                                            pane_programs.push(
+                                                                                program_name(
+                                                                                    host.blocks
+                                                                                        .get(rbid),
+                                                                                ),
+                                                                            );
+                                                                        }
+                                                                        for b in &term_blocks {
+                                                                            if rep_bid.as_deref()
+                                                                                != Some(
+                                                                                    b.block_id
+                                                                                        .as_str(),
+                                                                                )
+                                                                            {
+                                                                                pane_programs.push(
+                                                                                    program_name(
+                                                                                        host.blocks
+                                                                                            .get(
+                                                                                                &b.block_id,
+                                                                                            ),
+                                                                                    ),
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                        let tab_ring =
+                                                                            if is_tab_sel {
+                                                                                sel_pill_bg
+                                                                            } else {
+                                                                                t.sidebar_bg
+                                                                            };
+                                                                        let mut tab_top_state: Option<String> = None;
+                                                                        let mut tab_top_rank = 0u8;
+                                                                        let mut tab_any_working =
+                                                                            false;
+                                                                        let mut tab_has_unseen =
+                                                                            false;
+                                                                        for b in &term_blocks {
+                                                                            if let Some(m) =
+                                                                                host.blocks
+                                                                                    .get(&b.block_id)
+                                                                            {
+                                                                                if let Some(st) =
+                                                                                    m.top_status()
+                                                                                {
+                                                                                    if st.state
+                                                                                        == "working"
+                                                                                    {
+                                                                                        tab_any_working = true;
+                                                                                    }
+                                                                                    let r = status_rank(&st.state);
+                                                                                    if r > tab_top_rank
+                                                                                    {
+                                                                                        tab_top_rank =
+                                                                                            r;
+                                                                                        tab_top_state = Some(st.state.clone());
+                                                                                    }
+                                                                                }
+                                                                                let viewing_this =
+                                                                                    is_tab_sel
+                                                                                        && self
+                                                                                            .focused_block_id
+                                                                                            .as_deref()
+                                                                                            == Some(
+                                                                                                b.block_id
+                                                                                                    .as_str(),
+                                                                                            );
+                                                                                if m.unseen
+                                                                                    && !viewing_this
+                                                                                {
+                                                                                    tab_has_unseen =
+                                                                                        true;
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        let tab_icon_badge =
+                                                                            resolve_icon_status_kind(
+                                                                                tab_top_state
+                                                                                    .as_deref(),
+                                                                                tab_has_unseen,
+                                                                            );
+                                                                        let hid_t = hid.clone();
+                                                                        let sid_t = sid.clone();
+                                                                        let wid_t = wid.clone();
+                                                                        let hid_cl = hid.clone();
+                                                                        let sid_cl = sid.clone();
+                                                                        let wid_cl = wid.clone();
+                                                                        let sw_tab_grp = SharedString::from(format!(
+                                                                            "sw-tab-grp-{hid}-{wid}"
+                                                                        ));
+
+                                                                        div()
+                                                                            .id(SharedString::from(
+                                                                                format!(
+                                                                                    "sw-tab-{hid}-{wid}"
+                                                                                ),
+                                                                            ))
+                                                                            .group(
+                                                                                sw_tab_grp.clone(),
+                                                                            )
+                                                                            .h(px(28.0))
+                                                                            .px(px(8.0))
+                                                                            .rounded(px(8.0))
+                                                                            .border_1()
+                                                                            .when(is_tab_sel, |el| {
+                                                                                el.bg(rgb(
+                                                                                    sel_pill_bg,
+                                                                                ))
+                                                                                .border_color(
+                                                                                    active_pill_border,
+                                                                                )
+                                                                                .shadow_xs()
+                                                                            })
+                                                                            .when(
+                                                                                !is_tab_sel,
+                                                                                |el| {
+                                                                                    el.border_color(
+                                                                                        rgba(
+                                                                                            0x00000000,
+                                                                                        ),
+                                                                                    )
+                                                                                    .hover(
+                                                                                        move |s| {
+                                                                                            s.bg(
+                                                                                                rgb(t.sidebar_hover),
+                                                                                            )
+                                                                                        },
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .cursor_pointer()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .gap(px(6.5))
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.session_switcher_open = false;
+                                                                                    if this.selected_host_id.as_deref() != Some(hid_t.as_str())
+                                                                                        || this.selected_session_id.as_deref() != Some(sid_t.as_str())
+                                                                                    {
+                                                                                        this.select_session(hid_t.clone(), sid_t.clone(), cx);
+                                                                                    }
+                                                                                    this.select_window(wid_t.clone(), cx);
+                                                                                },
+                                                                            ))
+                                                                            .child(
+                                                                                stacked_program_badges(
+                                                                                    &pane_programs,
+                                                                                    16.0,
+                                                                                    tab_ring,
+                                                                                    &t,
+                                                                                    true,
+                                                                                    tab_icon_badge,
+                                                                                ),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w(px(0.0))
+                                                                                    .overflow_hidden()
+                                                                                    .flex()
+                                                                                    .items_center()
+                                                                                    .gap(px(4.0))
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .when(
+                                                                                                tab_subtitle
+                                                                                                    .is_some(),
+                                                                                                |el| {
+                                                                                                    el.flex_shrink_0()
+                                                                                                },
+                                                                                            )
+                                                                                            .when(
+                                                                                                tab_subtitle
+                                                                                                    .is_none(),
+                                                                                                |el| {
+                                                                                                    el.min_w(px(0.0))
+                                                                                                        .truncate()
+                                                                                                },
+                                                                                            )
+                                                                                            .text_size(px(11.8))
+                                                                                            .font_weight(
+                                                                                                if is_tab_sel {
+                                                                                                    FontWeight::SEMIBOLD
+                                                                                                } else {
+                                                                                                    FontWeight::MEDIUM
+                                                                                                },
+                                                                                            )
+                                                                                            .text_color(rgb(
+                                                                                                if is_tab_sel {
+                                                                                                    t.text
+                                                                                                } else {
+                                                                                                    t.text_dim
+                                                                                                },
+                                                                                            ))
+                                                                                            .child(tab_primary),
+                                                                                    )
+                                                                                    .when_some(
+                                                                                        tab_subtitle,
+                                                                                        |el, sub| {
+                                                                                            el.child(
+                                                                                                div()
+                                                                                                    .flex_1()
+                                                                                                    .min_w(px(0.0))
+                                                                                                    .overflow_hidden()
+                                                                                                    .truncate()
+                                                                                                    .text_size(px(11.0))
+                                                                                                    .text_color(rgb(
+                                                                                                        t.text_faint,
+                                                                                                    ))
+                                                                                                    .child(sub),
+                                                                                            )
+                                                                                        },
+                                                                                    ),
+                                                                            )
+                                                                            .when(
+                                                                                tab_any_working,
+                                                                                |el| {
+                                                                                    el.child(
+                                                                                        div()
+                                                                                            .flex_shrink_0()
+                                                                                            .w(px(14.0))
+                                                                                            .flex()
+                                                                                            .items_center()
+                                                                                            .justify_center()
+                                                                                            .text_size(px(10.5))
+                                                                                            .font_weight(FontWeight::BOLD)
+                                                                                            .text_color(rgb(t.working))
+                                                                                            .opacity(work_alpha)
+                                                                                            .child("···"),
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .id(SharedString::from(format!(
+                                                                                        "sw-tab-close-{hid_cl}-{wid_cl}"
+                                                                                    )))
+                                                                                    .flex_shrink_0()
+                                                                                    .w(px(18.0))
+                                                                                    .h(px(18.0))
+                                                                                    .rounded(px(5.0))
+                                                                                    .opacity(0.0)
+                                                                                    .group_hover(
+                                                                                        sw_tab_grp.clone(),
+                                                                                        |s| s.opacity(1.0),
+                                                                                    )
+                                                                                    .flex()
+                                                                                    .items_center()
+                                                                                    .justify_center()
+                                                                                    .cursor_pointer()
+                                                                                    .hover(move |s| {
+                                                                                        s.bg(rgb(t.sidebar_active))
+                                                                                    })
+                                                                                    .tooltip(hover_tooltip(
+                                                                                        lang.pick("Close Tab", "关闭标签页"),
+                                                                                        sc_ct.clone(),
+                                                                                        t,
+                                                                                    ))
+                                                                                    .on_mouse_down(
+                                                                                        MouseButton::Left,
+                                                                                        |_, _, cx| cx.stop_propagation(),
+                                                                                    )
+                                                                                    .on_click(cx.listener(
+                                                                                        move |this, _, _, cx| {
+                                                                                            cx.stop_propagation();
+                                                                                            this.close_window_animated(
+                                                                                                hid_cl.clone(),
+                                                                                                sid_cl.clone(),
+                                                                                                wid_cl.clone(),
+                                                                                                title.clone(),
+                                                                                                prog.clone(),
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    ))
+                                                                                    .child(icon_close(
+                                                                                        t.text_faint,
+                                                                                        10.5,
+                                                                                    )),
+                                                                            )
+                                                                    },
+                                                                ),
+                                                            ),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                sess_row.into_any_element()
+                                            }
+                                        }))
+                                },
+                            )),
+                    )
+                    .with_animation(
+                        "session-switcher-pop-in",
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        |el, d| el.opacity(d).mt(px(-6.0 * (1.0 - d))),
+                    ),
             )
     }
 }

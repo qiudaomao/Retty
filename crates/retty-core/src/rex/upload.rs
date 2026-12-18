@@ -5,8 +5,11 @@ use crate::rex::transport::connect_ws;
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
+#[cfg(not(feature = "mobile-ssh"))]
 use std::process::Stdio;
+#[cfg(not(feature = "mobile-ssh"))]
 use tokio::io::AsyncWriteExt;
+#[cfg(not(feature = "mobile-ssh"))]
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 use tokio_tungstenite::tungstenite::Message;
@@ -166,6 +169,45 @@ async fn send_bytes_stream(base_url: &str, ticket: &str, bytes: &[u8]) -> Result
 
 /// Fallback for remote `ssh://` Rex servers older than API revision 11:
 /// upload files directly over SSH into `~/.cache/retty/uploads/` and return their remote paths.
+#[cfg(feature = "mobile-ssh")]
+pub async fn upload_via_ssh_fallback(
+    ssh_authority_raw: &str,
+    files: &[UploadFile],
+) -> Result<Vec<String>> {
+    let mut remote_paths = Vec::with_capacity(files.len());
+    for file in files {
+        let safe_name = sanitize_upload_filename(&file.name);
+        let unique = format!(
+            "{}-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8],
+            safe_name
+        );
+        let remote_cmd = format!(
+            "mkdir -p \"$HOME/.cache/retty/uploads\" && f=\"$HOME/.cache/retty/uploads/{unique}\" && cat > \"$f\" && printf '%s' \"$f\""
+        );
+        let (exit_code, stdout, stderr) = timeout(
+            Duration::from_secs(60),
+            crate::ssh_russh::exec_with_stdin(ssh_authority_raw, &remote_cmd, &file.bytes),
+        )
+        .await
+        .map_err(|_| anyhow!("ssh upload timed out"))??;
+        if exit_code.unwrap_or(0) != 0 {
+            let err = String::from_utf8_lossy(&stderr).trim().to_string();
+            return Err(anyhow!(
+                "ssh upload failed: {}",
+                if err.is_empty() { format!("exit {:?}", exit_code) } else { err }
+            ));
+        }
+        let remote_path = String::from_utf8_lossy(&stdout).trim().to_string();
+        anyhow::ensure!(!remote_path.is_empty(), "empty remote path returned from ssh upload");
+        remote_paths.push(remote_path);
+    }
+    Ok(remote_paths)
+}
+
+/// Fallback for remote `ssh://` Rex servers older than API revision 11:
+/// upload files directly over SSH into `~/.cache/retty/uploads/` and return their remote paths.
+#[cfg(not(feature = "mobile-ssh"))]
 pub async fn upload_via_ssh_fallback(
     ssh_authority_raw: &str,
     files: &[UploadFile],

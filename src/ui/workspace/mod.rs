@@ -118,6 +118,9 @@ pub struct WorkspaceView {
     // Top-bar Git Branch popover (all detected Git repos & worktrees across hosts)
     git_popover_open: bool,
     git_popover_query: String,
+    // Collapsed-sidebar Session Switcher popover
+    session_switcher_open: bool,
+    session_switcher_query: String,
     // Hover dropdown anchored below a pane header's worktree badge
     hovered_pane_wt_menu: Option<PaneWorktreeHoverState>,
     pane_wt_hover_seq: u64,
@@ -478,6 +481,8 @@ impl WorkspaceView {
             waiting_query: String::new(),
             git_popover_open: false,
             git_popover_query: String::new(),
+            session_switcher_open: false,
+            session_switcher_query: String::new(),
             hovered_pane_wt_menu: None,
             pane_wt_hover_seq: 0,
             copied_pane_path: None,
@@ -751,6 +756,7 @@ impl WorkspaceView {
             || self.action_menu_open
             || self.waiting_open
             || self.git_popover_open
+            || self.session_switcher_open
             || self.shell_picker_open
             || self.context_menu.is_some()
             || self.rename_dialog.is_some()
@@ -890,7 +896,9 @@ impl Render for WorkspaceView {
                 .or_else(|| windows.first())
                 .cloned();
 
-            let tab_bar = self.render_tab_bar(&host, &session, &windows, window, cx);
+            let show_top_bar = !self.config.vertical_tabs || !self.sidebar_open || is_windows;
+            let tab_bar = show_top_bar
+                .then(|| self.render_tab_bar(&host, &session, &windows, window, cx));
             let body_bounds_cell = self.workspace_body_bounds.clone();
             let body: AnyElement = if let Some(win) = active_win {
                 let pane_count = win.terminal_blocks().len();
@@ -1050,29 +1058,50 @@ impl Render for WorkspaceView {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(tab_bar)
+                .when_some(tab_bar, |el, bar| el.child(bar))
+                .when(!show_top_bar, |el| {
+                    // Slim top drag region when the horizontal tab bar is hidden in Vertical Tabs mode
+                    el.child(
+                        div()
+                            .h(px(if cfg!(target_os = "macos") { 8.0 } else { 5.0 }))
+                            .w_full()
+                            .flex_shrink_0()
+                            .child(self.window_drag_spacer(cx)),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
                         .w_full()
                         .px(px(if cfg!(target_os = "macos") { 8.0 } else { 5.0 }))
                         .pb(px(if cfg!(target_os = "macos") { 8.0 } else { 5.0 }))
-                        .pt(px(if cfg!(target_os = "macos") { 5.0 } else { 3.0 }))
+                        .pt(px(if !show_top_bar {
+                            0.0
+                        } else if cfg!(target_os = "macos") {
+                            5.0
+                        } else {
+                            3.0
+                        }))
                         .child(animated_body),
                 )
                 .into_any_element()
         } else {
+            let show_empty_top_bar = is_windows || !self.sidebar_open;
+            let need_empty_traffic_pad =
+                !self.sidebar_open && cfg!(target_os = "macos") && !is_fullscreen;
+            let sc_sidebar = self.shortcut_hint(AppAction::ToggleSidebar);
             div()
                 .flex_1()
                 .h_full()
                 .flex()
                 .flex_col()
-                .when(is_windows, |el| {
+                .when(show_empty_top_bar, |el| {
                     el.child(
                         div()
                             .h(px(42.0))
                             .w_full()
-                            .pl(px(10.0))
+                            .pl(px(if need_empty_traffic_pad { 78.0 } else { 10.0 }))
+                            .pr(px(if is_windows { 0.0 } else { 10.0 }))
                             .flex()
                             .items_center()
                             .child(
@@ -1081,10 +1110,12 @@ impl Render for WorkspaceView {
                                     .items_center()
                                     .gap(px(6.0))
                                     .when(!self.sidebar_open, |row| {
-                                        row.child(self.render_dino_menu_button(
-                                            "dino-app-menu-empty",
-                                            cx,
-                                        ))
+                                        row.when(!cfg!(target_os = "macos"), |r| {
+                                            r.child(self.render_dino_menu_button(
+                                                "dino-app-menu-empty",
+                                                cx,
+                                            ))
+                                        })
                                         .child(
                                             div()
                                                 .id("sidebar-toggle-empty")
@@ -1096,15 +1127,25 @@ impl Render for WorkspaceView {
                                                 .justify_center()
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(rgb(t.tab_hover_bg)))
+                                                .tooltip(hover_tooltip(
+                                                    lang.pick("Show Sidebar", "显示侧边栏"),
+                                                    sc_sidebar,
+                                                    t,
+                                                ))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.toggle_sidebar(cx)
                                                 }))
                                                 .child(icon_sidebar(t.text_dim)),
                                         )
+                                        .when(!self.snapshots.is_empty(), |r| {
+                                            r.child(self.render_session_switcher_button(None, cx))
+                                        })
                                     }),
                             )
                             .child(self.window_drag_spacer(cx))
-                            .child(render_windows_caption_controls(is_maximized, t, lang)),
+                            .when(is_windows, |r| {
+                                r.child(render_windows_caption_controls(is_maximized, t, lang))
+                            }),
                     )
                 })
                 .child(
@@ -1112,7 +1153,7 @@ impl Render for WorkspaceView {
                         .flex_1()
                         .w_full()
                         .p(px(10.0))
-                        .when(is_windows, |el| el.pt(px(2.0)))
+                        .when(show_empty_top_bar, |el| el.pt(px(2.0)))
                         .child(self.render_empty_workspace(cx)),
                 )
                 .into_any_element()
@@ -1305,6 +1346,9 @@ impl Render for WorkspaceView {
             })
             .when(self.waiting_open, |el| el.child(self.render_waiting_popover(cx)))
             .when(self.git_popover_open, |el| el.child(self.render_git_popover(cx)))
+            .when(self.session_switcher_open, |el| {
+                el.child(self.render_session_switcher_popover(window, cx))
+            })
             .when(self.shell_picker_open, |el| {
                 el.child(self.render_shell_picker_popover(window, cx))
             })

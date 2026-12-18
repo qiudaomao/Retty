@@ -764,10 +764,24 @@ pub fn local_herdr_running() -> bool {
 
 #[cfg(unix)]
 fn default_local_socket_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
+    let xdg_candidate = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))?;
-    Some(base.join("herdr-core").join("default").join("default.sock"))
+        .map(|base| base.join("herdr-core").join("default").join("default.sock"));
+    if let Some(ref p) = xdg_candidate {
+        if p.exists() {
+            return Some(p.clone());
+        }
+    }
+    // Inside Flatpak, XDG_STATE_HOME points to ~/.var/app/<id>/.local/state while the host
+    // herdr-core daemon listens under ~/.local/state/herdr-core/default/default.sock.
+    let home_candidate = dirs::home_dir()
+        .map(|h| h.join(".local").join("state").join("herdr-core").join("default").join("default.sock"));
+    if let Some(ref p) = home_candidate {
+        if p.exists() {
+            return Some(p.clone());
+        }
+    }
+    xdg_candidate.or(home_candidate)
 }
 
 fn find_local_hc_binary() -> Option<PathBuf> {

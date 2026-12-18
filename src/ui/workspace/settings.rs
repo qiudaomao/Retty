@@ -762,6 +762,7 @@ impl WorkspaceView {
                 let font_size = self.config.font_size;
                 let current_font = self.config.font_family.clone();
                 let pane_icon_cutout = self.config.pane_icon_cutout;
+                let vertical_tabs = self.config.vertical_tabs;
                 let working_effect = self.config.working_icon_effect;
 
                 let render_theme_card =
@@ -979,6 +980,96 @@ impl WorkspaceView {
                                     .children(Theme::DARK_THEMES.iter().copied().map(|th| {
                                         render_theme_card(th, th.id == current_dark_id, true, t, cx)
                                     })),
+                            ),
+                    )
+                    // Tab layout (Horizontal Tabs vs Vertical Tabs in Sidebar)
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(t.pane_bg))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.text))
+                                            .child(lang.pick("Tab layout", "标签页布局")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(lang.pick(
+                                                "Show vertical tabs in the sidebar and hide the top horizontal tab bar",
+                                                "在侧边栏中纵向显示标签页并隐藏顶部横向标签栏",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .p(px(2.5))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.sidebar_hover))
+                                    .gap(px(2.0))
+                                    .children(
+                                        [
+                                            (
+                                                false,
+                                                "tab-layout-horizontal",
+                                                lang.pick("Horizontal Tabs", "横向标签栏"),
+                                            ),
+                                            (
+                                                true,
+                                                "tab-layout-vertical",
+                                                lang.pick("Vertical Tabs", "侧边栏纵向"),
+                                            ),
+                                        ]
+                                        .into_iter()
+                                        .map(|(is_vertical, id, label)| {
+                                            let active = vertical_tabs == is_vertical;
+                                            div()
+                                                .id(id)
+                                                .px(px(9.0))
+                                                .py(px(4.5))
+                                                .rounded(px(6.0))
+                                                .when(active, |el| el.bg(rgb(t.pane_bg)).shadow_xs())
+                                                .text_size(px(11.5))
+                                                .font_weight(if active {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(rgb(if active {
+                                                    t.text
+                                                } else {
+                                                    t.text_dim
+                                                }))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.config.vertical_tabs != is_vertical {
+                                                        this.config.vertical_tabs = is_vertical;
+                                                        let _ = this.config.save();
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(label)
+                                        }),
+                                    ),
                             ),
                     )
                     // Pane corner cutout toggle

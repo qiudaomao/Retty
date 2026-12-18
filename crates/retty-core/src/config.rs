@@ -257,6 +257,9 @@ pub struct AppConfig {
     pub language: String,
     #[serde(default = "default_true")]
     pub sidebar_open: bool,
+    /// Show tabs vertically inside the sidebar and hide the top horizontal tab bar (disabled by default).
+    #[serde(default)]
+    pub vertical_tabs: bool,
     /// Automatically copy selected terminal text to clipboard when mouse selection ends.
     #[serde(default = "default_true")]
     pub copy_on_select: bool,
@@ -428,6 +431,7 @@ impl Default for AppConfig {
             font_family: default_font_family(),
             language: default_language(),
             sidebar_open: true,
+            vertical_tabs: false,
             copy_on_select: true,
             pane_icon_cutout: true,
             working_icon_effect: WorkingIconEffect::default(),
@@ -1738,5 +1742,22 @@ mod tests {
         assert!(reloaded.dismissed_local_herdr_core);
         assert!(!reloaded.ensure_local_herdr_core_if_running(true));
         assert_eq!(reloaded.hosts.len(), 2);
+    }
+
+    #[test]
+    fn vertical_tabs_defaults_to_false_and_round_trips() {
+        let def = AppConfig::default();
+        assert!(!def.vertical_tabs);
+
+        // Existing config JSON without `vertical_tabs` deserializes to false (horizontal tabs default)
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.vertical_tabs);
+
+        // Persisting vertical_tabs = true round-trips cleanly
+        let mut vertical = AppConfig::default();
+        vertical.vertical_tabs = true;
+        let json = serde_json::to_string(&vertical).unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(reloaded.vertical_tabs);
     }
 }

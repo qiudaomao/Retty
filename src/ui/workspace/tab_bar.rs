@@ -1,6 +1,130 @@
 use super::*;
 
 impl WorkspaceView {
+    // ---- Collapsed-Sidebar Session Switcher Pill Button ----
+
+    pub(super) fn render_session_switcher_button(
+        &self,
+        active: Option<(&HostSnapshot, &SessionSummary, Option<&WindowView>)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let open = self.session_switcher_open;
+        let vertical_tabs = self.config.vertical_tabs;
+        let pill_bg = if open {
+            rgb(if t.dark { t.sidebar_active } else { t.tab_active_bg }).into()
+        } else if t.dark {
+            rgba((t.pane_bg << 8) | 0xA8)
+        } else {
+            rgba((t.sidebar_hover << 8) | 0xB8)
+        };
+        let pill_border = if open {
+            rgb(t.accent).into()
+        } else if t.dark {
+            rgba(0xFFFFFF18)
+        } else {
+            rgba((t.border << 8) | 0x80)
+        };
+
+        let (lead_icon, session_label, active_tab_label): (AnyElement, String, Option<String>) =
+            if let Some((host, session, active_win)) = active {
+                let s_lbl = if session.label.trim().is_empty() {
+                    "Default".to_string()
+                } else {
+                    session.label.clone()
+                };
+                let rep_meta = active_win.and_then(|w| {
+                    representative_block(w, &host.blocks).and_then(|id| host.blocks.get(&id))
+                });
+                let icon_el: AnyElement = if let Some(meta) = rep_meta {
+                    program_badge(&program_name(Some(meta)), &t).into_any_element()
+                } else if host.config.url.starts_with("local://") {
+                    icon_laptop(t.text_dim, 13.0).into_any_element()
+                } else {
+                    icon_globe(t.text_dim, 13.0).into_any_element()
+                };
+                let tab_lbl = if vertical_tabs {
+                    active_win.map(|w| split_window_title_parts(w, rep_meta).0)
+                } else {
+                    None
+                };
+                (icon_el, s_lbl, tab_lbl)
+            } else {
+                (
+                    icon_laptop(t.text_dim, 13.0).into_any_element(),
+                    lang.pick("Sessions", "切换会话").to_string(),
+                    None,
+                )
+            };
+
+        let tooltip_lbl = if vertical_tabs {
+            lang.pick("Switch Session & Tab", "切换会话与标签页")
+        } else {
+            lang.pick("Switch Session", "切换会话")
+        };
+
+        div()
+            .id("session-switcher-btn")
+            .h(px(28.0))
+            .max_w(px(if vertical_tabs { 280.0 } else { 190.0 }))
+            .px(px(9.0))
+            .rounded(px(999.0))
+            .bg(pill_bg)
+            .border_1()
+            .border_color(pill_border)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(t.tab_hover_bg)))
+            .tooltip(hover_tooltip(tooltip_lbl, None, t))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_session_switcher(cx);
+            }))
+            .child(lead_icon)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.5))
+                    .child(
+                        div()
+                            .when(active_tab_label.is_some(), |el| el.flex_shrink_0().max_w(px(110.0)).truncate())
+                            .when(active_tab_label.is_none(), |el| el.min_w(px(0.0)).truncate())
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.text))
+                            .child(session_label),
+                    )
+                    .when_some(active_tab_label, |el, tab_lbl| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(rgb(t.text_faint))
+                                .child("·"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(rgb(t.text_dim))
+                                .child(tab_lbl),
+                        )
+                    }),
+            )
+            .child(icon_arrow_down(if open { t.text } else { t.text_dim }, 11.0))
+    }
+
     // ---- Level 2: Modern Rounded Horizontal Tab Bar ----
 
     pub(super) fn render_tab_bar(
@@ -34,6 +158,16 @@ impl WorkspaceView {
             0.65
         };
         let shell_picker_open = self.shell_picker_open;
+        let show_horizontal_tabs = !self.config.vertical_tabs;
+        let bar_h = if !show_horizontal_tabs && self.sidebar_open {
+            32.0
+        } else {
+            42.0
+        };
+        let active_win_ref = sel_wid
+            .as_deref()
+            .and_then(|wid| windows.iter().find(|w| w.window_id == wid))
+            .or_else(|| windows.first());
         let hov_wid = self.hovered_tab_id.clone();
 
         // Rex-style unified capsule tab bar colors over frosted glass backdrop:
@@ -89,7 +223,7 @@ impl WorkspaceView {
             + 2.0;
 
         div()
-            .h(px(42.0))
+            .h(px(bar_h))
             .w_full()
             .pl(px(if need_left_traffic_pad { 78.0 } else { 10.0 }))
             .pr(px(if is_windows { 0.0 } else { 10.0 }))
@@ -124,7 +258,11 @@ impl WorkspaceView {
                                 ))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
                                 .child(icon_sidebar(t.text_dim)),
-                        ),
+                        )
+                        .child(self.render_session_switcher_button(
+                            Some((host, session, active_win_ref)),
+                            cx,
+                        )),
                 )
             })
             .child(
@@ -134,7 +272,7 @@ impl WorkspaceView {
                     .h_full()
                     .flex()
                     .items_center()
-                    .when(has_capsule, |el| {
+                    .when(show_horizontal_tabs && has_capsule, |el| {
                         el.child(
                             div()
                                 .h(px(34.0))
@@ -551,7 +689,8 @@ impl WorkspaceView {
                     // (never wraps interactive tabs or buttons so Windows WM_NCHITTEST never turns tab clicks into window drags)
                     .child(self.window_drag_spacer(cx).min_w(px(16.0))),
             )
-            .child(
+            .when(show_horizontal_tabs || !self.sidebar_open, |el| {
+                el.child(
                 div()
                     .flex_shrink_0()
                     .flex()
@@ -704,7 +843,8 @@ impl WorkspaceView {
                             }))
                             .child(icon_new_float(t.text_dim))
                     }),
-            )
+                )
+            })
             .when(is_windows, |el| {
                 el.child(render_windows_caption_controls(is_maximized, t, lang))
             })

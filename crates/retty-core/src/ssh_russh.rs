@@ -542,6 +542,76 @@ pub async fn exec_output_with_status(
     Ok((exit_code, stdout, stderr))
 }
 
+/// Run a one-shot remote command over `russh`, streaming `stdin_bytes` to its stdin and returning stdout.
+pub async fn exec_with_stdin(
+    ssh_authority_raw: &str,
+    command: &str,
+    stdin_bytes: &[u8],
+) -> Result<(Option<u32>, Vec<u8>, Vec<u8>)> {
+    let _permit = oneshot_semaphore().acquire().await?;
+    let handle = get_or_connect(ssh_authority_raw).await?;
+    let (_active_handle, mut channel) = match handle.channel_open_session().await {
+        Ok(ch) => (handle, ch),
+        Err(err) => {
+            log::warn!(
+                "russh exec_with_stdin channel_open_session failed ({err:?}); opening fresh handle"
+            );
+            let fresh = if handle.is_closed() {
+                clear_pooled_session(ssh_authority_raw).await;
+                get_or_connect(ssh_authority_raw).await?
+            } else {
+                connect_fresh(ssh_authority_raw).await?
+            };
+            let ch = fresh
+                .channel_open_session()
+                .await
+                .map_err(|e| anyhow!("open SSH exec session channel: {e}"))?;
+            (fresh, ch)
+        }
+    };
+    channel
+        .exec(true, command)
+        .await
+        .map_err(|e| anyhow!("SSH exec command failed: {e}"))?;
+
+    for chunk in stdin_bytes.chunks(32 * 1024) {
+        channel
+            .data(chunk)
+            .await
+            .map_err(|e| anyhow!("SSH stdin write failed: {e}"))?;
+    }
+    channel
+        .eof()
+        .await
+        .map_err(|e| anyhow!("SSH stdin EOF failed: {e}"))?;
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_code: Option<u32> = None;
+
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::Data { data } => {
+                if stdout.len() < 64 * 1024 {
+                    stdout.extend_from_slice(&data);
+                }
+            }
+            ChannelMsg::ExtendedData { data, .. } => {
+                if stderr.len() < 64 * 1024 {
+                    stderr.extend_from_slice(&data);
+                }
+            }
+            ChannelMsg::ExitStatus { exit_status } => {
+                exit_code = Some(exit_status);
+            }
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    let _ = channel.close().await;
+    Ok((exit_code, stdout, stderr))
+}
+
 /// Newly generated OpenSSH Ed25519 keypair + SHA-256 fingerprint.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GeneratedSshKey {

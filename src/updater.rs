@@ -423,6 +423,12 @@ pub fn check_latest_release(
     }
 }
 
+/// Returns true when running inside a Linux Flatpak sandbox (where `/app` is read-only).
+pub fn is_flatpak() -> bool {
+    cfg!(target_os = "linux")
+        && (std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists())
+}
+
 /// Download, optionally SHA-256 verify, extract, and install a release update, then spawn a
 /// detached relaunch helper. Callers should quit the current app immediately after `Ok(())`.
 pub fn download_and_install(
@@ -432,6 +438,11 @@ pub fn download_and_install(
     proxy: Option<&str>,
     on_progress: impl Fn(UpdateInstallStage),
 ) -> Result<()> {
+    if is_flatpak() {
+        return Err(anyhow!(
+            "Self-update is disabled inside Flatpak. Download Retty-linux-x86_64.flatpak from Releases and run: flatpak install --user --reinstall Retty-linux-x86_64.flatpak"
+        ));
+    }
     let token = resolve_github_token(config_token);
     let update_root = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)

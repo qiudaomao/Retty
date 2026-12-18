@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Retty
+GenericName=Terminal Client
+Comment=Cross-platform GPUI + libghostty-vt Rex & herdr-core terminal client
+Exec=Retty
+Icon=com.retty.app
+Terminal=false
+Categories=System;TerminalEmulator;Development;
+Keywords=terminal;ssh;rex;herdr;ghostty;gpui;
+StartupNotify=true
+StartupWMClass=com.retty.app

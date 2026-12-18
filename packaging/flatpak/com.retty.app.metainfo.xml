@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.retty.app</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+
+  <name>Retty</name>
+  <summary>GPUI and libghostty-vt terminal client for Rex and herdr-core</summary>
+
+  <description>
+    <p>
+      Retty is a native GPU-accelerated terminal client written in Rust with GPUI
+      and libghostty-vt, supporting both Rex and herdr-core hosts in a unified
+      3-level workspace (Hosts &amp; Sessions, Horizontal or Vertical Tabs, and
+      tiled or floating Split Panes).
+    </p>
+    <ul>
+      <li>Connect to local, SSH (with ProxyJump &amp; ssh-agent), and HTTP/HTTPS Rex &amp; herdr-core servers</li>
+      <li>Optional vertical sidebar tabs with collapsed-sidebar session switcher popover</li>
+      <li>Git worktree badges, agent status indicators, scrollback search, and Kitty graphics support</li>
+      <li>Inline image preview, link detection, and clipboard image/file upload</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">com.retty.app.desktop</launchable>
+
+  <url type="homepage">https://github.com/qiudaomao/Retty</url>
+  <url type="bugtracker">https://github.com/qiudaomao/Retty/issues</url>
+  <url type="vcs-browser">https://github.com/qiudaomao/Retty</url>
+
+  <developer id="io.github.qiudaomao">
+    <name>Retty Contributors</name>
+  </developer>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Retty running on Linux Wayland</caption>
+      <image>https://raw.githubusercontent.com/qiudaomao/Retty/main/docs/screen-shots/snapshot_linux.png</image>
+    </screenshot>
+  </screenshots>
+
+  <categories>
+    <category>System</category>
+    <category>TerminalEmulator</category>
+    <category>Development</category>
+  </categories>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.8" date="2026-12-18">
+      <description>
+        <p>Added optional Vertical Tabs in sidebar, collapsed-sidebar Session Switcher popover, Linux hicolor icon &amp; desktop fixes, and Flatpak packaging support.</p>
+      </description>
+    </release>
+  </releases>
+</component>
