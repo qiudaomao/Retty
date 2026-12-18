@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Retty"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4838,7 +4838,7 @@ dependencies = [
 
 [[package]]
 name = "retty-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "async-channel",
