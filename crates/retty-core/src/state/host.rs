@@ -1134,6 +1134,147 @@ impl Backend {
         rx
     }
 
+    /// Execute a read-only POSIX shell script with positional arguments (`$1`, `$2`, ...)
+    /// on the target host over whichever transport is active (`local://`, `herdr-core`
+    /// `machine.exec`, or `ssh://` via `russh` / OpenSSH).
+    pub async fn exec_host_shell(
+        self: &Arc<Self>,
+        host_id: &str,
+        unix_script: &str,
+        args: &[&str],
+        timeout_secs: u64,
+        max_bytes: usize,
+    ) -> anyhow::Result<(i32, Vec<u8>)> {
+        let snap = self
+            .snapshots()
+            .into_iter()
+            .find(|h| h.config.id == host_id)
+            .ok_or_else(|| anyhow::anyhow!("Host not found"))?;
+
+        let is_local = snap.active_url.starts_with("local://")
+            || snap.active_url.starts_with("unix://")
+            || snap.config.url.starts_with("local://");
+
+        if is_local {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            {
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.arg("-c").arg(unix_script).arg("_");
+                for a in args {
+                    cmd.arg(a);
+                }
+                cmd.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let out = tokio::time::timeout(
+                    Duration::from_secs(timeout_secs.max(2)),
+                    cmd.output(),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("Local host command timed out"))??;
+                let code = out.status.code().unwrap_or(-1);
+                let mut stdout = out.stdout;
+                if stdout.len() > max_bytes {
+                    stdout.truncate(max_bytes);
+                }
+                return Ok((code, stdout));
+            }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                return Err(anyhow::anyhow!(
+                    "Local shell execution is unavailable on mobile"
+                ));
+            }
+        }
+
+        if snap.config.backend == HostBackend::HerdrCore {
+            let rt = self
+                .herdr_for(host_id)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("herdr-core host is offline"))?;
+            let client = rt
+                .client
+                .lock()
+                .await
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("herdr-core host is offline"))?;
+            let mut argv: Vec<&str> = Vec::with_capacity(4 + args.len());
+            argv.push("sh");
+            argv.push("-c");
+            argv.push(unix_script);
+            argv.push("_");
+            argv.extend_from_slice(args);
+            let (code, mut stdout) = client.exec_command(&argv, timeout_secs.max(2)).await?;
+            if stdout.len() > max_bytes {
+                stdout.truncate(max_bytes);
+            }
+            return Ok((code, stdout));
+        }
+
+        if let Some(ssh_target_raw) = snap.config.transport_url().strip_prefix("ssh://") {
+            let posix_quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
+            let mut remote_cmd = format!("sh -c {} _", posix_quote(unix_script));
+            for a in args {
+                remote_cmd.push(' ');
+                remote_cmd.push_str(&posix_quote(a));
+            }
+
+            #[cfg(feature = "mobile-ssh")]
+            {
+                let (code, stdout, _stderr) = tokio::time::timeout(
+                    Duration::from_secs(timeout_secs.max(2)),
+                    crate::ssh_russh::exec_output_with_status(
+                        ssh_target_raw,
+                        &remote_cmd,
+                        max_bytes,
+                    ),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("Remote SSH command timed out"))??;
+                return Ok((code.unwrap_or(0) as i32, stdout));
+            }
+
+            #[cfg(not(feature = "mobile-ssh"))]
+            {
+                let (ssh_target, jump_host) =
+                    crate::config::split_ssh_authority_and_jump(ssh_target_raw);
+                let mut cmd = tokio::process::Command::new("ssh");
+                cmd.arg("-T")
+                    .arg("-o")
+                    .arg("ConnectTimeout=6")
+                    .arg("-o")
+                    .arg("ClearAllForwardings=yes");
+                crate::ssh::configure_ssh_auth(&mut cmd, ssh_target_raw);
+                if let Some(jump) = jump_host {
+                    if let Ok(Some(j)) = crate::config::normalize_jump_host(jump) {
+                        cmd.arg("-J").arg(j);
+                    }
+                }
+                cmd.arg(ssh_target)
+                    .arg(&remote_cmd)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let out = tokio::time::timeout(
+                    Duration::from_secs(timeout_secs.max(2)),
+                    cmd.output(),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("Remote SSH command timed out"))??;
+                let code = out.status.code().unwrap_or(-1);
+                let mut stdout = out.stdout;
+                if stdout.len() > max_bytes {
+                    stdout.truncate(max_bytes);
+                }
+                return Ok((code, stdout));
+            }
+        }
+
+        Err(anyhow::anyhow!(
+            "Agent Chat requires SSH, herdr-core, or local host transport"
+        ))
+    }
+
     pub fn mark_seen(self: &Arc<Self>, host_id: &str, block_id: &str) {
         let mut changed = false;
         let mut is_herdr = false;

@@ -1,0 +1,1785 @@
+//! Lenient, update-resilient JSONL transcript parsers for Claude Code, Codex, and Antigravity (`agy`).
+//!
+//! Converts raw line-delimited JSON logs into Retty's normalized `AgentConversationSnapshot`
+//! with collapsed tool-call step groups, work duration summaries, inline image strips,
+//! intermediate agent narration notes, and final Markdown responses.
+
+use crate::agent_chat::model::{
+    AgentChatDriverKind, AgentConversationSnapshot, AgentImageRef, AgentKind, AgentToolCall,
+    AgentTurn, TimelineBlock, ToolCategory, TurnWorkSummary,
+};
+use crate::image_preview::{decode_file_url_to_path, is_image_extension};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+/// Intermediate normalized event produced by any agent-specific JSONL parser.
+#[derive(Clone, Debug)]
+enum RawEvent {
+    Title(String),
+    Model(String),
+    Cwd(String),
+    UserMessage {
+        text: String,
+        images: Vec<AgentImageRef>,
+        ts_ms: Option<u64>,
+    },
+    AssistantText {
+        text: String,
+        ts_ms: Option<u64>,
+    },
+    AssistantThinking {
+        text: String,
+        ts_ms: Option<u64>,
+    },
+    ToolCall {
+        id: String,
+        name: String,
+        category: ToolCategory,
+        title: String,
+        input_preview: String,
+        diff_preview: Option<String>,
+        images: Vec<AgentImageRef>,
+        ts_ms: Option<u64>,
+    },
+    ToolResult {
+        call_id: Option<String>,
+        output_preview: String,
+        is_error: bool,
+        images: Vec<AgentImageRef>,
+        ts_ms: Option<u64>,
+    },
+}
+
+/// Parse a full or tailed JSONL transcript string into a normalized conversation snapshot.
+pub fn parse_transcript(
+    agent: AgentKind,
+    session_id: &str,
+    session_path: &str,
+    fallback_title: &str,
+    raw_jsonl: &str,
+    file_bytes: u64,
+    is_working: bool,
+) -> AgentConversationSnapshot {
+    let events = match agent {
+        AgentKind::Claude => parse_claude_events(raw_jsonl),
+        AgentKind::Codex => parse_codex_events(raw_jsonl),
+        AgentKind::Agy => parse_agy_events(raw_jsonl),
+        AgentKind::Unknown => {
+            // Auto-detect based on first valid JSON line
+            let detected = detect_agent_from_jsonl(raw_jsonl);
+            match detected {
+                AgentKind::Claude => parse_claude_events(raw_jsonl),
+                AgentKind::Codex => parse_codex_events(raw_jsonl),
+                AgentKind::Agy => parse_agy_events(raw_jsonl),
+                AgentKind::Unknown => Vec::new(),
+            }
+        }
+    };
+
+    build_snapshot(
+        agent,
+        session_id,
+        session_path,
+        fallback_title,
+        events,
+        file_bytes,
+        is_working,
+    )
+}
+
+pub fn detect_agent_from_jsonl(raw_jsonl: &str) -> AgentKind {
+    for line in raw_jsonl.lines().take(25) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(t) = v.get("type").and_then(|x| x.as_str()) {
+            match t {
+                "USER_INPUT" | "PLANNER_RESPONSE" | "GENERIC" | "SYSTEM_MESSAGE" => {
+                    return AgentKind::Agy;
+                }
+                "session_meta" | "event_msg" | "response_item" | "turn_context"
+                | "function_call" | "function_call_output" => {
+                    return AgentKind::Codex;
+                }
+                "ai-title" | "permission-mode" | "file-history-snapshot" | "assistant" => {
+                    return AgentKind::Claude;
+                }
+                _ => {}
+            }
+        }
+        if v.get("step_index").is_some() {
+            return AgentKind::Agy;
+        }
+    }
+    AgentKind::Unknown
+}
+
+// ============================================================================
+// 1. Claude Code JSONL Parser
+// ============================================================================
+
+fn parse_claude_events(raw_jsonl: &str) -> Vec<RawEvent> {
+    let mut events = Vec::new();
+    let mut seen_tool_ids: HashSet<String> = HashSet::new();
+    let mut seen_text_keys: HashSet<(String, String)> = HashSet::new();
+    let mut seen_thinking_keys: HashSet<(String, String)> = HashSet::new();
+
+    for line in raw_jsonl.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        // Ignore subagent sidechains & synthetic meta injections
+        if v.get("isSidechain").and_then(|b| b.as_bool()) == Some(true) {
+            continue;
+        }
+        if v.get("isMeta").and_then(|b| b.as_bool()) == Some(true) {
+            continue;
+        }
+
+        let ts_ms = v
+            .get("timestamp")
+            .and_then(|t| t.as_str())
+            .and_then(parse_iso_ms);
+
+        if let Some(cwd) = v.get("cwd").and_then(|c| c.as_str()).filter(|s| !s.is_empty()) {
+            events.push(RawEvent::Cwd(cwd.to_string()));
+        }
+
+        let Some(rec_type) = v.get("type").and_then(|t| t.as_str()) else {
+            continue;
+        };
+
+        match rec_type {
+            "ai-title" => {
+                if let Some(t) = v.get("aiTitle").and_then(|x| x.as_str()) {
+                    let clean = t.trim();
+                    if !clean.is_empty() {
+                        events.push(RawEvent::Title(clean.to_string()));
+                    }
+                }
+            }
+            "user" => {
+                let Some(msg) = v.get("message") else { continue };
+                let content = msg.get("content");
+                match content {
+                    Some(Value::String(s)) => {
+                        let cleaned = clean_user_prompt(s);
+                        if !cleaned.is_empty() && !is_claude_synthetic_user_msg(&cleaned) {
+                            let images = extract_image_refs_from_text(&cleaned);
+                            events.push(RawEvent::UserMessage {
+                                text: cleaned,
+                                images,
+                                ts_ms,
+                            });
+                        }
+                    }
+                    Some(Value::Array(blocks)) => {
+                        let mut text_parts = Vec::new();
+                        let mut user_images = Vec::new();
+                        let mut has_tool_results = false;
+                        for block in blocks {
+                            let btype = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                            match btype {
+                                "tool_result" => {
+                                    has_tool_results = true;
+                                    let call_id = block
+                                        .get("tool_use_id")
+                                        .and_then(|x| x.as_str())
+                                        .map(String::from);
+                                    let is_error = block
+                                        .get("is_error")
+                                        .and_then(|b| b.as_bool())
+                                        .unwrap_or(false);
+                                    let out = extract_claude_tool_result_text(
+                                        block.get("content"),
+                                        v.get("toolUseResult"),
+                                    );
+                                    events.push(RawEvent::ToolResult {
+                                        call_id,
+                                        output_preview: truncate_preview(&out, 1200),
+                                        is_error,
+                                        images: Vec::new(),
+                                        ts_ms,
+                                    });
+                                }
+                                "text" => {
+                                    if let Some(t) = block.get("text").and_then(|x| x.as_str()) {
+                                        let cleaned = clean_user_prompt(t);
+                                        if !cleaned.is_empty()
+                                            && !is_claude_synthetic_user_msg(&cleaned)
+                                        {
+                                            user_images
+                                                .extend(extract_image_refs_from_text(&cleaned));
+                                            text_parts.push(cleaned);
+                                        }
+                                    }
+                                }
+                                "image" => {
+                                    if let Some(src) = block
+                                        .get("source")
+                                        .and_then(|s| s.get("path").or_else(|| s.get("url")))
+                                        .and_then(|x| x.as_str())
+                                    {
+                                        if let Some(img) = make_image_ref(src, None) {
+                                            user_images.push(img);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !has_tool_results && (!text_parts.is_empty() || !user_images.is_empty())
+                        {
+                            events.push(RawEvent::UserMessage {
+                                text: text_parts.join("\n"),
+                                images: dedup_images(user_images),
+                                ts_ms,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "assistant" => {
+                let Some(msg) = v.get("message") else { continue };
+                if let Some(model) = msg.get("model").and_then(|m| m.as_str()) {
+                    if !model.trim().is_empty() && model != "<synthetic>" {
+                        events.push(RawEvent::Model(model.to_string()));
+                    }
+                }
+                let msg_id = msg
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .or_else(|| v.get("uuid").and_then(|x| x.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+
+                let Some(blocks) = msg.get("content").and_then(|c| c.as_array()) else {
+                    continue;
+                };
+                for block in blocks {
+                    let btype = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    match btype {
+                        "thinking" => {
+                            if let Some(t) = block.get("thinking").and_then(|x| x.as_str()) {
+                                let trimmed = t.trim();
+                                if !trimmed.is_empty() {
+                                    let key = (msg_id.clone(), trimmed.chars().take(64).collect());
+                                    if seen_thinking_keys.insert(key) {
+                                        events.push(RawEvent::AssistantThinking {
+                                            text: trimmed.to_string(),
+                                            ts_ms,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        "text" => {
+                            if let Some(t) = block.get("text").and_then(|x| x.as_str()) {
+                                let trimmed = t.trim();
+                                if !trimmed.is_empty() {
+                                    let key = (msg_id.clone(), trimmed.chars().take(80).collect());
+                                    if seen_text_keys.insert(key) {
+                                        events.push(RawEvent::AssistantText {
+                                            text: trimmed.to_string(),
+                                            ts_ms,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        "tool_use" => {
+                            let id = block
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !id.is_empty() && !seen_tool_ids.insert(id.clone()) {
+                                continue;
+                            }
+                            let name = block
+                                .get("name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("tool")
+                                .to_string();
+                            let input = block.get("input").cloned().unwrap_or(Value::Null);
+                            let (category, title, input_preview, diff_preview, images) =
+                                classify_tool_call(&name, &input);
+                            events.push(RawEvent::ToolCall {
+                                id,
+                                name,
+                                category,
+                                title,
+                                input_preview,
+                                diff_preview,
+                                images,
+                                ts_ms,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    events
+}
+
+fn is_claude_synthetic_user_msg(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.starts_with("<local-command-caveat>")
+        || trimmed.starts_with("<command-name>")
+        || trimmed.starts_with("<local-command-stdout>")
+        || trimmed == "[Request interrupted by user]"
+}
+
+fn extract_claude_tool_result_text(content: Option<&Value>, tool_use_result: Option<&Value>) -> String {
+    if let Some(tur) = tool_use_result {
+        if let Some(s) = tur.as_str() {
+            if !s.trim().is_empty() {
+                return s.to_string();
+            }
+        }
+        if let Some(obj) = tur.as_object() {
+            let stdout = obj.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
+            let stderr = obj.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
+            if !stdout.is_empty() || !stderr.is_empty() {
+                return if stderr.is_empty() {
+                    stdout.to_string()
+                } else if stdout.is_empty() {
+                    stderr.to_string()
+                } else {
+                    format!("{stdout}\n{stderr}")
+                };
+            }
+        }
+    }
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+// ============================================================================
+// 2. Codex JSONL Parser (handles both modern wrapped & legacy top-level eras)
+// ============================================================================
+
+fn parse_codex_events(raw_jsonl: &str) -> Vec<RawEvent> {
+    let mut events = Vec::new();
+    let mut last_agent_text: Option<String> = None;
+    let mut last_user_text: Option<String> = None;
+
+    for line in raw_jsonl.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let ts_ms = v
+            .get("timestamp")
+            .and_then(|t| t.as_str())
+            .and_then(parse_iso_ms);
+        let rec_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+
+        match rec_type {
+            "session_meta" => {
+                if let Some(p) = v.get("payload") {
+                    if let Some(cwd) = p.get("cwd").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        events.push(RawEvent::Cwd(cwd.to_string()));
+                    }
+                    if let Some(m) = p.get("model").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        events.push(RawEvent::Model(m.to_string()));
+                    }
+                }
+            }
+            "turn_context" => {
+                if let Some(p) = v.get("payload") {
+                    if let Some(m) = p.get("model").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        events.push(RawEvent::Model(m.to_string()));
+                    }
+                    if let Some(cwd) = p.get("cwd").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        events.push(RawEvent::Cwd(cwd.to_string()));
+                    }
+                }
+            }
+            "event_msg" => {
+                let Some(p) = v.get("payload") else { continue };
+                let sub = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                match sub {
+                    "thread_settings_applied" => {
+                        if let Some(m) = p
+                            .get("thread_settings")
+                            .and_then(|ts| ts.get("model"))
+                            .and_then(|x| x.as_str())
+                        {
+                            events.push(RawEvent::Model(m.to_string()));
+                        }
+                    }
+                    "user_message" => {
+                        let raw = p
+                            .get("message")
+                            .or_else(|| p.get("text"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        let cleaned = clean_user_prompt(raw);
+                        if !cleaned.is_empty() && last_user_text.as_deref() != Some(cleaned.as_str())
+                        {
+                            last_user_text = Some(cleaned.clone());
+                            let mut images = extract_image_refs_from_text(&cleaned);
+                            if let Some(arr) = p.get("local_images").or_else(|| p.get("images")).and_then(|x| x.as_array()) {
+                                for item in arr {
+                                    if let Some(s) = item.as_str() {
+                                        if let Some(img) = make_image_ref(s, None) {
+                                            images.push(img);
+                                        }
+                                    }
+                                }
+                            }
+                            events.push(RawEvent::UserMessage {
+                                text: cleaned,
+                                images: dedup_images(images),
+                                ts_ms,
+                            });
+                        }
+                    }
+                    "agent_message" => {
+                        let raw = p
+                            .get("message")
+                            .or_else(|| p.get("text"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if !raw.is_empty() && last_agent_text.as_deref() != Some(raw) {
+                            last_agent_text = Some(raw.to_string());
+                            events.push(RawEvent::AssistantText {
+                                text: raw.to_string(),
+                                ts_ms,
+                            });
+                        }
+                    }
+                    "agent_reasoning" => {
+                        if let Some(t) = p.get("text").and_then(|x| x.as_str()).map(str::trim) {
+                            if !t.is_empty() {
+                                events.push(RawEvent::AssistantThinking {
+                                    text: t.to_string(),
+                                    ts_ms,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "response_item" => {
+                let Some(p) = v.get("payload") else { continue };
+                parse_codex_item(p, ts_ms, &mut events, &mut last_user_text, &mut last_agent_text);
+            }
+            // Legacy top-level Codex rollout records
+            "message" | "reasoning" | "function_call" | "function_call_output"
+            | "custom_tool_call" | "custom_tool_call_output" => {
+                parse_codex_item(&v, ts_ms, &mut events, &mut last_user_text, &mut last_agent_text);
+            }
+            _ => {}
+        }
+    }
+
+    events
+}
+
+fn parse_codex_item(
+    item: &Value,
+    ts_ms: Option<u64>,
+    events: &mut Vec<RawEvent>,
+    last_user_text: &mut Option<String>,
+    last_agent_text: &mut Option<String>,
+) {
+    let itype = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    match itype {
+        "message" => {
+            let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("");
+            if role == "developer" || role == "system" {
+                return;
+            }
+            let text = extract_codex_content_text(item.get("content"));
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if role == "user" {
+                // Codex injects <environment_context> / <AGENTS.md> user blocks; skip system wrappers
+                if trimmed.starts_with("<environment_context>")
+                    || trimmed.starts_with("# AGENTS.md instructions")
+                    || trimmed.starts_with("<permissions instructions>")
+                {
+                    return;
+                }
+                let cleaned = clean_user_prompt(trimmed);
+                if !cleaned.is_empty() && last_user_text.as_deref() != Some(cleaned.as_str()) {
+                    *last_user_text = Some(cleaned.clone());
+                    let images = extract_image_refs_from_text(&cleaned);
+                    events.push(RawEvent::UserMessage {
+                        text: cleaned,
+                        images,
+                        ts_ms,
+                    });
+                }
+            } else if role == "assistant" {
+                if last_agent_text.as_deref() != Some(trimmed) {
+                    *last_agent_text = Some(trimmed.to_string());
+                    events.push(RawEvent::AssistantText {
+                        text: trimmed.to_string(),
+                        ts_ms,
+                    });
+                }
+            }
+        }
+        "reasoning" => {
+            if let Some(arr) = item.get("summary").and_then(|s| s.as_array()) {
+                let text = arr
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    events.push(RawEvent::AssistantThinking {
+                        text: trimmed.to_string(),
+                        ts_ms,
+                    });
+                }
+            }
+        }
+        "function_call" | "custom_tool_call" => {
+            let call_id = item
+                .get("call_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = item
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let args_val = match item.get("arguments").or_else(|| item.get("input")) {
+                Some(Value::String(s)) => {
+                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone()))
+                }
+                Some(other) => other.clone(),
+                None => Value::Null,
+            };
+            let (category, title, input_preview, diff_preview, images) =
+                classify_tool_call(&name, &args_val);
+            events.push(RawEvent::ToolCall {
+                id: call_id,
+                name,
+                category,
+                title,
+                input_preview,
+                diff_preview,
+                images,
+                ts_ms,
+            });
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            let call_id = item
+                .get("call_id")
+                .and_then(|x| x.as_str())
+                .map(String::from);
+            let output_raw = item
+                .get("output")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let is_error = output_raw.contains("Exit code: ")
+                && !output_raw.contains("Exit code: 0");
+            events.push(RawEvent::ToolResult {
+                call_id,
+                output_preview: truncate_preview(output_raw, 1200),
+                is_error,
+                images: Vec::new(),
+                ts_ms,
+            });
+        }
+        _ => {}
+    }
+}
+
+fn extract_codex_content_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|b| {
+                let bt = b.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if matches!(bt, "input_text" | "output_text" | "text") {
+                    b.get("text").and_then(|t| t.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+// ============================================================================
+// 3. Antigravity CLI (`agy`) JSONL Parser
+// ============================================================================
+
+fn parse_agy_events(raw_jsonl: &str) -> Vec<RawEvent> {
+    let mut events = Vec::new();
+    let mut pending_call_ids: Vec<String> = Vec::new();
+    let mut synthetic_id = 0usize;
+
+    for line in raw_jsonl.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let ts_ms = v
+            .get("created_at")
+            .and_then(|t| t.as_str())
+            .and_then(parse_iso_ms);
+        let rec_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+
+        match rec_type {
+            "USER_INPUT" => {
+                pending_call_ids.clear();
+                let raw_content = v.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                let cleaned = clean_agy_user_input(raw_content);
+                let mut images = extract_image_refs_from_text(raw_content);
+                if let Some(media) = v.get("media").and_then(|m| m.as_array()) {
+                    for m in media {
+                        let uri = m.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+                        let mime = m.get("mime_type").and_then(|u| u.as_str()).map(String::from);
+                        if let Some(img) = make_image_ref(uri, mime) {
+                            images.push(img);
+                        }
+                    }
+                }
+                if !cleaned.is_empty() || !images.is_empty() {
+                    events.push(RawEvent::UserMessage {
+                        text: cleaned,
+                        images: dedup_images(images),
+                        ts_ms,
+                    });
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                if let Some(m) = v.get("model").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    events.push(RawEvent::Model(m.to_string()));
+                }
+                if let Some(th) = v.get("thinking").and_then(|x| x.as_str()).map(str::trim) {
+                    if !th.is_empty() {
+                        events.push(RawEvent::AssistantThinking {
+                            text: th.to_string(),
+                            ts_ms,
+                        });
+                    }
+                }
+                if let Some(content) = v.get("content").and_then(|x| x.as_str()).map(str::trim) {
+                    if !content.is_empty() {
+                        events.push(RawEvent::AssistantText {
+                            text: content.to_string(),
+                            ts_ms,
+                        });
+                    }
+                }
+                if let Some(calls) = v.get("tool_calls").and_then(|x| x.as_array()) {
+                    for call in calls {
+                        synthetic_id += 1;
+                        let call_id = call
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("agy-tc-{synthetic_id}"));
+                        let name = call
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("tool")
+                            .to_string();
+                        // Skip internal checklist UI noise if desired, or classify cleanly
+                        let args = call.get("args").cloned().unwrap_or(Value::Null);
+                        let (category, title, input_preview, diff_preview, images) =
+                            classify_tool_call(&name, &args);
+                        pending_call_ids.push(call_id.clone());
+                        events.push(RawEvent::ToolCall {
+                            id: call_id,
+                            name,
+                            category,
+                            title,
+                            input_preview,
+                            diff_preview,
+                            images,
+                            ts_ms,
+                        });
+                    }
+                }
+            }
+            "GENERIC" | "TOOL_RESULT" => {
+                let exit_code = v.get("exit_code").and_then(|x| x.as_i64());
+                let is_error = exit_code.is_some_and(|c| c != 0)
+                    || v.get("status")
+                        .and_then(|s| s.as_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("ERROR") || s.eq_ignore_ascii_case("FAILED"));
+                let content = v.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                let call_id = if !pending_call_ids.is_empty() {
+                    Some(pending_call_ids.remove(0))
+                } else {
+                    None
+                };
+                events.push(RawEvent::ToolResult {
+                    call_id,
+                    output_preview: truncate_preview(content, 1200),
+                    is_error,
+                    images: Vec::new(),
+                    ts_ms,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    events
+}
+
+fn clean_agy_user_input(raw: &str) -> String {
+    // agy wraps prompts in <USER_REQUEST>...</USER_REQUEST> + <ADDITIONAL_METADATA>...
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        let body = if let Some(end) = after.find("</USER_REQUEST>") {
+            &after[..end]
+        } else {
+            after
+        };
+        return body.trim().to_string();
+    }
+    clean_user_prompt(raw)
+}
+
+fn clean_user_prompt(raw: &str) -> String {
+    raw.trim().to_string()
+}
+
+// ============================================================================
+// Tool Classification & Image Extraction
+// ============================================================================
+
+fn classify_tool_call(
+    name: &str,
+    input: &Value,
+) -> (ToolCategory, String, String, Option<String>, Vec<AgentImageRef>) {
+    let low = name.trim().to_ascii_lowercase();
+    let mut images = Vec::new();
+
+    // Extract common path/command fields across Claude, Codex, and agy
+    let path_str = input
+        .get("file_path")
+        .or_else(|| input.get("Path"))
+        .or_else(|| input.get("path"))
+        .or_else(|| input.get("TargetFile"))
+        .or_else(|| input.get("AbsolutePath"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let cmd_str = input
+        .get("command")
+        .or_else(|| input.get("CommandLine"))
+        .or_else(|| input.get("cmd"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let query_str = input
+        .get("pattern")
+        .or_else(|| input.get("query"))
+        .or_else(|| input.get("Query"))
+        .or_else(|| input.get("url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(p) = path_str {
+        if is_image_extension(p) {
+            if let Some(img) = make_image_ref(p, None) {
+                images.push(img);
+            }
+        }
+    }
+
+    let category = if low == "bash"
+        || low == "shell"
+        || low == "shell_command"
+        || low == "exec_command"
+        || low == "run_command"
+        || low == "terminal"
+        || low == "local_shell"
+    {
+        ToolCategory::Command
+    } else if low == "read" || low == "read_file" || low == "view_file" || low == "cat" {
+        if path_str.is_some_and(is_image_extension) {
+            ToolCategory::ReadImage
+        } else {
+            ToolCategory::ReadFile
+        }
+    } else if low == "edit"
+        || low == "write"
+        || low == "multiedit"
+        || low == "notebookedit"
+        || low == "write_file"
+        || low == "edit_file"
+        || low == "apply_patch"
+        || low == "write_to_file"
+        || low == "replace_file_content"
+        || low == "multi_replace_file_content"
+    {
+        ToolCategory::WriteFile
+    } else if low == "grep"
+        || low == "glob"
+        || low == "find_by_name"
+        || low == "grep_search"
+        || low == "list_dir"
+        || low == "search_files"
+    {
+        ToolCategory::Search
+    } else if low == "websearch"
+        || low == "webfetch"
+        || low == "search_web"
+        || low == "read_url_content"
+    {
+        ToolCategory::Web
+    } else if low == "agent" || low == "task" || low == "invoke_subagent" {
+        ToolCategory::Subagent
+    } else if low.contains("screenshot") || low.contains("image") {
+        ToolCategory::ReadImage
+    } else {
+        ToolCategory::Other
+    };
+
+    let title = match category {
+        ToolCategory::Command => {
+            if let Some(desc) = input
+                .get("description")
+                .or_else(|| input.get("toolSummary"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                desc.trim().to_string()
+            } else if let Some(cmd) = cmd_str {
+                first_line_truncated(cmd, 64)
+            } else {
+                name.to_string()
+            }
+        }
+        ToolCategory::ReadFile | ToolCategory::WriteFile | ToolCategory::ReadImage => {
+            if let Some(p) = path_str {
+                short_filename(p)
+            } else {
+                name.to_string()
+            }
+        }
+        ToolCategory::Search | ToolCategory::Web => {
+            if let Some(q) = query_str {
+                format!("{name}: {}", first_line_truncated(q, 52))
+            } else {
+                name.to_string()
+            }
+        }
+        ToolCategory::Subagent => input
+            .get("description")
+            .or_else(|| input.get("Role"))
+            .and_then(|v| v.as_str())
+            .map(|s| first_line_truncated(s, 56))
+            .unwrap_or_else(|| name.to_string()),
+        ToolCategory::Other => {
+            if let Some(p) = path_str {
+                format!("{name} · {}", short_filename(p))
+            } else if let Some(q) = query_str {
+                format!("{name} · {}", first_line_truncated(q, 48))
+            } else {
+                name.to_string()
+            }
+        }
+    };
+
+    let input_preview = if let Some(cmd) = cmd_str {
+        truncate_preview(cmd, 800)
+    } else if let Some(p) = path_str {
+        p.to_string()
+    } else if let Some(q) = query_str {
+        truncate_preview(q, 400)
+    } else if input.is_null() {
+        String::new()
+    } else {
+        truncate_preview(&input.to_string(), 600)
+    };
+
+    let diff_preview = if category == ToolCategory::WriteFile {
+        extract_diff_preview(input)
+    } else {
+        None
+    };
+
+    (category, title, input_preview, diff_preview, images)
+}
+
+fn extract_diff_preview(input: &Value) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let push_pair = |old: &str, new: &str, out: &mut Vec<String>| {
+        for l in old.lines().take(12) {
+            out.push(format!("- {l}"));
+        }
+        for l in new.lines().take(12) {
+            out.push(format!("+ {l}"));
+        }
+    };
+
+    // Claude `Edit` (`old_string`/`new_string`) or `agy` `edit_file` (`Target`/`Replacement`)
+    if let (Some(old), Some(new)) = (
+        input
+            .get("old_string")
+            .or_else(|| input.get("Target"))
+            .or_else(|| input.get("TargetContent"))
+            .and_then(|v| v.as_str()),
+        input
+            .get("new_string")
+            .or_else(|| input.get("Replacement"))
+            .or_else(|| input.get("ReplacementContent"))
+            .and_then(|v| v.as_str()),
+    ) {
+        push_pair(old, new, &mut lines);
+    } else if let Some(edits) = input
+        .get("Edits")
+        .or_else(|| input.get("edits"))
+        .and_then(|v| v.as_array())
+    {
+        for ed in edits.iter().take(4) {
+            let old = ed
+                .get("Target")
+                .or_else(|| ed.get("old_string"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let new = ed
+                .get("Replacement")
+                .or_else(|| ed.get("new_string"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !old.is_empty() || !new.is_empty() {
+                if !lines.is_empty() {
+                    lines.push("@@".to_string());
+                }
+                push_pair(old, new, &mut lines);
+            }
+        }
+    } else if let Some(patch) = input
+        .get("patch")
+        .or_else(|| input.get("input"))
+        .and_then(|v| v.as_str())
+        .filter(|s| s.contains("\n+") || s.contains("\n-") || s.starts_with("*** Begin Patch"))
+    {
+        for l in patch.lines().take(28) {
+            lines.push(l.to_string());
+        }
+    } else if let Some(content) = input
+        .get("content")
+        .or_else(|| input.get("Content"))
+        .and_then(|v| v.as_str())
+    {
+        for l in content.lines().take(16) {
+            lines.push(format!("+ {l}"));
+        }
+    }
+
+    if lines.is_empty() {
+        None
+    } else {
+        Some(truncate_preview(&lines.join("\n"), 1800))
+    }
+}
+
+fn make_image_ref(raw: &str, mime_type: Option<String>) -> Option<AgentImageRef> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if trimmed.starts_with("file://") {
+        decode_file_url_to_path(trimmed)?
+    } else {
+        trimmed.to_string()
+    };
+    if !is_image_extension(&path) && !mime_type.as_deref().is_some_and(|m| m.starts_with("image/")) {
+        return None;
+    }
+    let filename = short_filename(&path);
+    Some(AgentImageRef {
+        path,
+        filename,
+        mime_type,
+    })
+}
+
+fn extract_image_refs_from_text(text: &str) -> Vec<AgentImageRef> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        // Common attachment lines like "- /path/to/image.jpg" or "file:///path/image.png"
+        for tok in line.split_whitespace() {
+            let cleaned = tok.trim_matches(|c| {
+                matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';')
+            });
+            if (cleaned.starts_with('/') || cleaned.starts_with("~/") || cleaned.starts_with("file://"))
+                && is_image_extension(cleaned)
+            {
+                if let Some(img) = make_image_ref(cleaned, None) {
+                    out.push(img);
+                }
+            }
+        }
+    }
+    dedup_images(out)
+}
+
+fn dedup_images(imgs: Vec<AgentImageRef>) -> Vec<AgentImageRef> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for img in imgs {
+        if seen.insert(img.path.clone()) {
+            out.push(img);
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Turn Builder & Timeline Step Grouper
+// ============================================================================
+
+struct DraftTurn {
+    id: String,
+    user_text: String,
+    user_images: Vec<AgentImageRef>,
+    started_at_ms: Option<u64>,
+    finished_at_ms: Option<u64>,
+    items: Vec<DraftItem>,
+    tool_index_by_id: HashMap<String, usize>,
+}
+
+enum DraftItem {
+    Text { text: String },
+    Thinking { text: String },
+    Tool { call: AgentToolCall, images: Vec<AgentImageRef>, finished_ms: Option<u64> },
+}
+
+fn build_snapshot(
+    agent: AgentKind,
+    session_id: &str,
+    session_path: &str,
+    fallback_title: &str,
+    events: Vec<RawEvent>,
+    file_bytes: u64,
+    is_working: bool,
+) -> AgentConversationSnapshot {
+    let mut explicit_title: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut drafts: Vec<DraftTurn> = Vec::new();
+
+    for ev in events {
+        match ev {
+            RawEvent::Title(t) => explicit_title = Some(t),
+            RawEvent::Model(m) => model = Some(m),
+            RawEvent::Cwd(c) => cwd = Some(c),
+            RawEvent::UserMessage { text, images, ts_ms } => {
+                let idx = drafts.len() + 1;
+                drafts.push(DraftTurn {
+                    id: format!("turn-{idx}"),
+                    user_text: text,
+                    user_images: images,
+                    started_at_ms: ts_ms,
+                    finished_at_ms: ts_ms,
+                    items: Vec::new(),
+                    tool_index_by_id: HashMap::new(),
+                });
+            }
+            RawEvent::AssistantText { text, ts_ms } => {
+                let turn = ensure_draft_turn(&mut drafts, ts_ms);
+                update_turn_bounds(turn, ts_ms);
+                turn.items.push(DraftItem::Text { text });
+            }
+            RawEvent::AssistantThinking { text, ts_ms } => {
+                let turn = ensure_draft_turn(&mut drafts, ts_ms);
+                update_turn_bounds(turn, ts_ms);
+                turn.items.push(DraftItem::Thinking { text });
+            }
+            RawEvent::ToolCall {
+                id,
+                name,
+                category,
+                title,
+                input_preview,
+                diff_preview,
+                images,
+                ts_ms,
+            } => {
+                let turn = ensure_draft_turn(&mut drafts, ts_ms);
+                update_turn_bounds(turn, ts_ms);
+                let item_idx = turn.items.len();
+                if !id.is_empty() {
+                    turn.tool_index_by_id.insert(id.clone(), item_idx);
+                }
+                turn.items.push(DraftItem::Tool {
+                    call: AgentToolCall {
+                        id: if id.is_empty() {
+                            format!("tc-{item_idx}")
+                        } else {
+                            id
+                        },
+                        name,
+                        category,
+                        title,
+                        input_preview,
+                        diff_preview,
+                        output_preview: None,
+                        is_error: false,
+                        duration_secs: None,
+                        timestamp_ms: ts_ms,
+                    },
+                    images,
+                    finished_ms: None,
+                });
+            }
+            RawEvent::ToolResult {
+                call_id,
+                output_preview,
+                is_error,
+                images,
+                ts_ms,
+            } => {
+                if let Some(turn) = drafts.last_mut() {
+                    update_turn_bounds(turn, ts_ms);
+                    let target_idx = call_id
+                        .as_deref()
+                        .and_then(|cid| turn.tool_index_by_id.get(cid).copied())
+                        .or_else(|| {
+                            // Fallback: attach to the most recent unresolved tool call
+                            turn.items.iter().rposition(|it| {
+                                matches!(it, DraftItem::Tool { call, .. } if call.output_preview.is_none())
+                            })
+                        });
+                    if let Some(idx) = target_idx {
+                        if let Some(DraftItem::Tool {
+                            call,
+                            images: call_imgs,
+                            finished_ms,
+                        }) = turn.items.get_mut(idx)
+                        {
+                            if !output_preview.is_empty() {
+                                call.output_preview = Some(output_preview);
+                            }
+                            call.is_error = is_error;
+                            *finished_ms = ts_ms;
+                            if let (Some(start), Some(end)) = (call.timestamp_ms, ts_ms) {
+                                if end >= start {
+                                    call.duration_secs = Some((end - start) / 1000);
+                                }
+                            }
+                            call_imgs.extend(images);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let total_turns = drafts.len();
+    let mut total_steps = 0usize;
+    let mut turns = Vec::with_capacity(total_turns);
+
+    for (t_idx, draft) in drafts.into_iter().enumerate() {
+        let is_last = t_idx + 1 == total_turns;
+        let turn = finalize_turn(draft, is_last && is_working);
+        if let Some(ref ws) = turn.work_summary {
+            total_steps += ws.step_count;
+        }
+        turns.push(turn);
+    }
+
+    let title = explicit_title
+        .or_else(|| {
+            turns
+                .first()
+                .map(|t| first_line_truncated(&t.user_text, 48))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| {
+            if fallback_title.trim().is_empty() {
+                agent.display_name().to_string()
+            } else {
+                fallback_title.trim().to_string()
+            }
+        });
+
+    AgentConversationSnapshot {
+        session_id: session_id.to_string(),
+        session_path: session_path.to_string(),
+        agent,
+        driver: AgentChatDriverKind::TranscriptPty,
+        title,
+        model,
+        cwd,
+        file_bytes,
+        total_steps,
+        turns,
+        available_sessions: Vec::new(),
+        live_tail_lines: Vec::new(),
+    }
+}
+
+fn ensure_draft_turn(drafts: &mut Vec<DraftTurn>, ts_ms: Option<u64>) -> &mut DraftTurn {
+    if drafts.is_empty() {
+        drafts.push(DraftTurn {
+            id: "turn-1".to_string(),
+            user_text: String::new(),
+            user_images: Vec::new(),
+            started_at_ms: ts_ms,
+            finished_at_ms: ts_ms,
+            items: Vec::new(),
+            tool_index_by_id: HashMap::new(),
+        });
+    }
+    drafts.last_mut().unwrap()
+}
+
+fn update_turn_bounds(turn: &mut DraftTurn, ts_ms: Option<u64>) {
+    if let Some(ts) = ts_ms {
+        turn.started_at_ms = Some(turn.started_at_ms.map_or(ts, |cur| cur.min(ts)));
+        turn.finished_at_ms = Some(turn.finished_at_ms.map_or(ts, |cur| cur.max(ts)));
+    }
+}
+
+fn finalize_turn(draft: DraftTurn, in_progress: bool) -> AgentTurn {
+    // Find the last assistant text block that has NO subsequent tool calls:
+    // that becomes `final_response`; earlier assistant texts between tool bursts
+    // stay inside the collapsible timeline as `AgentNote`s (matching the screenshot!).
+    let last_tool_idx = draft
+        .items
+        .iter()
+        .rposition(|it| matches!(it, DraftItem::Tool { .. }));
+    let final_text_idx = draft.items.iter().enumerate().rev().find_map(|(i, it)| {
+        if matches!(it, DraftItem::Text { .. }) && last_tool_idx.is_none_or(|lt| i > lt) {
+            Some(i)
+        } else {
+            None
+        }
+    });
+
+    let mut final_response_parts: Vec<String> = Vec::new();
+    let mut timeline: Vec<TimelineBlock> = Vec::new();
+
+    // Pending tool burst accumulator
+    let mut pending_tools: Vec<AgentToolCall> = Vec::new();
+    let mut pending_images: Vec<AgentImageRef> = Vec::new();
+    let mut group_start_ms: Option<u64> = None;
+    let mut group_end_ms: Option<u64> = None;
+
+    // Roll-up metrics for the whole turn
+    let mut total_tool_steps = 0usize;
+    let mut touched_files: HashSet<String> = HashSet::new();
+    let mut all_images: HashSet<String> = HashSet::new();
+    let mut total_commands = 0usize;
+
+    let flush_group = |pending_tools: &mut Vec<AgentToolCall>,
+                       pending_images: &mut Vec<AgentImageRef>,
+                       group_start_ms: &mut Option<u64>,
+                       group_end_ms: &mut Option<u64>,
+                       timeline: &mut Vec<TimelineBlock>,
+                       turn_id: &str| {
+        if pending_tools.is_empty() {
+            return;
+        }
+        let tools = std::mem::take(pending_tools);
+        let imgs = dedup_images(std::mem::take(pending_images));
+        let (summary, icon_kind) = summarize_tool_group(&tools, imgs.len());
+        let duration_secs = match (*group_start_ms, *group_end_ms) {
+            (Some(s), Some(e)) if e > s => Some((e - s) / 1000),
+            _ => {
+                let sum: u64 = tools.iter().filter_map(|t| t.duration_secs).sum();
+                (sum > 0).then_some(sum)
+            }
+        };
+        *group_start_ms = None;
+        *group_end_ms = None;
+        let gid = format!("{turn_id}-grp-{}", timeline.len());
+        timeline.push(TimelineBlock::StepGroup {
+            id: gid,
+            summary,
+            icon_kind,
+            duration_secs,
+            tool_calls: tools,
+            images: imgs,
+        });
+    };
+
+    for (idx, item) in draft.items.into_iter().enumerate() {
+        if let Some(ft_idx) = final_text_idx {
+            if idx >= ft_idx {
+                if let DraftItem::Text { text, .. } = item {
+                    final_response_parts.push(text);
+                    continue;
+                }
+            }
+        }
+
+        match item {
+            DraftItem::Tool {
+                call,
+                images,
+                finished_ms,
+            } => {
+                total_tool_steps += 1;
+                match call.category {
+                    ToolCategory::Command => total_commands += 1,
+                    ToolCategory::ReadFile | ToolCategory::WriteFile => {
+                        if !call.input_preview.is_empty() {
+                            touched_files.insert(call.input_preview.clone());
+                        }
+                    }
+                    ToolCategory::ReadImage => {
+                        if !call.input_preview.is_empty() {
+                            all_images.insert(call.input_preview.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                for img in &images {
+                    all_images.insert(img.path.clone());
+                }
+                if let Some(ts) = call.timestamp_ms {
+                    group_start_ms = Some(group_start_ms.map_or(ts, |cur| cur.min(ts)));
+                    group_end_ms = Some(group_end_ms.map_or(ts, |cur| cur.max(ts)));
+                }
+                if let Some(end_ts) = finished_ms {
+                    group_end_ms = Some(group_end_ms.map_or(end_ts, |cur| cur.max(end_ts)));
+                }
+                pending_tools.push(call);
+                pending_images.extend(images);
+            }
+            DraftItem::Text { text, .. } => {
+                flush_group(
+                    &mut pending_tools,
+                    &mut pending_images,
+                    &mut group_start_ms,
+                    &mut group_end_ms,
+                    &mut timeline,
+                    &draft.id,
+                );
+                let nid = format!("{}-note-{}", draft.id, timeline.len());
+                timeline.push(TimelineBlock::AgentNote {
+                    id: nid,
+                    text,
+                    is_thinking: false,
+                });
+            }
+            DraftItem::Thinking { text, .. } => {
+                // Keep concise thinking summaries if there are tool calls in this turn;
+                // flush preceding tool burst first only if it's a substantial reasoning note.
+                let compact = first_paragraph_compact(&text, 280);
+                if !compact.is_empty() && last_tool_idx.is_some() {
+                    // Only split groups for thinking if we don't already have an adjacent note
+                    let prev_is_note = matches!(timeline.last(), Some(TimelineBlock::AgentNote { .. }));
+                    if !prev_is_note && pending_tools.is_empty() {
+                        let nid = format!("{}-think-{}", draft.id, timeline.len());
+                        timeline.push(TimelineBlock::AgentNote {
+                            id: nid,
+                            text: compact,
+                            is_thinking: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    flush_group(
+        &mut pending_tools,
+        &mut pending_images,
+        &mut group_start_ms,
+        &mut group_end_ms,
+        &mut timeline,
+        &draft.id,
+    );
+
+    let duration_secs = match (draft.started_at_ms, draft.finished_at_ms) {
+        (Some(s), Some(e)) if e >= s => Some((e - s) / 1000),
+        _ => None,
+    };
+
+    let work_summary = if total_tool_steps > 0 || !timeline.is_empty() {
+        let dur = duration_secs.unwrap_or(0);
+        let headline = format_work_headline(
+            dur,
+            total_tool_steps,
+            touched_files.len(),
+            all_images.len(),
+        );
+        Some(TurnWorkSummary {
+            duration_secs: dur,
+            step_count: total_tool_steps,
+            files_touched: touched_files.len(),
+            images_count: all_images.len(),
+            commands_count: total_commands,
+            headline,
+        })
+    } else {
+        None
+    };
+
+    let final_response = if final_response_parts.is_empty() {
+        None
+    } else {
+        Some(final_response_parts.join("\n\n"))
+    };
+
+    AgentTurn {
+        id: draft.id,
+        user_text: draft.user_text,
+        user_images: draft.user_images,
+        started_at_ms: draft.started_at_ms,
+        finished_at_ms: draft.finished_at_ms,
+        duration_secs,
+        work_summary,
+        timeline,
+        final_response,
+        in_progress,
+    }
+}
+
+fn summarize_tool_group(tools: &[AgentToolCall], img_count: usize) -> (String, String) {
+    let mut imgs = 0usize;
+    let mut reads = 0usize;
+    let mut writes = 0usize;
+    let mut cmds = 0usize;
+    let mut searches = 0usize;
+    let mut others = 0usize;
+
+    for tc in tools {
+        match tc.category {
+            ToolCategory::ReadImage => imgs += 1,
+            ToolCategory::ReadFile => reads += 1,
+            ToolCategory::WriteFile => writes += 1,
+            ToolCategory::Command => cmds += 1,
+            ToolCategory::Search | ToolCategory::Web => searches += 1,
+            ToolCategory::Subagent | ToolCategory::Other => others += 1,
+        }
+    }
+    let effective_imgs = imgs.max(img_count);
+
+    let mut parts: Vec<String> = Vec::new();
+    if effective_imgs > 0 {
+        parts.push(plural(effective_imgs, "read 1 image", "read {} images"));
+    }
+    if reads > 0 {
+        parts.push(plural(reads, "read 1 file", "read {} files"));
+    }
+    if writes > 0 {
+        parts.push(plural(writes, "wrote 1 file", "wrote {} files"));
+    }
+    if cmds > 0 {
+        parts.push(plural(cmds, "ran 1 command", "ran {} commands"));
+    }
+    if searches > 0 {
+        parts.push(plural(searches, "searched once", "searched {} times"));
+    }
+    if others > 0 {
+        parts.push(plural(others, "used 1 tool", "used {} tools"));
+    }
+
+    let summary = if parts.is_empty() {
+        format!("Used {} tools", tools.len())
+    } else {
+        let mut s = parts.join(", ");
+        // Capitalize first letter
+        if let Some(first) = s.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        s
+    };
+
+    let icon_kind = if effective_imgs > 0 {
+        "image"
+    } else if writes > 0 || reads > 0 {
+        "file"
+    } else if cmds > 0 {
+        "command"
+    } else if searches > 0 {
+        "search"
+    } else {
+        "tool"
+    };
+
+    (summary, icon_kind.to_string())
+}
+
+fn format_work_headline(
+    duration_secs: u64,
+    steps: usize,
+    files: usize,
+    images: usize,
+) -> String {
+    let mut parts = Vec::new();
+    if duration_secs > 0 {
+        parts.push(format!("Worked {}", format_duration(duration_secs)));
+    } else {
+        parts.push("Worked".to_string());
+    }
+    if steps > 0 {
+        parts.push(if steps == 1 {
+            "1 step".to_string()
+        } else {
+            format!("{steps} steps")
+        });
+    }
+    if files > 0 {
+        parts.push(if files == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{files} files")
+        });
+    }
+    if images > 0 {
+        parts.push(if images == 1 {
+            "1 picture".to_string()
+        } else {
+            format!("{images} pictures")
+        });
+    }
+    parts.join(" · ")
+}
+
+pub fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m {s}s")
+        }
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    }
+}
+
+fn plural(n: usize, singular: &str, plural_tmpl: &str) -> String {
+    if n == 1 {
+        singular.to_string()
+    } else {
+        plural_tmpl.replace("{}", &n.to_string())
+    }
+}
+
+fn short_filename(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
+
+fn first_line_truncated(s: &str, max_chars: usize) -> String {
+    let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    if line.chars().count() <= max_chars {
+        line.to_string()
+    } else {
+        let mut out: String = line.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn first_paragraph_compact(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let para = trimmed.split("\n\n").next().unwrap_or(trimmed).trim();
+    if para.chars().count() <= max_chars {
+        para.to_string()
+    } else {
+        let mut out: String = para.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Minimal RFC-3339 / ISO-8601 UTC timestamp parser (`YYYY-MM-DDTHH:MM:SS(.fff)Z`) -> epoch ms.
+pub fn parse_iso_ms(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+    let days = days_from_civil(y, m, d);
+    let secs = days * 86400 + hh * 3600 + mm * 60 + ss;
+    if secs < 0 {
+        return None;
+    }
+    // Optional fractional seconds
+    let mut ms: u64 = 0;
+    if b.get(19) == Some(&b'.') {
+        let frac: String = s[20..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !frac.is_empty() {
+            let mut padded = frac;
+            while padded.len() < 3 {
+                padded.push('0');
+            }
+            ms = padded[..3].parse().unwrap_or(0);
+        }
+    }
+    Some((secs as u64) * 1000 + ms)
+}
+
+/// Howard Hinnant's civil-from-days inverse (UTC days since 1970-01-01).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_claude_code_transcript_into_grouped_timeline_and_final_reply() {
+        let jsonl = r#"
+{"type":"ai-title","aiTitle":"Fix mobile layout","sessionId":"s1"}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-18T10:00:00.000Z","message":{"role":"user","content":"Check the screenshot and run tests"}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-18T10:00:05.000Z","message":{"id":"m1","model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/tmp/screen.png"}},{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"cargo test","description":"Run cargo test"}}]}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-18T10:00:25.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"image ok"},{"type":"tool_result","tool_use_id":"t2","content":"all passed"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-18T10:00:30.000Z","message":{"id":"m2","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Tests passed, now checking Swift view."}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-18T10:00:32.000Z","message":{"id":"m3","model":"claude-sonnet-4-6","content":[{"type":"tool_use","id":"t3","name":"Edit","input":{"file_path":"/repo/App.swift"}}]}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-18T10:00:40.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":"updated"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-18T10:00:50.000Z","message":{"id":"m4","model":"claude-sonnet-4-6","content":[{"type":"text","text":"All fixed! Here is the summary."}]}}
+"#;
+
+        let snap = parse_transcript(
+            AgentKind::Claude,
+            "s1",
+            "/Users/me/.claude/projects/repo/s1.jsonl",
+            "fallback",
+            jsonl,
+            1024,
+            false,
+        );
+        assert_eq!(snap.title, "Fix mobile layout");
+        assert_eq!(snap.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(snap.turns.len(), 1);
+        let turn = &snap.turns[0];
+        assert_eq!(turn.user_text, "Check the screenshot and run tests");
+        assert_eq!(turn.final_response.as_deref(), Some("All fixed! Here is the summary."));
+        assert_eq!(turn.timeline.len(), 3); // StepGroup -> AgentNote -> StepGroup
+        let ws = turn.work_summary.as_ref().unwrap();
+        assert_eq!(ws.step_count, 3);
+        assert_eq!(ws.images_count, 1);
+        assert_eq!(ws.files_touched, 1);
+        assert_eq!(ws.commands_count, 1);
+        assert_eq!(ws.duration_secs, 50);
+        if let TimelineBlock::StepGroup { summary, images, .. } = &turn.timeline[0] {
+            assert!(summary.contains("Read 1 image"));
+            assert!(summary.contains("ran 1 command"));
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].filename, "screen.png");
+        } else {
+            panic!("expected first block to be StepGroup");
+        }
+    }
+
+    #[test]
+    fn parses_codex_modern_and_legacy_records() {
+        let jsonl = r#"
+{"type":"session_meta","timestamp":"2026-12-18T12:00:00.000Z","payload":{"cwd":"/repo/app","id":"c1"}}
+{"type":"event_msg","timestamp":"2026-12-18T12:00:01.000Z","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-5-codex"}}}
+{"type":"event_msg","timestamp":"2026-12-18T12:00:02.000Z","payload":{"type":"user_message","message":"Fix the build"}}
+{"type":"response_item","timestamp":"2026-12-18T12:00:04.000Z","payload":{"type":"function_call","call_id":"call_1","name":"shell_command","arguments":"{\"command\":\"cargo check\"}"}}
+{"type":"response_item","timestamp":"2026-12-18T12:00:10.000Z","payload":{"type":"function_call_output","call_id":"call_1","output":"Exit code: 0\nFinished"}}
+{"type":"event_msg","timestamp":"2026-12-18T12:00:12.000Z","payload":{"type":"agent_message","message":"Build is green!"}}
+"#;
+
+        let snap = parse_transcript(AgentKind::Codex, "c1", "/tmp/rollout.jsonl", "Codex", jsonl, 512, false);
+        assert_eq!(snap.cwd.as_deref(), Some("/repo/app"));
+        assert_eq!(snap.model.as_deref(), Some("gpt-5-codex"));
+        assert_eq!(snap.turns.len(), 1);
+        assert_eq!(snap.turns[0].user_text, "Fix the build");
+        assert_eq!(snap.turns[0].final_response.as_deref(), Some("Build is green!"));
+        assert_eq!(snap.turns[0].work_summary.as_ref().unwrap().commands_count, 1);
+    }
+
+    #[test]
+    fn parses_agy_transcript_with_user_media_and_tool_calls() {
+        let jsonl = r#"
+{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-18T09:20:32Z","content":"<USER_REQUEST>\nevaluate chat ui\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>","media":[{"mime_type":"image/jpeg","uri":"file:///tmp/shot.jpg"}]}
+{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-18T09:20:40Z","model":"gemini-4","thinking":"Inspecting files","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls -la","toolSummary":"List repo"}}]}
+{"step_index":2,"type":"GENERIC","created_at":"2026-12-18T09:20:42Z","status":"DONE","exit_code":0,"content":"Cargo.toml"}
+{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-18T09:20:50Z","model":"gemini-4","content":"Here is the evaluation."}
+"#;
+
+        let snap = parse_transcript(AgentKind::Agy, "a1", "/tmp/transcript.jsonl", "Agy", jsonl, 400, false);
+        assert_eq!(snap.turns.len(), 1);
+        assert_eq!(snap.turns[0].user_text, "evaluate chat ui");
+        assert_eq!(snap.turns[0].user_images.len(), 1);
+        assert_eq!(snap.turns[0].user_images[0].path, "/tmp/shot.jpg");
+        assert_eq!(snap.turns[0].final_response.as_deref(), Some("Here is the evaluation."));
+        assert_eq!(snap.turns[0].work_summary.as_ref().unwrap().step_count, 1);
+    }
+}

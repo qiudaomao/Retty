@@ -1,3 +1,4 @@
+pub mod agent_chat;
 pub mod config;
 pub mod discovery;
 pub mod git;
