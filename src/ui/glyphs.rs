@@ -1351,6 +1351,51 @@ pub fn retty_dino_icon(size_px: f32) -> impl IntoElement {
     wrap
 }
 
+fn cached_app_icon_image(
+    style: crate::config::AppIconStyle,
+    logical_px: f32,
+) -> Option<Arc<RenderImage>> {
+    static CACHE: OnceLock<Mutex<HashMap<(crate::config::AppIconStyle, u32), Arc<RenderImage>>>> =
+        OnceLock::new();
+    let target_px = target_phys_px(logical_px, render_scale_factor());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(&(style, target_px)) {
+            return Some(hit.clone());
+        }
+    }
+    let png = crate::app_icon::icon_png_bytes(style);
+    let decoded = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let buf = resize_colored_to_bgra(&decoded, target_px)?;
+    let ri = Arc::new(RenderImage::new(SmallVec::from_elem(
+        image::Frame::new(buf),
+        1,
+    )));
+    if let Ok(mut map) = cache.lock() {
+        map.insert((style, target_px), ri.clone());
+    }
+    Some(ri)
+}
+
+/// Render a high-DPI preview of one of Retty's selectable application icons for Settings.
+pub fn app_icon_preview(style: crate::config::AppIconStyle, size_px: f32) -> impl IntoElement {
+    let scale = render_scale_factor();
+    let snapped = if scale < 1.5 { size_px.round() } else { size_px };
+    let mut wrap = div()
+        .w(px(snapped))
+        .h(px(snapped))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+    if let Some(ri) = cached_app_icon_image(style, snapped) {
+        wrap = wrap.child(img(ri).w(px(snapped)).h(px(snapped)));
+    }
+    wrap
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1361,6 +1406,13 @@ mod tests {
         assert!(cached_retty_dino_image(20.0).is_some());
         set_render_scale_factor(2.0);
         assert!(cached_retty_dino_image(20.0).is_some());
+        for style in crate::config::AppIconStyle::ALL {
+            assert!(
+                cached_app_icon_image(*style, 56.0).is_some(),
+                "app icon preview failed to decode for {:?}",
+                style
+            );
+        }
         assert_eq!(snap_glyph_px(24.0, 0.64, 1.0), 16.0);
         assert_eq!(snap_glyph_px(20.0, 0.64, 1.0), 14.0);
         assert_eq!(snap_glyph_px(19.0, 0.68, 1.0), 13.0);

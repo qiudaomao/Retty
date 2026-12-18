@@ -1,6 +1,7 @@
 use crate::config::{
     normalize_host_url_for_backend, normalize_jump_hops, split_inline_jump, AppAction, AppConfig,
-    HostBackend, HostConfig, JumpHopConfig, Shortcut, WindowsShortcutPreset, WorkingIconEffect,
+    AppIconStyle, HostBackend, HostConfig, JumpHopConfig, Shortcut, WindowsShortcutPreset,
+    WorkingIconEffect,
 };
 use crate::discovery::DiscoveredRemote;
 use crate::herdr::client::local_herdr_available;
@@ -22,8 +23,8 @@ use crate::ui::drag::{
     DragSession, DragTab,
 };
 use crate::ui::glyphs::{
-    program_accent_color, resolve_icon_status_kind, retty_dino_icon, rex_tinted_glyph,
-    SessionIconCandidate,
+    app_icon_preview, program_accent_color, resolve_icon_status_kind, retty_dino_icon,
+    rex_tinted_glyph, SessionIconCandidate,
 };
 use crate::ui::i18n::Lang;
 use crate::ui::icons::{

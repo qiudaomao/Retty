@@ -82,6 +82,34 @@ void retty_macos_set_app_icon(const uint8_t *png_bytes, size_t len) {
     }
 }
 
+/// Best-effort persistence of a custom icon on the running `.app` bundle via
+/// `NSWorkspace.setIcon:forFile:options:` so a pinned Dock tile keeps the user's
+/// chosen icon even after Retty quits. Passing `NULL` / `0` clears the custom
+/// bundle icon back to the default `Retty.icns`.
+void retty_macos_set_bundle_icon(const uint8_t *png_bytes, size_t len) {
+    @autoreleasepool {
+        NSBundle *bundle = [NSBundle mainBundle];
+        NSString *bundlePath = [bundle bundlePath];
+        if (!bundlePath || ![bundlePath hasSuffix:@".app"]) {
+            return;
+        }
+        if (![[NSFileManager defaultManager] isWritableFileAtPath:bundlePath]) {
+            return;
+        }
+        NSImage *img = nil;
+        if (png_bytes && len > 0) {
+            NSData *data = [NSData dataWithBytes:png_bytes length:len];
+            if (data) {
+                img = [[NSImage alloc] initWithData:data];
+            }
+            if (!img) {
+                return;
+            }
+        }
+        [[NSWorkspace sharedWorkspace] setIcon:img forFile:bundlePath options:0];
+    }
+}
+
 /// Ensure clicking the Retty Dock icon (or reactivating Retty via Cmd+Tab / Spotlight / `open -a`)
 /// always unhides, deminiaturizes, raises, and focuses the Retty window on macOS — even when
 /// Retty was unfocused behind another app, minimized, or launched as an unbundled binary.

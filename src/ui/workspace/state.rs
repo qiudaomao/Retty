@@ -1093,6 +1093,16 @@ impl WorkspaceView {
         self.apply_resolved_theme(cx);
     }
 
+    pub(super) fn select_app_icon(&mut self, style: AppIconStyle, cx: &mut Context<Self>) {
+        if self.config.app_icon == style {
+            return;
+        }
+        self.config.app_icon = style;
+        let _ = self.config.save();
+        crate::app_icon::apply_app_icon(style, true);
+        cx.notify();
+    }
+
     pub(super) fn lang(&self) -> Lang {
         Lang::resolve(&self.config.language)
     }

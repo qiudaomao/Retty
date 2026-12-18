@@ -764,6 +764,8 @@ impl WorkspaceView {
                 let pane_icon_cutout = self.config.pane_icon_cutout;
                 let vertical_tabs = self.config.vertical_tabs;
                 let working_effect = self.config.working_icon_effect;
+                let current_app_icon = self.config.app_icon;
+                let can_change_app_icon = crate::app_icon::is_supported_on_current_platform();
 
                 let render_theme_card =
                     |th: Theme, active: bool, is_dark_slot: bool, t: Theme, cx: &mut Context<Self>| {
@@ -982,6 +984,119 @@ impl WorkspaceView {
                                     })),
                             ),
                     )
+                    // App Icon selector (Classic vs Triceratops variants)
+                    .when(can_change_app_icon, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(t.text))
+                                                .child(lang.pick("App Icon", "应用图标")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(rgb(t.text_dim))
+                                                .child(lang.pick(
+                                                    "Choose the Retty icon shown in the Dock, switcher, or taskbar",
+                                                    "选择在程序坞、应用切换器或任务栏中显示的 Retty 图标",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(10.0))
+                                        .children(AppIconStyle::ALL.iter().copied().map(|style| {
+                                            let active = current_app_icon == style;
+                                            let label = match style {
+                                                AppIconStyle::Classic => {
+                                                    lang.pick("Classic", "经典终端")
+                                                }
+                                                AppIconStyle::Triceratops => {
+                                                    lang.pick("Triceratops", "纯三角龙")
+                                                }
+                                                AppIconStyle::TriceratopsDark => {
+                                                    lang.pick("Dino Dark", "深色三角龙")
+                                                }
+                                                AppIconStyle::TriceratopsLight => {
+                                                    lang.pick("Dino Light", "浅色三角龙")
+                                                }
+                                            };
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "app-icon-card-{}",
+                                                    style.id()
+                                                )))
+                                                .w(px(118.0))
+                                                .p(px(10.0))
+                                                .rounded(px(10.0))
+                                                .bg(rgb(t.pane_bg))
+                                                .border_1()
+                                                .border_color(rgb(if active {
+                                                    t.accent
+                                                } else {
+                                                    t.border
+                                                }))
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(rgb(if active {
+                                                        t.pane_bg
+                                                    } else {
+                                                        t.sidebar_hover
+                                                    }))
+                                                })
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_app_icon(style, cx);
+                                                }))
+                                                .child(app_icon_preview(style, 56.0))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(4.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .font_weight(if active {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(rgb(t.text))
+                                                                .child(label),
+                                                        )
+                                                        .when(active, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(rgb(t.accent))
+                                                                    .child("✓"),
+                                                            )
+                                                        }),
+                                                )
+                                        })),
+                                ),
+                        )
+                    })
                     // Tab layout (Horizontal Tabs vs Vertical Tabs in Sidebar)
                     .child(
                         div()

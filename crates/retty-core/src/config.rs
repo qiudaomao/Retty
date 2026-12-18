@@ -232,6 +232,35 @@ pub enum WorkingIconEffect {
     Off,
 }
 
+/// Selectable application icon style for Dock / launcher / taskbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppIconStyle {
+    #[default]
+    Classic,
+    Triceratops,
+    TriceratopsDark,
+    TriceratopsLight,
+}
+
+impl AppIconStyle {
+    pub const ALL: &'static [AppIconStyle] = &[
+        AppIconStyle::Classic,
+        AppIconStyle::Triceratops,
+        AppIconStyle::TriceratopsDark,
+        AppIconStyle::TriceratopsLight,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            AppIconStyle::Classic => "classic",
+            AppIconStyle::Triceratops => "triceratops",
+            AppIconStyle::TriceratopsDark => "triceratops-dark",
+            AppIconStyle::TriceratopsLight => "triceratops-light",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -269,6 +298,9 @@ pub struct AppConfig {
     /// Animated light effect around a pane's icon while its process/agent is `working`.
     #[serde(default)]
     pub working_icon_effect: WorkingIconEffect,
+    /// Selected application icon style (`classic`, `triceratops`, `triceratops-dark`, `triceratops-light`).
+    #[serde(default)]
+    pub app_icon: AppIconStyle,
     /// Show detected Git worktrees as collapsible sub-items under each session in the sidebar.
     /// (Pane header branch/worktree badges are always shown.)
     #[serde(default = "default_true")]
@@ -435,6 +467,7 @@ impl Default for AppConfig {
             copy_on_select: true,
             pane_icon_cutout: true,
             working_icon_effect: WorkingIconEffect::default(),
+            app_icon: AppIconStyle::default(),
             show_session_worktrees: true,
             windows_shortcut_preset: WindowsShortcutPreset::default(),
             last_host_id: None,
@@ -1759,5 +1792,22 @@ mod tests {
         let json = serde_json::to_string(&vertical).unwrap();
         let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
         assert!(reloaded.vertical_tabs);
+    }
+
+    #[test]
+    fn app_icon_defaults_to_classic_and_round_trips() {
+        let def = AppConfig::default();
+        assert_eq!(def.app_icon, AppIconStyle::Classic);
+
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.app_icon, AppIconStyle::Classic);
+
+        for style in AppIconStyle::ALL {
+            let mut cfg = AppConfig::default();
+            cfg.app_icon = *style;
+            let json = serde_json::to_string(&cfg).unwrap();
+            let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(reloaded.app_icon, *style);
+        }
     }
 }

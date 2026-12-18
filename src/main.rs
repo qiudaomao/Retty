@@ -4,6 +4,7 @@ pub(crate) use retty_core::{
     config, discovery, git, herdr, image_preview, rex, shells, ssh, state, vt,
 };
 
+mod app_icon;
 mod menu;
 mod notify;
 mod onboarding;
@@ -20,15 +21,6 @@ use gpui::{
     point, px, App, TitlebarOptions, WindowBackgroundAppearance,
     WindowDecorations, WindowOptions, prelude::*,
 };
-
-#[cfg(target_os = "macos")]
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
-
-#[cfg(target_os = "macos")]
-extern "C" {
-    fn retty_macos_set_app_icon(png_bytes: *const u8, len: usize);
-    fn retty_macos_install_activation_hooks();
-}
 
 fn main() {
     if ssh::maybe_run_askpass_helper() {
@@ -49,11 +41,15 @@ fn main() {
             });
         }
     });
+    let initial_app_icon = config.app_icon;
     app.run(move |cx: &mut App| {
+            app_icon::apply_app_icon(
+                initial_app_icon,
+                cfg!(target_os = "linux") && initial_app_icon != crate::config::AppIconStyle::Classic,
+            );
             #[cfg(target_os = "macos")]
             unsafe {
-                retty_macos_set_app_icon(APP_ICON_PNG.as_ptr(), APP_ICON_PNG.len());
-                retty_macos_install_activation_hooks();
+                app_icon::retty_macos_install_activation_hooks();
             }
 
             menu::init_app_menu_handlers(cx);
@@ -89,6 +85,11 @@ fn main() {
             cx.spawn(async move |_cx| {
                 if let Err(err) = opening.await {
                     eprintln!("Retty failed to open window: {err:#}");
+                } else {
+                    #[cfg(target_os = "windows")]
+                    if initial_app_icon != crate::config::AppIconStyle::Classic {
+                        app_icon::apply_app_icon(initial_app_icon, false);
+                    }
                 }
             })
             .detach();
