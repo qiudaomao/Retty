@@ -11,17 +11,52 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::{timeout, Duration};
 use tokio_tungstenite::tungstenite::Message;
 
+static MACHINE_LABEL_OVERRIDE: OnceLock<std::sync::RwLock<Option<String>>> = OnceLock::new();
+
+/// Override the machine/device label reported in Rex `hello.client.label` and
+/// `herdr-core` peer ownership labels (used on iOS/Android where `hostname` is
+/// unavailable or returns `"localhost"`). Call before `Backend::start`.
+pub fn set_local_machine_label(label: impl Into<String>) {
+    let cleaned = label
+        .into()
+        .trim()
+        .trim_end_matches(".local")
+        .to_string();
+    if cleaned.is_empty() {
+        return;
+    }
+    let lock = MACHINE_LABEL_OVERRIDE.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(cleaned);
+    }
+}
+
 /// Short human-readable hostname of this machine (cached once, strips `.local`), reported in
 /// Rex `hello.client.label` and `herdr-core` peer ownership labels.
 pub fn local_machine_label() -> String {
+    if let Some(lock) = MACHINE_LABEL_OVERRIDE.get() {
+        if let Ok(guard) = lock.read() {
+            if let Some(ref custom) = *guard {
+                if !custom.is_empty() {
+                    return custom.clone();
+                }
+            }
+        }
+    }
     static LABEL: OnceLock<String> = OnceLock::new();
     LABEL
         .get_or_init(|| {
             let env_name = std::env::var("COMPUTERNAME")
                 .ok()
                 .or_else(|| std::env::var("HOSTNAME").ok())
-                .filter(|s| !s.trim().is_empty());
+                .filter(|s| {
+                    let t = s.trim();
+                    !t.is_empty() && !t.eq_ignore_ascii_case("localhost")
+                });
             let raw = env_name.or_else(|| {
+                if cfg!(any(target_os = "ios", target_os = "android")) {
+                    return None;
+                }
                 let mut cmd = std::process::Command::new("hostname");
                 #[cfg(target_os = "windows")]
                 {
@@ -32,12 +67,16 @@ pub fn local_machine_label() -> String {
                     .ok()
                     .filter(|o| o.status.success())
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("localhost"))
             });
             let cleaned = raw
                 .unwrap_or_else(|| {
                     if cfg!(target_os = "macos") {
                         "Mac".into()
+                    } else if cfg!(target_os = "ios") {
+                        "iOS".into()
+                    } else if cfg!(target_os = "android") {
+                        "Android".into()
                     } else if cfg!(target_os = "windows") {
                         "Windows".into()
                     } else {
@@ -52,10 +91,28 @@ pub fn local_machine_label() -> String {
         .clone()
 }
 
+fn local_platform_id() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "ios") {
+        "ios"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
 /// Human-readable peer identity for this Retty instance (e.g. `Retty (zfu-PC · Windows)`).
 pub fn local_peer_summary() -> String {
     let os = if cfg!(target_os = "macos") {
         "macOS"
+    } else if cfg!(target_os = "ios") {
+        "iOS"
+    } else if cfg!(target_os = "android") {
+        "Android"
     } else if cfg!(target_os = "windows") {
         "Windows"
     } else {
@@ -103,7 +160,7 @@ impl ControlClient {
             "api_min_revision": api_revision,
             "client": {
                 "kind": "app",
-                "platform": if cfg!(target_os = "macos") { "macos" } else if cfg!(target_os = "windows") { "windows" } else { "linux" },
+                "platform": local_platform_id(),
                 "name": "Retty",
                 "version": env!("CARGO_PKG_VERSION"),
                 "label": local_machine_label(),
