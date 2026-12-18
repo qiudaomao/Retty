@@ -192,6 +192,7 @@ pub struct TerminalView {
     pub peer_owner: Option<String>,
 
     last_sent_size: Option<(u16, u16, u32, u32)>,
+    last_takeover_at: Option<std::time::Instant>,
     pending_resize: Option<(u16, u16, u32, u32)>,
     resize_task: Option<Task<()>>,
     was_live: bool,
@@ -254,6 +255,7 @@ impl TerminalView {
             focused_pane,
             peer_owner: None,
             last_sent_size: None,
+            last_takeover_at: None,
             pending_resize: None,
             resize_task: None,
             was_live: false,
@@ -316,6 +318,7 @@ impl TerminalView {
         for entry in &item.entries {
             if let ClipboardEntry::Image(img) = entry {
                 if let Some((name, bytes)) = normalize_clipboard_image(img) {
+                    self.ensure_size_ownership_on_input(cx);
                     self.state.scroll_bottom();
                     self.state.selection_clear();
                     self.backend.send(HostCommand::AttachFiles {
@@ -333,6 +336,7 @@ impl TerminalView {
         // 3. Fall back to plain text paste.
         if let Some(text) = item.text() {
             if !text.is_empty() {
+                self.ensure_size_ownership_on_input(cx);
                 self.state.scroll_bottom();
                 self.state.selection_clear();
                 self.backend.send(HostCommand::PasteBlock {
@@ -354,6 +358,7 @@ impl TerminalView {
         if items.is_empty() {
             return;
         }
+        self.ensure_size_ownership_on_input(cx);
         self.state.scroll_bottom();
         self.state.selection_clear();
         self.hovered_link = None;
@@ -415,6 +420,7 @@ impl TerminalView {
         let cell_w = (self.metrics.cell_w * scale).round().max(1.0) as u32;
         let cell_h = (self.metrics.cell_h * scale).round().max(1.0) as u32;
         self.last_sent_size = Some((cols, rows, cell_w, cell_h));
+        self.last_takeover_at = Some(std::time::Instant::now());
         self.pending_resize = None;
         self.resize_task = None;
         self.backend.send(HostCommand::TakeOverBlock {
@@ -427,6 +433,44 @@ impl TerminalView {
             cell_h,
         });
         cx.notify();
+    }
+
+    /// Take over PTY size ownership when the user types or pastes into a pane currently
+    /// owned/sized by another client (e.g. mobile), throttled briefly so rapid keystrokes
+    /// don't spam redundant resize requests while the first takeover is in flight.
+    fn ensure_size_ownership_on_input(&mut self, cx: &mut Context<Self>) {
+        let recently_taken_over = self
+            .last_takeover_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+
+        if self.metrics.fit_cols >= 4 && self.metrics.fit_rows >= 2 {
+            let frame = self.state.snapshot_frame();
+            let scale = self.metrics.scale_factor.max(1.0);
+            let phys_cw = (self.metrics.cell_w * scale).round().max(1.0) as u32;
+            let phys_ch = (self.metrics.cell_h * scale).round().max(1.0) as u32;
+            let target = (self.metrics.fit_cols, self.metrics.fit_rows, phys_cw, phys_ch);
+            let size_diff = (frame.cols, frame.rows) != (self.metrics.fit_cols, self.metrics.fit_rows);
+            let cell_px_diff = self.peer_owner.is_some()
+                && frame.cell_width_px > 0
+                && frame.cell_height_px > 0
+                && (frame.cell_width_px != phys_cw || frame.cell_height_px != phys_ch);
+
+            if size_diff || cell_px_diff {
+                if !(recently_taken_over && self.last_sent_size == Some(target)) {
+                    self.take_over_size(cx);
+                }
+                return;
+            }
+        }
+
+        if self.peer_owner.is_some() && !recently_taken_over {
+            self.last_takeover_at = Some(std::time::Instant::now());
+            self.backend.send(HostCommand::OwnBlock {
+                host_id: self.host_id.clone(),
+                session_id: self.session_id.clone(),
+                block_id: self.block_id.clone(),
+            });
+        }
     }
 
     fn send_bytes(&self, bytes: &[u8]) {
@@ -856,6 +900,7 @@ impl TerminalView {
                     && !ks.modifiers.alt
                     && !ks.modifiers.platform
                     && (ks.key.eq_ignore_ascii_case("enter") || ks.key.eq_ignore_ascii_case("return"));
+                self.ensure_size_ownership_on_input(cx);
                 if is_shift_enter && encoded == b"\r" {
                     self.send_bytes(b"\x1b\r");
                 } else {
@@ -867,6 +912,7 @@ impl TerminalView {
         }
 
         if !utf8_str.is_empty() && !ks.modifiers.control && !ks.modifiers.alt {
+            self.ensure_size_ownership_on_input(cx);
             self.send_bytes(utf8_str.as_bytes());
             cx.stop_propagation();
         }
@@ -1148,6 +1194,7 @@ impl EntityInputHandler for TerminalView {
     ) {
         self.marked_text = None;
         if !text.is_empty() {
+            self.ensure_size_ownership_on_input(cx);
             self.state.scroll_bottom();
             self.state.selection_clear();
             self.send_bytes(text.as_bytes());
