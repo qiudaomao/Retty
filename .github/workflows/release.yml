@@ -1,4 +1,4 @@
-name: Release Retty (macOS, Windows, Linux)
+name: Release Retty (Windows & Linux)
 
 on:
   push:
@@ -15,27 +15,6 @@ permissions:
   contents: write
 
 jobs:
-  build-macos-arm64:
-    if: github.ref == 'refs/heads/release'
-    name: Build macOS (arm64)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-11-03
-      - uses: Swatinem/rust-cache@v2
-      - name: Build & bundle Retty.app
-        run: ./scripts/bundle-macos.sh
-      - name: Package Retty-macos-arm64.tar.gz
-        run: |
-          mkdir -p dist
-          tar -czf dist/Retty-macos-arm64.tar.gz -C target/release Retty.app
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Retty-macos-arm64
-          path: dist/Retty-macos-arm64.tar.gz
-
   build-windows-x86_64:
     if: github.ref == 'refs/heads/release'
     name: Build Windows (x86_64)
@@ -208,7 +187,7 @@ jobs:
   publish-release:
     if: github.ref == 'refs/heads/release'
     name: Publish GitHub Release
-    needs: [build-macos-arm64, build-windows-x86_64, build-linux-x86_64]
+    needs: [build-windows-x86_64, build-linux-x86_64]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -239,7 +218,6 @@ jobs:
           name: Retty ${{ steps.version.outputs.tag }}
           generate_release_notes: true
           files: |
-            artifacts/Retty-macos-arm64.tar.gz
             artifacts/Retty-windows-x86_64.zip
             artifacts/Retty-windows-x86_64-setup.exe
             artifacts/Retty-linux-x86_64.tar.gz

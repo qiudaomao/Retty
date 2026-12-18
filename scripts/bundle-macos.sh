@@ -50,5 +50,24 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_DIR"
+SIGN_IDENTITY="${MACOS_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null \
+    | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' \
+    | head -n1 || true)
+fi
+
+if [ -n "$SIGN_IDENTITY" ]; then
+  echo "Signing with Developer ID: $SIGN_IDENTITY (Hardened Runtime + timestamp)"
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" \
+    "$APP_DIR/Contents/Frameworks/libghostty_vt.dylib"
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" \
+    "$APP_DIR/Contents/MacOS/Retty"
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" \
+    "$APP_DIR"
+  codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+else
+  echo "No Developer ID Application certificate found; falling back to ad-hoc signing"
+  codesign --force --deep --sign - "$APP_DIR"
+fi
 echo "Bundled $APP_DIR"
