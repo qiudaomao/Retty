@@ -16,8 +16,8 @@ pub mod remote;
 use crate::state::host::{program_name, BlockMeta};
 pub use model::{
     AgentChatCapabilities, AgentChatDriverKind, AgentConversationSnapshot, AgentImageRef,
-    AgentKind, AgentSessionCandidate, AgentToolCall, AgentTurn, TimelineBlock, ToolCategory,
-    TurnWorkSummary,
+    AgentKind, AgentSessionCandidate, AgentTaskItem, AgentTaskStatus, AgentToolCall, AgentTurn,
+    TimelineBlock, ToolCategory, TurnWorkSummary,
 };
 pub use parser::{detect_agent_from_jsonl, format_duration, parse_transcript};
 pub use remote::{

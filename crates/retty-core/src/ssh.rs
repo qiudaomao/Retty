@@ -360,6 +360,13 @@ pub fn configure_ssh_auth_with_chain(
     ssh_authority_raw: &str,
     auth: Option<&HostSshAuth>,
 ) -> bool {
+    // Never flash a console window when spawning background `ssh.exe` subprocesses on Windows.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
     let Some(auth) = auth.filter(|a| a.has_any_password()) else {
         cmd.args(["-o", "BatchMode=yes"]);
         return false;

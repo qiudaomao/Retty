@@ -64,6 +64,28 @@ const SVG_WIN_MAXIMIZE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" widt
 
 const SVG_WIN_RESTORE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="8" height="8" rx="1"/><path d="M5.5 5V3.8A.8.8 0 0 1 6.3 3h6a.8.8 0 0 1 .8.8v6a.8.8 0 0 1-.8.8H11"/></svg>"#;
 
+const SVG_CHAT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 7.6a5.1 5.1 0 0 1-.55 2.33A5.3 5.3 0 0 1 8.2 12.8a5.1 5.1 0 0 1-2.33-.55L2.5 13.5l1.25-3.37A5.1 5.1 0 0 1 3.2 7.8a5.3 5.3 0 0 1 2.87-4.75A5.1 5.1 0 0 1 8.4 2.5h.3a5.25 5.25 0 0 1 4.8 4.8v.3z"/><line x1="6" y1="6.8" x2="10.5" y2="6.8"/><line x1="6" y1="9.3" x2="9" y2="9.3"/></svg>"#;
+
+const SVG_TERMINAL: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.8" width="12" height="10.4" rx="2"/><polyline points="4.8 6.4 7.1 8.2 4.8 10"/><line x1="8.3" y1="10" x2="11.2" y2="10"/></svg>"#;
+
+const SVG_SEND_UP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="12.5" x2="8" y2="3.8"/><polyline points="4.3 7.5 8 3.8 11.7 7.5"/></svg>"#;
+
+const SVG_STOP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="black" stroke="none"><rect x="4.5" y="4.5" width="7" height="7" rx="1.4"/></svg>"#;
+
+const SVG_COPY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="5.6" y="5.6" width="7.8" height="7.8" rx="1.5"/><path d="M3.8 10.4H3.4A1.4 1.4 0 0 1 2 9V3.4A1.4 1.4 0 0 1 3.4 2H9a1.4 1.4 0 0 1 1.4 1.4v.4"/></svg>"#;
+
+const SVG_CHECK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="3.5 8.4 6.6 11.5 12.6 4.8"/></svg>"#;
+
+const SVG_CHEVRON_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6.2 4.3 9.9 8 6.2 11.7"/></svg>"#;
+
+const SVG_PAPERCLIP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12.6 7.4L7.1 12.9a3.1 3.1 0 0 1-4.4-4.4l5.8-5.8a2.1 2.1 0 0 1 3 3L5.7 11.5a1.1 1.1 0 0 1-1.5-1.5l5.1-5.1"/></svg>"#;
+
+const SVG_IMAGE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.8"/><circle cx="5.7" cy="6.1" r="1.1"/><path d="M13.5 10.6L10.3 7.4 4.2 13.2"/></svg>"#;
+
+const SVG_FILE_TEXT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2.2H4.2A1.4 1.4 0 0 0 2.8 3.6v8.8a1.4 1.4 0 0 0 1.4 1.4h7.6a1.4 1.4 0 0 0 1.4-1.4V5.9L9.5 2.2z"/><polyline points="9.5 2.2 9.5 5.9 13.2 5.9"/><line x1="5.4" y1="8.7" x2="10.6" y2="8.7"/><line x1="5.4" y1="11.1" x2="9" y2="11.1"/></svg>"#;
+
+const SVG_WRENCH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M10.4 2.5a3.3 3.3 0 0 0-3.9 4.2L2.6 10.6a1.3 1.3 0 0 0 1.8 1.8l3.9-3.9a3.3 3.3 0 0 0 4.2-3.9L10.7 6.4 9.1 4.8l1.8-1.8a3.5 3.5 0 0 0-.5-.5z"/></svg>"#;
+
 fn svg_icon(data: &'static [u8], size_px: f32, color: u32) -> impl IntoElement {
     svg()
         .data(data)
@@ -163,6 +185,50 @@ pub fn icon_arrow_up(color: u32, size_px: f32) -> impl IntoElement {
 
 pub fn icon_arrow_down(color: u32, size_px: f32) -> impl IntoElement {
     svg_icon(SVG_ARROW_DOWN, size_px, color)
+}
+
+pub fn icon_chat(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_CHAT, size_px, color)
+}
+
+pub fn icon_terminal(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_TERMINAL, size_px, color)
+}
+
+pub fn icon_send_up(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_SEND_UP, size_px, color)
+}
+
+pub fn icon_stop(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_STOP, size_px, color)
+}
+
+pub fn icon_copy(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_COPY, size_px, color)
+}
+
+pub fn icon_check(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_CHECK, size_px, color)
+}
+
+pub fn icon_chevron_right(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_CHEVRON_RIGHT, size_px, color)
+}
+
+pub fn icon_paperclip(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_PAPERCLIP, size_px, color)
+}
+
+pub fn icon_image(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_IMAGE, size_px, color)
+}
+
+pub fn icon_file_text(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_FILE_TEXT, size_px, color)
+}
+
+pub fn icon_wrench(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_WRENCH, size_px, color)
 }
 
 #[allow(dead_code)]

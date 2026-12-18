@@ -28,11 +28,12 @@ use crate::ui::glyphs::{
 };
 use crate::ui::i18n::Lang;
 use crate::ui::icons::{
-    hover_tooltip, icon_alert, icon_arrow_down, icon_arrow_up, icon_close, icon_command,
-    icon_edit, icon_eye, icon_filter, icon_float, icon_git_branch, icon_globe, icon_laptop,
-    icon_new_float, icon_pin, icon_plus, icon_refresh, icon_search, icon_settings, icon_sidebar,
-    icon_split_down, icon_split_right, icon_sun, icon_win_close, icon_win_maximize,
-    icon_win_minimize, icon_zoom,
+    hover_tooltip, icon_alert, icon_arrow_down, icon_arrow_up, icon_chat, icon_check,
+    icon_chevron_right, icon_close, icon_command, icon_copy, icon_edit, icon_eye, icon_file_text,
+    icon_filter, icon_float, icon_git_branch, icon_globe, icon_image, icon_laptop, icon_new_float,
+    icon_paperclip, icon_pin, icon_plus, icon_refresh, icon_search, icon_send_up, icon_settings,
+    icon_sidebar, icon_split_down, icon_split_right, icon_stop, icon_sun, icon_terminal,
+    icon_win_close, icon_win_maximize, icon_win_minimize, icon_wrench, icon_zoom,
 };
 use crate::ui::terminal_view::TerminalView;
 use crate::ui::theme::{
@@ -56,6 +57,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod agent_chat;
 mod effects;
 mod helpers;
 mod onboarding;
@@ -69,6 +71,7 @@ mod tab_bar;
 mod text_input;
 mod types;
 
+use agent_chat::{AgentChatPaneEvent, AgentChatPaneView};
 use effects::*;
 use helpers::*;
 use panes::{cycle_window_pane, find_pane_in_direction};
@@ -136,8 +139,11 @@ pub struct WorkspaceView {
     recording_shortcut: Option<(AppAction, Option<usize>)>,
     shortcut_conflict: Option<PendingShortcutConflict>,
 
-    // Cached TerminalView entities per (host_id, block_id)
+    // Cached TerminalView & AgentChatPaneView entities per (host_id, block_id)
     terminals: HashMap<(String, String), Entity<TerminalView>>,
+    agent_chats: HashMap<(String, String), Entity<AgentChatPaneView>>,
+    agent_chat_panes: HashSet<(String, String)>,
+    agent_chat_cache: Arc<retty_core::agent_chat::TranscriptTailCache>,
     tab_scroll_handle: ScrollHandle,
     /// When true, the next render focuses the active TerminalView's focus_handle (unless an overlay is open).
     pending_terminal_focus: bool,
@@ -265,6 +271,23 @@ impl WorkspaceView {
         })
         .detach();
 
+        // Whenever the currently focused pane leaves the rendered tree (e.g. tab/session switch,
+        // pane close, or zoomed-pane toggle), immediately recover focus to the active terminal
+        // (or `root_focus`) outside `DrawPhase` so `retty-root` shortcuts never go dead.
+        cx.on_focus_lost(window, |this, window, cx| {
+            if !window.is_window_active() || this.has_blocking_overlay() {
+                return;
+            }
+            this.pending_terminal_focus = true;
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.focus_active_terminal_if_idle(window, cx);
+                });
+            });
+        })
+        .detach();
+
         // Pause all repeating & transition animations immediately when the window becomes
         // occluded behind another window, minimized, hidden, or on a sleeping display.
         let weak_vis = cx.entity().downgrade();
@@ -365,6 +388,18 @@ impl WorkspaceView {
             inp
         });
 
+        let agent_chat_panes: HashSet<(String, String)> = config
+            .agent_chat_panes
+            .iter()
+            .filter_map(|raw| {
+                let (h, b) = raw.split_once("::")?;
+                if h.is_empty() || b.is_empty() {
+                    None
+                } else {
+                    Some((h.to_string(), b.to_string()))
+                }
+            })
+            .collect();
         let rx = backend.ui_notify_rx.clone();
         cx.spawn(async move |this, cx| {
             while rx.recv().await.is_ok() {
@@ -494,6 +529,9 @@ impl WorkspaceView {
             recording_shortcut: None,
             shortcut_conflict: None,
             terminals: HashMap::new(),
+            agent_chats: HashMap::new(),
+            agent_chat_panes,
+            agent_chat_cache: Arc::new(retty_core::agent_chat::TranscriptTailCache::default()),
             tab_scroll_handle: ScrollHandle::new(),
             pending_terminal_focus: true,
             was_overlay_open: false,
@@ -797,7 +835,7 @@ impl WorkspaceView {
         }
     }
 
-    fn focus_active_terminal_if_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_active_terminal_if_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_blocking_overlay() {
             return;
         }
@@ -808,18 +846,76 @@ impl WorkspaceView {
             self.selected_host_id.as_deref(),
             self.focused_block_id.as_deref(),
         ) {
-            if let Some(term) = self
-                .terminals
-                .get(&(hid.to_string(), bid.to_string()))
-                .cloned()
-            {
+            let key = (hid.to_string(), bid.to_string());
+            if self.agent_chat_panes.contains(&key) {
+                if let Some(chat) = self.agent_chats.get(&key).cloned() {
+                    let composer_handle = chat.read(cx).composer_focus_handle(cx);
+                    let chat_handle = chat.read(cx).chat_focus_handle.clone();
+                    if self.pending_terminal_focus
+                        || (!composer_handle.is_focused(window) && !chat_handle.is_focused(window))
+                    {
+                        window.focus(&composer_handle, cx);
+                    }
+                    self.pending_terminal_focus = false;
+                    return;
+                }
+            }
+            if let Some(term) = self.terminals.get(&key).cloned() {
                 let handle = term.read(cx).focus_handle.clone();
                 if self.pending_terminal_focus || !handle.is_focused(window) {
                     window.focus(&handle, cx);
                 }
                 self.pending_terminal_focus = false;
+                return;
             }
+            // The target pane has not been created by `render()` yet (e.g. first visit to a tab).
+            // Move focus off the about-to-be-unmounted previous pane onto `self.root_focus` so
+            // global shortcuts stay reachable while preserving `pending_terminal_focus` for render.
+            if !self.root_focus.is_focused(window) {
+                window.focus(&self.root_focus, cx);
+            }
+            return;
         }
+        // Empty tab or no active pane: keep focus on `retty-root` so global shortcuts never drop
+        // out of GPUI's focus dispatch path.
+        if !self.root_focus.contains_focused(window, cx) {
+            window.focus(&self.root_focus, cx);
+        }
+        self.pending_terminal_focus = false;
+    }
+
+    /// Focus the active terminal immediately (outside `DrawPhase`) and schedule a post-render
+    /// verification pass so newly mounted tabs/panes always become focused and register their
+    /// `EntityInputHandler` + `FocusHandle` in `rendered_frame.dispatch_tree`.
+    pub(super) fn focus_active_terminal_after_switch(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_terminal_focus = true;
+        self.focus_active_terminal_if_idle(window, cx);
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.focus_active_terminal_if_idle(window, cx);
+            });
+            let weak_post = weak.clone();
+            // Frame N renders and mounts the newly selected tab's TerminalView; run a follow-up
+            // check on Frame N+1 (outside DrawPhase) so `window.focus` + `window.refresh` always
+            // commit the new terminal's FocusHandle and IME InputHandler into `rendered_frame`.
+            window.on_next_frame(move |window, _cx| {
+                window.on_next_frame(move |window, cx| {
+                    let _ = weak_post.update(cx, |this, cx| {
+                        this.focus_active_terminal_if_idle(window, cx);
+                        if let Some(focused) = window.focused(cx) {
+                            if !focused.is_rendered(window) {
+                                window.refresh();
+                            }
+                        }
+                    });
+                });
+            });
+        });
     }
 
     /// Non-interactive titlebar drag spacer: uses `WindowControlArea::Drag` for macOS/Windows
@@ -900,7 +996,16 @@ impl Render for WorkspaceView {
             let show_top_bar = !self.config.vertical_tabs || !self.sidebar_open || is_windows;
             let tab_bar = show_top_bar
                 .then(|| self.render_tab_bar(&host, &session, &windows, window, cx));
-            let body_bounds_cell = self.workspace_body_bounds.clone();
+            // Pause background transcript polling on any AgentChatPaneView not rendered in this frame.
+        for chat in self.agent_chats.values() {
+            if chat.read(cx).is_visible {
+                chat.update(cx, |v, _| {
+                    v.is_visible = false;
+                });
+            }
+        }
+
+        let body_bounds_cell = self.workspace_body_bounds.clone();
             let body: AnyElement = if let Some(win) = active_win {
                 let pane_count = win.terminal_blocks().len();
                 let floating_layers = win.floating_layers();
@@ -1285,7 +1390,16 @@ impl Render for WorkspaceView {
                     return;
                 }
                 if let (Some(hid), Some(bid)) = (this.selected_host_id.clone(), this.focused_block_id.clone()) {
-                    if let Some(term) = this.terminals.get(&(hid, bid)).cloned() {
+                    let key = (hid, bid);
+                    if this.agent_chat_panes.contains(&key) {
+                        if let Some(chat) = this.agent_chats.get(&key).cloned() {
+                            chat.update(cx, |v, cx| {
+                                let _ = v.copy_selected_to_clipboard(w, cx);
+                            });
+                            return;
+                        }
+                    }
+                    if let Some(term) = this.terminals.get(&key).cloned() {
                         term.update(cx, |tv, cx| tv.copy_to_clipboard(cx));
                     }
                 }
@@ -1332,7 +1446,14 @@ impl Render for WorkspaceView {
                     return;
                 }
                 if let (Some(hid), Some(bid)) = (this.selected_host_id.clone(), this.focused_block_id.clone()) {
-                    if let Some(term) = this.terminals.get(&(hid, bid)).cloned() {
+                    let key = (hid, bid);
+                    if this.agent_chat_panes.contains(&key) {
+                        if let Some(chat) = this.agent_chats.get(&key).cloned() {
+                            chat.update(cx, |v, cx| v.paste_into_composer(w, cx));
+                            return;
+                        }
+                    }
+                    if let Some(term) = this.terminals.get(&key).cloned() {
                         term.update(cx, |tv, cx| tv.paste_from_clipboard(cx));
                     }
                 }
@@ -1615,5 +1736,66 @@ mod tests {
             ..Default::default()
         };
         assert!(!is_running_shell_command(Some(&exited_cargo), "cargo"));
+    }
+
+    #[test]
+    fn picks_only_rendered_blocks_across_zoomed_and_minimized_floating_tabs() {
+        use crate::rex::protocol::{BlockInfo, Layer};
+
+        let blocks = HashMap::new();
+        let leaf = |id: &str| LayoutNode {
+            rect: vec![0.0, 0.0, 1.0, 1.0],
+            split_id: None,
+            block_id: Some(id.into()),
+            split: None,
+        };
+
+        // 1. Zoomed tab: must pick zoomed_block_id even if remembered_bid / focused_block_id point elsewhere
+        let zoomed_win = WindowView {
+            window_id: "w1".into(),
+            label: None,
+            focused_block_id: Some("b1".into()),
+            zoomed_block_id: Some("b2".into()),
+            layers: vec![Layer {
+                kind: "tiled".into(),
+                layout: Some(leaf("b1")),
+                blocks: vec![
+                    BlockInfo { block_id: "b1".into(), ..Default::default() },
+                    BlockInfo { block_id: "b2".into(), ..Default::default() },
+                ],
+                ..Default::default()
+            }],
+        };
+        assert_eq!(
+            state::pick_rendered_window_block(&zoomed_win, &blocks, Some("b1")).as_deref(),
+            Some("b2")
+        );
+
+        // 2. Minimized floating layer: must not pick minimized floating block over visible tiled block
+        let minimized_float_win = WindowView {
+            window_id: "w2".into(),
+            label: None,
+            focused_block_id: Some("b-float".into()),
+            zoomed_block_id: None,
+            layers: vec![
+                Layer {
+                    kind: "tiled".into(),
+                    layout: Some(leaf("b-tiled")),
+                    blocks: vec![BlockInfo { block_id: "b-tiled".into(), ..Default::default() }],
+                    ..Default::default()
+                },
+                Layer {
+                    kind: "floating".into(),
+                    state: Some("minimized".into()),
+                    layout: Some(leaf("b-float")),
+                    blocks: vec![BlockInfo { block_id: "b-float".into(), ..Default::default() }],
+                    ..Default::default()
+                },
+            ],
+        };
+        assert_eq!(
+            state::pick_rendered_window_block(&minimized_float_win, &blocks, Some("b-float")).as_deref(),
+            Some("b-tiled")
+        );
     }
 }

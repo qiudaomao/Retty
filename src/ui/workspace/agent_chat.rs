@@ -1,0 +1,3596 @@
+use super::*;
+use gpui::{
+    FontStyle, HighlightStyle, RenderImage, StyledText, UnderlineStyle,
+};
+use retty_core::agent_chat::{
+    format_duration, AgentConversationSnapshot, AgentImageRef, AgentKind, AgentSessionCandidate,
+    AgentTaskItem, AgentTaskStatus, AgentToolCall, AgentTurn, TimelineBlock, ToolCategory,
+    TranscriptTailCache,
+};
+use std::ops::Range;
+use std::time::Instant;
+
+#[derive(Clone, Debug)]
+pub(super) enum AgentChatPaneEvent {
+    SwitchToTerminal {
+        host_id: String,
+        block_id: String,
+    },
+    OpenImagePreview {
+        host_id: String,
+        block_id: String,
+        path: String,
+        cwd: Option<String>,
+    },
+    AttachFiles {
+        host_id: String,
+        block_id: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PendingUserPrompt {
+    id: u64,
+    text: String,
+    turn_count_before: usize,
+    sent_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct ChatTextSelection {
+    block_key: String,
+    plain_text: String,
+    anchor: usize,
+    cursor: usize,
+    dragging: bool,
+}
+
+impl ChatTextSelection {
+    fn range(&self) -> Range<usize> {
+        let len = self.plain_text.len();
+        let a = snap_char_boundary(&self.plain_text, self.anchor.min(len));
+        let c = snap_char_boundary(&self.plain_text, self.cursor.min(len));
+        a.min(c)..a.max(c)
+    }
+
+    fn selected_text(&self) -> Option<&str> {
+        let r = self.range();
+        if r.is_empty() {
+            None
+        } else {
+            self.plain_text.get(r)
+        }
+    }
+}
+
+pub(super) struct AgentChatPaneView {
+    pub(super) host_id: String,
+    pub(super) session_id: String,
+    pub(super) block_id: String,
+    backend: Arc<Backend>,
+    cache: Arc<TranscriptTailCache>,
+    pub(super) theme: Theme,
+    pub(super) lang: Lang,
+
+    // Synced from live BlockMeta on each WorkspaceView render pass
+    pub(super) status_state: Option<String>,
+    pub(super) agent_kind_hint: AgentKind,
+    pub(super) cwd: Option<String>,
+    pub(super) pane_title: String,
+    pub(super) is_visible: bool,
+
+    // Conversation & discovery state
+    snapshot: Option<AgentConversationSnapshot>,
+    available_sessions: Vec<AgentSessionCandidate>,
+    selected_session_id: Option<String>,
+    selected_session_path: Option<String>,
+    selected_agent_kind: Option<AgentKind>,
+    is_loading: bool,
+    is_refreshing: bool,
+    error_message: Option<String>,
+
+    // Interactive UI state
+    pub(super) composer: Entity<TextInputView>,
+    pub(super) chat_focus_handle: FocusHandle,
+    pub(super) copy_on_select: bool,
+    pub(super) font_family: SharedString,
+    scroll_handle: ScrollHandle,
+    selection: Option<ChatTextSelection>,
+    live_layouts: Rc<RefCell<HashMap<String, gpui::TextLayout>>>,
+    session_menu_open: bool,
+    tasks_expanded: Option<bool>,
+    inspected_group: Option<(String, Vec<AgentToolCall>, Option<u64>)>,
+    expanded_turns: HashSet<String>,
+    did_auto_expand_turn: Option<String>,
+    pending_prompts: Vec<PendingUserPrompt>,
+    next_pending_id: u64,
+    burst_until: Option<Instant>,
+    copied_key: Option<String>,
+    copied_gen: u64,
+    in_flight_refresh: bool,
+    needs_scroll_bottom: bool,
+    last_turn_count: usize,
+
+    // Decoded GPU thumbnails keyed by image path
+    thumb_cache: HashMap<String, Arc<RenderImage>>,
+    thumb_in_flight: HashSet<String>,
+
+    _poll_task: gpui::Task<()>,
+}
+
+impl gpui::EventEmitter<AgentChatPaneEvent> for AgentChatPaneView {}
+
+impl AgentChatPaneView {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        host_id: String,
+        session_id: String,
+        block_id: String,
+        backend: Arc<Backend>,
+        cache: Arc<TranscriptTailCache>,
+        theme: Theme,
+        lang: Lang,
+        status_state: Option<String>,
+        agent_kind_hint: AgentKind,
+        cwd: Option<String>,
+        pane_title: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let placeholder = Self::composer_placeholder(agent_kind_hint, lang);
+        let composer_id = SharedString::from(format!("agent-chat-input-{host_id}-{block_id}"));
+        let weak_self = cx.entity().downgrade();
+        let composer = cx.new(|icx| {
+            let mut input =
+                TextInputView::new_input(composer_id, String::new(), placeholder, theme, false, icx);
+            input.borderless = true;
+            input.height = 30.0;
+            input.font_size = 13.0;
+            let weak_submit = weak_self.clone();
+            input.on_submit = Some(Box::new(move |text, window, cx| {
+                let _ = weak_submit.update(cx, |this, cx| {
+                    this.submit_prompt(text, window, cx);
+                });
+            }));
+            let weak_cancel = weak_self.clone();
+            input.on_cancel = Some(Box::new(move |_window, cx| {
+                let _ = weak_cancel.update(cx, |this, cx| {
+                    if this.inspected_group.is_some() || this.session_menu_open {
+                        this.inspected_group = None;
+                        this.session_menu_open = false;
+                        cx.notify();
+                    }
+                });
+            }));
+            input
+        });
+
+        let poll_task = cx.spawn(async move |this, cx| {
+            // Kick off immediate initial discovery + snapshot
+            let _ = this.update(cx, |view, cx| {
+                view.trigger_refresh(false, true, cx);
+            });
+            loop {
+                let wait_ms = this
+                    .read_with(cx, |view, _| {
+                        if !view.is_visible {
+                            return 1500u64;
+                        }
+                        let in_burst = view
+                            .burst_until
+                            .is_some_and(|t| Instant::now() < t);
+                        if in_burst || view.status_state.as_deref() == Some("blocked") {
+                            500
+                        } else if view.status_state.as_deref() == Some("working") {
+                            1200
+                        } else {
+                            3500
+                        }
+                    })
+                    .unwrap_or(0);
+                if wait_ms == 0 {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait_ms))
+                    .await;
+                let ok = this.update(cx, |view, cx| {
+                    if view.is_visible {
+                        view.trigger_refresh(false, false, cx);
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            host_id,
+            session_id,
+            block_id,
+            backend,
+            cache,
+            theme,
+            lang,
+            status_state,
+            agent_kind_hint,
+            cwd,
+            pane_title,
+            is_visible: true,
+            snapshot: None,
+            available_sessions: Vec::new(),
+            selected_session_id: None,
+            selected_session_path: None,
+            selected_agent_kind: None,
+            is_loading: true,
+            is_refreshing: false,
+            error_message: None,
+            composer,
+            chat_focus_handle: cx.focus_handle(),
+            copy_on_select: true,
+            font_family: default_mono_font_family().into(),
+            scroll_handle: ScrollHandle::new(),
+            selection: None,
+            live_layouts: Rc::new(RefCell::new(HashMap::new())),
+            session_menu_open: false,
+            tasks_expanded: None,
+            inspected_group: None,
+            expanded_turns: HashSet::new(),
+            did_auto_expand_turn: None,
+            pending_prompts: Vec::new(),
+            next_pending_id: 1,
+            burst_until: None,
+            copied_key: None,
+            copied_gen: 0,
+            in_flight_refresh: false,
+            needs_scroll_bottom: true,
+            last_turn_count: 0,
+            thumb_cache: HashMap::new(),
+            thumb_in_flight: HashSet::new(),
+            _poll_task: poll_task,
+        }
+    }
+
+    pub(super) fn composer_focus_handle(&self, cx: &gpui::App) -> FocusHandle {
+        self.composer.read(cx).focus_handle.clone()
+    }
+
+    fn composer_placeholder(kind: AgentKind, lang: Lang) -> SharedString {
+        let name = match kind {
+            AgentKind::Unknown => lang.pick("Agent", "Agent"),
+            other => other.display_name(),
+        };
+        if matches!(lang, Lang::Zh) {
+            format!("发消息给 {name}… (Enter 发送)").into()
+        } else {
+            format!("Message {name}… (Enter to send)").into()
+        }
+    }
+
+    pub(super) fn sync_context(
+        &mut self,
+        session_id: &str,
+        theme: Theme,
+        lang: Lang,
+        status_state: Option<String>,
+        agent_kind_hint: AgentKind,
+        cwd: Option<String>,
+        pane_title: String,
+        is_visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let theme_changed = self.theme.name != theme.name || self.theme.dark != theme.dark;
+        let became_visible = !self.is_visible && is_visible;
+        let lang_changed = self.lang != lang;
+        let kind_changed = self.agent_kind_hint != agent_kind_hint;
+        self.session_id = session_id.to_string();
+        self.theme = theme;
+        self.lang = lang;
+        self.status_state = status_state;
+        self.agent_kind_hint = agent_kind_hint;
+        self.cwd = cwd;
+        self.pane_title = pane_title;
+        self.is_visible = is_visible;
+
+        if theme_changed || lang_changed || kind_changed {
+            let active_kind = self
+                .snapshot
+                .as_ref()
+                .map(|s| s.agent)
+                .filter(|k| *k != AgentKind::Unknown)
+                .unwrap_or(self.agent_kind_hint);
+            let placeholder = Self::composer_placeholder(active_kind, lang);
+            self.composer.update(cx, |input, cx| {
+                input.theme = theme;
+                input.placeholder = placeholder;
+                cx.notify();
+            });
+        }
+        if became_visible {
+            self.trigger_refresh(false, self.snapshot.is_none(), cx);
+        }
+    }
+
+    pub(super) fn trigger_refresh(
+        &mut self,
+        force_reload: bool,
+        initial: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_flight_refresh && !force_reload {
+            return;
+        }
+        self.in_flight_refresh = true;
+        if initial {
+            self.is_loading = true;
+        } else {
+            self.is_refreshing = true;
+        }
+        cx.notify();
+
+        let rx = self.backend.agent_chat_fetch_snapshot(
+            self.cache.clone(),
+            self.host_id.clone(),
+            self.block_id.clone(),
+            self.selected_session_id.clone(),
+            self.selected_session_path.clone(),
+            self.selected_agent_kind.or_else(|| {
+                if self.agent_kind_hint == AgentKind::Unknown {
+                    None
+                } else {
+                    Some(self.agent_kind_hint)
+                }
+            }),
+            force_reload,
+        );
+
+        cx.spawn(async move |this, cx| {
+            let result = match rx.recv().await {
+                Ok(res) => res,
+                Err(_) => Err(anyhow::anyhow!("Refresh cancelled")),
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.in_flight_refresh = false;
+                view.is_loading = false;
+                view.is_refreshing = false;
+                match result {
+                    Ok(snap) => {
+                        let was_near_bottom = view.is_near_bottom();
+                        let prev_turns = view.last_turn_count;
+                        view.error_message = None;
+                        if view.selected_session_path.is_none() && !snap.session_path.is_empty() {
+                            view.selected_session_path = Some(snap.session_path.clone());
+                            view.selected_session_id = Some(snap.session_id.clone());
+                            view.selected_agent_kind = Some(snap.agent);
+                        }
+                        // Prune optimistic pending prompts once confirmed in transcript
+                        let new_turn_count = snap.turns.len();
+                        let last_user_norm = snap
+                            .turns
+                            .last()
+                            .map(|t| normalize_prompt(&t.user_text))
+                            .filter(|s| !s.is_empty());
+                        let now = Instant::now();
+                        view.pending_prompts.retain(|p| {
+                            if now.duration_since(p.sent_at).as_secs() > 25 {
+                                return false;
+                            }
+                            if new_turn_count > p.turn_count_before {
+                                return false;
+                            }
+                            if let Some(ref norm) = last_user_norm {
+                                if norm == &normalize_prompt(&p.text) {
+                                    return false;
+                                }
+                            }
+                            true
+                        });
+
+                        // Auto-expand the latest active turn once when working/blocked
+                        if let Some(last) = snap.turns.last() {
+                            let is_active = matches!(
+                                view.status_state.as_deref(),
+                                Some("working") | Some("blocked")
+                            );
+                            if is_active
+                                && !last.timeline.is_empty()
+                                && view.did_auto_expand_turn.as_deref() != Some(last.id.as_str())
+                            {
+                                view.expanded_turns.insert(last.id.clone());
+                                view.did_auto_expand_turn = Some(last.id.clone());
+                            }
+                        }
+
+                        // Update placeholder if agent kind became known
+                        if snap.agent != AgentKind::Unknown {
+                            let ph = Self::composer_placeholder(snap.agent, view.lang);
+                            view.composer.update(cx, |input, _| {
+                                input.placeholder = ph;
+                            });
+                        }
+
+                        if !snap.available_sessions.is_empty() {
+                            view.available_sessions = snap.available_sessions.clone();
+                        }
+
+                        // Queue thumbnail fetches for any images in the snapshot
+                        let mut paths_to_load: Vec<(String, Option<String>)> = Vec::new();
+                        let cwd = snap.cwd.clone().or_else(|| view.cwd.clone());
+                        for turn in &snap.turns {
+                            for img in turn.user_images.iter().chain(turn.timeline.iter().flat_map(|b| match b {
+                                TimelineBlock::StepGroup { images, .. } => images.as_slice(),
+                                TimelineBlock::AgentNote { .. } => &[],
+                            })) {
+                                if !view.thumb_cache.contains_key(&img.path)
+                                    && !view.thumb_in_flight.contains(&img.path)
+                                {
+                                    paths_to_load.push((img.path.clone(), cwd.clone()));
+                                }
+                            }
+                        }
+
+                        if prev_turns == 0 || (new_turn_count > prev_turns && was_near_bottom) {
+                            view.needs_scroll_bottom = true;
+                        }
+                        view.last_turn_count = new_turn_count;
+                        view.snapshot = Some(snap);
+                        for (path, cwd_opt) in paths_to_load {
+                            view.request_thumbnail(path, cwd_opt, cx);
+                        }
+                    }
+                    Err(e) => {
+                        if view.snapshot.is_none() {
+                            view.error_message = Some(e.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_session_list(&mut self, cx: &mut Context<Self>) {
+        let rx = self
+            .backend
+            .agent_chat_list_sessions(self.host_id.clone(), self.block_id.clone());
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(list)) = rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.available_sessions = list;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn request_thumbnail(
+        &mut self,
+        path: String,
+        cwd: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.thumb_cache.contains_key(&path) || !self.thumb_in_flight.insert(path.clone()) {
+            return;
+        }
+        let rx = self
+            .backend
+            .agent_chat_fetch_thumb(self.host_id.clone(), path.clone(), cwd, 360);
+        cx.spawn(async move |this, cx| {
+            let decoded = match rx.recv().await {
+                Ok(Ok(bytes)) => cx
+                    .background_executor()
+                    .spawn(async move { retty_core::image_preview::decode_image_bytes(&bytes) })
+                    .await
+                    .ok()
+                    .map(|d| d.image),
+                _ => None,
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.thumb_in_flight.remove(&path);
+                if let Some(img) = decoded {
+                    view.thumb_cache.insert(path, img);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn copy_selected_to_clipboard(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composer.read(cx).focus_handle.is_focused(window) {
+            let composer = self.composer.clone();
+            composer.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
+            return true;
+        }
+        if let Some(selected) = self
+            .selection
+            .as_ref()
+            .and_then(|s| s.selected_text())
+            .map(String::from)
+        {
+            self.copy_with_feedback("__selection__".to_string(), selected, cx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn paste_into_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let composer = self.composer.clone();
+        composer.update(cx, |inp, cx| {
+            window.focus(&inp.focus_handle, cx);
+            inp.paste_from_clipboard(window, cx);
+        });
+    }
+
+    fn submit_prompt(&mut self, raw_text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let trimmed = raw_text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Defer clearing `TextInputView` so invoking from `on_submit` (inside `TextInputView`'s
+        // own `on_key_down` borrow) never causes a re-entrant entity update panic.
+        let composer = self.composer.clone();
+        window.defer(cx, move |_window, cx| {
+            composer.update(cx, |input, cx| {
+                input.set_text(String::new(), cx);
+            });
+        });
+        let pid = self.next_pending_id;
+        self.next_pending_id = self.next_pending_id.wrapping_add(1);
+        let turn_count_before = self.snapshot.as_ref().map(|s| s.turns.len()).unwrap_or(0);
+        self.pending_prompts.push(PendingUserPrompt {
+            id: pid,
+            text: trimmed.clone(),
+            turn_count_before,
+            sent_at: Instant::now(),
+        });
+        self.burst_until = Some(Instant::now() + Duration::from_secs(10));
+        self.needs_scroll_bottom = true;
+        self.backend.agent_chat_send_prompt(
+            self.host_id.clone(),
+            self.session_id.clone(),
+            self.block_id.clone(),
+            trimmed,
+        );
+        cx.notify();
+    }
+
+    fn send_quick_input(&mut self, data: &'static str, cx: &mut Context<Self>) {
+        self.backend.send(HostCommand::WriteBlock {
+            host_id: self.host_id.clone(),
+            session_id: self.session_id.clone(),
+            block_id: self.block_id.clone(),
+            text: data.to_string(),
+        });
+        self.burst_until = Some(Instant::now() + Duration::from_secs(8));
+        cx.notify();
+    }
+
+    fn copy_with_feedback(&mut self, key: String, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_gen = self.copied_gen.wrapping_add(1);
+        let gen = self.copied_gen;
+        self.copied_key = Some(key);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1400))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.copied_gen == gen {
+                    view.copied_key = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn is_near_bottom(&self) -> bool {
+        let max_y = f32::from(self.scroll_handle.max_offset().y);
+        if max_y <= 1.0 {
+            return true;
+        }
+        let cur_y = -f32::from(self.scroll_handle.offset().y);
+        (max_y - cur_y) < 120.0
+    }
+
+    fn active_agent_kind(&self) -> AgentKind {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.agent)
+            .filter(|k| *k != AgentKind::Unknown)
+            .unwrap_or(self.agent_kind_hint)
+    }
+
+    fn render_selectable_styled(
+        &self,
+        block_key: String,
+        plain: String,
+        base_highlights: Vec<(Range<usize>, HighlightStyle)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let sel_bg: Hsla = rgba((t.accent << 8) | if t.dark { 0x5A } else { 0x3D }).into();
+        let active_range = self
+            .selection
+            .as_ref()
+            .filter(|s| s.block_key == block_key)
+            .map(|s| s.range())
+            .filter(|r| !r.is_empty());
+
+        let highlights = if let Some(sel_range) = active_range {
+            merge_selection_highlight(base_highlights, sel_range, sel_bg)
+        } else {
+            base_highlights
+        };
+
+        let styled = if highlights.is_empty() {
+            StyledText::new(plain.clone())
+        } else {
+            StyledText::new(plain.clone()).with_highlights(highlights)
+        };
+        let layout = styled.layout().clone();
+        self.live_layouts
+            .borrow_mut()
+            .insert(block_key.clone(), layout.clone());
+
+        let key_down = block_key.clone();
+        let plain_down = plain.clone();
+        let layout_down = layout;
+        let key_right = block_key;
+
+        div()
+            .w_full()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.chat_focus_handle, cx);
+                    let idx = closest_char_index(&layout_down, &plain_down, ev.position);
+                    if ev.click_count >= 3 {
+                        this.selection = Some(ChatTextSelection {
+                            block_key: key_down.clone(),
+                            plain_text: plain_down.clone(),
+                            anchor: 0,
+                            cursor: plain_down.len(),
+                            dragging: false,
+                        });
+                        if this.copy_on_select && !plain_down.is_empty() {
+                            this.copy_with_feedback("__selection__".to_string(), plain_down.clone(), cx);
+                        }
+                    } else if ev.click_count == 2 {
+                        let (ws, we) = word_bounds_at(&plain_down, idx);
+                        this.selection = Some(ChatTextSelection {
+                            block_key: key_down.clone(),
+                            plain_text: plain_down.clone(),
+                            anchor: ws,
+                            cursor: we,
+                            dragging: false,
+                        });
+                        if this.copy_on_select && we > ws {
+                            this.copy_with_feedback(
+                                "__selection__".to_string(),
+                                plain_down[ws..we].to_string(),
+                                cx,
+                            );
+                        }
+                    } else if ev.modifiers.shift {
+                        if let Some(ref mut sel) = this.selection {
+                            if sel.block_key == key_down {
+                                sel.cursor = idx;
+                                sel.dragging = true;
+                            } else {
+                                *sel = ChatTextSelection {
+                                    block_key: key_down.clone(),
+                                    plain_text: plain_down.clone(),
+                                    anchor: idx,
+                                    cursor: idx,
+                                    dragging: true,
+                                };
+                            }
+                        } else {
+                            this.selection = Some(ChatTextSelection {
+                                block_key: key_down.clone(),
+                                plain_text: plain_down.clone(),
+                                anchor: idx,
+                                cursor: idx,
+                                dragging: true,
+                            });
+                        }
+                    } else {
+                        this.selection = Some(ChatTextSelection {
+                            block_key: key_down.clone(),
+                            plain_text: plain_down.clone(),
+                            anchor: idx,
+                            cursor: idx,
+                            dragging: true,
+                        });
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    if let Some(text) = this
+                        .selection
+                        .as_ref()
+                        .filter(|s| s.block_key == key_right)
+                        .and_then(|s| s.selected_text())
+                        .map(String::from)
+                    {
+                        cx.stop_propagation();
+                        this.copy_with_feedback("__selection__".to_string(), text, cx);
+                    }
+                }),
+            )
+            .child(styled)
+            .into_any_element()
+    }
+
+    fn render_selectable_plain(
+        &self,
+        block_key: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_selectable_styled(block_key, text, Vec::new(), cx)
+    }
+
+    fn render_selectable_markdown(
+        &self,
+        block_key: String,
+        input: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (plain, highlights) = parse_inline_markdown(input, self.theme);
+        self.render_selectable_styled(block_key, plain, highlights, cx)
+    }
+
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang;
+        let kind = self.active_agent_kind();
+        let session_title = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.title.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                if !self.pane_title.trim().is_empty() {
+                    Some(self.pane_title.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| kind.display_name().to_string());
+
+        let status_pill: Option<(&'static str, u32)> = match self.status_state.as_deref() {
+            Some("working") => Some((lang.pick("Working", "运行中"), t.working)),
+            Some("blocked") => Some((lang.pick("Needs input", "等待确认"), t.blocked)),
+            Some("error") => Some((lang.pick("Error", "出错"), t.error)),
+            Some("done") => Some((lang.pick("Done", "已完成"), t.online)),
+            _ => None,
+        };
+
+        let hid = self.host_id.clone();
+        let bid = self.block_id.clone();
+
+        div()
+            .w_full()
+            .h(px(36.0))
+            .px(px(12.0))
+            .flex_shrink_0()
+            .bg(rgba(if t.dark { 0xFFFFFF06 } else { 0x00000004 }))
+            .border_b_1()
+            .border_color(rgb(t.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-sess-btn-{bid}")))
+                            .max_w(px(320.0))
+                            .px(px(7.0))
+                            .py(px(3.5))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.session_menu_open = !this.session_menu_open;
+                                if this.session_menu_open {
+                                    this.load_session_list(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(program_badge(kind.glyph_key(), &t))
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .child(session_title),
+                            )
+                            .child(icon_arrow_down(t.text_dim, 12.0)),
+                    )
+                    .when_some(status_pill, |el, (lbl, color)| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(99.0))
+                                .bg(rgba((color << 8) | if t.dark { 0x28 } else { 0x1E }))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.5))
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(color)))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(color))
+                                        .child(lbl),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .when(self.copied_key.as_deref() == Some("__selection__"), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(99.0))
+                                .bg(rgba((t.online << 8) | if t.dark { 0x26 } else { 0x1C }))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(icon_check(t.online, 10.5))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.online))
+                                        .child(lang.pick("Copied", "已复制")),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-refresh-{bid}")))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(hover_tooltip(
+                                lang.pick("Refresh transcript", "刷新对话记录"),
+                                None,
+                                t,
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_refresh(true, false, cx);
+                            }))
+                            .child(icon_refresh(
+                                if self.is_refreshing {
+                                    t.accent
+                                } else {
+                                    t.text_dim
+                                },
+                                13.0,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-to-term-{bid}")))
+                            .px(px(8.0))
+                            .py(px(3.5))
+                            .rounded(px(6.0))
+                            .bg(rgba(if t.dark { 0xFFFFFF10 } else { 0x0000000A }))
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                cx.emit(AgentChatPaneEvent::SwitchToTerminal {
+                                    host_id: hid.clone(),
+                                    block_id: bid.clone(),
+                                });
+                            }))
+                            .child(icon_terminal(t.text_dim, 12.5))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.text))
+                                    .child(lang.pick("Terminal", "终端")),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_blocked_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.status_state.as_deref() != Some("blocked") {
+            return None;
+        }
+        let t = self.theme;
+        let lang = self.lang;
+        let hid = self.host_id.clone();
+        let bid = self.block_id.clone();
+        let live_lines: Vec<String> = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.live_tail_lines.clone())
+            .unwrap_or_default();
+
+        let btn = |id: String, label: &'static str, primary: bool, on_click: Box<dyn Fn(&mut Self, &mut Context<Self>)>| {
+            let bg = if primary {
+                rgba((t.blocked << 8) | if t.dark { 0x3A } else { 0x28 })
+            } else {
+                rgba(if t.dark { 0xFFFFFF12 } else { 0x0000000C })
+            };
+            let fg = if primary { t.blocked } else { t.text };
+            div()
+                .id(SharedString::from(id))
+                .px(px(9.0))
+                .py(px(3.5))
+                .rounded(px(6.0))
+                .bg(bg)
+                .border_1()
+                .border_color(rgba((t.blocked << 8) | if primary { 0x66 } else { 0x26 }))
+                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(fg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+                .child(label)
+        };
+
+        Some(
+            div()
+                .mx(px(12.0))
+                .mt(px(8.0))
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(rgba((t.blocked << 8) | if t.dark { 0x1E } else { 0x14 }))
+                .border_1()
+                .border_color(rgba((t.blocked << 8) | 0x55))
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon_alert(t.blocked, 14.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.blocked))
+                                        .child(lang.pick(
+                                            "Agent is waiting for confirmation",
+                                            "Agent 正在等待你的确认",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("blk-open-term-{}", self.block_id)))
+                                .px(px(7.0))
+                                .py(px(2.5))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .text_size(px(11.0))
+                                .text_color(rgb(t.text_dim))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(AgentChatPaneEvent::SwitchToTerminal {
+                                        host_id: hid.clone(),
+                                        block_id: bid.clone(),
+                                    });
+                                }))
+                                .child(lang.pick("Open Terminal", "切到终端")),
+                        ),
+                )
+                .when(!live_lines.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(if t.dark { 0x00000044 } else { 0x0000000A }))
+                            .font_family(self.font_family.clone())
+                            .text_size(px(11.0))
+                            .text_color(rgb(t.text_dim))
+                            .child(live_lines.join("\n")),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(btn(
+                            format!("blk-enter-{}", self.block_id),
+                            lang.pick("Confirm ⏎", "确认 ⏎"),
+                            true,
+                            Box::new(|this, cx| this.send_quick_input("\r", cx)),
+                        ))
+                        .child(btn(
+                            format!("blk-yes-{}", self.block_id),
+                            lang.pick("Yes", "同意 (y)"),
+                            false,
+                            Box::new(|this, cx| this.send_quick_input("y\r", cx)),
+                        ))
+                        .child(btn(
+                            format!("blk-no-{}", self.block_id),
+                            lang.pick("No", "拒绝 (n)"),
+                            false,
+                            Box::new(|this, cx| this.send_quick_input("n\r", cx)),
+                        ))
+                        .child(btn(
+                            format!("blk-esc-{}", self.block_id),
+                            "Esc",
+                            false,
+                            Box::new(|this, cx| this.send_quick_input("\x1b", cx)),
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_turn(
+        &self,
+        turn: &AgentTurn,
+        kind: AgentKind,
+        cwd: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let lang = self.lang;
+        let expanded = self.expanded_turns.contains(&turn.id);
+        let turn_id = turn.id.clone();
+
+        let mut col = div().w_full().flex().flex_col().gap(px(10.0));
+
+        // 1. User prompt bubble (right-aligned pill)
+        if !turn.user_text.trim().is_empty() {
+            col = col.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .max_w(px(560.0))
+                            .px(px(13.0))
+                            .py(px(8.5))
+                            .rounded(px(14.0))
+                            .bg(rgba((t.accent << 8) | if t.dark { 0x2E } else { 0x1D }))
+                            .border_1()
+                            .border_color(rgba((t.accent << 8) | if t.dark { 0x4A } else { 0x36 }))
+                            .text_size(px(13.0))
+                            .line_height(px(19.0))
+                            .text_color(rgb(t.text))
+                            .child(self.render_selectable_plain(
+                                format!("usr-{turn_id}"),
+                                turn.user_text.clone(),
+                                cx,
+                            )),
+                    ),
+            );
+        }
+
+        // 2. Collapsible Sheprd-style Turn Work Summary Header
+        if !turn.timeline.is_empty() || turn.work_summary.is_some() {
+            let summary_line = format_work_summary(turn, lang);
+            let tid_toggle = turn_id.clone();
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("turn-work-{turn_id}")))
+                    .w_full()
+                    .px(px(6.0))
+                    .py(px(4.5))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgba(if t.dark { 0xFFFFFF08 } else { 0x00000006 })))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.expanded_turns.contains(&tid_toggle) {
+                            this.expanded_turns.remove(&tid_toggle);
+                        } else {
+                            this.expanded_turns.insert(tid_toggle.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(program_badge(kind.glyph_key(), &t))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.text_dim))
+                            .child(summary_line),
+                    )
+                    .child(if expanded {
+                        icon_arrow_down(t.text_faint, 13.0).into_any_element()
+                    } else {
+                        icon_chevron_right(t.text_faint, 13.0).into_any_element()
+                    }),
+            );
+        }
+
+        // 3. Expanded Connected Timeline Rail (StepGroups + AgentNotes)
+        if expanded && !turn.timeline.is_empty() {
+            let mut rail_col = div().w_full().pl(px(4.0)).flex().flex_col();
+            let total_blocks = turn.timeline.len();
+            for (idx, block) in turn.timeline.iter().enumerate() {
+                let is_last = idx + 1 == total_blocks;
+                match block {
+                    TimelineBlock::StepGroup {
+                        id,
+                        summary,
+                        duration_secs,
+                        tool_calls,
+                        images,
+                        ..
+                    } => {
+                        let cat = tool_calls
+                            .first()
+                            .map(|tc| tc.category)
+                            .unwrap_or(ToolCategory::Other);
+                        let has_err = tool_calls.iter().any(|tc| tc.is_error);
+                        let icon_col = if has_err { t.error } else { t.text_dim };
+                        let dur_label = duration_secs.map(format_duration);
+                        let grp_label = summary.clone();
+                        let grp_tools = tool_calls.clone();
+                        let grp_dur = *duration_secs;
+                        rail_col = rail_col.child(
+                            div()
+                                .id(SharedString::from(format!("sg-{id}")))
+                                .w_full()
+                                .flex()
+                                .items_stretch()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .rounded(px(7.0))
+                                .hover(move |s| {
+                                    s.bg(rgba(if t.dark { 0xFFFFFF09 } else { 0x00000007 }))
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.inspected_group = Some((
+                                        grp_label.clone(),
+                                        grp_tools.clone(),
+                                        grp_dur,
+                                    ));
+                                    cx.notify();
+                                }))
+                                .child(
+                                    // Left rail column
+                                    div()
+                                        .w(px(20.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .pt(px(5.0))
+                                                .pb(px(3.0))
+                                                .child(render_category_icon(cat, icon_col, 13.5)),
+                                        )
+                                        .when(!is_last, |el| {
+                                            el.child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .flex_1()
+                                                    .min_h(px(8.0))
+                                                    .bg(rgb(t.border_subtle)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .py(px(4.5))
+                                        .pr(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .text_size(px(12.5))
+                                                .text_color(rgb(if has_err {
+                                                    t.error
+                                                } else {
+                                                    t.text_dim
+                                                }))
+                                                .child(summary.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .when_some(dur_label, |el, d| {
+                                                    el.child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(t.text_faint))
+                                                            .child(d),
+                                                    )
+                                                })
+                                                .child(icon_chevron_right(t.text_faint, 12.0)),
+                                        ),
+                                ),
+                        );
+                        if !images.is_empty() {
+                            rail_col = rail_col.child(
+                                div()
+                                    .pl(px(28.0))
+                                    .py(px(4.0))
+                                    .child(self.render_image_carousel(id, images, cwd.clone(), cx)),
+                            );
+                        }
+                    }
+                    TimelineBlock::AgentNote { text, .. } => {
+                        rail_col = rail_col.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_stretch()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .w(px(20.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .mt(px(7.0))
+                                                .mb(px(4.0))
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(rgb(t.border)),
+                                        )
+                                        .when(!is_last, |el| {
+                                            el.child(
+                                                div()
+                                                    .w(px(1.5))
+                                                    .flex_1()
+                                                    .min_h(px(8.0))
+                                                    .bg(rgb(t.border_subtle)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .py(px(3.5))
+                                        .text_size(px(12.5))
+                                        .line_height(px(18.0))
+                                        .text_color(rgb(t.text))
+                                        .child(self.render_selectable_plain(
+                                            format!("note-{turn_id}-{idx}"),
+                                            text.clone(),
+                                            cx,
+                                        )),
+                                ),
+                        );
+                    }
+                }
+            }
+            col = col.child(rail_col);
+        }
+
+        // 4. Turn-level Image Carousel (when collapsed or user images attached)
+        let mut turn_images: Vec<AgentImageRef> = turn.user_images.clone();
+        if !expanded {
+            for b in &turn.timeline {
+                if let TimelineBlock::StepGroup { images, .. } = b {
+                    for img in images {
+                        if !turn_images.iter().any(|x| x.path == img.path) {
+                            turn_images.push(img.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if !turn_images.is_empty() {
+            col = col.child(self.render_image_carousel(&turn.id, &turn_images, cwd, cx));
+        }
+
+        // 5. Final Assistant Markdown Answer
+        if let Some(ref final_md) = turn.final_response {
+            if !final_md.trim().is_empty() {
+                let copy_id = format!("ans-{}", turn.id);
+                let is_copied = self.copied_key.as_deref() == Some(copy_id.as_str());
+                let md_clone = final_md.clone();
+                let copy_id_click = copy_id.clone();
+                col = col.child(
+                    div()
+                        .w_full()
+                        .pl(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(self.render_markdown(final_md, &turn.id, cx))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("copy-ans-{}", turn.id)))
+                                        .px(px(6.5))
+                                        .py(px(2.5))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| {
+                                            s.bg(rgba(if t.dark { 0xFFFFFF0E } else { 0x0000000A }))
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.copy_with_feedback(
+                                                copy_id_click.clone(),
+                                                md_clone.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(if is_copied {
+                                            icon_check(t.online, 11.5).into_any_element()
+                                        } else {
+                                            icon_copy(t.text_faint, 11.5).into_any_element()
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(if is_copied {
+                                                    t.online
+                                                } else {
+                                                    t.text_faint
+                                                }))
+                                                .child(if is_copied {
+                                                    lang.pick("Copied", "已复制")
+                                                } else {
+                                                    lang.pick("Copy", "复制")
+                                                }),
+                                        ),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        col.into_any_element()
+    }
+
+    fn render_image_carousel(
+        &self,
+        turn_id: &str,
+        images: &[AgentImageRef],
+        cwd: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let hid = self.host_id.clone();
+        let bid = self.block_id.clone();
+
+        div()
+            .id(SharedString::from(format!("img-strip-{turn_id}")))
+            .w_full()
+            .pl(px(4.0))
+            .overflow_x_scroll()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .children(images.iter().enumerate().map(|(i, img_ref)| {
+                let path = img_ref.path.clone();
+                let caption = if !img_ref.filename.is_empty() {
+                    img_ref.filename.clone()
+                } else {
+                    retty_core::image_preview::display_filename(&path)
+                };
+                let decoded = self.thumb_cache.get(&path).cloned();
+                let hid_c = hid.clone();
+                let bid_c = bid.clone();
+                let cwd_c = cwd.clone();
+                let path_c = path.clone();
+
+                div()
+                    .id(SharedString::from(format!("img-tile-{turn_id}-{i}")))
+                    .w(px(74.0))
+                    .h(px(104.0))
+                    .flex_shrink_0()
+                    .rounded(px(9.0))
+                    .overflow_hidden()
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle))
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(rgb(t.accent)))
+                    .tooltip(hover_tooltip(caption, None, t))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(AgentChatPaneEvent::OpenImagePreview {
+                            host_id: hid_c.clone(),
+                            block_id: bid_c.clone(),
+                            path: path_c.clone(),
+                            cwd: cwd_c.clone(),
+                        });
+                    }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if let Some(render_img) = decoded {
+                        gpui::img(render_img)
+                            .w(px(74.0))
+                            .h(px(104.0))
+                            .object_fit(gpui::ObjectFit::Cover)
+                            .into_any_element()
+                    } else {
+                        icon_image(t.text_faint, 20.0).into_any_element()
+                    })
+            }))
+    }
+
+    fn render_markdown(
+        &self,
+        markdown: &str,
+        scope_id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let lang = self.lang;
+        let blocks = parse_markdown_blocks(markdown);
+        let mut root = div().w_full().flex().flex_col().gap(px(7.0));
+
+        for (idx, block) in blocks.into_iter().enumerate() {
+            match block {
+                MdBlock::Heading { level, text } => {
+                    let size = match level {
+                        1 => 17.5,
+                        2 => 15.5,
+                        3 => 14.0,
+                        _ => 13.0,
+                    };
+                    root = root.child(
+                        div()
+                            .w_full()
+                            .pt(px(if idx == 0 { 0.0 } else { 4.0 }))
+                            .text_size(px(size))
+                            .font_weight(FontWeight::BOLD)
+                            .line_height(px(size + 6.0))
+                            .text_color(rgb(t.text))
+                            .child(self.render_selectable_markdown(
+                                format!("md-{scope_id}-h-{idx}"),
+                                &text,
+                                cx,
+                            )),
+                    );
+                }
+                MdBlock::Paragraph(text) => {
+                    root = root.child(
+                        div()
+                            .w_full()
+                            .text_size(px(13.0))
+                            .line_height(px(19.5))
+                            .text_color(rgb(t.text))
+                            .child(self.render_selectable_markdown(
+                                format!("md-{scope_id}-p-{idx}"),
+                                &text,
+                                cx,
+                            )),
+                    );
+                }
+                MdBlock::BulletList(items) => {
+                    let mut list = div().w_full().flex().flex_col().gap(px(3.5));
+                    for (li, item) in items.into_iter().enumerate() {
+                        list = list.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_start()
+                                .gap(px(7.0))
+                                .pl(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .line_height(px(19.0))
+                                        .text_color(rgb(t.text_dim))
+                                        .child("•"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(13.0))
+                                        .line_height(px(19.0))
+                                        .text_color(rgb(t.text))
+                                        .child(self.render_selectable_markdown(
+                                            format!("md-{scope_id}-bl-{idx}-{li}"),
+                                            &item,
+                                            cx,
+                                        )),
+                                ),
+                        );
+                    }
+                    root = root.child(list);
+                }
+                MdBlock::OrderedList(items) => {
+                    let mut list = div().w_full().flex().flex_col().gap(px(3.5));
+                    for (li, (num, item)) in items.into_iter().enumerate() {
+                        list = list.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_start()
+                                .gap(px(7.0))
+                                .pl(px(2.0))
+                                .child(
+                                    div()
+                                        .min_w(px(18.0))
+                                        .text_size(px(12.5))
+                                        .line_height(px(19.0))
+                                        .text_color(rgb(t.text_dim))
+                                        .child(format!("{num}.")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(13.0))
+                                        .line_height(px(19.0))
+                                        .text_color(rgb(t.text))
+                                        .child(self.render_selectable_markdown(
+                                            format!("md-{scope_id}-ol-{idx}-{li}"),
+                                            &item,
+                                            cx,
+                                        )),
+                                ),
+                        );
+                    }
+                    root = root.child(list);
+                }
+                MdBlock::Quote(text) => {
+                    root = root.child(
+                        div()
+                            .w_full()
+                            .pl(px(10.0))
+                            .py(px(3.0))
+                            .border_l_2()
+                            .border_color(rgb(t.accent))
+                            .text_size(px(12.5))
+                            .line_height(px(18.5))
+                            .text_color(rgb(t.text_dim))
+                            .child(self.render_selectable_markdown(
+                                format!("md-{scope_id}-q-{idx}"),
+                                &text,
+                                cx,
+                            )),
+                    );
+                }
+                MdBlock::Rule => {
+                    root = root.child(
+                        div()
+                            .w_full()
+                            .h(px(1.0))
+                            .my(px(2.0))
+                            .bg(rgb(t.border_subtle)),
+                    );
+                }
+                MdBlock::Code { language, code } => {
+                    let copy_id = format!("code-{scope_id}-{idx}");
+                    let is_copied = self.copied_key.as_deref() == Some(copy_id.as_str());
+                    let code_click = code.clone();
+                    let copy_id_click = copy_id.clone();
+                    let lang_lbl = if language.is_empty() {
+                        "code".to_string()
+                    } else {
+                        language
+                    };
+                    root = root.child(
+                        div()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .overflow_hidden()
+                            .bg(rgba(if t.dark { 0x00000048 } else { 0x00000009 }))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(4.5))
+                                    .bg(rgba(if t.dark { 0xFFFFFF08 } else { 0x00000006 }))
+                                    .border_b_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family(self.font_family.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(lang_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("cp-{copy_id}")))
+                                            .px(px(5.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_with_feedback(
+                                                    copy_id_click.clone(),
+                                                    code_click.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(if is_copied {
+                                                icon_check(t.online, 11.0).into_any_element()
+                                            } else {
+                                                icon_copy(t.text_dim, 11.0).into_any_element()
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(if is_copied {
+                                                        t.online
+                                                    } else {
+                                                        t.text_dim
+                                                    }))
+                                                    .child(if is_copied {
+                                                        lang.pick("Copied", "已复制")
+                                                    } else {
+                                                        lang.pick("Copy", "复制")
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("code-scroll-{scope_id}-{idx}")))
+                                    .w_full()
+                                    .overflow_x_scroll()
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .font_family(self.font_family.clone())
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.0))
+                                    .text_color(rgb(t.text))
+                                    .child(self.render_selectable_plain(
+                                        format!("md-{scope_id}-code-{idx}"),
+                                        code,
+                                        cx,
+                                    )),
+                            ),
+                    );
+                }
+                MdBlock::Table { headers, rows } => {
+                    let col_count = headers
+                        .len()
+                        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+                    if col_count == 0 {
+                        continue;
+                    }
+                    // Precompute fixed column widths (96..250px) so wrapped multi-line cells
+                    // expand row height cleanly with zero overlap.
+                    let col_widths: Vec<f32> = (0..col_count)
+                        .map(|ci| {
+                            let mut max_chars = headers
+                                .get(ci)
+                                .map(|s| s.chars().count())
+                                .unwrap_or(0);
+                            for r in &rows {
+                                if let Some(cell) = r.get(ci) {
+                                    max_chars = max_chars.max(cell.chars().count());
+                                }
+                            }
+                            ((max_chars as f32) * 7.6 + 24.0).clamp(96.0, 250.0)
+                        })
+                        .collect();
+
+                    let mut table_col = div()
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgb(t.border_subtle))
+                        .bg(rgba(if t.dark { 0xFFFFFF05 } else { 0x00000003 }))
+                        .flex()
+                        .flex_col();
+
+                    // Header row
+                    let mut hdr_row = div()
+                        .flex()
+                        .items_stretch()
+                        .bg(rgba(if t.dark { 0xFFFFFF0D } else { 0x00000009 }))
+                        .border_b_1()
+                        .border_color(rgb(t.border_subtle));
+                    for (ci, w) in col_widths.iter().enumerate() {
+                        let cell = headers.get(ci).cloned().unwrap_or_default();
+                        hdr_row = hdr_row.child(
+                            div()
+                                .w(px(*w))
+                                .flex_shrink_0()
+                                .px(px(9.0))
+                                .py(px(6.5))
+                                .when(ci > 0, |el| el.border_l_1().border_color(rgb(t.border_subtle)))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .line_height(px(16.5))
+                                .text_color(rgb(t.text))
+                                .child(self.render_selectable_markdown(
+                                    format!("md-{scope_id}-th-{idx}-{ci}"),
+                                    &cell,
+                                    cx,
+                                )),
+                        );
+                    }
+                    table_col = table_col.child(hdr_row);
+
+                    // Data rows
+                    for (ri, row) in rows.iter().enumerate() {
+                        let mut rdiv = div()
+                            .flex()
+                            .items_stretch()
+                            .when(ri > 0, |el| el.border_t_1().border_color(rgb(t.border_subtle)))
+                            .when(ri % 2 == 1, |el| {
+                                el.bg(rgba(if t.dark { 0xFFFFFF04 } else { 0x00000003 }))
+                            });
+                        for (ci, w) in col_widths.iter().enumerate() {
+                            let cell = row.get(ci).cloned().unwrap_or_default();
+                            rdiv = rdiv.child(
+                                div()
+                                    .w(px(*w))
+                                    .flex_shrink_0()
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .when(ci > 0, |el| {
+                                        el.border_l_1().border_color(rgb(t.border_subtle))
+                                    })
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.5))
+                                    .text_color(rgb(t.text))
+                                    .child(self.render_selectable_markdown(
+                                        format!("md-{scope_id}-td-{idx}-{ri}-{ci}"),
+                                        &cell,
+                                        cx,
+                                    )),
+                            );
+                        }
+                        table_col = table_col.child(rdiv);
+                    }
+
+                    root = root.child(
+                        div()
+                            .id(SharedString::from(format!("tbl-{scope_id}-{idx}")))
+                            .w_full()
+                            .overflow_x_scroll()
+                            .child(table_col),
+                    );
+                }
+            }
+        }
+
+        root.into_any_element()
+    }
+
+    fn render_live_activity_card(&self) -> Option<AnyElement> {
+        if self.status_state.as_deref() != Some("working") {
+            return None;
+        }
+        let t = self.theme;
+        let lang = self.lang;
+        let lines = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.live_tail_lines.clone())
+            .unwrap_or_default();
+        Some(
+            div()
+                .w_full()
+                .px(px(11.0))
+                .py(px(8.5))
+                .rounded(px(10.0))
+                .bg(rgba((t.working << 8) | if t.dark { 0x18 } else { 0x10 }))
+                .border_1()
+                .border_color(rgba((t.working << 8) | 0x42))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(t.working)))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.working))
+                                .child(lang.pick("Live terminal activity", "终端实时动态")),
+                        ),
+                )
+                .when(!lines.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .font_family(self.font_family.clone())
+                            .text_size(px(11.0))
+                            .line_height(px(16.0))
+                            .text_color(rgb(t.text_dim))
+                            .child(lines.join("\n")),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_tasks_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tasks = self
+            .snapshot
+            .as_ref()
+            .map(|s| &s.tasks)
+            .filter(|t| !t.is_empty())?;
+        let t = self.theme;
+        let lang = self.lang;
+        let total = tasks.len();
+        let done_count = tasks
+            .iter()
+            .filter(|item| matches!(item.status, AgentTaskStatus::Done | AgentTaskStatus::Skipped))
+            .count();
+        let active_item = tasks
+            .iter()
+            .find(|item| item.status == AgentTaskStatus::InProgress);
+        let all_done = done_count == total;
+        let expanded = self.tasks_expanded.unwrap_or(active_item.is_some());
+        let badge_col = if all_done {
+            t.online
+        } else if active_item.is_some() {
+            t.accent
+        } else {
+            t.text_dim
+        };
+        let header_title = if let Some(cur) = active_item {
+            cur.active_form
+                .clone()
+                .unwrap_or_else(|| cur.title.clone())
+        } else if all_done {
+            if matches!(lang, Lang::Zh) {
+                format!("全部 {total} 项任务已完成")
+            } else {
+                format!("All {total} tasks completed")
+            }
+        } else if matches!(lang, Lang::Zh) {
+            format!("任务列表 ({done_count}/{total})")
+        } else {
+            format!("Tasks ({done_count}/{total})")
+        };
+
+        Some(
+            div()
+                .mx(px(12.0))
+                .mt(px(4.0))
+                .flex_shrink_0()
+                .rounded(px(10.0))
+                .bg(rgb(t.sidebar_bg))
+                .border_1()
+                .border_color(rgb(t.border_subtle))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("tasks-hdr-{}", self.block_id)))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.5))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tasks_expanded = Some(!expanded);
+                            cx.notify();
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(99.0))
+                                .bg(rgba((badge_col << 8) | if t.dark { 0x26 } else { 0x1C }))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(badge_col))
+                                .child(format!("{done_count}/{total}")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(if active_item.is_some() { t.text } else { t.text_dim }))
+                                .child(header_title),
+                        )
+                        .child(if expanded {
+                            icon_arrow_down(t.text_faint, 12.0).into_any_element()
+                        } else {
+                            icon_arrow_up(t.text_faint, 12.0).into_any_element()
+                        }),
+                )
+                .when(expanded, |el| {
+                    el.child(div().w_full().h(px(1.0)).bg(rgb(t.border_subtle)))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("tasks-list-{}", self.block_id)))
+                                .w_full()
+                                .max_h(px(152.0))
+                                .overflow_y_scroll()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.5))
+                                .children(tasks.iter().map(|item| render_task_row(item, t))),
+                        )
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang;
+        let draft = self.composer.read(cx).text.clone();
+        let has_text = !draft.trim().is_empty();
+        let is_working = self.status_state.as_deref() == Some("working");
+        let show_stop = is_working && !has_text;
+        let hid = self.host_id.clone();
+        let bid = self.block_id.clone();
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(12.0))
+            .pt(px(6.0))
+            .pb(px(10.0))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(12.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-attach-{bid}")))
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .tooltip(hover_tooltip(
+                                lang.pick("Attach file or image", "添加文件或图片"),
+                                None,
+                                t,
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(AgentChatPaneEvent::AttachFiles {
+                                    host_id: hid.clone(),
+                                    block_id: bid.clone(),
+                                });
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon_paperclip(t.text_dim, 14.5)),
+                    )
+                    .child(div().flex_1().min_w(px(0.0)).child(self.composer.clone()))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-send-{}", self.block_id)))
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
+                            .bg(if show_stop {
+                                rgb(t.error)
+                            } else if has_text {
+                                rgb(t.accent)
+                            } else {
+                                rgba(if t.dark { 0xFFFFFF12 } else { 0x0000000D }).into()
+                            })
+                            .when(show_stop || has_text, |el| el.cursor_pointer())
+                            .tooltip(hover_tooltip(
+                                if show_stop {
+                                    lang.pick("Stop agent (Ctrl+C)", "停止 Agent (Ctrl+C)")
+                                } else {
+                                    lang.pick("Send prompt", "发送消息")
+                                },
+                                if show_stop { None } else { Some("⏎".to_string()) },
+                                t,
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if show_stop {
+                                    this.send_quick_input("\x03", cx);
+                                } else {
+                                    let txt = this.composer.read(cx).text.clone();
+                                    this.submit_prompt(txt, window, cx);
+                                }
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if show_stop {
+                                icon_stop(0xFFFFFF, 13.0).into_any_element()
+                            } else {
+                                icon_send_up(
+                                    if has_text { 0xFFFFFF } else { t.text_faint },
+                                    14.0,
+                                )
+                                .into_any_element()
+                            }),
+                    ),
+            )
+    }
+
+    fn render_session_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.session_menu_open {
+            return None;
+        }
+        let t = self.theme;
+        let lang = self.lang;
+        let active_path = self
+            .selected_session_path
+            .as_deref()
+            .or_else(|| self.snapshot.as_ref().map(|s| s.session_path.as_str()));
+
+        Some(
+            div()
+                .id(SharedString::from(format!("sess-dd-backdrop-{}", self.block_id)))
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.session_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("sess-dd-panel-{}", self.block_id)))
+                        .absolute()
+                        .top(px(40.0))
+                        .left(px(12.0))
+                        .w(px(340.0))
+                        .max_h(px(320.0))
+                        .overflow_y_scroll()
+                        .p(px(6.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(t.sidebar_bg))
+                        .border_1()
+                        .border_color(rgb(t.border))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text_faint))
+                                .child(lang.pick("Switch Session", "切换会话")),
+                        )
+                        .when(self.available_sessions.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(10.0))
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(t.text_dim))
+                                    .child(lang.pick("Scanning host transcripts…", "正在扫描会话记录…")),
+                            )
+                        })
+                        .children(self.available_sessions.iter().enumerate().map(|(idx, cand)| {
+                            let selected = active_path == Some(cand.path.as_str());
+                            let title = if cand.title.trim().is_empty() {
+                                cand.agent.display_name().to_string()
+                            } else {
+                                cand.title.clone()
+                            };
+                            let sub = format!(
+                                "{} · {}",
+                                cand.agent.display_name(),
+                                pretty_path(cand.cwd.as_deref()).unwrap_or_default()
+                            );
+                            let sid = cand.id.clone();
+                            let spath = cand.path.clone();
+                            let skind = cand.agent;
+
+                            div()
+                                .id(SharedString::from(format!("sess-opt-{}-{idx}", self.block_id)))
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .when(selected, |el| {
+                                    el.bg(rgba((t.accent << 8) | if t.dark { 0x26 } else { 0x1A }))
+                                })
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.selected_session_id = Some(sid.clone());
+                                    this.selected_session_path = Some(spath.clone());
+                                    this.selected_agent_kind = Some(skind);
+                                    this.session_menu_open = false;
+                                    this.expanded_turns.clear();
+                                    this.did_auto_expand_turn = None;
+                                    this.needs_scroll_bottom = true;
+                                    this.trigger_refresh(true, true, cx);
+                                }))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(program_badge(cand.agent.glyph_key(), &t))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.text))
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(t.text_dim))
+                                                .child(sub),
+                                        ),
+                                )
+                                .when(selected, |el| el.child(icon_check(t.accent, 13.0)))
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_step_inspector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (title, tools, dur_ms) = self.inspected_group.as_ref()?;
+        let t = self.theme;
+        let lang = self.lang;
+
+        Some(
+            div()
+                .id(SharedString::from(format!("insp-backdrop-{}", self.block_id)))
+                .absolute()
+                .inset_0()
+                .bg(rgba(if t.dark { 0x00000088 } else { 0x00000044 }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(18.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.inspected_group = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("insp-card-{}", self.block_id)))
+                        .w_full()
+                        .max_w(px(640.0))
+                        .max_h(relative(0.86))
+                        .rounded(px(12.0))
+                        .bg(rgb(t.pane_bg))
+                        .border_1()
+                        .border_color(rgb(t.border))
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .flex()
+                        .flex_col()
+                        .child(
+                            // Header
+                            div()
+                                .w_full()
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .bg(rgb(t.sidebar_bg))
+                                .border_b_1()
+                                .border_color(rgb(t.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(t.text))
+                                                .child(title.clone()),
+                                        )
+                                        .when_some(*dur_ms, |el, d| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(format_duration(d)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "insp-close-{}",
+                                            self.block_id
+                                        )))
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.inspected_group = None;
+                                            cx.notify();
+                                        }))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon_close(t.text_dim, 13.0)),
+                                ),
+                        )
+                        .child(
+                            // Scrollable tool cards
+                            div()
+                                .id(SharedString::from(format!("insp-scroll-{}", self.block_id)))
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .overflow_y_scroll()
+                                .p(px(12.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .children(tools.iter().enumerate().map(|(i, tc)| {
+                                    let status_col = if tc.is_error { t.error } else { t.online };
+                                    let copy_payload = tc
+                                        .diff_preview
+                                        .clone()
+                                        .or_else(|| tc.output_preview.clone())
+                                        .unwrap_or_else(|| {
+                                            if tc.input_preview.is_empty() {
+                                                tc.title.clone()
+                                            } else {
+                                                tc.input_preview.clone()
+                                            }
+                                        });
+                                    let copy_id = format!("tool-{}", tc.id);
+                                    let is_copied =
+                                        self.copied_key.as_deref() == Some(copy_id.as_str());
+                                    let copy_id_c = copy_id.clone();
+
+                                    div()
+                                        .id(SharedString::from(format!("tool-card-{i}-{}", tc.id)))
+                                        .w_full()
+                                        .p(px(10.0))
+                                        .rounded(px(9.0))
+                                        .bg(rgb(t.sidebar_bg))
+                                        .border_1()
+                                        .border_color(rgb(t.border_subtle))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .w(px(7.0))
+                                                                .h(px(7.0))
+                                                                .flex_shrink_0()
+                                                                .rounded_full()
+                                                                .bg(rgb(status_col)),
+                                                        )
+                                                        .child(render_category_icon(
+                                                            tc.category,
+                                                            t.text_dim,
+                                                            13.0,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w(px(0.0))
+                                                                .truncate()
+                                                                .text_size(px(12.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(t.text))
+                                                                .child(tc.title.clone()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .when_some(tc.duration_secs, |el, d| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(rgb(t.text_faint))
+                                                                    .child(format_duration(d)),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "cp-tc-{i}-{}",
+                                                                    tc.id
+                                                                )))
+                                                                .px(px(5.0))
+                                                                .py(px(2.0))
+                                                                .rounded(px(4.0))
+                                                                .cursor_pointer()
+                                                                .hover(move |s| {
+                                                                    s.bg(rgb(t.sidebar_hover))
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.copy_with_feedback(
+                                                                            copy_id_c.clone(),
+                                                                            copy_payload.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(if is_copied {
+                                                                    icon_check(t.online, 11.5)
+                                                                        .into_any_element()
+                                                                } else {
+                                                                    icon_copy(t.text_dim, 11.5)
+                                                                        .into_any_element()
+                                                                }),
+                                                        ),
+                                                ),
+                                        )
+                                        .when_some(tc.diff_preview.clone(), |el, diff| {
+                                            el.child(render_diff_block(&diff, &self.font_family, t))
+                                        })
+                                        .when(
+                                            tc.diff_preview.is_none()
+                                                && !tc.input_preview.trim().is_empty(),
+                                            |el| {
+                                                let inp = tc.input_preview.clone();
+                                                el.child(
+                                                    div()
+                                                        .w_full()
+                                                        .p(px(7.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgba(if t.dark {
+                                                            0x00000040
+                                                        } else {
+                                                            0x00000008
+                                                        }))
+                                                        .font_family(self.font_family.clone())
+                                                        .text_size(px(11.0))
+                                                        .line_height(px(16.0))
+                                                        .text_color(rgb(t.text_dim))
+                                                        .child(inp),
+                                                )
+                                            },
+                                        )
+                                        .when_some(tc.output_preview.clone(), |el, out| {
+                                            el.child(
+                                                div()
+                                                    .w_full()
+                                                    .p(px(7.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(rgba(if t.dark {
+                                                        0x00000040
+                                                    } else {
+                                                        0x00000008
+                                                    }))
+                                                    .font_family(self.font_family.clone())
+                                                    .text_size(px(11.0))
+                                                    .line_height(px(16.0))
+                                                    .text_color(rgb(if tc.is_error {
+                                                        t.error
+                                                    } else {
+                                                        t.text
+                                                    }))
+                                                    .child(out),
+                                            )
+                                        })
+                                }))
+                                .when(tools.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .py(px(20.0))
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(lang.pick("No tool details.", "暂无工具详情")),
+                                    )
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+impl Render for AgentChatPaneView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.live_layouts.borrow_mut().clear();
+        if self.needs_scroll_bottom {
+            self.needs_scroll_bottom = false;
+            self.scroll_handle.scroll_to_bottom();
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |_window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.scroll_handle.scroll_to_bottom();
+                    cx.notify();
+                });
+            });
+        }
+
+        let t = self.theme;
+        let lang = self.lang;
+        let kind = self.active_agent_kind();
+        let cwd = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.cwd.clone())
+            .or_else(|| self.cwd.clone());
+        let show_scroll_down = !self.is_near_bottom()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| !s.turns.is_empty());
+
+        let mut content = div()
+            .w_full()
+            .max_w(px(860.0))
+            .mx_auto()
+            .px(px(14.0))
+            .py(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0));
+
+        if let Some(ref snap) = self.snapshot {
+            if snap.turns.is_empty() && self.pending_prompts.is_empty() {
+                content = content.child(
+                    div()
+                        .w_full()
+                        .py(px(48.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(program_badge(kind.glyph_key(), &t))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(t.text_dim))
+                                .child(lang.pick(
+                                    "Send a message to start the conversation",
+                                    "发送消息开始对话",
+                                )),
+                        ),
+                );
+            } else {
+                for turn in &snap.turns {
+                    content = content.child(self.render_turn(turn, kind, cwd.clone(), cx));
+                }
+            }
+        } else if self.is_loading {
+            content = content.child(
+                div()
+                    .w_full()
+                    .py(px(56.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(program_badge(kind.glyph_key(), &t))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(t.text_dim))
+                            .child(lang.pick("Loading agent session…", "正在加载 Agent 会话…")),
+                    ),
+            );
+        } else if let Some(ref err) = self.error_message {
+            let hid = self.host_id.clone();
+            let bid = self.block_id.clone();
+            content = content.child(
+                div()
+                    .w_full()
+                    .py(px(48.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(icon_alert(t.text_dim, 24.0))
+                    .child(
+                        div()
+                            .max_w(px(420.0))
+                            .text_center()
+                            .text_size(px(12.5))
+                            .text_color(rgb(t.text_dim))
+                            .child(err.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("chat-retry-{bid}")))
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgb(t.accent))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_refresh(true, true, cx);
+                                    }))
+                                    .child(lang.pick("Retry", "重试")),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("chat-err-term-{bid}")))
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgb(t.sidebar_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(t.text))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(AgentChatPaneEvent::SwitchToTerminal {
+                                            host_id: hid.clone(),
+                                            block_id: bid.clone(),
+                                        });
+                                    }))
+                                    .child(lang.pick("Open Terminal", "切回终端")),
+                            ),
+                    ),
+            );
+        }
+
+        // Optimistic pending user prompt bubbles (0ms send feedback)
+        for pending in &self.pending_prompts {
+            content = content.child(
+                div()
+                    .id(SharedString::from(format!("pending-{}", pending.id)))
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .max_w(px(560.0))
+                            .px(px(13.0))
+                            .py(px(8.5))
+                            .rounded(px(14.0))
+                            .bg(rgba((t.accent << 8) | if t.dark { 0x22 } else { 0x16 }))
+                            .border_1()
+                            .border_color(rgba((t.accent << 8) | 0x3A))
+                            .opacity(0.84)
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .line_height(px(19.0))
+                                    .text_color(rgb(t.text))
+                                    .child(pending.text.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(6.0))
+                                    .h(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(t.accent)),
+                            ),
+                    ),
+            );
+        }
+
+        // Live VT activity card while working
+        if let Some(live_card) = self.render_live_activity_card() {
+            content = content.child(live_card);
+        }
+
+        div()
+            .id(SharedString::from(format!(
+                "agent-chat-pane-{}-{}",
+                self.host_id, self.block_id
+            )))
+            .track_focus(&self.chat_focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let primary_mod = if cfg!(target_os = "macos") {
+                    ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.control
+                } else {
+                    ev.keystroke.modifiers.control
+                };
+                match ev.keystroke.key.as_str() {
+                    "c" if primary_mod => {
+                        if this.copy_selected_to_clipboard(window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }
+                    "v" if primary_mod && !cfg!(target_os = "macos") => {
+                        this.paste_into_composer(window, cx);
+                        cx.stop_propagation();
+                    }
+                    "a" if primary_mod => {
+                        if !this.composer.read(cx).focus_handle.is_focused(window) {
+                            if let Some(ref mut sel) = this.selection {
+                                sel.anchor = 0;
+                                sel.cursor = sel.plain_text.len();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }
+                    }
+                    "escape" => {
+                        if this.inspected_group.is_some()
+                            || this.session_menu_open
+                            || this.selection.is_some()
+                        {
+                            this.inspected_group = None;
+                            this.session_menu_open = false;
+                            this.selection = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let Some(ref mut sel) = this.selection else {
+                    return;
+                };
+                if !sel.dragging {
+                    return;
+                }
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    sel.dragging = false;
+                    cx.notify();
+                    return;
+                }
+                let maybe_layout = this.live_layouts.borrow().get(&sel.block_key).cloned();
+                if let Some(layout) = maybe_layout {
+                    let next = closest_char_index(&layout, &sel.plain_text, ev.position);
+                    if next != sel.cursor {
+                        sel.cursor = next;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    let mut copied: Option<String> = None;
+                    if let Some(ref mut sel) = this.selection {
+                        if sel.dragging {
+                            sel.dragging = false;
+                            if let Some(text) = sel.selected_text() {
+                                if this.copy_on_select {
+                                    copied = Some(text.to_string());
+                                }
+                            } else {
+                                this.selection = None;
+                            }
+                            cx.notify();
+                        }
+                    }
+                    if let Some(text) = copied {
+                        this.copy_with_feedback("__selection__".to_string(), text, cx);
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    let mut copied: Option<String> = None;
+                    if let Some(ref mut sel) = this.selection {
+                        if sel.dragging {
+                            sel.dragging = false;
+                            if let Some(text) = sel.selected_text() {
+                                if this.copy_on_select {
+                                    copied = Some(text.to_string());
+                                }
+                            } else {
+                                this.selection = None;
+                            }
+                            cx.notify();
+                        }
+                    }
+                    if let Some(text) = copied {
+                        this.copy_with_feedback("__selection__".to_string(), text, cx);
+                    }
+                }),
+            )
+            .relative()
+            .size_full()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .bg(rgb(t.pane_bg))
+            .flex()
+            .flex_col()
+            .child(self.render_top_bar(cx))
+            .when_some(self.render_blocked_banner(cx), |el, banner| el.child(banner))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "agent-chat-scroll-{}-{}",
+                                self.host_id, self.block_id
+                            )))
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .child(content),
+                    )
+                    .when(show_scroll_down, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "chat-scroll-bottom-{}",
+                                    self.block_id
+                                )))
+                                .absolute()
+                                .right(px(14.0))
+                                .bottom(px(10.0))
+                                .w(px(30.0))
+                                .h(px(30.0))
+                                .rounded_full()
+                                .bg(rgb(t.sidebar_bg))
+                                .border_1()
+                                .border_color(rgb(t.border))
+                                .shadow_md()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.scroll_handle.scroll_to_bottom();
+                                    cx.notify();
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon_arrow_down(t.text, 14.0)),
+                        )
+                    }),
+            )
+            .when_some(self.render_tasks_card(cx), |el, card| el.child(card))
+            .child(self.render_composer(cx))
+            .when_some(self.render_session_dropdown(cx), |el, dd| el.child(dd))
+            .when_some(self.render_step_inspector(cx), |el, insp| el.child(insp))
+    }
+}
+
+// =============================================================================
+// Formatting, Diff, and GFM Markdown Helpers
+// =============================================================================
+
+fn normalize_prompt(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_work_summary(turn: &AgentTurn, lang: Lang) -> String {
+    let Some(s) = &turn.work_summary else {
+        return lang.pick("Worked", "已执行").to_string();
+    };
+    if !matches!(lang, Lang::Zh) && !s.headline.trim().is_empty() {
+        return s.headline.clone();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if s.duration_secs > 0 {
+        let d = format_duration(s.duration_secs);
+        parts.push(if matches!(lang, Lang::Zh) {
+            format!("执行了 {d}")
+        } else {
+            format!("Worked {d}")
+        });
+    } else {
+        parts.push(lang.pick("Worked", "已执行").to_string());
+    }
+    if s.step_count > 0 {
+        parts.push(if matches!(lang, Lang::Zh) {
+            format!("{} 步", s.step_count)
+        } else if s.step_count == 1 {
+            "1 step".to_string()
+        } else {
+            format!("{} steps", s.step_count)
+        });
+    }
+    if s.files_touched > 0 {
+        parts.push(if matches!(lang, Lang::Zh) {
+            format!("{} 个文件", s.files_touched)
+        } else if s.files_touched == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{} files", s.files_touched)
+        });
+    }
+    if s.images_count > 0 {
+        parts.push(if matches!(lang, Lang::Zh) {
+            format!("{} 张图片", s.images_count)
+        } else if s.images_count == 1 {
+            "1 picture".to_string()
+        } else {
+            format!("{} pictures", s.images_count)
+        });
+    }
+    parts.join(" · ")
+}
+
+fn render_task_row(item: &AgentTaskItem, t: Theme) -> AnyElement {
+    let is_in_progress = item.status == AgentTaskStatus::InProgress;
+    let is_done = matches!(item.status, AgentTaskStatus::Done | AgentTaskStatus::Skipped);
+    let label = if is_in_progress {
+        item.active_form
+            .clone()
+            .unwrap_or_else(|| item.title.clone())
+    } else {
+        item.title.clone()
+    };
+    let text_col = match item.status {
+        AgentTaskStatus::InProgress => t.text,
+        AgentTaskStatus::Failed => t.error,
+        AgentTaskStatus::Done | AgentTaskStatus::Skipped => t.text_faint,
+        AgentTaskStatus::Pending => t.text_dim,
+    };
+    let icon: AnyElement = match item.status {
+        AgentTaskStatus::Done => div()
+            .w(px(14.0))
+            .h(px(14.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(rgba((t.online << 8) | if t.dark { 0x30 } else { 0x22 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon_check(t.online, 9.5))
+            .into_any_element(),
+        AgentTaskStatus::InProgress => div()
+            .w(px(14.0))
+            .h(px(14.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(rgba((t.accent << 8) | if t.dark { 0x34 } else { 0x22 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(t.accent)))
+            .into_any_element(),
+        AgentTaskStatus::Failed => div()
+            .w(px(14.0))
+            .h(px(14.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(rgba((t.error << 8) | 0x2A))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon_close(t.error, 8.5))
+            .into_any_element(),
+        AgentTaskStatus::Skipped => div()
+            .w(px(14.0))
+            .h(px(14.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(t.border))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().w(px(6.0)).h(px(1.5)).bg(rgb(t.text_faint)))
+            .into_any_element(),
+        AgentTaskStatus::Pending => div()
+            .w(px(14.0))
+            .h(px(14.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(t.border))
+            .into_any_element(),
+    };
+
+    div()
+        .w_full()
+        .px(px(4.0))
+        .py(px(2.5))
+        .rounded(px(6.0))
+        .when(is_in_progress, |el| {
+            el.bg(rgba((t.accent << 8) | if t.dark { 0x16 } else { 0x0F }))
+        })
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .child(icon)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .font_weight(if is_in_progress {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(rgb(text_col))
+                .when(is_done, |el| el.line_through())
+                .child(label),
+        )
+        .into_any_element()
+}
+
+fn render_category_icon(cat: ToolCategory, color: u32, size: f32) -> AnyElement {
+    match cat {
+        ToolCategory::Command => icon_terminal(color, size).into_any_element(),
+        ToolCategory::ReadFile => icon_file_text(color, size).into_any_element(),
+        ToolCategory::WriteFile => icon_edit(color, size).into_any_element(),
+        ToolCategory::ReadImage => icon_image(color, size).into_any_element(),
+        ToolCategory::Search => icon_search(color, size).into_any_element(),
+        ToolCategory::Web => icon_globe(color, size).into_any_element(),
+        ToolCategory::Subagent => icon_chat(color, size).into_any_element(),
+        ToolCategory::Other => icon_wrench(color, size).into_any_element(),
+    }
+}
+
+fn default_mono_font_family() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Menlo"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Cascadia Mono"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Noto Sans Mono"
+    }
+}
+
+fn render_diff_block(diff: &str, mono_font: &SharedString, t: Theme) -> AnyElement {
+    let mut col = div()
+        .w_full()
+        .rounded(px(6.0))
+        .overflow_hidden()
+        .bg(rgba(if t.dark { 0x00000044 } else { 0x00000008 }))
+        .border_1()
+        .border_color(rgb(t.border_subtle))
+        .py(px(4.0))
+        .font_family(mono_font.clone())
+        .text_size(px(11.0))
+        .line_height(px(16.0))
+        .flex()
+        .flex_col();
+
+    for line in diff.lines().take(120) {
+        let (fg, bg) = if line.starts_with('+') && !line.starts_with("+++") {
+            (
+                t.online,
+                Some(rgba((t.online << 8) | if t.dark { 0x22 } else { 0x18 })),
+            )
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            (
+                t.error,
+                Some(rgba((t.error << 8) | if t.dark { 0x22 } else { 0x18 })),
+            )
+        } else if line.starts_with("@@") {
+            (
+                t.accent,
+                Some(rgba((t.accent << 8) | if t.dark { 0x1A } else { 0x12 })),
+            )
+        } else {
+            (t.text_dim, None)
+        };
+        col = col.child(
+            div()
+                .w_full()
+                .px(px(8.0))
+                .when_some(bg, |el, c| el.bg(c))
+                .text_color(rgb(fg))
+                .child(line.to_string()),
+        );
+    }
+
+    col.into_any_element()
+}
+
+enum MdBlock {
+    Heading { level: u8, text: String },
+    Paragraph(String),
+    BulletList(Vec<String>),
+    OrderedList(Vec<(usize, String)>),
+    Quote(String),
+    Rule,
+    Code { language: String, code: String },
+    Table { headers: Vec<String>, rows: Vec<Vec<String>> },
+}
+
+fn is_table_separator(line: &str) -> bool {
+    let trimmed = line.trim().trim_matches('|');
+    if !trimmed.contains('-') {
+        return false;
+    }
+    trimmed.split('|').all(|cell| {
+        let c = cell.trim();
+        !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' '))
+    })
+}
+
+fn split_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let stripped = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed);
+    let stripped = stripped
+        .strip_suffix('|')
+        .unwrap_or(stripped);
+    stripped
+        .split('|')
+        .map(|s| s.trim().to_string())
+        .collect()
+}
+
+fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
+    let lines: Vec<&str> = input.lines().collect();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        // Fenced code block
+        if trimmed.starts_with("```") {
+            let lang = trimmed.trim_start_matches('`').trim().to_string();
+            i += 1;
+            let mut buf = Vec::new();
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                buf.push(lines[i]);
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            blocks.push(MdBlock::Code {
+                language: lang,
+                code: buf.join("\n"),
+            });
+            continue;
+        }
+
+        // Horizontal rule
+        if trimmed.len() >= 3
+            && (trimmed.chars().all(|c| c == '-' || c == ' ') && trimmed.contains("---")
+                || trimmed.chars().all(|c| c == '*' || c == ' ') && trimmed.contains("***"))
+        {
+            blocks.push(MdBlock::Rule);
+            i += 1;
+            continue;
+        }
+
+        // Heading
+        if trimmed.starts_with('#') {
+            let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+            if hashes <= 6 && trimmed.chars().nth(hashes) == Some(' ') {
+                blocks.push(MdBlock::Heading {
+                    level: hashes as u8,
+                    text: trimmed[hashes + 1..].trim().to_string(),
+                });
+                i += 1;
+                continue;
+            }
+        }
+
+        // GFM Table
+        if trimmed.contains('|') && i + 1 < lines.len() && is_table_separator(lines[i + 1]) {
+            let headers = split_table_cells(trimmed);
+            i += 2;
+            let mut rows = Vec::new();
+            while i < lines.len() {
+                let r = lines[i].trim();
+                if r.is_empty() || !r.contains('|') {
+                    break;
+                }
+                rows.push(split_table_cells(r));
+                i += 1;
+            }
+            blocks.push(MdBlock::Table { headers, rows });
+            continue;
+        }
+
+        // Blockquote
+        if trimmed.starts_with('>') {
+            let mut q = Vec::new();
+            while i < lines.len() && lines[i].trim().starts_with('>') {
+                q.push(
+                    lines[i]
+                        .trim()
+                        .trim_start_matches('>')
+                        .trim_start()
+                        .to_string(),
+                );
+                i += 1;
+            }
+            blocks.push(MdBlock::Quote(q.join("\n")));
+            continue;
+        }
+
+        // Bullet list
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("• ") {
+            let mut items = Vec::new();
+            while i < lines.len() {
+                let lt = lines[i].trim();
+                if let Some(rest) = lt
+                    .strip_prefix("- ")
+                    .or_else(|| lt.strip_prefix("* "))
+                    .or_else(|| lt.strip_prefix("• "))
+                {
+                    items.push(rest.to_string());
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            blocks.push(MdBlock::BulletList(items));
+            continue;
+        }
+
+        // Ordered list
+        if let Some((num, rest)) = parse_ordered_list_item(trimmed) {
+            let mut items = vec![(num, rest.to_string())];
+            i += 1;
+            while i < lines.len() {
+                if let Some((n, r)) = parse_ordered_list_item(lines[i].trim()) {
+                    items.push((n, r.to_string()));
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            blocks.push(MdBlock::OrderedList(items));
+            continue;
+        }
+
+        // Paragraph
+        let mut para = Vec::new();
+        while i < lines.len() {
+            let lt = lines[i].trim();
+            if lt.is_empty()
+                || lt.starts_with("```")
+                || lt.starts_with('#')
+                || lt.starts_with('>')
+                || lt.starts_with("- ")
+                || lt.starts_with("* ")
+                || parse_ordered_list_item(lt).is_some()
+                || (lt.contains('|') && i + 1 < lines.len() && is_table_separator(lines[i + 1]))
+            {
+                break;
+            }
+            para.push(lt);
+            i += 1;
+        }
+        if !para.is_empty() {
+            blocks.push(MdBlock::Paragraph(para.join(" ")));
+        } else {
+            i += 1;
+        }
+    }
+
+    blocks
+}
+
+fn parse_ordered_list_item(s: &str) -> Option<(usize, &str)> {
+    let dot = s.find(". ")?;
+    if dot == 0 || dot > 4 {
+        return None;
+    }
+    let num = s[..dot].parse::<usize>().ok()?;
+    Some((num, &s[dot + 2..]))
+}
+
+fn snap_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn closest_char_index(layout: &gpui::TextLayout, plain: &str, pos: Point<Pixels>) -> usize {
+    let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match layout.index_for_position(pos) {
+            Ok(ix) | Err(ix) => ix,
+        }
+    }))
+    .unwrap_or(0);
+    snap_char_boundary(plain, raw)
+}
+
+fn word_bounds_at(s: &str, idx: usize) -> (usize, usize) {
+    let i = snap_char_boundary(s, idx);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '/';
+    let start = s[..i]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_word(c))
+        .last()
+        .map(|(p, _)| p)
+        .unwrap_or(i);
+    let end = s[i..]
+        .char_indices()
+        .find(|&(_, c)| !is_word(c))
+        .map(|(p, _)| i + p)
+        .unwrap_or(s.len());
+    if end > start {
+        (start, end)
+    } else {
+        (0, s.len())
+    }
+}
+
+fn merge_selection_highlight(
+    base: Vec<(Range<usize>, HighlightStyle)>,
+    sel: Range<usize>,
+    sel_bg: Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if sel.is_empty() {
+        return base;
+    }
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(base.len() + 3);
+    let mut cursor = sel.start;
+
+    for (r, style) in base {
+        if r.end <= sel.start || r.start >= sel.end {
+            if r.start >= sel.end && cursor < sel.end {
+                out.push((
+                    cursor..sel.end,
+                    HighlightStyle {
+                        background_color: Some(sel_bg),
+                        ..Default::default()
+                    },
+                ));
+                cursor = sel.end;
+            }
+            out.push((r, style));
+            continue;
+        }
+        // Part before selection
+        if r.start < sel.start {
+            out.push((r.start..sel.start, style));
+        }
+        // Gap inside selection before this highlight
+        let ov_start = r.start.max(sel.start);
+        let ov_end = r.end.min(sel.end);
+        if cursor < ov_start {
+            out.push((
+                cursor..ov_start,
+                HighlightStyle {
+                    background_color: Some(sel_bg),
+                    ..Default::default()
+                },
+            ));
+        }
+        // Overlapping selected slice
+        if ov_end > ov_start {
+            let mut merged = style;
+            merged.background_color = Some(sel_bg);
+            out.push((ov_start..ov_end, merged));
+            cursor = ov_end;
+        }
+        // Part after selection
+        if r.end > sel.end {
+            out.push((sel.end..r.end, style));
+        }
+    }
+
+    if cursor < sel.end {
+        out.push((
+            cursor..sel.end,
+            HighlightStyle {
+                background_color: Some(sel_bg),
+                ..Default::default()
+            },
+        ));
+    }
+    out
+}
+
+fn parse_inline_markdown(input: &str, t: Theme) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+    let mut plain = String::with_capacity(input.len());
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Inline code: `...`
+        if bytes[i] == b'`' {
+            if let Some(end_rel) = input[i + 1..].find('`') {
+                let start = plain.len();
+                plain.push_str(&input[i + 1..i + 1 + end_rel]);
+                let end = plain.len();
+                if end > start {
+                    highlights.push((
+                        start..end,
+                        HighlightStyle {
+                            color: Some(rgb(t.accent).into()),
+                            background_color: Some(
+                                rgba(if t.dark { 0xFFFFFF14 } else { 0x0000000D }).into(),
+                            ),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                i += end_rel + 2;
+                continue;
+            }
+        }
+        // Bold: **...** (also parses nested `code` spans cleanly)
+        if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            if let Some(end_rel) = input[i + 2..].find("**") {
+                let inner = &input[i + 2..i + 2 + end_rel];
+                let mut k = 0usize;
+                let ib = inner.as_bytes();
+                while k < ib.len() {
+                    if ib[k] == b'`' {
+                        if let Some(c_end) = inner[k + 1..].find('`') {
+                            let s = plain.len();
+                            plain.push_str(&inner[k + 1..k + 1 + c_end]);
+                            let e = plain.len();
+                            if e > s {
+                                highlights.push((
+                                    s..e,
+                                    HighlightStyle {
+                                        font_weight: Some(FontWeight::BOLD),
+                                        color: Some(rgb(t.accent).into()),
+                                        background_color: Some(
+                                            rgba(if t.dark { 0xFFFFFF14 } else { 0x0000000D }).into(),
+                                        ),
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
+                            k += c_end + 2;
+                            continue;
+                        }
+                    }
+                    let next_tick = inner[k..].find('`').unwrap_or(ib.len() - k);
+                    let chunk = if next_tick == 0 {
+                        let ch = inner[k..].chars().next().unwrap();
+                        &inner[k..k + ch.len_utf8()]
+                    } else {
+                        &inner[k..k + next_tick]
+                    };
+                    let s = plain.len();
+                    plain.push_str(chunk);
+                    let e = plain.len();
+                    if e > s {
+                        highlights.push((
+                            s..e,
+                            HighlightStyle {
+                                font_weight: Some(FontWeight::BOLD),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    k += chunk.len();
+                }
+                i += end_rel + 4;
+                continue;
+            }
+        }
+        // Link: [label](url)
+        if bytes[i] == b'[' {
+            if let Some(close_br) = input[i + 1..].find("](") {
+                let after = i + 1 + close_br + 2;
+                if let Some(close_par) = input[after..].find(')') {
+                    let start = plain.len();
+                    plain.push_str(&input[i + 1..i + 1 + close_br]);
+                    let end = plain.len();
+                    if end > start {
+                        highlights.push((
+                            start..end,
+                            HighlightStyle {
+                                color: Some(rgb(t.accent).into()),
+                                underline: Some(UnderlineStyle {
+                                    thickness: px(1.0),
+                                    color: Some(rgb(t.accent).into()),
+                                    wavy: false,
+                                }),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    i = after + close_par + 1;
+                    continue;
+                }
+            }
+        }
+        // Italic: *...*
+        if bytes[i] == b'*' && (i + 1 >= bytes.len() || bytes[i + 1] != b' ') {
+            if let Some(end_rel) = input[i + 1..].find('*') {
+                if end_rel > 0 {
+                    let start = plain.len();
+                    plain.push_str(&input[i + 1..i + 1 + end_rel]);
+                    let end = plain.len();
+                    if end > start {
+                        highlights.push((
+                            start..end,
+                            HighlightStyle {
+                                font_style: Some(FontStyle::Italic),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    i += end_rel + 2;
+                    continue;
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        plain.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (plain, highlights)
+}

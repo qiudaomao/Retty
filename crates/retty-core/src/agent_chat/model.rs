@@ -187,6 +187,28 @@ pub struct AgentTurn {
     pub in_progress: bool,
 }
 
+/// Status of a live agent task / checklist step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTaskStatus {
+    Pending,
+    InProgress,
+    Done,
+    Skipped,
+    Failed,
+}
+
+/// A normalized checklist step / to-do / plan item reported by the agent
+/// (`update_steps`, `TodoWrite`, `TaskCreate`/`TaskUpdate`, or `update_plan`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTaskItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_form: Option<String>,
+    pub status: AgentTaskStatus,
+}
+
 /// Full normalized conversation snapshot consumed by iOS, Android, and Desktop UIs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConversationSnapshot {
@@ -208,6 +230,9 @@ pub struct AgentConversationSnapshot {
     /// working or waiting for approval — gives real-time feedback between JSONL flushes.
     #[serde(default)]
     pub live_tail_lines: Vec<String>,
+    /// Latest live task / checklist / plan items reported by the agent.
+    #[serde(default)]
+    pub tasks: Vec<AgentTaskItem>,
 }
 
 /// Capability flags exposed to the UI so both TranscriptPty and future ACP drivers

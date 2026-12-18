@@ -436,6 +436,25 @@ impl WorkspaceView {
         let pane_is_working = pane_state == Some("working");
         let pane_has_unseen = meta.is_some_and(|m| m.unseen && !is_focused);
         let pane_icon_badge = resolve_icon_status_kind(pane_state, pane_has_unseen);
+        let agent_kind_hint = retty_core::agent_chat::detect_pane_agent(meta);
+        let has_agent = agent_kind_hint != retty_core::agent_chat::AgentKind::Unknown;
+        let chat_on = self.is_agent_chat_active(&hid, &bid);
+        let hid_chat_btn = hid.clone();
+        let bid_chat_btn = bid.clone();
+        let agent_chat_entity = if chat_on {
+            Some(self.get_or_create_agent_chat(
+                &hid,
+                &sid,
+                &bid,
+                pane_state.map(String::from),
+                agent_kind_hint,
+                meta.and_then(|m| m.pwd.clone()),
+                pane_primary.clone(),
+                cx,
+            ))
+        } else {
+            None
+        };
         let use_cutout = self.config.pane_icon_cutout;
         let working_effect = self.config.working_icon_effect;
         let working_comet_rgb = program_accent_color(&prog, t.dark, t.working);
@@ -699,8 +718,11 @@ impl WorkspaceView {
                     cx,
                 );
                 let files = paths.0.to_vec();
+                let in_chat = this.is_agent_chat_active(&hid_file_drop, &bid_file_drop);
                 term_for_file_drop.update(cx, |tv, cx| {
-                    window.focus(&tv.focus_handle, cx);
+                    if !in_chat {
+                        window.focus(&tv.focus_handle, cx);
+                    }
                     tv.attach_external_paths(files, cx);
                 });
             }))
@@ -1097,6 +1119,60 @@ impl WorkspaceView {
                                 ),
                         )
                     })
+                    // Agent Chat / Terminal toggle button: shown ONLY when a supported agent is running
+                    // in this pane or when the pane is already in Chat mode.
+                    .when(has_agent || chat_on, |el| {
+                        let toggle_bg: Hsla = if chat_on {
+                            rgba((t.accent << 8) | if t.dark { 0x30 } else { 0x20 }).into()
+                        } else if t.dark {
+                            rgba(0xFFFFFF0E).into()
+                        } else {
+                            rgba(0x0000000A).into()
+                        };
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("pane-chat-toggle-{bid}")))
+                                .flex_shrink_0()
+                                .h(px(21.0))
+                                .px(px(6.5))
+                                .rounded(px(5.5))
+                                .bg(toggle_bg)
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .tooltip(hover_tooltip(
+                                    if chat_on {
+                                        lang.pick("Switch to Terminal", "切换为终端")
+                                    } else {
+                                        lang.pick("Switch to Agent Chat", "切换为对话视图")
+                                    },
+                                    None,
+                                    t,
+                                ))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.toggle_agent_chat(&hid_chat_btn, &bid_chat_btn, window, cx);
+                                }))
+                                .child(if chat_on {
+                                    icon_terminal(t.accent, 12.0).into_any_element()
+                                } else {
+                                    icon_chat(t.accent, 12.0).into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.accent))
+                                        .child(if chat_on {
+                                            lang.pick("Terminal", "终端")
+                                        } else {
+                                            lang.pick("Chat", "对话")
+                                        }),
+                                ),
+                        )
+                    })
                     // Rex macOS top-right crisp geometric buttons: hidden when unfocused & not hovered
                     .child(
                         div()
@@ -1228,7 +1304,7 @@ impl WorkspaceView {
                             )),
                     ),
             )
-            // Live libghostty-vt GPU terminal canvas (clipped to bottom rounded corners of notched card)
+            // Live libghostty-vt GPU terminal canvas or native Agent Chat UI
             .child(
                 div()
                     .relative()
@@ -1238,7 +1314,20 @@ impl WorkspaceView {
                     .pb(px(if cfg!(target_os = "macos") { 3.0 } else { 2.0 }))
                     .rounded_b(px(PANE_CORNER_RADIUS))
                     .overflow_hidden()
-                    .child(terminal_entity)
+                    .flex()
+                    .flex_col()
+                    .child(if let Some(chat_el) = agent_chat_entity {
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .overflow_hidden()
+                            .child(div().absolute().inset_0().size_full().child(chat_el))
+                            .into_any_element()
+                    } else {
+                        terminal_entity.into_any_element()
+                    })
                     .when_some(
                         self.terminal_search
                             .as_ref()

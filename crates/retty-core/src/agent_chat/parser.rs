@@ -5,12 +5,28 @@
 //! intermediate agent narration notes, and final Markdown responses.
 
 use crate::agent_chat::model::{
-    AgentChatDriverKind, AgentConversationSnapshot, AgentImageRef, AgentKind, AgentToolCall,
-    AgentTurn, TimelineBlock, ToolCategory, TurnWorkSummary,
+    AgentChatDriverKind, AgentConversationSnapshot, AgentImageRef, AgentKind, AgentTaskItem,
+    AgentTaskStatus, AgentToolCall, AgentTurn, TimelineBlock, ToolCategory, TurnWorkSummary,
 };
 use crate::image_preview::{decode_file_url_to_path, is_image_extension};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Debug)]
+enum TaskMutation {
+    Replace(Vec<AgentTaskItem>),
+    Create {
+        title: String,
+        active_form: Option<String>,
+    },
+    Update {
+        id: String,
+        status: Option<AgentTaskStatus>,
+        title: Option<String>,
+        active_form: Option<String>,
+        deleted: bool,
+    },
+}
 
 /// Intermediate normalized event produced by any agent-specific JSONL parser.
 #[derive(Clone, Debug)]
@@ -18,6 +34,7 @@ enum RawEvent {
     Title(String),
     Model(String),
     Cwd(String),
+    TaskUpdate(TaskMutation),
     UserMessage {
         text: String,
         images: Vec<AgentImageRef>,
@@ -312,6 +329,10 @@ fn parse_claude_events(raw_jsonl: &str) -> Vec<RawEvent> {
                                 .unwrap_or("tool")
                                 .to_string();
                             let input = block.get("input").cloned().unwrap_or(Value::Null);
+                            if let Some(tm) = extract_task_mutation(&name, &input) {
+                                events.push(RawEvent::TaskUpdate(tm));
+                                continue;
+                            }
                             let (category, title, input_preview, diff_preview, images) =
                                 classify_tool_call(&name, &input);
                             events.push(RawEvent::ToolCall {
@@ -586,6 +607,10 @@ fn parse_codex_item(
                 Some(other) => other.clone(),
                 None => Value::Null,
             };
+            if let Some(tm) = extract_task_mutation(&name, &args_val) {
+                events.push(RawEvent::TaskUpdate(tm));
+                return;
+            }
             let (category, title, input_preview, diff_preview, images) =
                 classify_tool_call(&name, &args_val);
             events.push(RawEvent::ToolCall {
@@ -721,8 +746,12 @@ fn parse_agy_events(raw_jsonl: &str) -> Vec<RawEvent> {
                             .and_then(|x| x.as_str())
                             .unwrap_or("tool")
                             .to_string();
-                        // Skip internal checklist UI noise if desired, or classify cleanly
                         let args = call.get("args").cloned().unwrap_or(Value::Null);
+                        if let Some(tm) = extract_task_mutation(&name, &args) {
+                            pending_call_ids.push("__skip_task__".to_string());
+                            events.push(RawEvent::TaskUpdate(tm));
+                            continue;
+                        }
                         let (category, title, input_preview, diff_preview, images) =
                             classify_tool_call(&name, &args);
                         pending_call_ids.push(call_id.clone());
@@ -751,6 +780,9 @@ fn parse_agy_events(raw_jsonl: &str) -> Vec<RawEvent> {
                 } else {
                     None
                 };
+                if call_id.as_deref() == Some("__skip_task__") {
+                    continue;
+                }
                 events.push(RawEvent::ToolResult {
                     call_id,
                     output_preview: truncate_preview(content, 1200),
@@ -787,6 +819,196 @@ fn clean_user_prompt(raw: &str) -> String {
 // ============================================================================
 // Tool Classification & Image Extraction
 // ============================================================================
+
+fn parse_task_status(raw: &str) -> AgentTaskStatus {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "in_progress" | "in-progress" | "running" | "active" => AgentTaskStatus::InProgress,
+        "done" | "completed" | "complete" | "finished" => AgentTaskStatus::Done,
+        "skipped" | "cancelled" | "canceled" => AgentTaskStatus::Skipped,
+        "failed" | "error" => AgentTaskStatus::Failed,
+        _ => AgentTaskStatus::Pending,
+    }
+}
+
+fn parse_json_array_or_str(val: Option<&Value>) -> Option<Vec<Value>> {
+    match val? {
+        Value::Array(arr) => Some(arr.clone()),
+        Value::String(s) => serde_json::from_str::<Vec<Value>>(s).ok(),
+        _ => None,
+    }
+}
+
+fn extract_task_mutation(name: &str, input: &Value) -> Option<TaskMutation> {
+    let low = name.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "update_steps" => {
+            let arr = parse_json_array_or_str(input.get("steps"))?;
+            let items: Vec<AgentTaskItem> = arr
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    let title = item
+                        .get("title")
+                        .or_else(|| item.get("step"))
+                        .or_else(|| item.get("content"))
+                        .and_then(|v| v.as_str())?
+                        .trim()
+                        .to_string();
+                    if title.is_empty() {
+                        return None;
+                    }
+                    let status = item
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .map(parse_task_status)
+                        .unwrap_or(AgentTaskStatus::Pending);
+                    Some(AgentTaskItem {
+                        id: format!("step-{}", i + 1),
+                        title,
+                        active_form: None,
+                        status,
+                    })
+                })
+                .collect();
+            Some(TaskMutation::Replace(items))
+        }
+        "update_plan" => {
+            let arr = parse_json_array_or_str(input.get("plan"))?;
+            let items: Vec<AgentTaskItem> = arr
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    let title = item
+                        .get("step")
+                        .or_else(|| item.get("title"))
+                        .or_else(|| item.get("content"))
+                        .and_then(|v| v.as_str())?
+                        .trim()
+                        .to_string();
+                    if title.is_empty() {
+                        return None;
+                    }
+                    let status = item
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .map(parse_task_status)
+                        .unwrap_or(AgentTaskStatus::Pending);
+                    Some(AgentTaskItem {
+                        id: format!("plan-{}", i + 1),
+                        title,
+                        active_form: None,
+                        status,
+                    })
+                })
+                .collect();
+            Some(TaskMutation::Replace(items))
+        }
+        "todowrite" | "todo_write" => {
+            let arr = parse_json_array_or_str(input.get("todos"))?;
+            let items: Vec<AgentTaskItem> = arr
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| {
+                    let title = item
+                        .get("content")
+                        .or_else(|| item.get("title"))
+                        .or_else(|| item.get("subject"))
+                        .and_then(|v| v.as_str())?
+                        .trim()
+                        .to_string();
+                    if title.is_empty() {
+                        return None;
+                    }
+                    let id = item
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("todo-{}", i + 1));
+                    let active_form = item
+                        .get("activeForm")
+                        .or_else(|| item.get("active_form"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let status = item
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .map(parse_task_status)
+                        .unwrap_or(AgentTaskStatus::Pending);
+                    Some(AgentTaskItem {
+                        id,
+                        title,
+                        active_form,
+                        status,
+                    })
+                })
+                .collect();
+            Some(TaskMutation::Replace(items))
+        }
+        "taskcreate" | "task_create" => {
+            let title = input
+                .get("subject")
+                .or_else(|| input.get("title"))
+                .or_else(|| input.get("content"))
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                return None;
+            }
+            let active_form = input
+                .get("activeForm")
+                .or_else(|| input.get("active_form"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            Some(TaskMutation::Create { title, active_form })
+        }
+        "taskupdate" | "task_update" => {
+            let id = input
+                .get("taskId")
+                .or_else(|| input.get("task_id"))
+                .or_else(|| input.get("id"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(String::from)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })?;
+            let status_raw = input.get("status").and_then(|v| v.as_str());
+            let deleted = status_raw
+                .is_some_and(|s| s.eq_ignore_ascii_case("deleted") || s.eq_ignore_ascii_case("delete"));
+            let status = if deleted {
+                None
+            } else {
+                status_raw.map(parse_task_status)
+            };
+            let title = input
+                .get("subject")
+                .or_else(|| input.get("title"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let active_form = input
+                .get("activeForm")
+                .or_else(|| input.get("active_form"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            Some(TaskMutation::Update {
+                id,
+                status,
+                title,
+                active_form,
+                deleted,
+            })
+        }
+        _ => None,
+    }
+}
 
 fn classify_tool_call(
     name: &str,
@@ -1106,12 +1328,50 @@ fn build_snapshot(
     let mut model: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut drafts: Vec<DraftTurn> = Vec::new();
+    let mut tasks: Vec<AgentTaskItem> = Vec::new();
+    let mut next_created_task_id: usize = 1;
 
     for ev in events {
         match ev {
             RawEvent::Title(t) => explicit_title = Some(t),
             RawEvent::Model(m) => model = Some(m),
             RawEvent::Cwd(c) => cwd = Some(c),
+            RawEvent::TaskUpdate(tm) => match tm {
+                TaskMutation::Replace(items) => {
+                    tasks = items;
+                }
+                TaskMutation::Create { title, active_form } => {
+                    let id = next_created_task_id.to_string();
+                    next_created_task_id += 1;
+                    tasks.push(AgentTaskItem {
+                        id,
+                        title,
+                        active_form,
+                        status: AgentTaskStatus::Pending,
+                    });
+                }
+                TaskMutation::Update {
+                    id,
+                    status,
+                    title,
+                    active_form,
+                    deleted,
+                } => {
+                    if deleted {
+                        tasks.retain(|t| t.id != id);
+                    } else if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+                        if let Some(st) = status {
+                            t.status = st;
+                        }
+                        if let Some(ti) = title {
+                            t.title = ti;
+                        }
+                        if let Some(af) = active_form {
+                            t.active_form = Some(af);
+                        }
+                    }
+                }
+            },
             RawEvent::UserMessage { text, images, ts_ms } => {
                 let idx = drafts.len() + 1;
                 drafts.push(DraftTurn {
@@ -1255,6 +1515,7 @@ fn build_snapshot(
         turns,
         available_sessions: Vec::new(),
         live_tail_lines: Vec::new(),
+        tasks,
     }
 }
 
@@ -1781,5 +2042,40 @@ mod tests {
         assert_eq!(snap.turns[0].user_images[0].path, "/tmp/shot.jpg");
         assert_eq!(snap.turns[0].final_response.as_deref(), Some("Here is the evaluation."));
         assert_eq!(snap.turns[0].work_summary.as_ref().unwrap().step_count, 1);
+    }
+
+    #[test]
+    fn extracts_tasks_across_agy_codex_and_claude() {
+        // 1. agy update_steps (JSON-encoded string inside args.steps)
+        let agy_jsonl = r#"
+{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>ship it</USER_REQUEST>"}
+{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"update_steps","args":{"steps":"[{\"title\":\"Build core\",\"status\":\"done\"},{\"title\":\"Wire UI\",\"status\":\"in_progress\"}]"}}]}
+{"step_index":2,"type":"GENERIC","status":"DONE","content":"OK"}
+"#;
+        let agy_snap = parse_transcript(AgentKind::Agy, "a1", "/tmp/t.jsonl", "Agy", agy_jsonl, 200, true);
+        assert_eq!(agy_snap.tasks.len(), 2);
+        assert_eq!(agy_snap.tasks[0].title, "Build core");
+        assert_eq!(agy_snap.tasks[0].status, AgentTaskStatus::Done);
+        assert_eq!(agy_snap.tasks[1].status, AgentTaskStatus::InProgress);
+
+        // 2. Codex update_plan
+        let codex_jsonl = r#"
+{"type":"function_call","name":"update_plan","arguments":"{\"plan\":[{\"step\":\"Cache sizes\",\"status\":\"completed\"},{\"step\":\"Run tests\",\"status\":\"pending\"}]}"}
+"#;
+        let codex_snap = parse_transcript(AgentKind::Codex, "c1", "/tmp/c.jsonl", "Codex", codex_jsonl, 200, false);
+        assert_eq!(codex_snap.tasks.len(), 2);
+        assert_eq!(codex_snap.tasks[0].status, AgentTaskStatus::Done);
+        assert_eq!(codex_snap.tasks[1].status, AgentTaskStatus::Pending);
+
+        // 3. Claude TaskCreate + TaskUpdate
+        let claude_jsonl = r#"
+{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"TaskCreate","input":{"subject":"Implement parser","activeForm":"Implementing parser"}},{"type":"tool_use","id":"t2","name":"TaskCreate","input":{"subject":"Add tests"}}]}}
+{"type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","id":"t3","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}},{"type":"tool_use","id":"t4","name":"TaskUpdate","input":{"taskId":"2","status":"deleted"}}]}}
+"#;
+        let claude_snap = parse_transcript(AgentKind::Claude, "cl1", "/tmp/cl.jsonl", "Claude", claude_jsonl, 200, true);
+        assert_eq!(claude_snap.tasks.len(), 1);
+        assert_eq!(claude_snap.tasks[0].title, "Implement parser");
+        assert_eq!(claude_snap.tasks[0].active_form.as_deref(), Some("Implementing parser"));
+        assert_eq!(claude_snap.tasks[0].status, AgentTaskStatus::InProgress);
     }
 }

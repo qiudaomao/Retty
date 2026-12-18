@@ -1,5 +1,67 @@
 use super::*;
 
+pub(super) fn rendered_window_block_ids(
+    win: &WindowView,
+    blocks: &HashMap<String, BlockMeta>,
+) -> Vec<String> {
+    if let Some(zoomed) = win.zoomed_block_id.as_deref() {
+        return vec![zoomed.to_string()];
+    }
+    let mut out = Vec::new();
+    if let Some(layout) = win.tiled_layout() {
+        for (bid, _) in layout.leaves() {
+            if !out.contains(&bid) {
+                out.push(bid);
+            }
+        }
+    }
+    let floating = win.floating_layers();
+    for layer in &floating {
+        if let Some(ref layout) = layer.layout {
+            for (bid, _) in layout.leaves() {
+                if !out.contains(&bid) {
+                    out.push(bid);
+                }
+            }
+        } else if let Some(b) = layer.blocks.first() {
+            if !out.contains(&b.block_id) {
+                out.push(b.block_id.clone());
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(bid) = representative_block(win, blocks) {
+            out.push(bid);
+        }
+    }
+    out
+}
+
+pub(super) fn pick_rendered_window_block(
+    win: &WindowView,
+    blocks: &HashMap<String, BlockMeta>,
+    remembered_bid: Option<&str>,
+) -> Option<String> {
+    let rendered = rendered_window_block_ids(win, blocks);
+    if rendered.is_empty() {
+        return None;
+    }
+    remembered_bid
+        .filter(|b| rendered.iter().any(|r| r == b))
+        .map(String::from)
+        .or_else(|| {
+            win.focused_block_id
+                .as_deref()
+                .filter(|b| rendered.iter().any(|r| r == b))
+                .map(String::from)
+        })
+        .or_else(|| {
+            representative_block(win, blocks)
+                .filter(|b| rendered.iter().any(|r| r == b))
+        })
+        .or_else(|| rendered.into_iter().next())
+}
+
 impl WorkspaceView {
     pub(super) fn refresh_from_backend(&mut self, cx: &mut Context<Self>) {
         let prev = std::mem::replace(&mut self.snapshots, Arc::new(self.backend.snapshots()));
@@ -57,6 +119,7 @@ impl WorkspaceView {
         let mut removed_tabs = Vec::new();
         let mut added_blocks: Vec<(String, String, String, String)> = Vec::new();
         let mut moved_block_ids: Vec<(String, String)> = Vec::new();
+        let mut auto_chat_blocks: Vec<(String, String)> = Vec::new();
         let mut zoom_changed = false;
 
         for h in self.snapshots.iter() {
@@ -66,6 +129,21 @@ impl WorkspaceView {
             let hid = &h.config.id;
             let first_load = !self.seeded_hosts.contains(hid);
             let prev_host = prev.iter().find(|p| p.config.id == *hid);
+
+            if !first_load && self.config.auto_switch_agent_chat {
+                for (bid, meta) in &h.blocks {
+                    let cur_agent = retty_core::agent_chat::detect_pane_agent(Some(meta));
+                    if cur_agent != retty_core::agent_chat::AgentKind::Unknown {
+                        let prev_agent = prev_host
+                            .and_then(|ph| ph.blocks.get(bid))
+                            .map(|pm| retty_core::agent_chat::detect_pane_agent(Some(pm)))
+                            .unwrap_or(retty_core::agent_chat::AgentKind::Unknown);
+                        if prev_agent == retty_core::agent_chat::AgentKind::Unknown {
+                            auto_chat_blocks.push((hid.clone(), bid.clone()));
+                        }
+                    }
+                }
+            }
 
             if !first_load
                 && !self.last_window_active
@@ -231,6 +309,18 @@ impl WorkspaceView {
 
         if zoom_changed {
             self.trigger_zoom_anim();
+        }
+        if !auto_chat_blocks.is_empty() {
+            let mut changed = false;
+            for key in auto_chat_blocks {
+                if self.agent_chat_panes.insert(key) {
+                    changed = true;
+                }
+            }
+            if changed {
+                self.persist_agent_chat_panes();
+                self.pending_terminal_focus = true;
+            }
         }
         for (hid, bid) in moved_block_ids {
             self.mark_block_moved(hid, bid, cx);
@@ -599,41 +689,25 @@ impl WorkspaceView {
                             .window_focused_block
                             .get(&(hid.clone(), sid.clone(), w.window_id.clone()))
                             .map(String::as_str);
-                        rbid.filter(|b| w.terminal_blocks().iter().any(|tb| tb.block_id == *b))
-                            .map(String::from)
-                            .or_else(|| {
-                                w.focused_block_id
-                                    .as_deref()
-                                    .filter(|b| w.terminal_blocks().iter().any(|tb| tb.block_id == *b))
-                                    .map(String::from)
-                            })
-                            .or_else(|| representative_block(w, &host.blocks))
+                        pick_rendered_window_block(w, &host.blocks, rbid)
                     });
                     self.selected_window_id = chosen_wid;
                     self.focused_block_id = chosen_bid;
                     self.pending_terminal_focus = true;
                 } else if let Some(wid) = self.selected_window_id.as_deref() {
                     if let Some(w) = v.windows.iter().find(|w| w.window_id == wid) {
+                        let rendered = rendered_window_block_ids(w, &host.blocks);
                         let block_valid = self
                             .focused_block_id
                             .as_deref()
-                            .map(|bid| w.terminal_blocks().iter().any(|b| b.block_id == bid))
+                            .map(|bid| rendered.iter().any(|r| r == bid))
                             .unwrap_or(false);
                         if !block_valid {
                             let rbid = self
                                 .window_focused_block
                                 .get(&(hid.clone(), sid.clone(), wid.to_string()))
                                 .map(String::as_str);
-                            self.focused_block_id = rbid
-                                .filter(|b| w.terminal_blocks().iter().any(|tb| tb.block_id == *b))
-                                .map(String::from)
-                                .or_else(|| {
-                                    w.focused_block_id
-                                        .as_deref()
-                                        .filter(|b| w.terminal_blocks().iter().any(|tb| tb.block_id == *b))
-                                        .map(String::from)
-                                })
-                                .or_else(|| representative_block(w, &host.blocks));
+                            self.focused_block_id = pick_rendered_window_block(w, &host.blocks, rbid);
                             self.pending_terminal_focus = true;
                         }
                     }
@@ -769,16 +843,7 @@ impl WorkspaceView {
                     .window_focused_block
                     .get(&(host_id.clone(), session_id.clone(), wid.clone()))
                     .map(String::as_str);
-                let bid = remembered_bid
-                    .filter(|b| win.terminal_blocks().iter().any(|tb| tb.block_id == *b))
-                    .map(String::from)
-                    .or_else(|| {
-                        win.focused_block_id
-                            .as_deref()
-                            .filter(|b| win.terminal_blocks().iter().any(|tb| tb.block_id == *b))
-                            .map(String::from)
-                    })
-                    .or_else(|| representative_block(win, &h.blocks));
+                let bid = pick_rendered_window_block(win, &h.blocks, remembered_bid);
                 target_win_idx = Some(idx);
                 target_wid = Some(wid);
                 target_bid = bid;
@@ -836,17 +901,11 @@ impl WorkspaceView {
                         .find(|(_, w)| w.window_id == window_id)
                     {
                         self.tab_scroll_handle.scroll_to_item(idx);
-                        let bid = remembered_bid
-                            .as_deref()
-                            .filter(|b| win.terminal_blocks().iter().any(|tb| tb.block_id == *b))
-                            .map(String::from)
-                            .or_else(|| {
-                                win.focused_block_id
-                                    .as_deref()
-                                    .filter(|b| win.terminal_blocks().iter().any(|tb| tb.block_id == *b))
-                                    .map(String::from)
-                            })
-                            .or_else(|| representative_block(win, &h.blocks));
+                        let bid = pick_rendered_window_block(
+                            win,
+                            &h.blocks,
+                            remembered_bid.as_deref(),
+                        );
                         chosen_bid = bid.clone();
                         self.focused_block_id = bid;
                         for blk in win.terminal_blocks() {
@@ -2604,18 +2663,23 @@ impl WorkspaceView {
             }
             AppAction::NextPane | AppAction::PrevPane => {
                 self.navigate_pane_cycle(action == AppAction::NextPane, cx);
+                self.focus_active_terminal_after_switch(window, cx);
             }
             AppAction::FocusPaneUp => {
                 self.navigate_pane_direction(PaneFocusDirection::Up, cx);
+                self.focus_active_terminal_after_switch(window, cx);
             }
             AppAction::FocusPaneDown => {
                 self.navigate_pane_direction(PaneFocusDirection::Down, cx);
+                self.focus_active_terminal_after_switch(window, cx);
             }
             AppAction::FocusPaneLeft => {
                 self.navigate_pane_direction(PaneFocusDirection::Left, cx);
+                self.focus_active_terminal_after_switch(window, cx);
             }
             AppAction::FocusPaneRight => {
                 self.navigate_pane_direction(PaneFocusDirection::Right, cx);
+                self.focus_active_terminal_after_switch(window, cx);
             }
             AppAction::NextTab | AppAction::PrevTab => {
                 if let (Some(hid), Some(sid)) = (self.selected_host_id.as_deref(), self.selected_session_id.as_deref()) {
@@ -2634,6 +2698,7 @@ impl WorkspaceView {
                                 };
                                 let wid = v.windows[next].window_id.clone();
                                 self.select_window(wid, cx);
+                                self.focus_active_terminal_after_switch(window, cx);
                             }
                         }
                     }
@@ -2662,6 +2727,7 @@ impl WorkspaceView {
                                     if let Some(win) = v.windows.get(idx) {
                                         let wid = win.window_id.clone();
                                         self.select_window(wid, cx);
+                                        self.focus_active_terminal_after_switch(window, cx);
                                     }
                                 }
                             }
@@ -2838,6 +2904,185 @@ impl WorkspaceView {
         .detach();
         self.terminals.insert(key, entity.clone());
         entity
+    }
+
+    pub(super) fn is_agent_chat_active(&self, host_id: &str, block_id: &str) -> bool {
+        self.agent_chat_panes
+            .contains(&(host_id.to_string(), block_id.to_string()))
+    }
+
+    pub(super) fn persist_agent_chat_panes(&mut self) {
+        let mut keys: Vec<String> = self
+            .agent_chat_panes
+            .iter()
+            .map(|(h, b)| format!("{h}::{b}"))
+            .collect();
+        keys.sort();
+        if keys.len() > 200 {
+            keys.truncate(200);
+        }
+        self.config.agent_chat_panes = keys;
+        let _ = self.config.save();
+    }
+
+    pub(super) fn set_agent_chat_active(
+        &mut self,
+        active: bool,
+        host_id: &str,
+        block_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (host_id.to_string(), block_id.to_string());
+        let changed = if active {
+            self.agent_chat_panes.insert(key)
+        } else {
+            self.agent_chat_panes.remove(&key)
+        };
+        if changed {
+            self.persist_agent_chat_panes();
+        }
+        self.pending_terminal_focus = true;
+        self.focus_active_terminal_after_switch(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_agent_chat(
+        &mut self,
+        host_id: &str,
+        block_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = !self.is_agent_chat_active(host_id, block_id);
+        self.set_agent_chat_active(next, host_id, block_id, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn get_or_create_agent_chat(
+        &mut self,
+        host_id: &str,
+        session_id: &str,
+        block_id: &str,
+        status_state: Option<String>,
+        agent_kind_hint: retty_core::agent_chat::AgentKind,
+        cwd: Option<String>,
+        pane_title: String,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentChatPaneView> {
+        let key = (host_id.to_string(), block_id.to_string());
+        if let Some(existing) = self.agent_chats.get(&key) {
+            let entity = existing.clone();
+            let copy_on_select = self.config.copy_on_select;
+            let font_family: SharedString = self.config.font_family.clone().into();
+            entity.update(cx, |view, cx| {
+                view.copy_on_select = copy_on_select;
+                view.font_family = font_family;
+                view.sync_context(
+                    session_id,
+                    self.theme,
+                    self.lang(),
+                    status_state,
+                    agent_kind_hint,
+                    cwd,
+                    pane_title,
+                    true,
+                    cx,
+                );
+            });
+            return entity;
+        }
+
+        let backend = self.backend.clone();
+        let cache = self.agent_chat_cache.clone();
+        let theme = self.theme;
+        let lang = self.lang();
+        let copy_on_select = self.config.copy_on_select;
+        let font_family: SharedString = self.config.font_family.clone().into();
+        let hid = host_id.to_string();
+        let sid = session_id.to_string();
+        let bid = block_id.to_string();
+        let entity = cx.new(|ecx| {
+            let mut v = AgentChatPaneView::new(
+                hid,
+                sid,
+                bid,
+                backend,
+                cache,
+                theme,
+                lang,
+                status_state,
+                agent_kind_hint,
+                cwd,
+                pane_title,
+                ecx,
+            );
+            v.copy_on_select = copy_on_select;
+            v.font_family = font_family;
+            v
+        });
+        cx.subscribe(&entity, |this, _chat, ev: &AgentChatPaneEvent, cx| {
+            match ev {
+                AgentChatPaneEvent::SwitchToTerminal { host_id, block_id } => {
+                    let key = (host_id.clone(), block_id.clone());
+                    if this.agent_chat_panes.remove(&key) {
+                        this.persist_agent_chat_panes();
+                    }
+                    this.pending_terminal_focus = true;
+                    cx.notify();
+                }
+                AgentChatPaneEvent::OpenImagePreview {
+                    host_id,
+                    block_id,
+                    path,
+                    cwd,
+                } => {
+                    this.open_image_preview(
+                        host_id.clone(),
+                        block_id.clone(),
+                        crate::image_preview::ImagePreviewSource::FilePath {
+                            raw_path: path.clone(),
+                            cwd: cwd.clone(),
+                        },
+                        cx,
+                    );
+                }
+                AgentChatPaneEvent::AttachFiles { host_id, block_id } => {
+                    this.prompt_attach_files_for_pane(host_id.clone(), block_id.clone(), cx);
+                }
+            }
+        })
+        .detach();
+        self.agent_chats.insert(key, entity.clone());
+        entity
+    }
+
+    pub(super) fn prompt_attach_files_for_pane(
+        &mut self,
+        host_id: String,
+        block_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if !paths.is_empty() {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(term) = view.terminals.get(&(host_id, block_id)).cloned() {
+                            term.update(cx, |tv, cx| {
+                                tv.attach_external_paths(paths, cx);
+                            });
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     pub(super) fn open_image_preview(

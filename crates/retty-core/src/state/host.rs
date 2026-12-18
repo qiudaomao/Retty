@@ -1134,6 +1134,222 @@ impl Backend {
         rx
     }
 
+    /// Returns true if `host_id` refers to the local machine (`local://` or `unix://`).
+    pub fn is_local_host(&self, host_id: &str) -> bool {
+        self.snapshots()
+            .into_iter()
+            .find(|h| h.config.id == host_id)
+            .is_some_and(|snap| {
+                snap.active_url.starts_with("local://")
+                    || snap.active_url.starts_with("unix://")
+                    || snap.config.url.starts_with("local://")
+            })
+    }
+
+    /// Best-known operating system of `host_id` (local or remote).
+    pub fn host_remote_os(&self, host_id: &str) -> crate::shells::RemoteOs {
+        let Some(snap) = self
+            .snapshots()
+            .into_iter()
+            .find(|h| h.config.id == host_id)
+        else {
+            return crate::shells::RemoteOs::Unknown;
+        };
+        if snap.active_url.starts_with("local://")
+            || snap.active_url.starts_with("unix://")
+            || snap.config.url.starts_with("local://")
+        {
+            return if cfg!(target_os = "windows") {
+                crate::shells::RemoteOs::Windows
+            } else if cfg!(target_os = "macos") {
+                crate::shells::RemoteOs::MacOs
+            } else {
+                crate::shells::RemoteOs::Linux
+            };
+        }
+        if snap.shell_catalog.os != crate::shells::RemoteOs::Unknown {
+            return snap.shell_catalog.os;
+        }
+        // Heuristic fallback from any reported Windows drive-letter CWD in live blocks
+        for meta in snap.blocks.values() {
+            if let Some(ref pwd) = meta.pwd {
+                let b = pwd.as_bytes();
+                if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+                    return crate::shells::RemoteOs::Windows;
+                }
+            }
+        }
+        crate::shells::RemoteOs::Unknown
+    }
+
+    /// Execute a read-only PowerShell script on a Windows host (`local://`, `herdr-core`
+    /// `machine.exec`, or `ssh://`) using UTF-16LE `-EncodedCommand` so arbitrary quotes,
+    /// paths, and UTF-8 JSON survive `cmd.exe`/OpenSSH untouched.
+    pub async fn exec_host_powershell(
+        self: &Arc<Self>,
+        host_id: &str,
+        ps_script: &str,
+        timeout_secs: u64,
+        max_bytes: usize,
+    ) -> anyhow::Result<(i32, Vec<u8>)> {
+        let snap = self
+            .snapshots()
+            .into_iter()
+            .find(|h| h.config.id == host_id)
+            .ok_or_else(|| anyhow::anyhow!("Host not found"))?;
+
+        let utf16_bytes: Vec<u8> = ps_script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let encoded = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(&utf16_bytes)
+        };
+
+        let is_local = snap.active_url.starts_with("local://")
+            || snap.active_url.starts_with("unix://")
+            || snap.config.url.starts_with("local://");
+
+        if is_local {
+            #[cfg(windows)]
+            {
+                let mut cmd = tokio::process::Command::new("powershell.exe");
+                cmd.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-EncodedCommand",
+                    &encoded,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .creation_flags(0x0800_0000);
+                let out = tokio::time::timeout(
+                    Duration::from_secs(timeout_secs.max(2)),
+                    cmd.output(),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("Local PowerShell command timed out"))??;
+                let code = out.status.code().unwrap_or(-1);
+                let mut stdout = out.stdout;
+                if stdout.len() > max_bytes {
+                    stdout.truncate(max_bytes);
+                }
+                return Ok((code, stdout));
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(anyhow::anyhow!(
+                    "Local PowerShell execution is only available on Windows"
+                ));
+            }
+        }
+
+        if snap.config.backend == HostBackend::HerdrCore {
+            let rt = self
+                .herdr_for(host_id)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("herdr-core host is offline"))?;
+            let client = rt
+                .client
+                .lock()
+                .await
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("herdr-core host is offline"))?;
+            let argv = [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                encoded.as_str(),
+            ];
+            let (code, mut stdout) = client.exec_command(&argv, timeout_secs.max(2)).await?;
+            if stdout.len() > max_bytes {
+                stdout.truncate(max_bytes);
+            }
+            return Ok((code, stdout));
+        }
+
+        if let Some(ssh_target_raw) = snap.config.transport_url().strip_prefix("ssh://") {
+            let remote_cmd = format!(
+                "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+            );
+
+            #[cfg(feature = "mobile-ssh")]
+            {
+                let (code, stdout, _stderr) = tokio::time::timeout(
+                    Duration::from_secs(timeout_secs.max(2)),
+                    crate::ssh_russh::exec_output_with_status(
+                        ssh_target_raw,
+                        &remote_cmd,
+                        max_bytes,
+                    ),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("Remote Windows SSH command timed out"))??;
+                return Ok((code.unwrap_or(0) as i32, stdout));
+            }
+
+            #[cfg(not(feature = "mobile-ssh"))]
+            {
+                let (ssh_target, jump_host) =
+                    crate::config::split_ssh_authority_and_jump(ssh_target_raw);
+                let mut cmd = tokio::process::Command::new("ssh");
+                cmd.arg("-T")
+                    .arg("-o")
+                    .arg("ConnectTimeout=6")
+                    .arg("-o")
+                    .arg("ClearAllForwardings=yes");
+                crate::ssh::configure_ssh_auth(&mut cmd, ssh_target_raw);
+                if let Some(jump) = jump_host {
+                    if let Ok(Some(j)) = crate::config::normalize_jump_host(jump) {
+                        cmd.arg("-J").arg(j);
+                    }
+                }
+                #[cfg(unix)]
+                if let Some(ctl) = crate::rex::transport::ssh_control_path(ssh_target_raw) {
+                    cmd.args([
+                        "-o",
+                        "ControlMaster=auto",
+                        "-o",
+                        &format!("ControlPath={}", ctl.display()),
+                        "-o",
+                        "ControlPersist=60",
+                    ]);
+                }
+                let ssh_url = format!("ssh://{ssh_target}");
+                cmd.arg(&ssh_url)
+                    .arg(&remote_cmd)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                #[cfg(windows)]
+                cmd.creation_flags(0x0800_0000);
+                let out = tokio::time::timeout(
+                    Duration::from_secs(timeout_secs.max(2)),
+                    cmd.output(),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("Remote Windows SSH command timed out"))??;
+                let code = out.status.code().unwrap_or(-1);
+                let mut stdout = out.stdout;
+                if stdout.len() > max_bytes {
+                    stdout.truncate(max_bytes);
+                }
+                return Ok((code, stdout));
+            }
+        }
+
+        Err(anyhow::anyhow!(
+            "Agent Chat requires SSH, herdr-core, or local host transport"
+        ))
+    }
+
     /// Execute a read-only POSIX shell script with positional arguments (`$1`, `$2`, ...)
     /// on the target host over whichever transport is active (`local://`, `herdr-core`
     /// `machine.exec`, or `ssh://` via `russh` / OpenSSH).
@@ -1166,6 +1382,8 @@ impl Backend {
                 cmd.stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
+                #[cfg(windows)]
+                cmd.creation_flags(0x0800_0000);
                 let out = tokio::time::timeout(
                     Duration::from_secs(timeout_secs.max(2)),
                     cmd.output(),
@@ -1250,11 +1468,25 @@ impl Backend {
                         cmd.arg("-J").arg(j);
                     }
                 }
-                cmd.arg(ssh_target)
+                #[cfg(unix)]
+                if let Some(ctl) = crate::rex::transport::ssh_control_path(ssh_target_raw) {
+                    cmd.args([
+                        "-o",
+                        "ControlMaster=auto",
+                        "-o",
+                        &format!("ControlPath={}", ctl.display()),
+                        "-o",
+                        "ControlPersist=60",
+                    ]);
+                }
+                let ssh_url = format!("ssh://{ssh_target}");
+                cmd.arg(&ssh_url)
                     .arg(&remote_cmd)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
+                #[cfg(windows)]
+                cmd.creation_flags(0x0800_0000);
                 let out = tokio::time::timeout(
                     Duration::from_secs(timeout_secs.max(2)),
                     cmd.output(),
@@ -1273,6 +1505,224 @@ impl Backend {
         Err(anyhow::anyhow!(
             "Agent Chat requires SSH, herdr-core, or local host transport"
         ))
+    }
+
+    /// Discover Claude Code, Codex, and Antigravity (`agy`) transcript sessions on `host_id`
+    /// ranked against the live pane metadata and VT screen fingerprints. Runs on `Backend`'s
+    /// Tokio runtime so GPUI callers can await safely without a Tokio reactor.
+    pub fn agent_chat_list_sessions(
+        self: &Arc<Self>,
+        host_id: String,
+        block_id: String,
+    ) -> async_channel::Receiver<anyhow::Result<Vec<crate::agent_chat::AgentSessionCandidate>>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let b = self.clone();
+        self.rt.spawn(async move {
+            let res = async {
+                let meta = b
+                    .snapshots()
+                    .into_iter()
+                    .find(|h| h.config.id == host_id)
+                    .and_then(|h| h.blocks.get(&block_id).cloned());
+                let cwd = meta.as_ref().and_then(|m| m.pwd.clone());
+                let title = meta.as_ref().map(|m| m.title.clone());
+                let mut kind = crate::agent_chat::detect_pane_agent(meta.as_ref());
+                let mut fingerprints = Vec::new();
+                if let Some(term) = b.terminal_state(&host_id, &block_id) {
+                    let plain = term.snapshot_frame().plain_text();
+                    if kind == crate::agent_chat::AgentKind::Unknown {
+                        kind = crate::agent_chat::detect_agent_from_screen(&plain);
+                    }
+                    fingerprints = crate::agent_chat::extract_screen_fingerprints(&plain);
+                }
+                crate::agent_chat::discover_host_sessions(
+                    &b,
+                    &host_id,
+                    cwd.as_deref(),
+                    kind,
+                    title.as_deref(),
+                    &fingerprints,
+                )
+                .await
+            }
+            .await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Fetch (incrementally tailed) normalized Agent Chat snapshot for `(host_id, block_id)`,
+    /// automatically enriching `live_tail_lines` from the live VT frame while `working`/`blocked`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn agent_chat_fetch_snapshot(
+        self: &Arc<Self>,
+        cache: Arc<crate::agent_chat::TranscriptTailCache>,
+        host_id: String,
+        block_id: String,
+        session_id: Option<String>,
+        session_path: Option<String>,
+        agent_kind: Option<crate::agent_chat::AgentKind>,
+        force_reload: bool,
+    ) -> async_channel::Receiver<anyhow::Result<crate::agent_chat::AgentConversationSnapshot>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let b = self.clone();
+        self.rt.spawn(async move {
+            let res = async {
+                let meta = b
+                    .snapshots()
+                    .into_iter()
+                    .find(|h| h.config.id == host_id)
+                    .and_then(|h| h.blocks.get(&block_id).cloned());
+                let cwd = meta.as_ref().and_then(|m| m.pwd.clone());
+                let title = meta.as_ref().map(|m| m.title.clone());
+                let status_state = meta
+                    .as_ref()
+                    .and_then(|m| m.top_status())
+                    .map(|s| s.state.clone());
+                let is_working = status_state.as_deref() == Some("working");
+                let mut kind = agent_kind.unwrap_or_else(|| {
+                    crate::agent_chat::detect_pane_agent(meta.as_ref())
+                });
+                let live_plain = b
+                    .terminal_state(&host_id, &block_id)
+                    .map(|t| t.snapshot_frame().plain_text());
+                if kind == crate::agent_chat::AgentKind::Unknown {
+                    if let Some(ref plain) = live_plain {
+                        kind = crate::agent_chat::detect_agent_from_screen(plain);
+                    }
+                }
+                let fingerprints = live_plain
+                    .as_deref()
+                    .map(crate::agent_chat::extract_screen_fingerprints)
+                    .unwrap_or_default();
+
+                let mut available_sessions = Vec::new();
+                let (resolved_path, resolved_sid, resolved_kind, fallback_title) =
+                    if let Some(p) = session_path.filter(|s| !s.trim().is_empty()) {
+                        (
+                            p,
+                            session_id.unwrap_or_default(),
+                            kind,
+                            title.clone().unwrap_or_default(),
+                        )
+                    } else {
+                        let candidates = crate::agent_chat::discover_host_sessions(
+                            &b,
+                            &host_id,
+                            cwd.as_deref(),
+                            kind,
+                            title.as_deref(),
+                            &fingerprints,
+                        )
+                        .await?;
+                        let picked = if let Some(ref want_sid) = session_id {
+                            candidates
+                                .iter()
+                                .find(|c| &c.id == want_sid)
+                                .or_else(|| candidates.first())
+                        } else {
+                            candidates.first()
+                        };
+                        let Some(cand) = picked.cloned() else {
+                            return Err(anyhow::anyhow!(
+                                "No matching agent transcript found for this pane"
+                            ));
+                        };
+                        available_sessions = candidates;
+                        let ft = if cand.title.trim().is_empty() {
+                            title.clone().unwrap_or_default()
+                        } else {
+                            cand.title.clone()
+                        };
+                        (cand.path, cand.id, cand.agent, ft)
+                    };
+
+                let mut snap = crate::agent_chat::fetch_transcript_snapshot(
+                    &b,
+                    &cache,
+                    &host_id,
+                    &resolved_sid,
+                    &resolved_path,
+                    resolved_kind,
+                    &fallback_title,
+                    is_working,
+                    force_reload,
+                )
+                .await?;
+                if snap.cwd.is_none() {
+                    snap.cwd = cwd;
+                }
+                if !available_sessions.is_empty() {
+                    snap.available_sessions = available_sessions;
+                }
+                if matches!(status_state.as_deref(), Some("working") | Some("blocked")) {
+                    if let Some(ref plain) = live_plain {
+                        snap.live_tail_lines =
+                            crate::agent_chat::extract_live_activity_lines(plain, 6);
+                    }
+                }
+                Ok(snap)
+            }
+            .await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Fetch and downscale a thumbnail JPEG for an image referenced in an agent transcript.
+    pub fn agent_chat_fetch_thumb(
+        self: &Arc<Self>,
+        host_id: String,
+        raw_path: String,
+        cwd: Option<String>,
+        max_dim: u32,
+    ) -> async_channel::Receiver<anyhow::Result<Vec<u8>>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let b = self.clone();
+        self.rt.spawn(async move {
+            let res = async {
+                let source = crate::image_preview::ImagePreviewSource::FilePath {
+                    raw_path: raw_path.clone(),
+                    cwd,
+                };
+                let (raw_bytes, _) = b
+                    .fetch_image_preview(host_id, source, None, false)
+                    .recv()
+                    .await??;
+                let (jpeg, _, _) =
+                    crate::agent_chat::encode_thumbnail_jpeg(&raw_bytes, max_dim.clamp(64, 1024))?;
+                Ok(jpeg)
+            }
+            .await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Submit a user prompt to the pane's underlying PTY using bracketed paste followed by Enter.
+    pub fn agent_chat_send_prompt(
+        self: &Arc<Self>,
+        host_id: String,
+        session_id: String,
+        block_id: String,
+        text: String,
+    ) {
+        self.send(HostCommand::PasteBlock {
+            host_id: host_id.clone(),
+            session_id: session_id.clone(),
+            block_id: block_id.clone(),
+            text,
+        });
+        let b = self.clone();
+        self.rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            b.send(HostCommand::WriteBlock {
+                host_id,
+                session_id,
+                block_id,
+                text: "\r".to_string(),
+            });
+        });
     }
 
     pub fn mark_seen(self: &Arc<Self>, host_id: &str, block_id: &str) {

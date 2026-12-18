@@ -174,6 +174,75 @@ impl WorkspaceView {
                                             ),
                                     ),
                             )
+                            // Auto-switch to Agent Chat card
+                            .child({
+                                let auto_chat = self.config.auto_switch_agent_chat;
+                                div()
+                                    .w_full()
+                                    .p(px(12.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(t.text))
+                                                    .child(lang.pick(
+                                                        "Auto-switch to Chat Mode",
+                                                        "自动切换为 Agent 对话模式",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(lang.pick(
+                                                        "Automatically open Chat UI when Claude Code, Codex, or Antigravity starts in a pane",
+                                                        "检测到窗格内新启动 Claude Code、Codex 或 Antigravity 时自动切换为对话视图",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("toggle-auto-switch-agent-chat")
+                                            .w(px(40.0))
+                                            .h(px(22.0))
+                                            .p(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(if auto_chat { t.accent } else { t.sidebar_active }))
+                                            .border_1()
+                                            .border_color(rgb(if auto_chat { t.accent } else { t.border }))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .when(auto_chat, |el| el.justify_end())
+                                            .when(!auto_chat, |el| el.justify_start())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.config.auto_switch_agent_chat = !this.config.auto_switch_agent_chat;
+                                                let _ = this.config.save();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(16.0))
+                                                    .h(px(16.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgb(0xFFFFFF))
+                                                    .shadow_xs(),
+                                            ),
+                                    )
+                            })
                             // Desktop Notifications card
                             .child({
                                 let notify_blocked = self.config.notify_on_blocked;

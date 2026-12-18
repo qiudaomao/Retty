@@ -354,6 +354,13 @@ pub struct AppConfig {
     /// Send a native OS notification when an agent finishes (`done`) while Retty is unfocused.
     #[serde(default)]
     pub notify_on_done: bool,
+    /// Panes persisted in native Agent Chat mode (`"host_id::block_id"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_chat_panes: Vec<String>,
+    /// Automatically switch a pane into native Agent Chat mode when a newly started
+    /// supported AI agent (Claude Code, Codex, Antigravity) is detected in that pane.
+    #[serde(default)]
+    pub auto_switch_agent_chat: bool,
 }
 
 fn deserialize_keybindings<'de, D>(deserializer: D) -> Result<HashMap<String, Vec<String>>, D::Error>
@@ -484,6 +491,8 @@ impl Default for AppConfig {
             host_default_shells: HashMap::new(),
             notify_on_blocked: true,
             notify_on_done: false,
+            agent_chat_panes: Vec::new(),
+            auto_switch_agent_chat: false,
         }
     }
 }
