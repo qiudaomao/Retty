@@ -1197,9 +1197,15 @@ impl WorkspaceView {
                         } else {
                             tip_parts.join(" · ")
                         };
-                        let tip_sub = lang
-                            .pick("Click to refresh usage", "点击刷新用量")
-                            .to_string();
+                        let usage_cmd = match agent_kind_hint {
+                            retty_core::agent_chat::AgentKind::Codex => "/status",
+                            _ => "/usage",
+                        };
+                        let tip_sub = if matches!(lang, Lang::Zh) {
+                            format!("点击执行 {usage_cmd} 刷新用量与配额")
+                        } else {
+                            format!("Click to run {usage_cmd} & refresh quota")
+                        };
 
                         let mut meter_rows: Vec<(String, u8)> = Vec::new();
                         if let Some(ctx_pct) = usage.context_percent {
@@ -1292,6 +1298,7 @@ impl WorkspaceView {
                                         sid_u.clone(),
                                         wid_u.clone(),
                                         bid_u.clone(),
+                                        agent_kind_hint,
                                         cx,
                                     );
                                 }))

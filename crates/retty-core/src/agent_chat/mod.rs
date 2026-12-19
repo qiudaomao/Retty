@@ -15,10 +15,10 @@ pub mod remote;
 
 use crate::state::host::{program_name, BlockMeta};
 pub use model::{
-    AgentChatCapabilities, AgentChatDriverKind, AgentConversationSnapshot, AgentImageRef,
-    AgentKind, AgentSessionCandidate, AgentTaskItem, AgentTaskStatus, AgentToolCall, AgentTurn,
-    AgentUsageSummary, QuotaWindow, SlashCommandKind, SlashCommandSpec, TimelineBlock,
-    ToolCategory, TurnWorkSummary,
+    AgentApprovalOption, AgentChatCapabilities, AgentChatDriverKind, AgentConversationSnapshot,
+    AgentImageRef, AgentKind, AgentPendingApproval, AgentSessionCandidate, AgentTaskItem,
+    AgentTaskStatus, AgentToolCall, AgentTurn, AgentUsageSummary, QuotaWindow, SlashCommandKind,
+    SlashCommandSpec, TimelineBlock, ToolCategory, TurnWorkSummary,
 };
 pub use parser::{detect_agent_from_jsonl, format_duration, parse_transcript};
 pub use remote::{
@@ -558,20 +558,45 @@ pub fn format_compact_tokens(tokens: u64) -> String {
 
 /// Scrape context percentage, cost, subscription plan badge, and rate-limit / quota windows
 /// (both single-line status bars like `5h 38% · 7d 62%` and multi-line `/usage` / `/status`
-/// TUI dialogs like Claude Code's `Current session` / `Current week (all models)` blocks)
-/// from a live `libghostty-vt` screen.
+/// TUI dialogs like Claude Code's `Current session` / `Current week` or Antigravity's `/usage`
+/// overlay) from a live `libghostty-vt` screen.
 pub fn extract_vt_usage_and_limits(plain_text: &str, agent: AgentKind) -> AgentUsageSummary {
+    extract_vt_usage_and_limits_for_model(plain_text, agent, None)
+}
+
+/// Model-aware variant of [`extract_vt_usage_and_limits`] that selects the matching Antigravity
+/// quota group (`Gemini Models` vs `Claude and GPT models`) when `active_model` is known.
+pub fn extract_vt_usage_and_limits_for_model(
+    plain_text: &str,
+    agent: AgentKind,
+    active_model: Option<&str>,
+) -> AgentUsageSummary {
     let mut out = AgentUsageSummary::default();
     let non_empty: Vec<&str> = plain_text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let start = non_empty.len().saturating_sub(32);
+    let start = non_empty.len().saturating_sub(36);
     let screen = &non_empty[start..];
 
-    let mut pending_section: Option<&'static str> = None;
+    let wants_third_party = active_model.is_some_and(|m| {
+        let low = m.to_ascii_lowercase();
+        low.contains("claude")
+            || low.contains("opus")
+            || low.contains("sonnet")
+            || low.contains("haiku")
+            || low.contains("gpt")
+            || low.contains("codex")
+    });
+
+    // (label, header_implied_remaining)
+    let mut pending_section: Option<(&'static str, bool)> = None;
     let mut last_recorded: Option<&'static str> = None;
+    // Track current Antigravity model-group section (`"gemini"` vs `"3p"`) across multi-line tables.
+    let mut agy_group: Option<&'static str> = None;
+    let mut agy_captured_preferred_5h = false;
+    let mut agy_captured_preferred_7d = false;
 
     let upsert_quota = |windows: &mut Vec<QuotaWindow>,
                         lbl: &'static str,
@@ -591,8 +616,26 @@ pub fn extract_vt_usage_and_limits(plain_text: &str, agent: AgentKind) -> AgentU
         }
     };
 
-    for line in screen {
+    for raw_line in screen {
+        let line = raw_line
+            .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '┌' | '┐' | '└' | '┘' | '╭' | '╮' | '╰' | '╯' | '─' | '═'))
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
         let low = line.to_ascii_lowercase();
+
+        if agent == AgentKind::Agy {
+            if low.contains("claude and gpt")
+                || low.contains("claude & gpt")
+                || low.contains("third-party")
+                || low.contains("3rd party")
+            {
+                agy_group = Some("3p");
+            } else if low.contains("gemini models") || low.starts_with("gemini ") || low == "gemini" {
+                agy_group = Some("gemini");
+            }
+        }
 
         // 1. Detect cost like "$1.24" in status/usage lines
         if out.cost_label.is_none() {
@@ -639,31 +682,43 @@ pub fn extract_vt_usage_and_limits(plain_text: &str, agent: AgentKind) -> AgentU
             }
         }
 
+        let is_agy_preferred_group = agent != AgentKind::Agy
+            || match agy_group {
+                Some("3p") => wants_third_party,
+                Some("gemini") => !wants_third_party,
+                _ => true,
+            };
+        let is_agy_secondary_row = agent == AgentKind::Agy && !is_agy_preferred_group;
+
         // 3. Detect multi-line `/usage` / `/status` section headers (e.g. Claude Code's
-        //    `Current session` / `Current week (all models)` followed by progress bar + `Resets ...`).
-        if low.contains("current session")
+        //    `Current session` / `Current week (all models)` or Antigravity's
+        //    `Five Hour Limit Remaining` / `Weekly Limit Remaining`).
+        let header_remaining = low.contains("remaining") || low.contains("left");
+        if (low.contains("current session")
             || low.contains("session usage")
             || low.contains("5-hour")
             || low.contains("5 hour")
             || low.contains("five hour")
-            || (low.contains("5h") && !low.contains('%'))
+            || (low.contains("5h") && !low.contains('%')))
+            && !low.contains('%')
         {
-            pending_section = Some("5h");
+            pending_section = Some(("5h", header_remaining));
         } else if (low.contains("current week")
             || low.contains("weekly usage")
             || low.contains("weekly limit")
             || low.contains("7-day")
             || (low.contains("7d") && !low.contains('%')))
+            && !low.contains('%')
             && !(out.quota_windows.iter().any(|w| w.label == "7d")
                 && (low.contains("sonnet only")
                     || low.contains("opus only")
-                    || low.contains("claude and gpt")))
+                    || is_agy_secondary_row))
         {
-            pending_section = Some("7d");
+            pending_section = Some(("7d", header_remaining));
         } else if low.contains("sonnet only") || low.contains("opus only") || low.contains("extra usage") {
             // Do not overwrite the primary 7d bar with secondary per-model / extra-usage sub-bars
             pending_section = None;
-        } else if low.starts_with("resets") {
+        } else if low.starts_with("resets") || low.starts_with("refreshes") {
             if let Some(lbl) = last_recorded {
                 if let Some(hint) = extract_reset_line_hint(line) {
                     if let Some(existing) = out.quota_windows.iter_mut().find(|w| w.label == lbl) {
@@ -675,11 +730,6 @@ pub fn extract_vt_usage_and_limits(plain_text: &str, agent: AgentKind) -> AgentU
             }
             continue;
         }
-
-        // For Antigravity `/usage` text tables where both `Gemini Models` and `Claude and GPT models`
-        // appear back-to-back, keep the first group's `5h` / `7d` once captured.
-        let is_agy_secondary_row =
-            agent == AgentKind::Agy && low.contains("claude and gpt");
 
         // 4. Split line by common status-bar separators (`·`, `|`, `•`, `│`) for targeted parsing
         let mut matched_on_line = false;
@@ -739,11 +789,25 @@ pub fn extract_vt_usage_and_limits(plain_text: &str, agent: AgentKind) -> AgentU
             };
 
             if let Some(lbl) = qlabel {
-                if is_agy_secondary_row && out.quota_windows.iter().any(|w| w.label == lbl) {
+                let already_preferred = match lbl {
+                    "5h" => agy_captured_preferred_5h,
+                    "7d" => agy_captured_preferred_7d,
+                    _ => false,
+                };
+                if is_agy_secondary_row
+                    && (already_preferred || out.quota_windows.iter().any(|w| w.label == lbl))
+                {
                     matched_on_line = true;
                     continue;
                 }
                 upsert_quota(&mut out.quota_windows, lbl, used, reset_hint);
+                if agent == AgentKind::Agy && is_agy_preferred_group {
+                    if lbl == "5h" {
+                        agy_captured_preferred_5h = true;
+                    } else if lbl == "7d" {
+                        agy_captured_preferred_7d = true;
+                    }
+                }
                 last_recorded = Some(lbl);
                 pending_section = None;
                 matched_on_line = true;
@@ -753,32 +817,86 @@ pub fn extract_vt_usage_and_limits(plain_text: &str, agent: AgentKind) -> AgentU
         // 5. If a progress-bar line carried only `% used` / `% left` right under a section header
         //    (e.g. Claude Code `/usage`: `████████░░░░  32% used`), bind it to `pending_section`.
         if !matched_on_line {
-            if let Some(lbl) = pending_section {
+            if let Some((lbl, hdr_remaining)) = pending_section {
                 if let Some(pct) = find_percent_value(&low) {
-                    let is_remaining = low.contains("left") || low.contains("remaining");
+                    let is_remaining =
+                        low.contains("left") || low.contains("remaining") || hdr_remaining;
                     let used = if is_remaining {
                         100u8.saturating_sub(pct)
                     } else {
                         pct
                     };
                     let reset_hint = extract_paren_hint(line);
-                    upsert_quota(&mut out.quota_windows, lbl, used, reset_hint);
-                    last_recorded = Some(lbl);
+                    let already_preferred = match lbl {
+                        "5h" => agy_captured_preferred_5h,
+                        "7d" => agy_captured_preferred_7d,
+                        _ => false,
+                    };
+                    if !(is_agy_secondary_row
+                        && (already_preferred || out.quota_windows.iter().any(|w| w.label == lbl)))
+                    {
+                        upsert_quota(&mut out.quota_windows, lbl, used, reset_hint);
+                        if agent == AgentKind::Agy && is_agy_preferred_group {
+                            if lbl == "5h" {
+                                agy_captured_preferred_5h = true;
+                            } else if lbl == "7d" {
+                                agy_captured_preferred_7d = true;
+                            }
+                        }
+                        last_recorded = Some(lbl);
+                    }
                     pending_section = None;
                 }
             }
         }
     }
 
+    // Keep consistent `5h` before `7d` ordering in the UI.
+    out.quota_windows.sort_by_key(|w| match w.label.as_str() {
+        "5h" => 0,
+        "24h" => 1,
+        "7d" => 2,
+        _ => 3,
+    });
+
     if out.plan_label.is_none() && !out.quota_windows.is_empty() {
-        out.plan_label = Some(match agent {
-            AgentKind::Claude => "Sub".to_string(),
-            AgentKind::Codex => "Sub".to_string(),
-            AgentKind::Agy => "Sub".to_string(),
-            AgentKind::Unknown => "Sub".to_string(),
-        });
+        out.plan_label = Some("Sub".to_string());
     }
     out
+}
+
+/// Detect whether the live VT screen currently shows an open `/usage` or `/status` TUI modal/overlay.
+pub fn looks_like_usage_overlay(plain_text: &str, agent: AgentKind) -> bool {
+    let low = plain_text.to_ascii_lowercase();
+    let has_usage_content = match agent {
+        AgentKind::Agy => {
+            low.contains("five hour limit")
+                || low.contains("weekly limit")
+                || low.contains("5-hour limit")
+                || (low.contains("gemini models") && low.contains('%'))
+                || (low.contains("quota") && (low.contains("remaining") || low.contains("used")) && low.contains('%'))
+        }
+        AgentKind::Claude => {
+            (low.contains("current session") && low.contains("current week"))
+                || (low.contains("usage") && low.contains("esc to") && low.contains('%'))
+        }
+        AgentKind::Codex => {
+            (low.contains("5h") && low.contains("weekly") && low.contains('%'))
+                || (low.contains("rate limit") && low.contains('%'))
+        }
+        AgentKind::Unknown => false,
+    };
+    if !has_usage_content {
+        return false;
+    }
+    let has_modal_cue = low.contains("esc")
+        || low.contains("escape")
+        || low.contains("close")
+        || low.contains("dismiss")
+        || low.contains("┌")
+        || low.contains("╭")
+        || low.contains("│");
+    has_modal_cue || agent == AgentKind::Agy
 }
 
 /// Parse `agy usage --json` output into normalized `5h` and `7d` [`QuotaWindow`]s
@@ -917,10 +1035,13 @@ fn extract_reset_line_hint(line: &str) -> Option<String> {
     //   "Resets 8:59pm (Asia/Shanghai)" -> "8:59pm"
     //   "Resets Dec 24 at 5:59pm (Asia/Shanghai)" -> "Dec 24"
     //   "Resets in 2h 15m" -> "2h 15m"
+    //   "Refreshes in 1h 13m" -> "1h 13m"
     let trimmed = line.trim();
     let rest = trimmed
         .strip_prefix("Resets")
-        .or_else(|| trimmed.strip_prefix("resets"))?
+        .or_else(|| trimmed.strip_prefix("resets"))
+        .or_else(|| trimmed.strip_prefix("Refreshes"))
+        .or_else(|| trimmed.strip_prefix("refreshes"))?
         .trim()
         .trim_start_matches(':')
         .trim();
@@ -1039,6 +1160,465 @@ fn extract_paren_hint(s: &str) -> Option<String> {
     } else {
         Some(inner.to_string())
     }
+}
+
+/// Map a normalized quick-input token (from `AgentApprovalOption.input_seq` or toolbar)
+/// into raw PTY bytes suitable for `HostCommand::WriteBlock`.
+pub fn resolve_quick_input_bytes(seq: &str) -> &str {
+    match seq {
+        "enter" => "\r",
+        "esc" => "\x1b",
+        "yes" => "y\r",
+        "no" => "n\r",
+        "up" => "\x1b[A",
+        "down" => "\x1b[B",
+        "right" => "\x1b[C",
+        "left" => "\x1b[D",
+        "tab" => "\t",
+        "space" => " ",
+        "backspace" => "\x7f",
+        "ctrl_c" => "\x03",
+        other => other,
+    }
+}
+
+/// Extract a structured permission/approval & diff card from the live VT screen and/or
+/// the latest unreturned tool call in the transcript when the pane is `blocked`.
+pub fn extract_pending_approval(
+    plain_vt: Option<&str>,
+    _agent: AgentKind,
+    turns: &[AgentTurn],
+    status_title: Option<&str>,
+    status_msg: Option<&str>,
+) -> Option<AgentPendingApproval> {
+    // 1. Inspect the latest unreturned tool call in the last turn (if flushed before blocking)
+    let pending_call: Option<&AgentToolCall> = turns.last().and_then(|turn| {
+        turn.timeline.iter().rev().find_map(|block| match block {
+            TimelineBlock::StepGroup { tool_calls, .. } => tool_calls
+                .iter()
+                .rev()
+                .find(|tc| tc.output_preview.is_none()),
+            TimelineBlock::AgentNote { .. } => None,
+        })
+    });
+
+    let mut tool_name = pending_call
+        .map(|tc| short_approval_tool_name(tc))
+        .unwrap_or_default();
+    let file_path: Option<String> = pending_call.and_then(|tc| {
+        if matches!(tc.category, ToolCategory::WriteFile | ToolCategory::ReadFile)
+            && !tc.title.trim().is_empty()
+        {
+            Some(tc.title.trim().to_string())
+        } else {
+            None
+        }
+    });
+    let mut command_preview: Option<String> = pending_call.and_then(|tc| {
+        if tc.category == ToolCategory::Command {
+            let p = if !tc.input_preview.trim().is_empty() {
+                tc.input_preview.trim()
+            } else {
+                tc.title.trim()
+            };
+            if !p.is_empty() {
+                Some(truncate_multiline(p, 6, 420))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    });
+    let mut diff_preview: Option<String> = pending_call
+        .and_then(|tc| tc.diff_preview.as_deref())
+        .map(|d| truncate_multiline(d, 26, 2200))
+        .filter(|d| !d.trim().is_empty());
+
+    let mut options: Vec<AgentApprovalOption> = Vec::new();
+    let mut vt_summary: Option<String> = None;
+
+    if let Some(plain) = plain_vt {
+        let lines: Vec<&str> = plain
+            .lines()
+            .map(|l| l.trim_end())
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        let window_start = lines.len().saturating_sub(36);
+        let tail = &lines[window_start..];
+
+        // 2a. Parse numbered interactive menu options (e.g. `❯ 1. Yes`, `2. Yes, allow all...`, `3. No`)
+        let mut first_opt_idx: Option<usize> = None;
+        for (idx, line) in tail.iter().enumerate() {
+            if let Some((num, label, is_selected)) = parse_numbered_approval_option(line) {
+                if first_opt_idx.is_none() {
+                    first_opt_idx = Some(idx);
+                }
+                let style = classify_approval_option_style(&label);
+                let seq = if is_selected && num == 1 {
+                    "enter".to_string()
+                } else {
+                    num.to_string()
+                };
+                if !options.iter().any(|o| o.input_seq == seq) {
+                    options.push(AgentApprovalOption {
+                        label: compact_option_label(&label),
+                        input_seq: seq,
+                        style: style.to_string(),
+                    });
+                }
+            }
+        }
+
+        let body_end = first_opt_idx.unwrap_or(tail.len());
+        let body = &tail[..body_end];
+
+        // 2b. Infer tool kind & question summary from VT lines above options
+        for line in body.iter().rev() {
+            let trimmed = strip_box_chrome(line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let low = trimmed.to_ascii_lowercase();
+            if tool_name.is_empty() {
+                if low.contains("bash command")
+                    || low.contains("run command")
+                    || low.contains("shell command")
+                    || low.contains("execute command")
+                {
+                    tool_name = "Bash".to_string();
+                } else if low.contains("edit file")
+                    || low.contains("update(")
+                    || low.contains("apply patch")
+                    || low.contains("make this edit")
+                {
+                    tool_name = "Edit".to_string();
+                } else if low.contains("write file") || low.contains("create file") {
+                    tool_name = "Write".to_string();
+                } else if low.contains("mcp") {
+                    tool_name = "MCP".to_string();
+                } else if low.contains("web") || low.contains("fetch") {
+                    tool_name = "Web".to_string();
+                }
+            }
+            if vt_summary.is_none()
+                && (trimmed.ends_with('?')
+                    || low.contains("do you want to")
+                    || low.contains("would you like to")
+                    || low.contains("allow ")
+                    || low.contains("approve "))
+            {
+                vt_summary = Some(truncate_single_line(&trimmed, 110));
+            }
+        }
+
+        // 2c. Extract inline diff lines from VT when transcript hasn't flushed diff_preview yet
+        if diff_preview.is_none() {
+            let mut diff_lines: Vec<String> = Vec::new();
+            let mut has_add_or_del = false;
+            for line in body {
+                if let Some((normalized, is_change)) = parse_vt_diff_line(line) {
+                    if is_change {
+                        has_add_or_del = true;
+                    }
+                    diff_lines.push(normalized);
+                }
+            }
+            if has_add_or_del && !diff_lines.is_empty() {
+                if diff_lines.len() > 26 {
+                    diff_lines = diff_lines[diff_lines.len() - 26..].to_vec();
+                }
+                diff_preview = Some(diff_lines.join("\n"));
+                if tool_name.is_empty() {
+                    tool_name = "Edit".to_string();
+                }
+            }
+        }
+
+        // 2d. Extract inline shell command preview from VT if not already populated
+        if command_preview.is_none() && diff_preview.is_none() {
+            let mut cmd_lines: Vec<String> = Vec::new();
+            let mut capturing = false;
+            for line in body {
+                let trimmed = strip_box_chrome(line);
+                if trimmed.is_empty() {
+                    if capturing && !cmd_lines.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                let low = trimmed.to_ascii_lowercase();
+                if low.contains("bash command")
+                    || low.contains("run command")
+                    || low.contains("shell command")
+                    || low.contains("execute command")
+                    || low.starts_with("command:")
+                {
+                    if let Some(rest) = trimmed.split_once(':').map(|(_, r)| r.trim()).filter(|r| !r.is_empty()) {
+                        cmd_lines.push(rest.to_string());
+                    }
+                    capturing = true;
+                    continue;
+                }
+                if let Some(after_dollar) = trimmed.strip_prefix("$ ").or_else(|| trimmed.strip_prefix("% ")) {
+                    if !after_dollar.trim().is_empty() {
+                        cmd_lines.push(after_dollar.trim().to_string());
+                        capturing = true;
+                        continue;
+                    }
+                }
+                if capturing {
+                    if trimmed.ends_with('?') || low.starts_with("do you want") || low.starts_with("would you like") {
+                        break;
+                    }
+                    cmd_lines.push(trimmed);
+                    if cmd_lines.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+            if !cmd_lines.is_empty() {
+                command_preview = Some(truncate_multiline(&cmd_lines.join("\n"), 5, 420));
+                if tool_name.is_empty() {
+                    tool_name = "Bash".to_string();
+                }
+            }
+        }
+    }
+
+    if tool_name.is_empty() {
+        tool_name = "Approval".to_string();
+    }
+
+    if options.is_empty() {
+        options = vec![
+            AgentApprovalOption {
+                label: "Approve".to_string(),
+                input_seq: "enter".to_string(),
+                style: "approve".to_string(),
+            },
+            AgentApprovalOption {
+                label: "Yes".to_string(),
+                input_seq: "yes".to_string(),
+                style: "allow_session".to_string(),
+            },
+            AgentApprovalOption {
+                label: "Reject".to_string(),
+                input_seq: "no".to_string(),
+                style: "reject".to_string(),
+            },
+            AgentApprovalOption {
+                label: "Esc".to_string(),
+                input_seq: "esc".to_string(),
+                style: "neutral".to_string(),
+            },
+        ];
+    }
+
+    let summary = vt_summary
+        .or_else(|| status_title.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+        .or_else(|| file_path.clone())
+        .or_else(|| status_msg.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| "Waiting for approval".to_string());
+
+    Some(AgentPendingApproval {
+        tool_name,
+        summary,
+        command_preview,
+        file_path,
+        diff_preview,
+        options,
+    })
+}
+
+fn short_approval_tool_name(tc: &AgentToolCall) -> String {
+    match tc.category {
+        ToolCategory::Command => "Bash".to_string(),
+        ToolCategory::WriteFile => {
+            let low = tc.name.to_ascii_lowercase();
+            if low.contains("write") || low.contains("create") {
+                "Write".to_string()
+            } else {
+                "Edit".to_string()
+            }
+        }
+        ToolCategory::ReadFile => "Read".to_string(),
+        ToolCategory::Web => "Web".to_string(),
+        ToolCategory::Search => "Search".to_string(),
+        ToolCategory::Subagent => "Agent".to_string(),
+        _ => {
+            let n = tc.name.trim();
+            if n.is_empty() {
+                "Tool".to_string()
+            } else {
+                n.chars().take(18).collect()
+            }
+        }
+    }
+}
+
+fn strip_box_chrome(line: &str) -> String {
+    line.trim()
+        .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '─' | '━' | '═'))
+        .trim()
+        .to_string()
+}
+
+fn parse_numbered_approval_option(raw: &str) -> Option<(u8, String, bool)> {
+    let mut s = strip_box_chrome(raw);
+    let mut is_selected = false;
+    for prefix in ["❯", "›", "▸", "●", "▶", ">"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            is_selected = true;
+            s = rest.trim_start().to_string();
+            break;
+        }
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let digit = bytes[0];
+    if !(b'1'..=b'5').contains(&digit) {
+        return None;
+    }
+    if bytes[1] != b'.' && bytes[1] != b')' {
+        return None;
+    }
+    let label = s[2..].trim();
+    if label.is_empty() {
+        return None;
+    }
+    // Guard against numbered prose/lists that aren't approval choices unless plausible
+    let low = label.to_ascii_lowercase();
+    let looks_like_choice = is_selected
+        || low.starts_with("yes")
+        || low.starts_with("no")
+        || low.starts_with("allow")
+        || low.starts_with("always")
+        || low.starts_with("approve")
+        || low.starts_with("accept")
+        || low.starts_with("deny")
+        || low.starts_with("reject")
+        || low.starts_with("cancel")
+        || low.starts_with("skip")
+        || low.starts_with("trust")
+        || low.contains("don't ask")
+        || low.contains("allow ")
+        || low.contains("proceed")
+        || low.contains("differently");
+    if !looks_like_choice {
+        return None;
+    }
+    Some((digit - b'0', label.to_string(), is_selected))
+}
+
+fn classify_approval_option_style(label: &str) -> &'static str {
+    let low = label.to_ascii_lowercase();
+    if low.starts_with("no")
+        || low.contains("deny")
+        || low.contains("reject")
+        || low.contains("cancel")
+        || low.contains("decline")
+        || low.contains("abort")
+    {
+        "reject"
+    } else if low.contains("always")
+        || low.contains("don't ask")
+        || low.contains("do not ask")
+        || low.contains("session")
+        || low.contains("all edits")
+        || low.contains("for this")
+    {
+        "allow_session"
+    } else if low.starts_with("yes")
+        || low.contains("allow")
+        || low.contains("approve")
+        || low.contains("accept")
+        || low.contains("proceed")
+        || low.contains("confirm")
+        || low.contains("trust")
+    {
+        "approve"
+    } else {
+        "neutral"
+    }
+}
+
+fn compact_option_label(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches("(esc)")
+        .trim_end_matches("(Esc)")
+        .trim();
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("yes, allow all edits") || low.starts_with("yes, and don't ask again") {
+        return "Always allow".to_string();
+    }
+    if low.starts_with("no, and tell") || low.starts_with("no, tell") {
+        return "Reject".to_string();
+    }
+    truncate_single_line(trimmed, 38)
+}
+
+fn parse_vt_diff_line(raw: &str) -> Option<(String, bool)> {
+    let cleaned = strip_box_chrome(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    // Standard unified diff hunk/add/remove
+    if cleaned.starts_with("@@ ") {
+        return Some((cleaned, false));
+    }
+    if cleaned.starts_with('+') && !cleaned.starts_with("+++") {
+        return Some((cleaned, true));
+    }
+    if cleaned.starts_with('-') && !cleaned.starts_with("---") && !cleaned.starts_with("-- ") {
+        // Avoid horizontal rule dashes (`----`)
+        if cleaned.chars().all(|c| c == '-' || c == ' ') {
+            return None;
+        }
+        return Some((cleaned, true));
+    }
+    // Claude Code numbered diff lines: e.g. `42 +  let x = 1;` or `42 -  let x = 0;`
+    let mut chars = cleaned.chars().peekable();
+    let mut digits = String::new();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if !digits.is_empty() && digits.len() <= 6 {
+        let rest: String = chars.collect();
+        let rest_trim = rest.trim_start();
+        if let Some(code) = rest_trim.strip_prefix('+') {
+            return Some((format!("+{digits:>4} {code}"), true));
+        }
+        if let Some(code) = rest_trim.strip_prefix('-') {
+            return Some((format!("-{digits:>4} {code}"), true));
+        }
+    }
+    None
+}
+
+fn truncate_single_line(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn truncate_multiline(s: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut lines: Vec<&str> = s.lines().collect();
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+    }
+    let joined = lines.join("\n");
+    truncate_single_line(&joined, max_chars)
 }
 
 #[cfg(test)]
@@ -1207,5 +1787,104 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(detect_pane_agent(Some(&active_conpty)), AgentKind::Claude);
+    }
+
+    #[test]
+    fn extracts_pending_approval_options_command_and_diff() {
+        let claude_edit_vt = "\
+Edit file src/app.rs
+  41   let a = 1;
+  42 - let b = old();
+  42 + let b = new();
+Do you want to make this edit to src/app.rs?
+❯ 1. Yes
+  2. Yes, allow all edits during this session
+  3. No, and tell Claude what to do differently (esc)";
+
+        let appr = extract_pending_approval(
+            Some(claude_edit_vt),
+            AgentKind::Claude,
+            &[],
+            Some("Waiting for edit approval"),
+            None,
+        )
+        .expect("should parse approval card");
+        assert_eq!(appr.tool_name, "Edit");
+        assert_eq!(appr.options.len(), 3);
+        assert_eq!(appr.options[0].input_seq, "enter");
+        assert_eq!(appr.options[0].style, "approve");
+        assert_eq!(appr.options[1].input_seq, "2");
+        assert_eq!(appr.options[1].style, "allow_session");
+        assert_eq!(appr.options[1].label, "Always allow");
+        assert_eq!(appr.options[2].input_seq, "3");
+        assert_eq!(appr.options[2].style, "reject");
+        let diff = appr.diff_preview.as_deref().unwrap_or("");
+        assert!(diff.contains("-  42"), "diff={diff}");
+        assert!(diff.contains("+  42"), "diff={diff}");
+
+        let codex_bash_vt = "\
+Bash command
+$ cargo test --workspace
+Would you like to run the following command?
+❯ 1. Yes, proceed
+  2. Yes, and don't ask again for cargo test
+  3. No, and tell Codex what to do differently";
+        let bash = extract_pending_approval(
+            Some(codex_bash_vt),
+            AgentKind::Codex,
+            &[],
+            None,
+            None,
+        )
+        .expect("should parse bash approval");
+        assert_eq!(bash.tool_name, "Bash");
+        assert_eq!(bash.command_preview.as_deref(), Some("cargo test --workspace"));
+        assert_eq!(bash.options.len(), 3);
+    }
+
+    #[test]
+    fn parses_multiline_agy_usage_overlay_by_active_model() {
+        let agy_modal = "\
+╭─ Usage ──────────────────────────────────────────╮
+│ Gemini Models                                    │
+│   Five Hour Limit Remaining                      │
+│   █████████░  92%                                │
+│   Refreshes in 1h 13m                            │
+│   Weekly Limit Remaining                         │
+│   ██░░░░░░░░  18%                                │
+│   Refreshes in 22h 5m                            │
+│ Claude and GPT models                            │
+│   Five Hour Limit Remaining                      │
+│   ██████████  100%                               │
+│   Weekly Limit Remaining                         │
+│   █████░░░░░  50%                                │
+│ Press Esc to close                               │
+╰──────────────────────────────────────────────────╯";
+
+        assert!(looks_like_usage_overlay(agy_modal, AgentKind::Agy));
+        assert!(!looks_like_usage_overlay("❯ ready", AgentKind::Agy));
+
+        let gemini = extract_vt_usage_and_limits_for_model(
+            agy_modal,
+            AgentKind::Agy,
+            Some("gemini-4-neon-high"),
+        );
+        assert_eq!(gemini.quota_windows.len(), 2);
+        assert_eq!(gemini.quota_windows[0].label, "5h");
+        assert_eq!(gemini.quota_windows[0].used_percent, 8);
+        assert_eq!(gemini.quota_windows[0].reset_hint.as_deref(), Some("1h 13m"));
+        assert_eq!(gemini.quota_windows[1].label, "7d");
+        assert_eq!(gemini.quota_windows[1].used_percent, 82);
+
+        let claude_3p = extract_vt_usage_and_limits_for_model(
+            agy_modal,
+            AgentKind::Agy,
+            Some("claude-opus-5.5"),
+        );
+        assert_eq!(claude_3p.quota_windows.len(), 2);
+        assert_eq!(claude_3p.quota_windows[0].label, "5h");
+        assert_eq!(claude_3p.quota_windows[0].used_percent, 0);
+        assert_eq!(claude_3p.quota_windows[1].label, "7d");
+        assert_eq!(claude_3p.quota_windows[1].used_percent, 50);
     }
 }

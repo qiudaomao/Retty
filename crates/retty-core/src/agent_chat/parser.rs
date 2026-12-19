@@ -1685,6 +1685,7 @@ fn build_snapshot(
         tasks,
         usage: usage_opt,
         vt_screen_lines: Vec::new(),
+        pending_approval: None,
     }
 }
 

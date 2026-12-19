@@ -9,7 +9,7 @@ use crate::state::host::Backend;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,22 +18,17 @@ const MAX_INITIAL_BYTES: usize = 4_000_000;
 const MAX_CHUNK_BYTES: usize = 4_000_000;
 const MAX_CACHED_BUFFER_BYTES: usize = 16_000_000;
 const QUOTA_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
-const AGY_USAGE_PROBE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const AUTO_SLASH_USAGE_DEDUPE: Duration = Duration::from_secs(15);
 
 /// In-memory incremental tail cache keyed by `(host_id, session_path)`, plus a sticky
 /// per-`(host_id, AgentKind)` cache of scraped subscription quota windows (`5h`, `7d`) so
-/// values captured from `/usage`, `/status`, or `agy usage --json` remain visible in the bar.
+/// values captured from inner `/usage` or `/status` TUI screens remain visible after dismissal.
 #[derive(Default)]
 pub struct TranscriptTailCache {
     entries: Mutex<HashMap<(String, String), CachedTranscript>>,
     quotas: Mutex<HashMap<(String, AgentKind), CachedQuota>>,
-    agy_probe_state: Mutex<HashMap<String, AgyProbeState>>,
-}
-
-#[derive(Clone)]
-struct AgyProbeState {
-    last_probed_at: Instant,
-    last_activity_sig: String,
+    slash_usage_in_flight: Mutex<HashSet<(String, String)>>,
+    slash_usage_last_auto: Mutex<HashMap<(String, String), Instant>>,
 }
 
 #[derive(Clone, Default)]
@@ -62,8 +57,11 @@ impl TranscriptTailCache {
         if let Ok(mut guard) = self.quotas.lock() {
             guard.retain(|(h, _), _| h != host_id);
         }
-        if let Ok(mut guard) = self.agy_probe_state.lock() {
-            guard.remove(host_id);
+        if let Ok(mut guard) = self.slash_usage_in_flight.lock() {
+            guard.retain(|(h, _)| h != host_id);
+        }
+        if let Ok(mut guard) = self.slash_usage_last_auto.lock() {
+            guard.retain(|(h, _), _| h != host_id);
         }
     }
 
@@ -73,13 +71,14 @@ impl TranscriptTailCache {
         }
     }
 
-    /// Store freshly probed quota windows (e.g. from background `agy usage --json`).
+    /// Store freshly scraped quota windows (e.g. from inner `/usage` or `/status`).
     pub fn store_quota(
         &self,
         host_id: &str,
         agent: AgentKind,
         plan_label: Option<String>,
         quota_windows: Vec<QuotaWindow>,
+        cost_label: Option<String>,
     ) {
         if agent == AgentKind::Unknown || quota_windows.is_empty() {
             return;
@@ -93,37 +92,57 @@ impl TranscriptTailCache {
                 CachedQuota {
                     plan_label: plan_label.or(existing_plan),
                     quota_windows,
-                    cost_label: existing_cost,
+                    cost_label: cost_label.or(existing_cost),
                     updated_at: Instant::now(),
                 },
             );
         }
     }
 
-    fn claim_agy_probe_slot(&self, host_id: &str, activity_sig: &str, is_working: bool) -> bool {
-        let Ok(mut guard) = self.agy_probe_state.lock() else {
-            return false;
-        };
-        if let Some(prev) = guard.get(host_id) {
-            // Turn-driven + 5-minute cooldown:
-            // - Never re-poll while idle with no new turn completed.
-            // - Never re-poll mid-turn; wait until the turn settles.
-            // - Always enforce at least 5 minutes between calls per host.
-            if is_working
-                || prev.last_activity_sig == activity_sig
-                || prev.last_probed_at.elapsed() < AGY_USAGE_PROBE_COOLDOWN
-            {
-                return false;
+    /// Guard an inner `/usage` or `/status` PTY scrape so concurrent triggers never collide
+    /// on the same pane, and automatic post-conversation runs skip if already scraped recently.
+    pub fn try_begin_slash_usage_probe(
+        &self,
+        host_id: &str,
+        block_id: &str,
+        agent: AgentKind,
+        manual: bool,
+    ) -> bool {
+        let pane_key = (host_id.to_string(), block_id.to_string());
+        if !manual {
+            if let Ok(quotas) = self.quotas.lock() {
+                if let Some(cached) = quotas.get(&(host_id.to_string(), agent)) {
+                    if cached.updated_at.elapsed() < AUTO_SLASH_USAGE_DEDUPE {
+                        return false;
+                    }
+                }
+            }
+            if let Ok(last) = self.slash_usage_last_auto.lock() {
+                if let Some(ts) = last.get(&pane_key) {
+                    if ts.elapsed() < AUTO_SLASH_USAGE_DEDUPE {
+                        return false;
+                    }
+                }
             }
         }
-        guard.insert(
-            host_id.to_string(),
-            AgyProbeState {
-                last_probed_at: Instant::now(),
-                last_activity_sig: activity_sig.to_string(),
-            },
-        );
+        let Ok(mut in_flight) = self.slash_usage_in_flight.lock() else {
+            return false;
+        };
+        if !in_flight.insert(pane_key.clone()) {
+            return false;
+        }
+        if !manual {
+            if let Ok(mut last) = self.slash_usage_last_auto.lock() {
+                last.insert(pane_key, Instant::now());
+            }
+        }
         true
+    }
+
+    pub fn finish_slash_usage_probe(&self, host_id: &str, block_id: &str) {
+        if let Ok(mut in_flight) = self.slash_usage_in_flight.lock() {
+            in_flight.remove(&(host_id.to_string(), block_id.to_string()));
+        }
     }
 
     /// Persist freshly scraped `5h` / `7d` quota windows (and plan badge) for `(host_id, agent)`,
@@ -177,118 +196,6 @@ impl TranscriptTailCache {
                 }
             }
         }
-    }
-}
-
-/// Non-blocking, turn-driven background probe of `agy usage --json`:
-/// - Runs once when an Antigravity chat pane first loads on a host.
-/// - Afterward, only re-probes once a turn completes AND at least 5 minutes have elapsed.
-/// - Zero background calls while idle.
-pub fn spawn_agy_usage_probe_if_needed(
-    backend: &Arc<Backend>,
-    cache: &Arc<TranscriptTailCache>,
-    host_id: &str,
-    active_model: Option<&str>,
-    activity_sig: &str,
-    is_working: bool,
-) {
-    if !cache.claim_agy_probe_slot(host_id, activity_sig, is_working) {
-        return;
-    }
-    let backend = backend.clone();
-    let cache = cache.clone();
-    let host_id = host_id.to_string();
-    let model_owned = active_model.map(String::from);
-
-    tokio::spawn(async move {
-        let json_opt: Option<String> = {
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
-            if backend.is_local_host(&host_id) {
-                run_local_agy_usage_json().await
-            } else if backend.rex_fs_anchor(&host_id).is_some_and(|(_, _, _, direct)| direct) {
-                None
-            } else {
-                let script = r#"PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH" agy usage --json 2>/dev/null"#;
-                match backend.exec_host_shell(&host_id, script, &[], 8, 128 * 1024).await {
-                    Ok((0, stdout)) if !stdout.is_empty() => {
-                        let s = String::from_utf8_lossy(&stdout).into_owned();
-                        if s.trim().is_empty() { None } else { Some(s) }
-                    }
-                    _ => None,
-                }
-            }
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            {
-                if backend.rex_fs_anchor(&host_id).is_some_and(|(_, _, _, direct)| direct) {
-                    None
-                } else {
-                    let script = r#"PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH" agy usage --json 2>/dev/null"#;
-                    match backend.exec_host_shell(&host_id, script, &[], 8, 128 * 1024).await {
-                        Ok((0, stdout)) if !stdout.is_empty() => {
-                            let s = String::from_utf8_lossy(&stdout).into_owned();
-                            if s.trim().is_empty() { None } else { Some(s) }
-                        }
-                        _ => None,
-                    }
-                }
-            }
-        };
-
-        if let Some(json) = json_opt {
-            if let Some(windows) =
-                crate::agent_chat::parse_agy_usage_json(&json, model_owned.as_deref())
-            {
-                cache.store_quota(&host_id, AgentKind::Agy, None, windows);
-            }
-        }
-    });
-}
-
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-async fn run_local_agy_usage_json() -> Option<String> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        #[cfg(target_os = "windows")]
-        {
-            candidates.push(home.join(".local").join("bin").join("agy.exe"));
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            candidates.push(home.join(".local").join("bin").join("agy"));
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        candidates.push(std::path::PathBuf::from("/opt/homebrew/bin/agy"));
-        candidates.push(std::path::PathBuf::from("/usr/local/bin/agy"));
-    }
-    let bin = candidates
-        .into_iter()
-        .find(|p| p.exists())
-        .unwrap_or_else(|| std::path::PathBuf::from("agy"));
-
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(["usage", "--json"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = tokio::time::timeout(Duration::from_secs(8), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).into_owned();
-    if s.trim().is_empty() {
-        None
-    } else {
-        Some(s)
     }
 }
 

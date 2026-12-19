@@ -339,7 +339,6 @@ impl WorkspaceView {
                 self.agent_chats.remove(&key);
                 self.terminal_agent_usage.remove(&key);
                 self.terminal_usage_last_poll.remove(&key);
-                self.terminal_usage_agy_retried.remove(&key);
             }
             if changed {
                 self.persist_agent_chat_panes();
@@ -350,7 +349,6 @@ impl WorkspaceView {
             self.agent_chats.remove(&key);
             self.terminal_agent_usage.remove(&key);
             self.terminal_usage_last_poll.remove(&key);
-            self.terminal_usage_agy_retried.remove(&key);
         }
         for (hid, bid) in moved_block_ids {
             self.mark_block_moved(hid, bid, cx);
@@ -3109,7 +3107,6 @@ impl WorkspaceView {
         self.terminal_agent_usage.remove(&key);
         self.terminal_usage_last_poll.remove(&key);
         self.terminal_usage_was_working.remove(&key);
-        self.terminal_usage_agy_retried.remove(&key);
     }
 
     pub(super) fn poll_terminal_agent_usage(
@@ -3164,45 +3161,24 @@ impl WorkspaceView {
             let key_done = key.clone();
             cx.spawn(async move |this, cx| {
                 let res = rx.recv().await.ok().and_then(|r| r.ok());
-                let needs_agy_retry = this
-                    .update(cx, |view, cx| {
-                        view.terminal_usage_in_flight.remove(&key_done);
-                        let mut retry_agy = false;
-                        if let Some(snap) = res {
-                            if let Some(u) = snap.usage.filter(|u| !u.is_empty()) {
-                                if snap.agent == retty_core::agent_chat::AgentKind::Agy
-                                    && u.quota_windows.is_empty()
-                                    && view.terminal_usage_agy_retried.insert(key_done.clone())
-                                {
-                                    retry_agy = true;
-                                }
-                                let changed =
-                                    view.terminal_agent_usage.get(&key_done) != Some(&u);
-                                if changed {
-                                    view.terminal_agent_usage.insert(key_done.clone(), u);
-                                    cx.notify();
-                                }
+                let _ = this.update(cx, |view, cx| {
+                    view.terminal_usage_in_flight.remove(&key_done);
+                    if let Some(snap) = res {
+                        if let Some(u) = snap.usage.filter(|u| !u.is_empty()) {
+                            let changed =
+                                view.terminal_agent_usage.get(&key_done) != Some(&u);
+                            if changed {
+                                view.terminal_agent_usage.insert(key_done.clone(), u);
+                                cx.notify();
                             }
                         }
-                        retry_agy
-                    })
-                    .unwrap_or(false);
-                if needs_agy_retry {
-                    // First agy snapshot spawns `agy usage --json` in the background; follow up
-                    // once after ~2.5s so the 5h/7d quota bars pop in automatically.
-                    cx.background_executor()
-                        .timer(Duration::from_millis(2500))
-                        .await;
-                    let _ = this.update(cx, |view, cx| {
-                        view.terminal_usage_last_poll.remove(&key_done);
-                        cx.notify();
-                    });
-                }
+                    }
+                });
             })
             .detach();
         } else if just_finished_turn {
             // A poll was already in flight as the turn finished; trigger one clean follow-up once
-            // the transcript & agy quota probe settle.
+            // the transcript settles.
             let key_fu = key.clone();
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -3219,27 +3195,48 @@ impl WorkspaceView {
         self.terminal_agent_usage.get(&key).cloned()
     }
 
-    /// Silently refresh terminal-mode agent usage metrics without injecting slash commands
-    /// (such as `/usage`) into the pane's PTY.
+    /// Manually trigger the agent's inner `/usage` (or `/status` for Codex) inside the pane PTY,
+    /// scrape updated quota windows, and cleanly dismiss the modal with `Esc`.
     pub(super) fn refresh_terminal_usage(
         &mut self,
         host_id: String,
         session_id: String,
         window_id: String,
         block_id: String,
+        agent_kind: retty_core::agent_chat::AgentKind,
         cx: &mut Context<Self>,
     ) {
         self.focus_pane(
             host_id.clone(),
-            session_id,
+            session_id.clone(),
             window_id,
             block_id.clone(),
             cx,
         );
-        let key = (host_id, block_id);
+        let key = (host_id.clone(), block_id.clone());
+        let active_model = self
+            .terminal_agent_usage
+            .get(&key)
+            .and_then(|u| u.model.clone());
+        let rx = self.backend.agent_chat_probe_usage_via_slash(
+            self.agent_chat_cache.clone(),
+            host_id,
+            session_id,
+            block_id,
+            agent_kind,
+            active_model,
+            true,
+        );
         self.terminal_usage_last_poll.remove(&key);
-        self.terminal_usage_agy_retried.remove(&key);
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let _ = rx.recv().await;
+            let _ = this.update(cx, |view, cx| {
+                view.terminal_usage_last_poll.remove(&key);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn prompt_attach_files_for_pane(

@@ -5,7 +5,8 @@ use gpui::{
 use retty_core::agent_chat::{
     active_at_mention, classify_slash_command, extract_vt_screen_lines, filter_file_mentions,
     format_at_mention_replacement, format_compact_tokens, format_duration,
-    slash_commands_for_agent, AgentConversationSnapshot, AgentImageRef, AgentKind,
+    resolve_quick_input_bytes, slash_commands_for_agent, AgentApprovalOption,
+    AgentConversationSnapshot, AgentImageRef, AgentKind, AgentPendingApproval,
     AgentSessionCandidate, AgentTaskItem, AgentTaskStatus, AgentToolCall, AgentTurn,
     FileMentionCandidate, QuotaWindow, SlashCommandKind, SlashCommandSpec, TimelineBlock,
     ToolCategory, TranscriptTailCache,
@@ -161,6 +162,9 @@ pub(super) struct AgentChatPaneView {
     copied_key: Option<String>,
     copied_gen: u64,
     in_flight_refresh: bool,
+    usage_probe_in_flight: bool,
+    sent_prompt_this_turn: bool,
+    post_turn_usage_gen: u64,
     needs_scroll_bottom: bool,
     last_turn_count: usize,
 
@@ -286,37 +290,61 @@ impl AgentChatPaneView {
             input
         });
 
+        let dirty_rx = backend.subscribe_pane_dirty(host_id.clone(), block_id.clone());
         let poll_task = cx.spawn(async move |this, cx| {
             // Kick off immediate initial discovery + snapshot
             let _ = this.update(cx, |view, cx| {
                 view.trigger_refresh(false, true, cx);
             });
             loop {
-                let wait_ms = this
+                let (heartbeat_ms, coalesce_ms, visible) = this
                     .read_with(cx, |view, _| {
                         if !view.is_visible {
-                            return 1500u64;
+                            return (4000u64, 250u64, false);
                         }
                         let in_burst = view
                             .burst_until
                             .is_some_and(|t| Instant::now() < t);
                         if view.inline_vt_open {
-                            300
+                            (600, 120, true)
                         } else if in_burst || view.status_state.as_deref() == Some("blocked") {
-                            500
+                            (1500, 180, true)
                         } else if view.status_state.as_deref() == Some("working") {
-                            1200
+                            (3000, 200, true)
                         } else {
-                            3500
+                            // Idle: rely on push dirty events, with a gentle 15s safety heartbeat
+                            (15_000, 220, true)
                         }
                     })
-                    .unwrap_or(0);
-                if wait_ms == 0 {
+                    .unwrap_or((0, 0, false));
+                if heartbeat_ms == 0 {
                     break;
                 }
-                cx.background_executor()
-                    .timer(Duration::from_millis(wait_ms))
-                    .await;
+
+                let woke_by_push = {
+                    let recv_fut = dirty_rx.recv();
+                    let timer_fut = cx
+                        .background_executor()
+                        .timer(Duration::from_millis(heartbeat_ms));
+                    futures_util::pin_mut!(recv_fut, timer_fut);
+                    matches!(
+                        futures_util::future::select(recv_fut, timer_fut).await,
+                        futures_util::future::Either::Left((Ok(()), _))
+                    )
+                };
+
+                if woke_by_push {
+                    // Coalesce bursty PTY chunks + let the agent flush JSONL right after VT write
+                    cx.background_executor()
+                        .timer(Duration::from_millis(coalesce_ms))
+                        .await;
+                    while dirty_rx.try_recv().is_ok() {}
+                }
+
+                if !visible {
+                    continue;
+                }
+
                 let ok = this.update(cx, |view, cx| {
                     if view.is_visible {
                         view.trigger_refresh(false, false, cx);
@@ -383,6 +411,9 @@ impl AgentChatPaneView {
             copied_key: None,
             copied_gen: 0,
             in_flight_refresh: false,
+            usage_probe_in_flight: false,
+            sent_prompt_this_turn: false,
+            post_turn_usage_gen: 0,
             needs_scroll_bottom: true,
             last_turn_count: 0,
             thumb_cache: HashMap::new(),
@@ -429,6 +460,8 @@ impl AgentChatPaneView {
     ) {
         let theme_changed = self.theme.name != theme.name || self.theme.dark != theme.dark;
         let became_visible = !self.is_visible && is_visible;
+        let prev_working = self.status_state.as_deref() == Some("working");
+        let status_changed = self.status_state != status_state;
         let lang_changed = self.lang != lang;
         let kind_changed = self.agent_kind_hint != agent_kind_hint;
         self.session_id = session_id.to_string();
@@ -439,6 +472,11 @@ impl AgentChatPaneView {
         self.cwd = cwd;
         self.pane_title = pane_title;
         self.is_visible = is_visible;
+
+        if self.is_agent_busy() {
+            // Cancel any pending post-turn `/usage` probe once a new turn starts.
+            self.post_turn_usage_gen = self.post_turn_usage_gen.wrapping_add(1);
+        }
 
         if theme_changed || lang_changed || kind_changed {
             let active_kind = self
@@ -454,13 +492,83 @@ impl AgentChatPaneView {
                 cx.notify();
             });
         }
-        if became_visible {
+        if is_visible && (became_visible || status_changed) {
             self.trigger_refresh(false, self.snapshot.is_none(), cx);
         }
-        if !self.is_agent_busy() && !self.queued_messages.is_empty() && !self.queue_flush_scheduled
+        if !self.is_agent_busy()
+            && self.pending_prompts.is_empty()
+            && !self.queued_messages.is_empty()
+            && !self.queue_flush_scheduled
         {
             self.schedule_queue_flush(cx);
+        } else if prev_working
+            && !self.is_agent_busy()
+            && is_visible
+            && self.active_agent_kind() == AgentKind::Agy
+            && self.queued_messages.is_empty()
+            && self.pending_prompts.is_empty()
+        {
+            self.schedule_post_turn_usage_probe(cx);
         }
+    }
+
+    fn schedule_post_turn_usage_probe(&mut self, cx: &mut Context<Self>) {
+        self.post_turn_usage_gen = self.post_turn_usage_gen.wrapping_add(1);
+        let gen = self.post_turn_usage_gen;
+        let initiated_here = std::mem::take(&mut self.sent_prompt_this_turn);
+        let delay_ms = if initiated_here { 1_100 } else { 3_200 };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.post_turn_usage_gen != gen
+                    || !view.is_visible
+                    || view.is_agent_busy()
+                    || !view.queued_messages.is_empty()
+                    || !view.pending_prompts.is_empty()
+                    || view.active_agent_kind() != AgentKind::Agy
+                {
+                    return;
+                }
+                view.trigger_usage_slash_probe(false, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn trigger_usage_slash_probe(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.usage_probe_in_flight || self.is_agent_busy() {
+            return;
+        }
+        let kind = self.active_agent_kind();
+        if kind == AgentKind::Unknown {
+            return;
+        }
+        self.usage_probe_in_flight = true;
+        cx.notify();
+
+        let active_model = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.model.clone().or_else(|| s.usage.as_ref().and_then(|u| u.model.clone())));
+        let rx = self.backend.agent_chat_probe_usage_via_slash(
+            self.cache.clone(),
+            self.host_id.clone(),
+            self.session_id.clone(),
+            self.block_id.clone(),
+            kind,
+            active_model,
+            manual,
+        );
+        cx.spawn(async move |this, cx| {
+            let _ = rx.recv().await;
+            let _ = this.update(cx, |view, cx| {
+                view.usage_probe_in_flight = false;
+                view.trigger_refresh(true, false, cx);
+            });
+        })
+        .detach();
     }
 
     fn is_agent_busy(&self) -> bool {
@@ -468,17 +576,23 @@ impl AgentChatPaneView {
     }
 
     fn schedule_queue_flush(&mut self, cx: &mut Context<Self>) {
-        if self.queue_flush_scheduled || self.queued_messages.is_empty() {
+        if self.queue_flush_scheduled
+            || self.queued_messages.is_empty()
+            || !self.pending_prompts.is_empty()
+        {
             return;
         }
         self.queue_flush_scheduled = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(400))
+                .timer(Duration::from_millis(650))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.queue_flush_scheduled = false;
-                if view.is_agent_busy() || view.queued_messages.is_empty() {
+                if view.is_agent_busy()
+                    || !view.pending_prompts.is_empty()
+                    || view.queued_messages.is_empty()
+                {
                     return;
                 }
                 let next = view.queued_messages.remove(0);
@@ -613,6 +727,13 @@ impl AgentChatPaneView {
                         view.snapshot = Some(snap);
                         for (path, cwd_opt) in paths_to_load {
                             view.request_thumbnail(path, cwd_opt, cx);
+                        }
+                        if !view.is_agent_busy()
+                            && view.pending_prompts.is_empty()
+                            && !view.queued_messages.is_empty()
+                            && !view.queue_flush_scheduled
+                        {
+                            view.schedule_queue_flush(cx);
                         }
                     }
                     Err(e) => {
@@ -1132,7 +1253,11 @@ impl AgentChatPaneView {
 
         // Queue normal prompts while the agent is busy (or behind existing queued items)
         // so the user can edit, reorder/remove, or click "Send now" to steer immediately.
-        if slash_kind.is_none() && (self.is_agent_busy() || !self.queued_messages.is_empty()) {
+        if slash_kind.is_none()
+            && (self.is_agent_busy()
+                || !self.pending_prompts.is_empty()
+                || !self.queued_messages.is_empty())
+        {
             let qid = self.next_queued_id;
             self.next_queued_id = self.next_queued_id.wrapping_add(1);
             self.queued_messages.push(QueuedUserMessage {
@@ -1140,6 +1265,9 @@ impl AgentChatPaneView {
                 text: trimmed,
                 attachments: staged,
             });
+            if !self.is_agent_busy() && self.pending_prompts.is_empty() {
+                self.schedule_queue_flush(cx);
+            }
             cx.notify();
             return;
         }
@@ -1155,6 +1283,10 @@ impl AgentChatPaneView {
     ) {
         if trimmed.is_empty() && staged.is_empty() {
             return;
+        }
+        if !trimmed.starts_with('/') {
+            self.sent_prompt_this_turn = true;
+            self.post_turn_usage_gen = self.post_turn_usage_gen.wrapping_add(1);
         }
         let pid = self.next_pending_id;
         self.next_pending_id = self.next_pending_id.wrapping_add(1);
@@ -1235,12 +1367,13 @@ impl AgentChatPaneView {
         cx.notify();
     }
 
-    fn send_quick_input(&mut self, data: &'static str, cx: &mut Context<Self>) {
+    fn send_quick_input(&mut self, data: &str, cx: &mut Context<Self>) {
+        let raw = resolve_quick_input_bytes(data);
         self.backend.send(HostCommand::WriteBlock {
             host_id: self.host_id.clone(),
             session_id: self.session_id.clone(),
             block_id: self.block_id.clone(),
-            text: data.to_string(),
+            text: raw.to_string(),
         });
         self.burst_until = Some(Instant::now() + Duration::from_secs(8));
         cx.notify();
@@ -1441,36 +1574,151 @@ impl AgentChatPaneView {
         let lang = self.lang;
         let hid = self.host_id.clone();
         let bid = self.block_id.clone();
+        let approval: Option<AgentPendingApproval> = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.pending_approval.clone());
         let live_lines: Vec<String> = self
             .snapshot
             .as_ref()
             .map(|s| s.live_tail_lines.clone())
             .unwrap_or_default();
 
-        let btn = |id: String, label: &'static str, primary: bool, on_click: Box<dyn Fn(&mut Self, &mut Context<Self>)>| {
-            let bg = if primary {
-                rgba((t.blocked << 8) | if t.dark { 0x3A } else { 0x28 })
-            } else {
-                rgba(if t.dark { 0xFFFFFF12 } else { 0x0000000C })
-            };
-            let fg = if primary { t.blocked } else { t.text };
-            div()
-                .id(SharedString::from(id))
-                .px(px(9.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .bg(bg)
-                .border_1()
-                .border_color(rgba((t.blocked << 8) | if primary { 0x66 } else { 0x26 }))
-                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                .cursor_pointer()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(fg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
-                .child(label)
-        };
+        let tool_badge = approval
+            .as_ref()
+            .map(|a| a.tool_name.clone())
+            .unwrap_or_else(|| lang.pick("Approval", "待审批").to_string());
+        let headline = approval
+            .as_ref()
+            .map(|a| a.summary.clone())
+            .unwrap_or_else(|| {
+                lang.pick(
+                    "Agent is waiting for confirmation",
+                    "Agent 正在等待你的确认",
+                )
+                .to_string()
+            });
+        let file_path = approval
+            .as_ref()
+            .and_then(|a| a.file_path.clone())
+            .filter(|fp| fp != &headline);
+        let cmd_preview = approval.as_ref().and_then(|a| a.command_preview.clone());
+        let diff_preview = approval.as_ref().and_then(|a| a.diff_preview.clone());
+        let show_fallback_tail = cmd_preview.is_none() && diff_preview.is_none() && !live_lines.is_empty();
+
+        let options: Vec<AgentApprovalOption> = approval
+            .map(|a| a.options)
+            .filter(|opts| !opts.is_empty())
+            .unwrap_or_else(|| {
+                vec![
+                    AgentApprovalOption {
+                        label: lang.pick("Approve ⏎", "确认 ⏎").to_string(),
+                        input_seq: "enter".to_string(),
+                        style: "approve".to_string(),
+                    },
+                    AgentApprovalOption {
+                        label: lang.pick("Yes", "同意 (y)").to_string(),
+                        input_seq: "yes".to_string(),
+                        style: "allow_session".to_string(),
+                    },
+                    AgentApprovalOption {
+                        label: lang.pick("Reject", "拒绝 (n)").to_string(),
+                        input_seq: "no".to_string(),
+                        style: "reject".to_string(),
+                    },
+                    AgentApprovalOption {
+                        label: "Esc".to_string(),
+                        input_seq: "esc".to_string(),
+                        style: "neutral".to_string(),
+                    },
+                ]
+            });
+
+        let diff_rows: Vec<AnyElement> = diff_preview
+            .as_deref()
+            .map(|diff| {
+                diff.lines()
+                    .take(20)
+                    .map(|line| {
+                        let (row_bg, row_fg) = if line.starts_with('+') && !line.starts_with("+++") {
+                            (
+                                rgba((t.online << 8) | if t.dark { 0x22 } else { 0x18 }),
+                                t.online,
+                            )
+                        } else if line.starts_with('-') && !line.starts_with("---") {
+                            (
+                                rgba((t.error << 8) | if t.dark { 0x22 } else { 0x18 }),
+                                t.error,
+                            )
+                        } else if line.starts_with("@@") {
+                            (
+                                rgba((t.accent << 8) | if t.dark { 0x1A } else { 0x12 }),
+                                t.accent,
+                            )
+                        } else {
+                            (rgba(0x00000000), t.text_dim)
+                        };
+                        div()
+                            .w_full()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .bg(row_bg)
+                            .text_color(rgb(row_fg))
+                            .child(line.to_string())
+                            .into_any_element()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let option_buttons: Vec<AnyElement> = options
+            .into_iter()
+            .enumerate()
+            .map(|(idx, opt)| {
+                let (bg, border, fg) = match opt.style.as_str() {
+                    "approve" => (
+                        rgba((t.online << 8) | if t.dark { 0x3A } else { 0x28 }),
+                        rgba((t.online << 8) | 0x77),
+                        t.online,
+                    ),
+                    "allow_session" => (
+                        rgba((t.accent << 8) | if t.dark { 0x32 } else { 0x20 }),
+                        rgba((t.accent << 8) | 0x66),
+                        t.accent,
+                    ),
+                    "reject" => (
+                        rgba((t.error << 8) | if t.dark { 0x28 } else { 0x1A }),
+                        rgba((t.error << 8) | 0x55),
+                        t.error,
+                    ),
+                    _ => (
+                        rgba(if t.dark { 0xFFFFFF12 } else { 0x0000000C }),
+                        rgba((t.blocked << 8) | 0x33),
+                        t.text_dim,
+                    ),
+                };
+                let seq = opt.input_seq.clone();
+                div()
+                    .id(SharedString::from(format!("blk-opt-{}-{idx}", self.block_id)))
+                    .px(px(9.5))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(fg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send_quick_input(&seq, cx);
+                    }))
+                    .child(opt.label)
+                    .into_any_element()
+            })
+            .collect();
 
         Some(
             div()
@@ -1478,7 +1726,7 @@ impl AgentChatPaneView {
                 .mt(px(8.0))
                 .p(px(10.0))
                 .rounded(px(10.0))
-                .bg(rgba((t.blocked << 8) | if t.dark { 0x1E } else { 0x14 }))
+                .bg(rgba((t.blocked << 8) | if t.dark { 0x1A } else { 0x10 }))
                 .border_1()
                 .border_color(rgba((t.blocked << 8) | 0x55))
                 .flex_shrink_0()
@@ -1496,16 +1744,29 @@ impl AgentChatPaneView {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
+                                .min_w_0()
+                                .flex_1()
                                 .child(icon_alert(t.blocked, 14.0))
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(rgba((t.blocked << 8) | if t.dark { 0x35 } else { 0x22 }))
+                                        .text_size(px(10.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(t.blocked))
-                                        .child(lang.pick(
-                                            "Agent is waiting for confirmation",
-                                            "Agent 正在等待你的确认",
-                                        )),
+                                        .flex_shrink_0()
+                                        .child(tool_badge),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.text))
+                                        .child(headline),
                                 ),
                         )
                         .child(
@@ -1515,6 +1776,7 @@ impl AgentChatPaneView {
                                 .py(px(2.5))
                                 .rounded(px(5.0))
                                 .cursor_pointer()
+                                .flex_shrink_0()
                                 .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                                 .text_size(px(11.0))
                                 .text_color(rgb(t.text_dim))
@@ -1528,7 +1790,52 @@ impl AgentChatPaneView {
                                 .child(lang.pick("Open Terminal", "切到终端")),
                         ),
                 )
-                .when(!live_lines.is_empty(), |el| {
+                .when_some(file_path, |el, fp| {
+                    el.child(
+                        div()
+                            .font_family(self.font_family.clone())
+                            .text_size(px(11.0))
+                            .text_color(rgb(t.text_dim))
+                            .truncate()
+                            .child(fp),
+                    )
+                })
+                .when_some(cmd_preview, |el, cmd| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(if t.dark { 0x00000048 } else { 0x0000000A }))
+                            .border_l_2()
+                            .border_color(rgb(t.blocked))
+                            .font_family(self.font_family.clone())
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.text))
+                            .child(format!("$ {cmd}")),
+                    )
+                })
+                .when(!diff_rows.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("blk-diff-{}", self.block_id)))
+                            .w_full()
+                            .max_h(px(180.0))
+                            .overflow_y_scroll()
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(if t.dark { 0x00000048 } else { 0x00000008 }))
+                            .border_1()
+                            .border_color(rgba(if t.dark { 0xFFFFFF14 } else { 0x00000012 }))
+                            .font_family(self.font_family.clone())
+                            .text_size(px(11.0))
+                            .flex()
+                            .flex_col()
+                            .children(diff_rows),
+                    )
+                })
+                .when(show_fallback_tail, |el| {
                     el.child(
                         div()
                             .w_full()
@@ -1548,30 +1855,7 @@ impl AgentChatPaneView {
                         .items_center()
                         .flex_wrap()
                         .gap(px(6.0))
-                        .child(btn(
-                            format!("blk-enter-{}", self.block_id),
-                            lang.pick("Confirm ⏎", "确认 ⏎"),
-                            true,
-                            Box::new(|this, cx| this.send_quick_input("\r", cx)),
-                        ))
-                        .child(btn(
-                            format!("blk-yes-{}", self.block_id),
-                            lang.pick("Yes", "同意 (y)"),
-                            false,
-                            Box::new(|this, cx| this.send_quick_input("y\r", cx)),
-                        ))
-                        .child(btn(
-                            format!("blk-no-{}", self.block_id),
-                            lang.pick("No", "拒绝 (n)"),
-                            false,
-                            Box::new(|this, cx| this.send_quick_input("n\r", cx)),
-                        ))
-                        .child(btn(
-                            format!("blk-esc-{}", self.block_id),
-                            "Esc",
-                            false,
-                            Box::new(|this, cx| this.send_quick_input("\x1b", cx)),
-                        )),
+                        .children(option_buttons),
                 )
                 .into_any_element(),
         )
@@ -3748,16 +4032,17 @@ impl AgentChatPaneView {
                         .cursor_pointer()
                         .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                         .tooltip(hover_tooltip(
-                            lang.pick(
-                                "Click to refresh usage & quota",
-                                "点击刷新用量与配额",
-                            ),
+                            if matches!(lang, Lang::Zh) {
+                                format!("点击执行 {usage_cmd} 刷新用量与配额")
+                            } else {
+                                format!("Click to run {usage_cmd} & refresh quota")
+                            },
                             None,
                             t,
                         ))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.trigger_refresh(true, false, cx);
+                            this.trigger_usage_slash_probe(true, cx);
                         }))
                         .flex()
                         .items_center()

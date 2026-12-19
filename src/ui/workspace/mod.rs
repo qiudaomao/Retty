@@ -149,7 +149,6 @@ pub struct WorkspaceView {
     terminal_usage_in_flight: HashSet<(String, String)>,
     terminal_usage_last_poll: HashMap<(String, String), std::time::Instant>,
     terminal_usage_was_working: HashMap<(String, String), bool>,
-    terminal_usage_agy_retried: HashSet<(String, String)>,
     tab_scroll_handle: ScrollHandle,
     /// When true, the next render focuses the active TerminalView's focus_handle (unless an overlay is open).
     pending_terminal_focus: bool,
@@ -543,7 +542,6 @@ impl WorkspaceView {
             terminal_usage_in_flight: HashSet::new(),
             terminal_usage_last_poll: HashMap::new(),
             terminal_usage_was_working: HashMap::new(),
-            terminal_usage_agy_retried: HashSet::new(),
             tab_scroll_handle: ScrollHandle::new(),
             pending_terminal_focus: true,
             was_overlay_open: false,

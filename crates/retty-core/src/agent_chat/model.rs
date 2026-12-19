@@ -286,6 +286,39 @@ pub struct SlashCommandSpec {
     pub args_hint: Option<&'static str>,
 }
 
+/// One interactive option inside a structured agent permission/approval card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentApprovalOption {
+    /// Human-readable short button label (e.g. "Allow once", "Always allow", "Reject").
+    pub label: String,
+    /// Quick-input token dispatched to the PTY when selected (e.g. `"enter"`, `"1"`, `"2"`, `"3"`, `"yes"`, `"no"`, `"esc"`).
+    pub input_seq: String,
+    /// Semantic styling hint: `"approve"`, `"allow_session"`, `"reject"`, or `"neutral"`.
+    pub style: String,
+}
+
+/// Structured pending permission / tool approval card extracted from the live VT prompt
+/// and/or the latest unreturned tool call in the transcript when the agent is `blocked`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPendingApproval {
+    /// Tool or action kind (e.g. `"Bash"`, `"Edit"`, `"Write"`, `"MCP"`, `"Approval"`).
+    pub tool_name: String,
+    /// Short headline describing what is being approved (e.g. file path or question).
+    pub summary: String,
+    /// Optional command or structured arguments preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_preview: Option<String>,
+    /// Optional target file path for file edits/writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// Optional unified diff preview (`+`/`-`/`@@` lines) for file edits/patches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_preview: Option<String>,
+    /// Interactive 1-tap approval choices parsed from the prompt.
+    #[serde(default)]
+    pub options: Vec<AgentApprovalOption>,
+}
+
 /// Full normalized conversation snapshot consumed by iOS, Android, and Desktop UIs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConversationSnapshot {
@@ -317,6 +350,9 @@ pub struct AgentConversationSnapshot {
     /// panel when driving `/model`, `/resume`, `/cost`, `/status`, `/permissions`, etc.
     #[serde(default)]
     pub vt_screen_lines: Vec<String>,
+    /// Structured tool approval & diff card when the agent is currently `blocked` waiting for confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval: Option<AgentPendingApproval>,
 }
 
 /// Capability flags exposed to the UI so both TranscriptPty and future ACP drivers

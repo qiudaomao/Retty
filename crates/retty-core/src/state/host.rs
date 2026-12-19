@@ -1672,10 +1672,10 @@ impl Backend {
                     .and_then(normalize_pwd_path)
                     .or_else(|| term_pwd.as_deref().and_then(normalize_pwd_path));
                 let title = meta.as_ref().map(|m| m.title.clone());
-                let status_state = meta
-                    .as_ref()
-                    .and_then(|m| m.top_status())
-                    .map(|s| s.state.clone());
+                let top_status = meta.as_ref().and_then(|m| m.top_status());
+                let status_state = top_status.as_ref().map(|s| s.state.clone());
+                let status_title = top_status.as_ref().and_then(|s| s.title.clone());
+                let status_msg = top_status.as_ref().and_then(|s| s.msg.clone());
                 let is_working = status_state.as_deref() == Some("working");
                 let mut kind = agent_kind.unwrap_or_else(|| {
                     crate::agent_chat::detect_pane_agent(meta.as_ref())
@@ -1772,6 +1772,7 @@ impl Backend {
                         tasks: Vec::new(),
                         usage: None,
                         vt_screen_lines: Vec::new(),
+                        pending_approval: None,
                     }
                 };
                 if snap.cwd.is_none() {
@@ -1782,8 +1783,11 @@ impl Backend {
                 }
                 if let Some(ref plain) = live_plain {
                     snap.vt_screen_lines = crate::agent_chat::extract_vt_screen_lines(plain, 26);
-                    let vt_usage =
-                        crate::agent_chat::extract_vt_usage_and_limits(plain, snap.agent);
+                    let vt_usage = crate::agent_chat::extract_vt_usage_and_limits_for_model(
+                        plain,
+                        snap.agent,
+                        snap.model.as_deref(),
+                    );
                     snap.usage = crate::agent_chat::merge_usage(
                         snap.usage.take(),
                         vt_usage,
@@ -1795,34 +1799,197 @@ impl Backend {
                             crate::agent_chat::extract_live_activity_lines(plain, 6);
                     }
                 }
-                if snap.agent == crate::agent_chat::AgentKind::Agy {
-                    let last_reply_len = snap
-                        .turns
-                        .last()
-                        .and_then(|t| t.final_response.as_ref())
-                        .map(|s| s.len())
-                        .unwrap_or(0);
-                    let activity_sig = format!(
-                        "{}:{}:{}",
-                        snap.session_id,
-                        snap.turns.len(),
-                        last_reply_len
-                    );
-                    let is_busy = matches!(
-                        status_state.as_deref(),
-                        Some("working") | Some("blocked")
-                    );
-                    crate::agent_chat::remote::spawn_agy_usage_probe_if_needed(
-                        &b,
-                        &cache,
-                        &host_id,
-                        snap.model.as_deref(),
-                        &activity_sig,
-                        is_busy,
+                if status_state.as_deref() == Some("blocked") {
+                    snap.pending_approval = crate::agent_chat::extract_pending_approval(
+                        live_plain.as_deref(),
+                        snap.agent,
+                        &snap.turns,
+                        status_title.as_deref(),
+                        status_msg.as_deref(),
                     );
                 }
                 cache.merge_and_cache_quota(&host_id, snap.agent, &mut snap.usage);
                 Ok(snap)
+            }
+            .await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Run the agent's own interactive `/usage` (or `/status` for Codex) inside the pane's live
+    /// PTY, scrape the resulting `5h` / `7d` quota from `libghostty-vt`, store it in
+    /// `TranscriptTailCache`, and cleanly dismiss the TUI modal with `Esc`.
+    ///
+    /// Never spawns any external CLI subprocess or out-of-band API query.
+    #[allow(clippy::too_many_arguments)]
+    pub fn agent_chat_probe_usage_via_slash(
+        self: &Arc<Self>,
+        cache: Arc<crate::agent_chat::TranscriptTailCache>,
+        host_id: String,
+        session_id: String,
+        block_id: String,
+        agent: crate::agent_chat::AgentKind,
+        active_model: Option<String>,
+        manual: bool,
+    ) -> async_channel::Receiver<anyhow::Result<Option<crate::agent_chat::AgentUsageSummary>>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let b = self.clone();
+        self.rt.spawn(async move {
+            let res: anyhow::Result<Option<crate::agent_chat::AgentUsageSummary>> = async {
+                let cmd = match agent {
+                    crate::agent_chat::AgentKind::Codex => "/status",
+                    crate::agent_chat::AgentKind::Agy | crate::agent_chat::AgentKind::Claude => {
+                        "/usage"
+                    }
+                    crate::agent_chat::AgentKind::Unknown => return Ok(None),
+                };
+
+                let pane_is_busy = |backend: &Arc<Backend>, hid: &str, bid: &str| -> bool {
+                    backend
+                        .snapshots()
+                        .into_iter()
+                        .find(|h| h.config.id == hid)
+                        .and_then(|h| h.blocks.get(bid).cloned())
+                        .is_some_and(|m| {
+                            m.top_status()
+                                .is_some_and(|s| matches!(s.state.as_str(), "working" | "blocked"))
+                        })
+                };
+
+                if pane_is_busy(&b, &host_id, &block_id) {
+                    return Ok(None);
+                }
+
+                if !cache.try_begin_slash_usage_probe(&host_id, &block_id, agent, manual) {
+                    return Ok(None);
+                }
+
+                struct ProbeGuard {
+                    cache: Arc<crate::agent_chat::TranscriptTailCache>,
+                    host_id: String,
+                    block_id: String,
+                }
+                impl Drop for ProbeGuard {
+                    fn drop(&mut self) {
+                        self.cache
+                            .finish_slash_usage_probe(&self.host_id, &self.block_id);
+                    }
+                }
+                let _guard = ProbeGuard {
+                    cache: cache.clone(),
+                    host_id: host_id.clone(),
+                    block_id: block_id.clone(),
+                };
+
+                let read_plain = |backend: &Arc<Backend>, hid: &str, bid: &str| -> String {
+                    backend
+                        .terminal_state(hid, bid)
+                        .map(|t| t.snapshot_frame().plain_text())
+                        .unwrap_or_default()
+                };
+
+                let before_plain = read_plain(&b, &host_id, &block_id);
+                // If the user already has the `/usage` / `/status` overlay open, just scrape it
+                // without injecting another command or dismissing their dialog.
+                if crate::agent_chat::looks_like_usage_overlay(&before_plain, agent) {
+                    let parsed = crate::agent_chat::extract_vt_usage_and_limits_for_model(
+                        &before_plain,
+                        agent,
+                        active_model.as_deref(),
+                    );
+                    if !parsed.quota_windows.is_empty() {
+                        cache.store_quota(
+                            &host_id,
+                            agent,
+                            parsed.plan_label.clone(),
+                            parsed.quota_windows.clone(),
+                            parsed.cost_label.clone(),
+                        );
+                        return Ok(Some(parsed));
+                    }
+                    return Ok(None);
+                }
+
+                // Type the slash command directly into the running agent PTY and press Enter.
+                b.send(HostCommand::WriteBlock {
+                    host_id: host_id.clone(),
+                    session_id: session_id.clone(),
+                    block_id: block_id.clone(),
+                    text: cmd.to_string(),
+                });
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if pane_is_busy(&b, &host_id, &block_id) {
+                    return Ok(None);
+                }
+                b.send(HostCommand::WriteBlock {
+                    host_id: host_id.clone(),
+                    session_id: session_id.clone(),
+                    block_id: block_id.clone(),
+                    text: "\r".to_string(),
+                });
+
+                // Wait for the agent TUI to render its `/usage` or `/status` output and scrape it.
+                let started = std::time::Instant::now();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let mut scraped: Option<crate::agent_chat::AgentUsageSummary> = None;
+                let max_wait = Duration::from_millis(4_000);
+                while started.elapsed() < max_wait {
+                    if pane_is_busy(&b, &host_id, &block_id) {
+                        return Ok(None);
+                    }
+                    let now_plain = read_plain(&b, &host_id, &block_id);
+                    if now_plain != before_plain {
+                        let parsed = crate::agent_chat::extract_vt_usage_and_limits_for_model(
+                            &now_plain,
+                            agent,
+                            active_model.as_deref(),
+                        );
+                        if !parsed.quota_windows.is_empty() {
+                            let have_both = parsed.quota_windows.len() >= 2;
+                            scraped = Some(parsed);
+                            if have_both || started.elapsed() >= Duration::from_millis(1_100) {
+                                break;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+
+                // Cleanly dismiss any open `/usage` / `/status` overlay so it never stays stuck
+                // open in the terminal pane. Only send Esc if the pane is still idle.
+                if !pane_is_busy(&b, &host_id, &block_id) {
+                    b.send(HostCommand::WriteBlock {
+                        host_id: host_id.clone(),
+                        session_id: session_id.clone(),
+                        block_id: block_id.clone(),
+                        text: "\x1b".to_string(),
+                    });
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if !pane_is_busy(&b, &host_id, &block_id) {
+                        let after_esc = read_plain(&b, &host_id, &block_id);
+                        if crate::agent_chat::looks_like_usage_overlay(&after_esc, agent) {
+                            b.send(HostCommand::WriteBlock {
+                                host_id: host_id.clone(),
+                                session_id: session_id.clone(),
+                                block_id: block_id.clone(),
+                                text: "\x1b".to_string(),
+                            });
+                        }
+                    }
+                }
+
+                if let Some(ref u) = scraped {
+                    cache.store_quota(
+                        &host_id,
+                        agent,
+                        u.plan_label.clone(),
+                        u.quota_windows.clone(),
+                        u.cost_label.clone(),
+                    );
+                }
+
+                Ok(scraped)
             }
             .await;
             let _ = tx.send(res).await;
@@ -1899,7 +2066,7 @@ impl Backend {
             });
             let b = self.clone();
             self.rt.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 b.send(HostCommand::WriteBlock {
                     host_id,
                     session_id,
@@ -3602,6 +3769,51 @@ impl Backend {
             .ok()?
             .get(&(host_id.to_string(), block_id.to_string()))
             .map(|rt| rt.state.clone())
+    }
+
+    /// Subscribe to real-time coalesced PTY frame dirty notifications for a single pane.
+    /// Used by Agent Chat views to stream live updates immediately on terminal output
+    /// instead of relying on blind interval polling.
+    pub fn subscribe_pane_dirty(
+        self: &Arc<Self>,
+        host_id: String,
+        block_id: String,
+    ) -> async_channel::Receiver<()> {
+        let (tx, rx) = async_channel::bounded(4);
+        let b = Arc::clone(self);
+        self.rt.spawn(async move {
+            let mut attached_state: Option<Arc<LiveTerminalState>> = None;
+            loop {
+                if tx.is_closed() {
+                    break;
+                }
+                let Some(state) = b.terminal_state(&host_id, &block_id) else {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                };
+                if attached_state
+                    .as_ref()
+                    .is_some_and(|prev| Arc::ptr_eq(prev, &state))
+                {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+                attached_state = Some(state.clone());
+                let mut dirty_rx = state.dirty.subscribe();
+                loop {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    match dirty_rx.changed().await {
+                        Ok(()) => {
+                            let _ = tx.try_send(());
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        rx
     }
 
     /// Resolve the best-known working directory for a block (used so new tabs & split panes inherit cwd).
