@@ -17,7 +17,8 @@ use crate::state::host::{program_name, BlockMeta};
 pub use model::{
     AgentChatCapabilities, AgentChatDriverKind, AgentConversationSnapshot, AgentImageRef,
     AgentKind, AgentSessionCandidate, AgentTaskItem, AgentTaskStatus, AgentToolCall, AgentTurn,
-    TimelineBlock, ToolCategory, TurnWorkSummary,
+    AgentUsageSummary, QuotaWindow, SlashCommandKind, SlashCommandSpec, TimelineBlock,
+    ToolCategory, TurnWorkSummary,
 };
 pub use parser::{detect_agent_from_jsonl, format_duration, parse_transcript};
 pub use remote::{
@@ -201,6 +202,651 @@ fn is_generic_tui_boilerplate(low: &str) -> bool {
     NOISE.iter().any(|n| low.contains(n))
 }
 
+/// Built-in slash commands shown in the Chat composer autocomplete menu for each agent.
+pub fn slash_commands_for_agent(agent: AgentKind) -> Vec<SlashCommandSpec> {
+    use SlashCommandKind::{Interactive, Prompt, SessionReset};
+    const CLAUDE: &[SlashCommandSpec] = &[
+        SlashCommandSpec { command: "/compact", description: "Compact conversation context", kind: Interactive, args_hint: Some("[instructions]") },
+        SlashCommandSpec { command: "/model", description: "Switch active model", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/clear", description: "Clear conversation & start fresh", kind: SessionReset, args_hint: None },
+        SlashCommandSpec { command: "/resume", description: "Resume a previous session", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/context", description: "Inspect context window usage", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/cost", description: "Show token & cost usage", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/usage", description: "Show subscription quota & limits", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/status", description: "Show session & account status", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/plan", description: "Enter planning mode", kind: Prompt, args_hint: Some("[task]") },
+        SlashCommandSpec { command: "/review", description: "Review code changes", kind: Prompt, args_hint: None },
+        SlashCommandSpec { command: "/permissions", description: "Manage tool permissions", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/mcp", description: "Inspect & manage MCP servers", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/memory", description: "Edit CLAUDE.md memory files", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/agents", description: "Manage custom subagents", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/effort", description: "Adjust reasoning effort level", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/fast", description: "Toggle fast output mode", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/config", description: "Open Claude Code settings", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/init", description: "Initialize project CLAUDE.md", kind: Prompt, args_hint: None },
+        SlashCommandSpec { command: "/help", description: "Show available commands", kind: Interactive, args_hint: None },
+    ];
+    const CODEX: &[SlashCommandSpec] = &[
+        SlashCommandSpec { command: "/model", description: "Choose model & reasoning effort", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/status", description: "Show session, context & rate limits", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/compact", description: "Summarize conversation context", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/new", description: "Start a new conversation", kind: SessionReset, args_hint: None },
+        SlashCommandSpec { command: "/resume", description: "Resume a previous session", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/review", description: "Review working tree or commit", kind: Prompt, args_hint: None },
+        SlashCommandSpec { command: "/plan", description: "Plan before implementing", kind: Prompt, args_hint: Some("[task]") },
+        SlashCommandSpec { command: "/approvals", description: "Change approval policy", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/permissions", description: "Configure sandbox & approvals", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/diff", description: "Show git diff inline", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/mcp", description: "List configured MCP tools", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/init", description: "Create AGENTS.md for this repo", kind: Prompt, args_hint: None },
+        SlashCommandSpec { command: "/help", description: "Show Codex slash commands", kind: Interactive, args_hint: None },
+    ];
+    const AGY: &[SlashCommandSpec] = &[
+        SlashCommandSpec { command: "/compact", description: "Compact & summarize context", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/model", description: "Switch active model", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/plan", description: "Plan step-by-step before coding", kind: Prompt, args_hint: Some("[task]") },
+        SlashCommandSpec { command: "/grill-me", description: "Interactive design interview", kind: Prompt, args_hint: None },
+        SlashCommandSpec { command: "/goal", description: "Long-running autonomous goal", kind: Prompt, args_hint: Some("[goal]") },
+        SlashCommandSpec { command: "/boost", description: "Deep multi-perspective work", kind: Prompt, args_hint: Some("[task]") },
+        SlashCommandSpec { command: "/teamwork", description: "Coordinate autonomous agents", kind: Prompt, args_hint: None },
+        SlashCommandSpec { command: "/learn", description: "Persist workflow or rule", kind: Prompt, args_hint: None },
+        SlashCommandSpec { command: "/schedule", description: "Schedule timer or cron job", kind: Prompt, args_hint: None },
+        SlashCommandSpec { command: "/browser", description: "Web browsing & interaction", kind: Prompt, args_hint: None },
+        SlashCommandSpec { command: "/clear", description: "Clear conversation & start fresh", kind: SessionReset, args_hint: None },
+        SlashCommandSpec { command: "/new", description: "Start a new conversation", kind: SessionReset, args_hint: None },
+        SlashCommandSpec { command: "/usage", description: "Show account quota (5h / 7d)", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/credits", description: "Show AI credits balance", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/help", description: "Show available commands", kind: Interactive, args_hint: None },
+    ];
+    match agent {
+        AgentKind::Claude => CLAUDE.to_vec(),
+        AgentKind::Codex => CODEX.to_vec(),
+        AgentKind::Agy => AGY.to_vec(),
+        AgentKind::Unknown => CLAUDE.to_vec(),
+    }
+}
+
+/// Classify a user prompt that begins with `/` into `Interactive`, `SessionReset`, or `Prompt`.
+/// Returns `None` if `text` is not a slash command.
+pub fn classify_slash_command(text: &str) -> Option<SlashCommandKind> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('/') || trimmed.len() < 2 {
+        return None;
+    }
+    let first_tok = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !first_tok
+        .chars()
+        .skip(1)
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+    {
+        return None;
+    }
+    match first_tok.as_str() {
+        "/clear" | "/new" | "/reset" => Some(SlashCommandKind::SessionReset),
+        "/model" | "/models" | "/resume" | "/permissions" | "/approvals" | "/mcp" | "/config"
+        | "/settings" | "/theme" | "/status" | "/cost" | "/context" | "/usage" | "/credits"
+        | "/diff" | "/compact" | "/help" | "/memory" | "/agents" | "/hooks" | "/fast"
+        | "/effort" | "/login" | "/logout" | "/doctor" | "/stats" | "/vim" | "/export"
+        | "/bug" | "/feedback" | "/sandbox" | "/mention" | "/statusline" => {
+            Some(SlashCommandKind::Interactive)
+        }
+        _ => Some(SlashCommandKind::Prompt),
+    }
+}
+
+/// Extract the bottom `max_lines` of the live VT terminal screen preserving alignment,
+/// box drawing, and selection cursors (`❯`, `>`, `●`) for the inline interactive VT panel.
+pub fn extract_vt_screen_lines(plain_text: &str, max_lines: usize) -> Vec<String> {
+    let mut rows: Vec<String> = plain_text
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .collect();
+    while rows.last().is_some_and(|l| l.is_empty()) {
+        rows.pop();
+    }
+    let first_non_empty = rows.iter().position(|l| !l.is_empty()).unwrap_or(rows.len());
+    let trimmed = &rows[first_non_empty..];
+    let limit = max_lines.max(1);
+    let start = trimmed.len().saturating_sub(limit);
+    trimmed[start..].to_vec()
+}
+
+/// Infer standard model context window size in tokens when not explicitly reported in JSONL.
+pub fn default_context_window_for_model(model: Option<&str>, agent: AgentKind) -> Option<u64> {
+    if let Some(m) = model {
+        let low = m.to_ascii_lowercase();
+        if low.contains("1m") || low.contains("gemini") {
+            return Some(1_000_000);
+        }
+        if low.contains("opus-4-6")
+            || low.contains("opus-4.6")
+            || low.contains("sonnet-4-6")
+            || low.contains("sonnet-4.6")
+            || low.contains("opus-5")
+            || low.contains("sonnet-5")
+        {
+            return Some(1_000_000);
+        }
+        if low.contains("claude") || low.contains("opus") || low.contains("sonnet") || low.contains("haiku") {
+            return Some(200_000);
+        }
+        if low.contains("gpt-5") || low.contains("codex") {
+            return Some(272_000);
+        }
+        if low.contains("o3") || low.contains("o4") || low.contains("gpt-4") {
+            return Some(200_000);
+        }
+    }
+    match agent {
+        AgentKind::Claude => Some(200_000),
+        AgentKind::Codex => Some(272_000),
+        AgentKind::Agy => Some(1_000_000),
+        AgentKind::Unknown => None,
+    }
+}
+
+/// Format a token count compactly (e.g. `12.4K`, `1.2M`).
+pub fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 10_000 {
+        format!("{}K", (tokens + 500) / 1_000)
+    } else if tokens >= 1_000 {
+        format!("{:.1}K", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Scrape context percentage, cost, subscription plan badge, and rate-limit / quota windows
+/// (both single-line status bars like `5h 38% · 7d 62%` and multi-line `/usage` / `/status`
+/// TUI dialogs like Claude Code's `Current session` / `Current week (all models)` blocks)
+/// from a live `libghostty-vt` screen.
+pub fn extract_vt_usage_and_limits(plain_text: &str, agent: AgentKind) -> AgentUsageSummary {
+    let mut out = AgentUsageSummary::default();
+    let non_empty: Vec<&str> = plain_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = non_empty.len().saturating_sub(32);
+    let screen = &non_empty[start..];
+
+    let mut pending_section: Option<&'static str> = None;
+    let mut last_recorded: Option<&'static str> = None;
+
+    let upsert_quota = |windows: &mut Vec<QuotaWindow>,
+                        lbl: &'static str,
+                        used: u8,
+                        reset_hint: Option<String>| {
+        if let Some(existing) = windows.iter_mut().find(|w| w.label == lbl) {
+            existing.used_percent = used;
+            if reset_hint.is_some() {
+                existing.reset_hint = reset_hint;
+            }
+        } else {
+            windows.push(QuotaWindow {
+                label: lbl.to_string(),
+                used_percent: used,
+                reset_hint,
+            });
+        }
+    };
+
+    for line in screen {
+        let low = line.to_ascii_lowercase();
+
+        // 1. Detect cost like "$1.24" in status/usage lines
+        if out.cost_label.is_none() {
+            if let Some(cost) = find_dollar_amount(line) {
+                out.cost_label = Some(cost);
+            }
+        }
+
+        // 2. Detect subscription plan badge when paired with agent/account/limit hints
+        if out.plan_label.is_none() {
+            let looks_like_sub_line = low.contains("claude")
+                || low.contains("codex")
+                || low.contains("antigravity")
+                || low.contains("gemini")
+                || low.contains("limit")
+                || low.contains("quota")
+                || low.contains("plan")
+                || low.contains("usage")
+                || low.contains("5h")
+                || low.contains("7d")
+                || low.contains("weekly")
+                || low.contains("·")
+                || low.contains("|");
+            if looks_like_sub_line {
+                for (needle, label) in [
+                    ("max 20x", "Max 20x"),
+                    ("max 5x", "Max 5x"),
+                    ("claude max", "Max"),
+                    ("claude pro", "Pro"),
+                    ("chatgpt pro", "Pro"),
+                    ("chatgpt plus", "Plus"),
+                    ("codex pro", "Pro"),
+                    ("codex plus", "Plus"),
+                    ("google ai ultra", "Ultra"),
+                    ("ai ultra", "Ultra"),
+                    ("ai pro", "Pro"),
+                    ("team", "Team"),
+                ] {
+                    if low.contains(needle) {
+                        out.plan_label = Some(label.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Detect multi-line `/usage` / `/status` section headers (e.g. Claude Code's
+        //    `Current session` / `Current week (all models)` followed by progress bar + `Resets ...`).
+        if low.contains("current session")
+            || low.contains("session usage")
+            || low.contains("5-hour")
+            || low.contains("5 hour")
+            || low.contains("five hour")
+            || (low.contains("5h") && !low.contains('%'))
+        {
+            pending_section = Some("5h");
+        } else if (low.contains("current week")
+            || low.contains("weekly usage")
+            || low.contains("weekly limit")
+            || low.contains("7-day")
+            || (low.contains("7d") && !low.contains('%')))
+            && !(out.quota_windows.iter().any(|w| w.label == "7d")
+                && (low.contains("sonnet only")
+                    || low.contains("opus only")
+                    || low.contains("claude and gpt")))
+        {
+            pending_section = Some("7d");
+        } else if low.contains("sonnet only") || low.contains("opus only") || low.contains("extra usage") {
+            // Do not overwrite the primary 7d bar with secondary per-model / extra-usage sub-bars
+            pending_section = None;
+        } else if low.starts_with("resets") {
+            if let Some(lbl) = last_recorded {
+                if let Some(hint) = extract_reset_line_hint(line) {
+                    if let Some(existing) = out.quota_windows.iter_mut().find(|w| w.label == lbl) {
+                        if existing.reset_hint.is_none() {
+                            existing.reset_hint = Some(hint);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // For Antigravity `/usage` text tables where both `Gemini Models` and `Claude and GPT models`
+        // appear back-to-back, keep the first group's `5h` / `7d` once captured.
+        let is_agy_secondary_row =
+            agent == AgentKind::Agy && low.contains("claude and gpt");
+
+        // 4. Split line by common status-bar separators (`·`, `|`, `•`, `│`) for targeted parsing
+        let mut matched_on_line = false;
+        for seg in line.split(['·', '|', '•', '│']) {
+            let seg_trim = seg.trim();
+            if seg_trim.is_empty() {
+                continue;
+            }
+            let seg_low = seg_trim.to_ascii_lowercase();
+            let Some(pct) = find_percent_value(&seg_low) else {
+                continue;
+            };
+            let is_remaining = seg_low.contains("left") || seg_low.contains("remaining");
+            let used = if is_remaining {
+                100u8.saturating_sub(pct)
+            } else {
+                pct
+            };
+            let reset_hint = extract_paren_hint(seg_trim);
+
+            // Context window usage
+            if seg_low.contains("ctx") || seg_low.contains("context") {
+                out.context_percent = Some(used);
+                matched_on_line = true;
+                continue;
+            }
+
+            // Subscription quota windows: 5h / session / 7d / weekly / daily / quota / limit
+            let qlabel = if seg_low.contains("5h")
+                || seg_low.contains("5-hour")
+                || seg_low.contains("5 hour")
+                || seg_low.contains("five hour")
+                || seg_low.contains("5 hr")
+                || seg_low.contains("current session")
+            {
+                Some("5h")
+            } else if seg_low.contains("7d")
+                || seg_low.contains("7-day")
+                || seg_low.contains("weekly")
+                || seg_low.contains("current week")
+                || seg_low.contains("week")
+            {
+                Some("7d")
+            } else if seg_low.contains("24h") || seg_low.contains("daily") {
+                Some("24h")
+            } else if seg_low.contains("session")
+                && (seg_low.contains("limit")
+                    || seg_low.contains("quota")
+                    || seg_low.contains("used")
+                    || is_remaining)
+            {
+                Some("5h")
+            } else if seg_low.contains("quota") || seg_low.contains("limit") {
+                Some("Quota")
+            } else {
+                None
+            };
+
+            if let Some(lbl) = qlabel {
+                if is_agy_secondary_row && out.quota_windows.iter().any(|w| w.label == lbl) {
+                    matched_on_line = true;
+                    continue;
+                }
+                upsert_quota(&mut out.quota_windows, lbl, used, reset_hint);
+                last_recorded = Some(lbl);
+                pending_section = None;
+                matched_on_line = true;
+            }
+        }
+
+        // 5. If a progress-bar line carried only `% used` / `% left` right under a section header
+        //    (e.g. Claude Code `/usage`: `████████░░░░  32% used`), bind it to `pending_section`.
+        if !matched_on_line {
+            if let Some(lbl) = pending_section {
+                if let Some(pct) = find_percent_value(&low) {
+                    let is_remaining = low.contains("left") || low.contains("remaining");
+                    let used = if is_remaining {
+                        100u8.saturating_sub(pct)
+                    } else {
+                        pct
+                    };
+                    let reset_hint = extract_paren_hint(line);
+                    upsert_quota(&mut out.quota_windows, lbl, used, reset_hint);
+                    last_recorded = Some(lbl);
+                    pending_section = None;
+                }
+            }
+        }
+    }
+
+    if out.plan_label.is_none() && !out.quota_windows.is_empty() {
+        out.plan_label = Some(match agent {
+            AgentKind::Claude => "Sub".to_string(),
+            AgentKind::Codex => "Sub".to_string(),
+            AgentKind::Agy => "Sub".to_string(),
+            AgentKind::Unknown => "Sub".to_string(),
+        });
+    }
+    out
+}
+
+/// Parse `agy usage --json` output into normalized `5h` and `7d` [`QuotaWindow`]s
+/// for the group matching `active_model` (Gemini models by default, or Claude/GPT when
+/// using a third-party model).
+pub fn parse_agy_usage_json(json_str: &str, active_model: Option<&str>) -> Option<Vec<QuotaWindow>> {
+    let trimmed = json_str.trim();
+    let json_start = trimmed.find('{')?;
+    let val: serde_json::Value = serde_json::from_str(&trimmed[json_start..]).ok()?;
+    let groups = val
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .and_then(|g| g.as_array())?;
+    if groups.is_empty() {
+        return None;
+    }
+
+    let wants_third_party = active_model.is_some_and(|m| {
+        let low = m.to_ascii_lowercase();
+        low.contains("claude")
+            || low.contains("opus")
+            || low.contains("sonnet")
+            || low.contains("haiku")
+            || low.contains("gpt")
+            || low.contains("codex")
+    });
+
+    let chosen = groups
+        .iter()
+        .find(|g| {
+            let name = g
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if wants_third_party {
+                name.contains("claude") || name.contains("gpt") || name.contains("3p")
+            } else {
+                name.contains("gemini")
+            }
+        })
+        .or_else(|| groups.first())?;
+
+    let buckets = chosen.get("buckets").and_then(|b| b.as_array())?;
+    let mut five_h: Option<QuotaWindow> = None;
+    let mut weekly: Option<QuotaWindow> = None;
+    let mut other: Vec<QuotaWindow> = Vec::new();
+
+    for bucket in buckets {
+        let rem = bucket
+            .get("remaining_fraction")
+            .and_then(|r| r.as_f64())?;
+        let used = ((1.0 - rem.clamp(0.0, 1.0)) * 100.0).round().clamp(0.0, 100.0) as u8;
+        let win = bucket
+            .get("window")
+            .and_then(|w| w.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let name = bucket
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let reset_hint = bucket
+            .get("description")
+            .and_then(|d| d.as_str())
+            .and_then(extract_agy_refresh_hint);
+
+        if win == "5h" || name.contains("five hour") || name.contains("5-hour") || name.contains("5h") {
+            five_h = Some(QuotaWindow {
+                label: "5h".to_string(),
+                used_percent: used,
+                reset_hint,
+            });
+        } else if win == "weekly" || win == "7d" || name.contains("weekly") || name.contains("7-day") {
+            weekly = Some(QuotaWindow {
+                label: "7d".to_string(),
+                used_percent: used,
+                reset_hint,
+            });
+        } else if !win.is_empty() {
+            other.push(QuotaWindow {
+                label: win,
+                used_percent: used,
+                reset_hint,
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    if let Some(q) = five_h {
+        out.push(q);
+    }
+    if let Some(q) = weekly {
+        out.push(q);
+    }
+    out.extend(other);
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn extract_agy_refresh_hint(desc: &str) -> Option<String> {
+    // e.g. "You have used some of your 5-hour limit, it will fully refresh in 1 hour, 13 minutes."
+    let idx = desc.to_ascii_lowercase().find("refresh in ")?;
+    let rest = desc[idx + "refresh in ".len()..].trim().trim_end_matches('.');
+    let mut parts: Vec<String> = Vec::new();
+    for seg in rest.split(',') {
+        let mut toks = seg.trim().split_whitespace();
+        let Some(num) = toks.next() else { continue };
+        let Some(unit) = toks.next() else { continue };
+        if !num.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let u = unit.to_ascii_lowercase();
+        if u.starts_with("day") {
+            parts.push(format!("{num}d"));
+        } else if u.starts_with("hour") || u.starts_with("hr") {
+            parts.push(format!("{num}h"));
+        } else if u.starts_with("min") {
+            parts.push(format!("{num}m"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(""))
+    }
+}
+
+fn extract_reset_line_hint(line: &str) -> Option<String> {
+    // Examples:
+    //   "Resets 8:59pm (Asia/Shanghai)" -> "8:59pm"
+    //   "Resets Dec 24 at 5:59pm (Asia/Shanghai)" -> "Dec 24"
+    //   "Resets in 2h 15m" -> "2h 15m"
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix("Resets")
+        .or_else(|| trimmed.strip_prefix("resets"))?
+        .trim()
+        .trim_start_matches(':')
+        .trim();
+    let rest = rest.strip_prefix("in ").unwrap_or(rest).trim();
+    let before_paren = rest.split('(').next().unwrap_or(rest).trim();
+    let compact = before_paren.split(" at ").next().unwrap_or(before_paren).trim();
+    if compact.is_empty() || compact.len() > 20 {
+        None
+    } else {
+        Some(compact.to_string())
+    }
+}
+
+/// Merge JSONL-derived usage with live VT status-bar metrics and fill context percentage
+/// from known model window sizes when exact context tokens are available.
+pub fn merge_usage(
+    base: Option<AgentUsageSummary>,
+    vt: AgentUsageSummary,
+    fallback_model: Option<&str>,
+    agent: AgentKind,
+) -> Option<AgentUsageSummary> {
+    let mut merged = base.unwrap_or_default();
+    if merged.model.is_none() {
+        merged.model = vt.model.or_else(|| fallback_model.map(String::from));
+    }
+    if merged.plan_label.is_none() {
+        merged.plan_label = vt.plan_label;
+    }
+    if merged.cost_label.is_none() {
+        merged.cost_label = vt.cost_label;
+    }
+    if let Some(vt_ctx) = vt.context_percent {
+        merged.context_percent = Some(vt_ctx);
+    }
+    for qw in vt.quota_windows {
+        if !merged.quota_windows.iter().any(|w| w.label == qw.label) {
+            merged.quota_windows.push(qw);
+        }
+    }
+    if merged.context_window.is_none() {
+        merged.context_window = default_context_window_for_model(merged.model.as_deref(), agent);
+    }
+    if merged.context_percent.is_none() && merged.context_tokens > 0 {
+        if let Some(win) = merged.context_window.filter(|&w| w > 0) {
+            let pct = ((merged.context_tokens as f64 / win as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8;
+            merged.context_percent = Some(pct);
+        }
+    }
+    if merged.is_empty() {
+        None
+    } else {
+        Some(merged)
+    }
+}
+
+fn find_percent_value(s: &str) -> Option<u8> {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'%' || idx == 0 {
+            continue;
+        }
+        let mut end = idx;
+        while end > 0 && bytes[end - 1] == b' ' {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+            start -= 1;
+        }
+        if start < end {
+            if let Ok(val) = s[start..end].parse::<f32>() {
+                if (0.0..=100.0).contains(&val) {
+                    return Some(val.round().clamp(0.0, 100.0) as u8);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_dollar_amount(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'$' || idx + 1 >= bytes.len() || !bytes[idx + 1].is_ascii_digit() {
+            continue;
+        }
+        let mut end = idx + 1;
+        let mut seen_dot = false;
+        while end < bytes.len() {
+            let c = bytes[end];
+            if c.is_ascii_digit() {
+                end += 1;
+            } else if c == b'.' && !seen_dot {
+                seen_dot = true;
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if seen_dot && end > idx + 2 {
+            return Some(s[idx..end].to_string());
+        }
+    }
+    None
+}
+
+fn extract_paren_hint(s: &str) -> Option<String> {
+    let start = s.find('(')?;
+    let rest = &s[start + 1..];
+    let end = rest.find(')')?;
+    let inner = rest[..end].trim();
+    if inner.is_empty() || inner.len() > 24 {
+        None
+    } else {
+        Some(inner.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +865,82 @@ mod tests {
         assert!(fps.iter().any(|f| f.contains("目前md表格没有正确渲染")));
         assert!(fps.iter().any(|f| f.contains("AgentMarkdownView")));
         assert!(!fps.iter().any(|f| f.contains("shortcuts")));
+    }
+
+    #[test]
+    fn classifies_slash_commands_and_scrapes_vt_subscription_usage() {
+        assert_eq!(classify_slash_command("/model"), Some(SlashCommandKind::Interactive));
+        assert_eq!(classify_slash_command("/clear"), Some(SlashCommandKind::SessionReset));
+        assert_eq!(classify_slash_command("/plan build auth"), Some(SlashCommandKind::Prompt));
+        assert_eq!(classify_slash_command("hello /model"), None);
+
+        let claude_vt = "Claude Max · Opus 4.6 · ctx 42% · 5h: 34% (2h15m) · 7d: 58% · $0.00";
+        let u = extract_vt_usage_and_limits(claude_vt, AgentKind::Claude);
+        assert_eq!(u.plan_label.as_deref(), Some("Max"));
+        assert_eq!(u.context_percent, Some(42));
+        assert_eq!(u.cost_label.as_deref(), Some("$0.00"));
+        assert_eq!(u.quota_windows.len(), 2);
+        assert_eq!(u.quota_windows[0].label, "5h");
+        assert_eq!(u.quota_windows[0].used_percent, 34);
+        assert_eq!(u.quota_windows[0].reset_hint.as_deref(), Some("2h15m"));
+        assert_eq!(u.quota_windows[1].label, "7d");
+        assert_eq!(u.quota_windows[1].used_percent, 58);
+
+        let codex_vt = "ChatGPT Plus · 62% context left · 5h limit: 75% left · weekly: 80% left";
+        let cu = extract_vt_usage_and_limits(codex_vt, AgentKind::Codex);
+        assert_eq!(cu.plan_label.as_deref(), Some("Plus"));
+        assert_eq!(cu.context_percent, Some(38));
+        assert_eq!(cu.quota_windows.len(), 2);
+        assert_eq!(cu.quota_windows[0].used_percent, 25);
+        assert_eq!(cu.quota_windows[1].used_percent, 20);
+
+        // Multi-line Claude Code `/usage` dialog
+        let claude_usage_dialog = r#"
+  Settings:  Status   Config   Usage  (tab to cycle)
+
+  Current session
+  ████████████░░░░░░░░░░░░░░░░░░  38% used
+  Resets 8:59pm (Asia/Shanghai)
+
+  Current week (all models)
+  ██████░░░░░░░░░░░░░░░░░░░░░░░░  22% used
+  Resets Dec 24 at 5:59pm (Asia/Shanghai)
+
+  Current week (Sonnet only)
+  ██░░░░░░░░░░░░░░░░░░░░░░░░░░░░  8% used
+  Resets Dec 24 at 5:59pm (Asia/Shanghai)
+"#;
+        let du = extract_vt_usage_and_limits(claude_usage_dialog, AgentKind::Claude);
+        assert_eq!(du.quota_windows.len(), 2);
+        assert_eq!(du.quota_windows[0].label, "5h");
+        assert_eq!(du.quota_windows[0].used_percent, 38);
+        assert_eq!(du.quota_windows[0].reset_hint.as_deref(), Some("8:59pm"));
+        assert_eq!(du.quota_windows[1].label, "7d");
+        assert_eq!(du.quota_windows[1].used_percent, 22);
+        assert_eq!(du.quota_windows[1].reset_hint.as_deref(), Some("Dec 24"));
+
+        // Real `agy usage --json` output
+        let agy_json = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"You have used some of your weekly limit, it will fully refresh in 22 hours, 5 minutes.","window":"weekly","remaining_fraction":0.18},{"id":"gemini-5h","name":"Five Hour Limit Remaining","description":"You have used some of your 5-hour limit, it will fully refresh in 1 hour, 13 minutes.","window":"5h","remaining_fraction":0.92}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.5},{"id":"3p-5h","window":"5h","remaining_fraction":1.0}]}]}}}"#;
+        let gq = parse_agy_usage_json(agy_json, Some("gemini-4-neon-high")).unwrap();
+        assert_eq!(gq.len(), 2);
+        assert_eq!(gq[0].label, "5h");
+        assert_eq!(gq[0].used_percent, 8);
+        assert_eq!(gq[0].reset_hint.as_deref(), Some("1h13m"));
+        assert_eq!(gq[1].label, "7d");
+        assert_eq!(gq[1].used_percent, 82);
+        assert_eq!(gq[1].reset_hint.as_deref(), Some("22h5m"));
+
+        let cq = parse_agy_usage_json(agy_json, Some("claude-opus-5.5")).unwrap();
+        assert_eq!(cq[0].label, "5h");
+        assert_eq!(cq[0].used_percent, 0);
+        assert_eq!(cq[1].label, "7d");
+        assert_eq!(cq[1].used_percent, 50);
+
+        // `agy usage` plain text output in VT
+        let agy_vt = "Quota:\nGemini Models          Weekly Limit Remaining     18%   2026-12-20 06:44 CST\nGemini Models          Five Hour Limit Remaining  92%   2026-12-19 09:52 CST\nClaude and GPT models  Weekly Limit Remaining     50%\n";
+        let avu = extract_vt_usage_and_limits(agy_vt, AgentKind::Agy);
+        assert_eq!(avu.quota_windows.len(), 2);
+        assert_eq!(avu.quota_windows.iter().find(|w| w.label == "7d").unwrap().used_percent, 82);
+        assert_eq!(avu.quota_windows.iter().find(|w| w.label == "5h").unwrap().used_percent, 8);
     }
 }

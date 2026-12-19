@@ -6,7 +6,8 @@
 
 use crate::agent_chat::model::{
     AgentChatDriverKind, AgentConversationSnapshot, AgentImageRef, AgentKind, AgentTaskItem,
-    AgentTaskStatus, AgentToolCall, AgentTurn, TimelineBlock, ToolCategory, TurnWorkSummary,
+    AgentTaskStatus, AgentToolCall, AgentTurn, AgentUsageSummary, QuotaWindow, TimelineBlock,
+    ToolCategory, TurnWorkSummary,
 };
 use crate::image_preview::{decode_file_url_to_path, is_image_extension};
 use serde_json::Value;
@@ -34,6 +35,15 @@ enum RawEvent {
     Title(String),
     Model(String),
     Cwd(String),
+    Usage {
+        context_tokens: u64,
+        input_tokens: u64,
+        output_tokens: u64,
+        context_window: Option<u64>,
+        plan_label: Option<String>,
+        quota_windows: Vec<QuotaWindow>,
+        is_cumulative: bool,
+    },
     TaskUpdate(TaskMutation),
     UserMessage {
         text: String,
@@ -273,6 +283,30 @@ fn parse_claude_events(raw_jsonl: &str) -> Vec<RawEvent> {
                         events.push(RawEvent::Model(model.to_string()));
                     }
                 }
+                if let Some(u) = msg.get("usage").and_then(|x| x.as_object()) {
+                    let inp = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let cache_create = u
+                        .get("cache_creation_input_tokens")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    let cache_read = u
+                        .get("cache_read_input_tokens")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    let out_tok = u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let ctx = inp.saturating_add(cache_create).saturating_add(cache_read);
+                    if ctx > 0 || out_tok > 0 {
+                        events.push(RawEvent::Usage {
+                            context_tokens: ctx,
+                            input_tokens: ctx,
+                            output_tokens: out_tok,
+                            context_window: None,
+                            plan_label: None,
+                            quota_windows: Vec::new(),
+                            is_cumulative: false,
+                        });
+                    }
+                }
                 let msg_id = msg
                     .get("id")
                     .and_then(|x| x.as_str())
@@ -507,6 +541,68 @@ fn parse_codex_events(raw_jsonl: &str) -> Vec<RawEvent> {
                             }
                         }
                     }
+                    "token_count" => {
+                        let info = p.get("info");
+                        let last = info.and_then(|i| i.get("last_token_usage"));
+                        let total = info.and_then(|i| i.get("total_token_usage"));
+                        let ctx_win = info
+                            .and_then(|i| i.get("model_context_window"))
+                            .and_then(|x| x.as_u64());
+                        let ctx_tok = last
+                            .and_then(|u| {
+                                let i = u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                                let c = u.get("cached_input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                                let t = u.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                                let sum = i.max(i.saturating_add(c));
+                                Some(if sum > 0 { sum } else { t })
+                            })
+                            .unwrap_or(0);
+                        let tot_in = total
+                            .and_then(|u| u.get("input_tokens").and_then(|x| x.as_u64()))
+                            .unwrap_or(ctx_tok);
+                        let tot_out = total
+                            .and_then(|u| u.get("output_tokens").and_then(|x| x.as_u64()))
+                            .unwrap_or(0);
+
+                        let rl = p.get("rate_limits");
+                        let plan_label = rl
+                            .and_then(|r| r.get("plan_type"))
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(format_plan_name);
+                        let mut quota_windows = Vec::new();
+                        if let Some(r) = rl {
+                            for (key, fallback_lbl) in [("primary", "5h"), ("secondary", "7d")] {
+                                if let Some(win) = r.get(key).and_then(|x| x.as_object()) {
+                                    if let Some(pct_f) = win.get("used_percent").and_then(|x| x.as_f64()) {
+                                        let mins = win.get("window_minutes").and_then(|x| x.as_u64());
+                                        let lbl = match mins {
+                                            Some(m) if m >= 6 * 24 * 60 => "7d".to_string(),
+                                            Some(m) if m >= 24 * 60 => format!("{}d", (m + 720) / 1440),
+                                            Some(m) if m >= 60 => format!("{}h", (m + 30) / 60),
+                                            _ => fallback_lbl.to_string(),
+                                        };
+                                        quota_windows.push(QuotaWindow {
+                                            label: lbl,
+                                            used_percent: pct_f.round().clamp(0.0, 100.0) as u8,
+                                            reset_hint: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if ctx_tok > 0 || tot_in > 0 || tot_out > 0 || !quota_windows.is_empty() {
+                            events.push(RawEvent::Usage {
+                                context_tokens: ctx_tok,
+                                input_tokens: tot_in,
+                                output_tokens: tot_out,
+                                context_window: ctx_win,
+                                plan_label,
+                                quota_windows,
+                                is_cumulative: true,
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -716,6 +812,21 @@ fn parse_agy_events(raw_jsonl: &str) -> Vec<RawEvent> {
             "PLANNER_RESPONSE" => {
                 if let Some(m) = v.get("model").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                     events.push(RawEvent::Model(m.to_string()));
+                }
+                let inp = v.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let cache_read = v.get("cache_read_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let out_tok = v.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let ctx = inp.saturating_add(cache_read);
+                if ctx > 0 || out_tok > 0 {
+                    events.push(RawEvent::Usage {
+                        context_tokens: ctx,
+                        input_tokens: ctx,
+                        output_tokens: out_tok,
+                        context_window: None,
+                        plan_label: None,
+                        quota_windows: Vec::new(),
+                        is_cumulative: false,
+                    });
                 }
                 if let Some(th) = v.get("thinking").and_then(|x| x.as_str()).map(str::trim) {
                     if !th.is_empty() {
@@ -1329,50 +1440,94 @@ fn build_snapshot(
     let mut cwd: Option<String> = None;
     let mut drafts: Vec<DraftTurn> = Vec::new();
     let mut tasks: Vec<AgentTaskItem> = Vec::new();
+    let mut tasks_turn_idx: usize = 0;
     let mut next_created_task_id: usize = 1;
+    let mut usage = AgentUsageSummary::default();
 
     for ev in events {
         match ev {
             RawEvent::Title(t) => explicit_title = Some(t),
             RawEvent::Model(m) => model = Some(m),
             RawEvent::Cwd(c) => cwd = Some(c),
-            RawEvent::TaskUpdate(tm) => match tm {
-                TaskMutation::Replace(items) => {
-                    tasks = items;
+            RawEvent::Usage {
+                context_tokens,
+                input_tokens,
+                output_tokens,
+                context_window,
+                plan_label,
+                quota_windows,
+                is_cumulative,
+            } => {
+                if context_tokens > 0 {
+                    usage.context_tokens = context_tokens;
                 }
-                TaskMutation::Create { title, active_form } => {
-                    let id = next_created_task_id.to_string();
-                    next_created_task_id += 1;
-                    tasks.push(AgentTaskItem {
+                if is_cumulative {
+                    usage.total_input_tokens = usage.total_input_tokens.max(input_tokens);
+                    usage.total_output_tokens = usage.total_output_tokens.max(output_tokens);
+                } else {
+                    usage.total_input_tokens = usage.total_input_tokens.saturating_add(input_tokens);
+                    usage.total_output_tokens = usage.total_output_tokens.saturating_add(output_tokens);
+                }
+                if context_window.is_some() {
+                    usage.context_window = context_window;
+                }
+                if plan_label.is_some() {
+                    usage.plan_label = plan_label;
+                }
+                if !quota_windows.is_empty() {
+                    usage.quota_windows = quota_windows;
+                }
+            }
+            RawEvent::TaskUpdate(tm) => {
+                tasks_turn_idx = drafts.len();
+                match tm {
+                    TaskMutation::Replace(items) => {
+                        tasks = items;
+                    }
+                    TaskMutation::Create { title, active_form } => {
+                        let id = next_created_task_id.to_string();
+                        next_created_task_id += 1;
+                        tasks.push(AgentTaskItem {
+                            id,
+                            title,
+                            active_form,
+                            status: AgentTaskStatus::Pending,
+                        });
+                    }
+                    TaskMutation::Update {
                         id,
+                        status,
                         title,
                         active_form,
-                        status: AgentTaskStatus::Pending,
-                    });
-                }
-                TaskMutation::Update {
-                    id,
-                    status,
-                    title,
-                    active_form,
-                    deleted,
-                } => {
-                    if deleted {
-                        tasks.retain(|t| t.id != id);
-                    } else if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
-                        if let Some(st) = status {
-                            t.status = st;
-                        }
-                        if let Some(ti) = title {
-                            t.title = ti;
-                        }
-                        if let Some(af) = active_form {
-                            t.active_form = Some(af);
+                        deleted,
+                    } => {
+                        if deleted {
+                            tasks.retain(|t| t.id != id);
+                        } else if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
+                            if let Some(st) = status {
+                                t.status = st;
+                            }
+                            if let Some(ti) = title {
+                                t.title = ti;
+                            }
+                            if let Some(af) = active_form {
+                                t.active_form = Some(af);
+                            }
                         }
                     }
                 }
-            },
+            }
             RawEvent::UserMessage { text, images, ts_ms } => {
+                // Clear previous turn's checklist once a new user prompt starts when all items
+                // are already finished, or for Antigravity (`update_steps` is per-request).
+                if !tasks.is_empty() {
+                    let all_finished = tasks.iter().all(|t| {
+                        matches!(t.status, AgentTaskStatus::Done | AgentTaskStatus::Skipped)
+                    });
+                    if all_finished || agent == AgentKind::Agy {
+                        tasks.clear();
+                    }
+                }
                 let idx = drafts.len() + 1;
                 drafts.push(DraftTurn {
                     id: format!("turn-{idx}"),
@@ -1502,6 +1657,18 @@ fn build_snapshot(
             }
         });
 
+    let usage_opt = crate::agent_chat::merge_usage(
+        if usage.is_empty() { None } else { Some(usage) },
+        AgentUsageSummary::default(),
+        model.as_deref(),
+        agent,
+    );
+
+    // Drop stale tasks left over from an earlier turn once a newer turn has settled idle.
+    if !tasks.is_empty() && !is_working && tasks_turn_idx < turns.len() {
+        tasks.clear();
+    }
+
     AgentConversationSnapshot {
         session_id: session_id.to_string(),
         session_path: session_path.to_string(),
@@ -1516,6 +1683,17 @@ fn build_snapshot(
         available_sessions: Vec::new(),
         live_tail_lines: Vec::new(),
         tasks,
+        usage: usage_opt,
+        vt_screen_lines: Vec::new(),
+    }
+}
+
+fn format_plan_name(raw: &str) -> String {
+    let t = raw.trim();
+    let mut chars = t.chars();
+    match chars.next() {
+        Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str().to_ascii_lowercase()),
+        None => String::new(),
     }
 }
 
@@ -2077,5 +2255,17 @@ mod tests {
         assert_eq!(claude_snap.tasks[0].title, "Implement parser");
         assert_eq!(claude_snap.tasks[0].active_form.as_deref(), Some("Implementing parser"));
         assert_eq!(claude_snap.tasks[0].status, AgentTaskStatus::InProgress);
+
+        // 4. Stale completed tasks from an earlier turn clear when a new user turn starts
+        let agy_followup = r#"
+{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>ship it</USER_REQUEST>"}
+{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"update_steps","args":{"steps":"[{\"title\":\"Build core\",\"status\":\"done\"}]"}}]}
+{"step_index":2,"type":"PLANNER_RESPONSE","content":"All done."}
+{"step_index":3,"type":"USER_INPUT","content":"<USER_REQUEST>quick follow-up question</USER_REQUEST>"}
+{"step_index":4,"type":"PLANNER_RESPONSE","content":"Here is the answer."}
+"#;
+        let agy_followup_snap =
+            parse_transcript(AgentKind::Agy, "a2", "/tmp/t2.jsonl", "Agy", agy_followup, 200, false);
+        assert!(agy_followup_snap.tasks.is_empty());
     }
 }

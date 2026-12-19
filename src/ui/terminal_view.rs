@@ -315,22 +315,20 @@ impl TerminalView {
         }
 
         // 2. Next, check for in-memory clipboard images (screenshots, browser Copy Image, Preview).
-        for entry in &item.entries {
-            if let ClipboardEntry::Image(img) = entry {
-                if let Some((name, bytes)) = normalize_clipboard_image(img) {
-                    self.ensure_size_ownership_on_input(cx);
-                    self.state.scroll_bottom();
-                    self.state.selection_clear();
-                    self.backend.send(HostCommand::AttachFiles {
-                        host_id: self.host_id.clone(),
-                        session_id: self.session_id.clone(),
-                        block_id: self.block_id.clone(),
-                        items: vec![FileAttachment::Bytes { name, bytes }],
-                    });
-                    cx.notify();
-                    return;
-                }
-            }
+        //    Use `read_clipboard_image` so macOS pasteboards carrying both PNG/TIFF and plain-text
+        //    metadata (e.g. browser Copy Image, WeChat, Snipaste, CleanShot) are never dropped.
+        if let Some((name, bytes)) = read_clipboard_image(&item) {
+            self.ensure_size_ownership_on_input(cx);
+            self.state.scroll_bottom();
+            self.state.selection_clear();
+            self.backend.send(HostCommand::AttachFiles {
+                host_id: self.host_id.clone(),
+                session_id: self.session_id.clone(),
+                block_id: self.block_id.clone(),
+                items: vec![FileAttachment::Bytes { name, bytes }],
+            });
+            cx.notify();
+            return;
         }
 
         // 3. Fall back to plain text paste.
@@ -2211,6 +2209,55 @@ pub(crate) fn normalize_clipboard_image(img: &gpui::Image) -> Option<(String, Ve
             Some((format!("clipboard-{ts}.png"), png_bytes))
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn retty_macos_read_clipboard_image_png(out_bytes: *mut *mut u8, out_len: *mut usize) -> i32;
+    fn retty_macos_free_bytes(ptr: *mut u8);
+}
+
+/// Read an in-memory image from the system clipboard.
+///
+/// Checks GPUI's `ClipboardEntry::Image` first, and on macOS falls back to reading
+/// `NSPasteboard.generalPasteboard` directly so images copied alongside plain-text metadata
+/// (Chrome/Safari "Copy Image", WeChat, Telegram, Preview, Snipaste, CleanShot) still paste
+/// cleanly even when `gpui_platform_macos` returns only a `String` entry.
+pub(crate) fn read_clipboard_image(item: &gpui::ClipboardItem) -> Option<(String, Vec<u8>)> {
+    for entry in &item.entries {
+        if let ClipboardEntry::Image(img) = entry {
+            if let Some(res) = normalize_clipboard_image(img) {
+                return Some(res);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(res) = read_macos_pasteboard_image() {
+            return Some(res);
+        }
+    }
+    None
+}
+
+/// Read an image from macOS `NSPasteboard` even if `cx.read_from_clipboard()` returned `None`.
+#[cfg(target_os = "macos")]
+pub(crate) fn read_macos_pasteboard_image() -> Option<(String, Vec<u8>)> {
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut len: usize = 0;
+    let ok = unsafe { retty_macos_read_clipboard_image_png(&mut ptr, &mut len) };
+    if ok != 0 && !ptr.is_null() && len > 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
+        unsafe { retty_macos_free_bytes(ptr) };
+        let ts = crate::state::host::now_epoch_ms();
+        return Some((format!("clipboard-{ts}.png"), bytes));
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn read_macos_pasteboard_image() -> Option<(String, Vec<u8>)> {
+    None
 }
 
 fn map_gpui_key(key: &str) -> (u32, u32) {

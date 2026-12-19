@@ -1716,12 +1716,48 @@ impl Backend {
                 if !available_sessions.is_empty() {
                     snap.available_sessions = available_sessions;
                 }
-                if matches!(status_state.as_deref(), Some("working") | Some("blocked")) {
-                    if let Some(ref plain) = live_plain {
+                if let Some(ref plain) = live_plain {
+                    snap.vt_screen_lines = crate::agent_chat::extract_vt_screen_lines(plain, 26);
+                    let vt_usage =
+                        crate::agent_chat::extract_vt_usage_and_limits(plain, snap.agent);
+                    snap.usage = crate::agent_chat::merge_usage(
+                        snap.usage.take(),
+                        vt_usage,
+                        snap.model.as_deref(),
+                        snap.agent,
+                    );
+                    if matches!(status_state.as_deref(), Some("working") | Some("blocked")) {
                         snap.live_tail_lines =
                             crate::agent_chat::extract_live_activity_lines(plain, 6);
                     }
                 }
+                if snap.agent == crate::agent_chat::AgentKind::Agy {
+                    let last_reply_len = snap
+                        .turns
+                        .last()
+                        .and_then(|t| t.final_response.as_ref())
+                        .map(|s| s.len())
+                        .unwrap_or(0);
+                    let activity_sig = format!(
+                        "{}:{}:{}",
+                        snap.session_id,
+                        snap.turns.len(),
+                        last_reply_len
+                    );
+                    let is_busy = matches!(
+                        status_state.as_deref(),
+                        Some("working") | Some("blocked")
+                    );
+                    crate::agent_chat::remote::spawn_agy_usage_probe_if_needed(
+                        &b,
+                        &cache,
+                        &host_id,
+                        snap.model.as_deref(),
+                        &activity_sig,
+                        is_busy,
+                    );
+                }
+                cache.merge_and_cache_quota(&host_id, snap.agent, &mut snap.usage);
                 Ok(snap)
             }
             .await;
@@ -1760,7 +1796,11 @@ impl Backend {
         rx
     }
 
-    /// Submit a user prompt to the pane's underlying PTY using bracketed paste followed by Enter.
+    /// Submit a user prompt to the pane's underlying PTY.
+    ///
+    /// Single-line `/commands` (e.g. `/model`, `/compact`, `/clear`, `/cost`) are typed directly via
+    /// `WriteBlock` rather than bracketed paste so Claude Code, Codex, and Antigravity CLI TUIs
+    /// trigger their slash-command parser reliably. Regular / multi-line prompts use bracketed paste.
     pub fn agent_chat_send_prompt(
         self: &Arc<Self>,
         host_id: String,
@@ -1768,22 +1808,42 @@ impl Backend {
         block_id: String,
         text: String,
     ) {
-        self.send(HostCommand::PasteBlock {
-            host_id: host_id.clone(),
-            session_id: session_id.clone(),
-            block_id: block_id.clone(),
-            text,
-        });
-        let b = self.clone();
-        self.rt.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            b.send(HostCommand::WriteBlock {
-                host_id,
-                session_id,
-                block_id,
-                text: "\r".to_string(),
+        let is_slash_cmd = text.trim_start().starts_with('/') && !text.contains('\n');
+        if is_slash_cmd {
+            self.send(HostCommand::WriteBlock {
+                host_id: host_id.clone(),
+                session_id: session_id.clone(),
+                block_id: block_id.clone(),
+                text: text.trim().to_string(),
             });
-        });
+            let b = self.clone();
+            self.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                b.send(HostCommand::WriteBlock {
+                    host_id,
+                    session_id,
+                    block_id,
+                    text: "\r".to_string(),
+                });
+            });
+        } else {
+            self.send(HostCommand::PasteBlock {
+                host_id: host_id.clone(),
+                session_id: session_id.clone(),
+                block_id: block_id.clone(),
+                text,
+            });
+            let b = self.clone();
+            self.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                b.send(HostCommand::WriteBlock {
+                    host_id,
+                    session_id,
+                    block_id,
+                    text: "\r".to_string(),
+                });
+            });
+        }
     }
 
     /// Upload/stage `attachments` into the pane's underlying PTY (via local save, Rex WebSocket
@@ -1811,7 +1871,9 @@ impl Backend {
                 attachments,
             )
             .await;
-            tokio::time::sleep(Duration::from_millis(180)).await;
+            // Give Claude Code / Codex / agy time to ingest the pasted image path(s)
+            // before sending accompanying prompt text and Enter (\r).
+            tokio::time::sleep(Duration::from_millis(450)).await;
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 b.send(HostCommand::PasteBlock {
@@ -1820,7 +1882,7 @@ impl Backend {
                     block_id: block_id.clone(),
                     text: format!(" {trimmed}"),
                 });
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
             b.send(HostCommand::WriteBlock {
                 host_id,

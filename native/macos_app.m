@@ -147,3 +147,114 @@ void retty_macos_install_activation_hooks(void) {
                     }];
     }
 }
+
+/// Read an image directly from macOS `NSPasteboard.generalPasteboard` as PNG bytes.
+///
+/// `gpui_platform_macos::Pasteboard::read()` returns early with only `ClipboardEntry::String`
+/// whenever `public.utf8-plain-text` is present alongside an image (which Chrome, Safari,
+/// Preview, WeChat, Telegram, Snipaste, CleanShot, etc. routinely put on the pasteboard).
+/// Calling this directly ensures pasting copied screenshots or browser images always works.
+///
+/// Returns `1` on success (caller must free `*out_bytes` via `retty_macos_free_bytes`), or `0`
+/// if no intentional image is on the clipboard.
+int retty_macos_read_clipboard_image_png(uint8_t **out_bytes, size_t *out_len) {
+    if (!out_bytes || !out_len) {
+        return 0;
+    }
+    *out_bytes = NULL;
+    *out_len = 0;
+
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) {
+            return 0;
+        }
+        NSArray<NSPasteboardType> *types = [pb types];
+        if (!types || [types count] == 0) {
+            return 0;
+        }
+
+        // Skip if Finder copied file URLs — let ExternalPaths handle those with real filenames.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if ([types containsObject:NSFilenamesPboardType]) {
+            id filenames = [pb propertyListForType:NSFilenamesPboardType];
+            if ([filenames isKindOfClass:[NSArray class]] && [(NSArray *)filenames count] > 0) {
+                return 0;
+            }
+        }
+#pragma clang diagnostic pop
+
+        NSData *pngData = nil;
+        if ([types containsObject:NSPasteboardTypePNG]) {
+            pngData = [pb dataForType:NSPasteboardTypePNG];
+        }
+        if (!pngData || [pngData length] == 0) {
+            NSPasteboardType jpegType = @"public.jpeg";
+            if ([types containsObject:jpegType]) {
+                NSData *raw = [pb dataForType:jpegType];
+                if (raw && [raw length] > 0) {
+                    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:raw];
+                    if (rep) {
+                        pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                    }
+                }
+            }
+        }
+        if ((!pngData || [pngData length] == 0) && [types containsObject:NSPasteboardTypeTIFF]) {
+            // Only accept TIFF when there is no rich multi-word plain text (avoids hijacking
+            // spreadsheet/Keynote text copies that also attach a preview TIFF).
+            BOOL allowTiff = YES;
+            if ([types containsObject:NSPasteboardTypeString]) {
+                NSString *txt = [pb stringForType:NSPasteboardTypeString];
+                if (txt) {
+                    NSString *trimmed = [txt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if ([trimmed length] > 0) {
+                        NSString *lower = [trimmed lowercaseString];
+                        BOOL looksLikeUrlOrFile =
+                            [lower hasPrefix:@"http://"] ||
+                            [lower hasPrefix:@"https://"] ||
+                            [lower hasSuffix:@".png"] ||
+                            [lower hasSuffix:@".jpg"] ||
+                            [lower hasSuffix:@".jpeg"] ||
+                            [lower hasSuffix:@".webp"] ||
+                            [lower hasSuffix:@".gif"] ||
+                            [lower hasSuffix:@".heic"] ||
+                            [lower hasSuffix:@".tiff"];
+                        if (!looksLikeUrlOrFile) {
+                            allowTiff = NO;
+                        }
+                    }
+                }
+            }
+            if (allowTiff) {
+                NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+                if (tiff && [tiff length] > 0) {
+                    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+                    if (rep) {
+                        pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                    }
+                }
+            }
+        }
+
+        if (!pngData || [pngData length] == 0) {
+            return 0;
+        }
+        size_t len = (size_t)[pngData length];
+        uint8_t *buf = (uint8_t *)malloc(len);
+        if (!buf) {
+            return 0;
+        }
+        memcpy(buf, [pngData bytes], len);
+        *out_bytes = buf;
+        *out_len = len;
+        return 1;
+    }
+}
+
+void retty_macos_free_bytes(uint8_t *ptr) {
+    if (ptr) {
+        free(ptr);
+    }
+}

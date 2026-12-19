@@ -441,6 +441,14 @@ impl WorkspaceView {
         let chat_on = self.is_agent_chat_active(&hid, &bid);
         let hid_chat_btn = hid.clone();
         let bid_chat_btn = bid.clone();
+        let terminal_usage = if has_agent && !chat_on {
+            self.poll_terminal_agent_usage(&hid, &bid, agent_kind_hint, pane_is_working, cx)
+        } else {
+            if !has_agent {
+                self.clear_terminal_agent_usage(&hid, &bid);
+            }
+            None
+        };
         let agent_chat_entity = if chat_on {
             Some(self.get_or_create_agent_chat(
                 &hid,
@@ -1129,6 +1137,199 @@ impl WorkspaceView {
                                 ),
                         )
                     })
+                    // Compact terminal-mode agent usage pill in the pane titlebar (only when an agent
+                    // is running in this pane and currently in Terminal mode — Chat mode shows its
+                    // own usage bar in the bottom footer).
+                    .when_some(terminal_usage, |el, usage| {
+                        let usage_cmd = match agent_kind_hint {
+                            retty_core::agent_chat::AgentKind::Codex => "/status",
+                            _ => "/usage",
+                        };
+                        let short_model = usage
+                            .model
+                            .as_deref()
+                            .map(agent_chat::format_short_model_name);
+                        let mono_font: SharedString = self.config.font_family.clone().into();
+                        let hid_u = hid.clone();
+                        let sid_u = sid.clone();
+                        let wid_u = wid.clone();
+                        let bid_u = bid.clone();
+                        let pill_bg: Hsla = if t.dark {
+                            rgba(0xFFFFFF0C).into()
+                        } else {
+                            rgba(0x00000008).into()
+                        };
+
+                        let mut tip_parts: Vec<String> = Vec::new();
+                        if let Some(ref plan) = usage.plan_label {
+                            tip_parts.push(plan.clone());
+                        }
+                        if let Some(ref m) = short_model {
+                            tip_parts.push(m.clone());
+                        }
+                        if let Some(ctx_pct) = usage.context_percent {
+                            if usage.context_tokens > 0 {
+                                tip_parts.push(format!(
+                                    "ctx {ctx_pct}% ({})",
+                                    retty_core::agent_chat::format_compact_tokens(
+                                        usage.context_tokens
+                                    )
+                                ));
+                            } else {
+                                tip_parts.push(format!("ctx {ctx_pct}%"));
+                            }
+                        } else if usage.context_tokens > 0 {
+                            tip_parts.push(format!(
+                                "{} tok",
+                                retty_core::agent_chat::format_compact_tokens(usage.context_tokens)
+                            ));
+                        }
+                        for qw in usage.quota_windows.iter().take(2) {
+                            if let Some(ref rh) = qw.reset_hint {
+                                tip_parts.push(format!("{} {}% ({rh})", qw.label, qw.used_percent));
+                            } else {
+                                tip_parts.push(format!("{} {}%", qw.label, qw.used_percent));
+                            }
+                        }
+                        if let Some(ref cost) = usage.cost_label {
+                            if cost != "$0.00" {
+                                tip_parts.push(cost.clone());
+                            }
+                        }
+                        let tip_title = if tip_parts.is_empty() {
+                            format!("Run {usage_cmd} in terminal")
+                        } else {
+                            tip_parts.join(" · ")
+                        };
+                        let tip_sub = if matches!(lang, Lang::Zh) {
+                            format!("点击在终端执行 {usage_cmd}")
+                        } else {
+                            format!("Click to run {usage_cmd} in terminal")
+                        };
+
+                        let mut meter_rows: Vec<(String, u8)> = Vec::new();
+                        if let Some(ctx_pct) = usage.context_percent {
+                            meter_rows.push(("ctx".to_string(), ctx_pct));
+                        }
+                        for qw in usage.quota_windows.iter().take(2) {
+                            meter_rows.push((qw.label.clone(), qw.used_percent));
+                        }
+
+                        let row_count = meter_rows.len();
+                        let (row_h, bar_w, bar_h, font_sz, row_gap) = match row_count {
+                            3 => (7.5_f32, 28.0_f32, 3.0_f32, 7.5_f32, 0.5_f32),
+                            2 => (9.5_f32, 30.0_f32, 3.5_f32, 8.5_f32, 1.5_f32),
+                            _ => (18.0_f32, 28.0_f32, 4.0_f32, 9.5_f32, 0.0_f32),
+                        };
+
+                        let render_meter_row = |label: String, pct: u8| {
+                            let clamped = pct.min(100) as f32;
+                            let fill_w = (bar_w * (clamped / 100.0))
+                                .max(if pct > 0 { 2.0 } else { 0.0 });
+                            let fill_col = if pct >= 90 {
+                                t.error
+                            } else if pct >= 70 {
+                                t.blocked
+                            } else {
+                                t.online
+                            };
+                            let pct_col = if pct >= 85 { t.blocked } else { t.text_dim };
+                            div()
+                                .h(px(row_h))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.5))
+                                .child(
+                                    div()
+                                        .w(px(if row_count >= 2 { 15.0 } else { 18.0 }))
+                                        .font_family(mono_font.clone())
+                                        .text_size(px(font_sz))
+                                        .line_height(px(row_h))
+                                        .text_color(rgb(t.text_faint))
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(bar_w))
+                                        .h(px(bar_h))
+                                        .rounded_full()
+                                        .bg(rgba(if t.dark { 0xFFFFFF18 } else { 0x00000014 }))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(px(fill_w))
+                                                .rounded_full()
+                                                .bg(rgb(fill_col)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(if row_count >= 2 { 20.0 } else { 24.0 }))
+                                        .flex()
+                                        .justify_end()
+                                        .font_family(mono_font.clone())
+                                        .text_size(px(font_sz))
+                                        .line_height(px(row_h))
+                                        .text_color(rgb(pct_col))
+                                        .child(format!("{pct}%")),
+                                )
+                        };
+
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("pane-term-usage-{bid}")))
+                                .flex_shrink_0()
+                                .px(px(5.5))
+                                .py(px(if row_count >= 3 { 1.0 } else { 2.0 }))
+                                .rounded(px(5.5))
+                                .bg(pill_bg)
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .cursor_pointer()
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .gap(px(row_gap))
+                                .tooltip(hover_tooltip(tip_title, Some(tip_sub), t))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trigger_terminal_usage_command(
+                                        hid_u.clone(),
+                                        sid_u.clone(),
+                                        wid_u.clone(),
+                                        bid_u.clone(),
+                                        agent_kind_hint,
+                                        cx,
+                                    );
+                                }))
+                                .when(!meter_rows.is_empty(), |pill| {
+                                    pill.children(
+                                        meter_rows
+                                            .into_iter()
+                                            .map(|(lbl, pct)| render_meter_row(lbl, pct)),
+                                    )
+                                })
+                                .when(row_count == 0, |pill| {
+                                    let fallback_txt = if usage.context_tokens > 0 {
+                                        format!(
+                                            "{} tok",
+                                            retty_core::agent_chat::format_compact_tokens(
+                                                usage.context_tokens
+                                            )
+                                        )
+                                    } else {
+                                        usage_cmd.to_string()
+                                    };
+                                    pill.h(px(21.0)).child(
+                                        div()
+                                            .font_family(mono_font.clone())
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(fallback_txt),
+                                    )
+                                }),
+                        )
+                    })
                     // Agent Chat / Terminal toggle button: shown ONLY when a supported agent is running
                     // in this pane or when the pane is already in Chat mode.
                     .when(has_agent || chat_on, |el| {
@@ -1143,15 +1344,15 @@ impl WorkspaceView {
                             div()
                                 .id(SharedString::from(format!("pane-chat-toggle-{bid}")))
                                 .flex_shrink_0()
+                                .w(px(22.0))
                                 .h(px(21.0))
-                                .px(px(6.5))
                                 .rounded(px(5.5))
                                 .bg(toggle_bg)
                                 .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
+                                .justify_center()
                                 .tooltip(hover_tooltip(
                                     if chat_on {
                                         lang.pick("Switch to Terminal", "切换为终端")
@@ -1166,21 +1367,10 @@ impl WorkspaceView {
                                     this.toggle_agent_chat(&hid_chat_btn, &bid_chat_btn, window, cx);
                                 }))
                                 .child(if chat_on {
-                                    icon_terminal(t.accent, 12.0).into_any_element()
+                                    icon_terminal(t.accent, 12.5).into_any_element()
                                 } else {
-                                    icon_chat(t.accent, 12.0).into_any_element()
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(t.accent))
-                                        .child(if chat_on {
-                                            lang.pick("Terminal", "终端")
-                                        } else {
-                                            lang.pick("Chat", "对话")
-                                        }),
-                                ),
+                                    icon_chat(t.accent, 12.5).into_any_element()
+                                }),
                         )
                     })
                     // Rex macOS top-right crisp geometric buttons: hidden when unfocused & not hovered

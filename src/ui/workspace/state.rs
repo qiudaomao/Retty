@@ -3057,6 +3057,163 @@ impl WorkspaceView {
         entity
     }
 
+    pub(super) fn clear_terminal_agent_usage(&mut self, host_id: &str, block_id: &str) {
+        let key = (host_id.to_string(), block_id.to_string());
+        self.terminal_agent_usage.remove(&key);
+        self.terminal_usage_last_poll.remove(&key);
+        self.terminal_usage_was_working.remove(&key);
+        self.terminal_usage_agy_retried.remove(&key);
+    }
+
+    pub(super) fn poll_terminal_agent_usage(
+        &mut self,
+        host_id: &str,
+        block_id: &str,
+        agent_kind: retty_core::agent_chat::AgentKind,
+        is_working: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<retty_core::agent_chat::AgentUsageSummary> {
+        let key = (host_id.to_string(), block_id.to_string());
+
+        // Seed immediately from an existing AgentChatPaneView snapshot if we haven't polled yet.
+        if !self.terminal_agent_usage.contains_key(&key) {
+            if let Some(chat_entity) = self.agent_chats.get(&key) {
+                if let Some(u) = chat_entity.read(cx).latest_usage() {
+                    self.terminal_agent_usage.insert(key.clone(), u);
+                }
+            }
+        }
+
+        let prev_working = self
+            .terminal_usage_was_working
+            .insert(key.clone(), is_working)
+            .unwrap_or(false);
+        let just_finished_turn = prev_working && !is_working;
+
+        let now = std::time::Instant::now();
+        let interval = if is_working {
+            Duration::from_millis(2200)
+        } else {
+            Duration::from_millis(5500)
+        };
+        let due = just_finished_turn
+            || self
+                .terminal_usage_last_poll
+                .get(&key)
+                .is_none_or(|t| now.duration_since(*t) >= interval);
+
+        if due && !self.terminal_usage_in_flight.contains(&key) {
+            self.terminal_usage_in_flight.insert(key.clone());
+            self.terminal_usage_last_poll.insert(key.clone(), now);
+            let rx = self.backend.agent_chat_fetch_snapshot(
+                self.agent_chat_cache.clone(),
+                host_id.to_string(),
+                block_id.to_string(),
+                None,
+                None,
+                Some(agent_kind),
+                false,
+            );
+            let key_done = key.clone();
+            cx.spawn(async move |this, cx| {
+                let res = rx.recv().await.ok().and_then(|r| r.ok());
+                let needs_agy_retry = this
+                    .update(cx, |view, cx| {
+                        view.terminal_usage_in_flight.remove(&key_done);
+                        let mut retry_agy = false;
+                        if let Some(snap) = res {
+                            if let Some(u) = snap.usage.filter(|u| !u.is_empty()) {
+                                if snap.agent == retty_core::agent_chat::AgentKind::Agy
+                                    && u.quota_windows.is_empty()
+                                    && view.terminal_usage_agy_retried.insert(key_done.clone())
+                                {
+                                    retry_agy = true;
+                                }
+                                let changed =
+                                    view.terminal_agent_usage.get(&key_done) != Some(&u);
+                                if changed {
+                                    view.terminal_agent_usage.insert(key_done.clone(), u);
+                                    cx.notify();
+                                }
+                            }
+                        }
+                        retry_agy
+                    })
+                    .unwrap_or(false);
+                if needs_agy_retry {
+                    // First agy snapshot spawns `agy usage --json` in the background; follow up
+                    // once after ~2.5s so the 5h/7d quota bars pop in automatically.
+                    cx.background_executor()
+                        .timer(Duration::from_millis(2500))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.terminal_usage_last_poll.remove(&key_done);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        } else if just_finished_turn {
+            // A poll was already in flight as the turn finished; trigger one clean follow-up once
+            // the transcript & agy quota probe settle.
+            let key_fu = key.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.terminal_usage_last_poll.remove(&key_fu);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+
+        self.terminal_agent_usage.get(&key).cloned()
+    }
+
+    pub(super) fn trigger_terminal_usage_command(
+        &mut self,
+        host_id: String,
+        session_id: String,
+        window_id: String,
+        block_id: String,
+        agent_kind: retty_core::agent_chat::AgentKind,
+        cx: &mut Context<Self>,
+    ) {
+        let cmd = match agent_kind {
+            retty_core::agent_chat::AgentKind::Codex => "/status",
+            _ => "/usage",
+        };
+        self.focus_pane(
+            host_id.clone(),
+            session_id.clone(),
+            window_id,
+            block_id.clone(),
+            cx,
+        );
+        self.backend.agent_chat_send_prompt(
+            host_id.clone(),
+            session_id,
+            block_id.clone(),
+            cmd.to_string(),
+        );
+        let key = (host_id, block_id);
+        self.terminal_usage_last_poll.remove(&key);
+        cx.spawn(async move |this, cx| {
+            for wait_ms in [1400u64, 2400u64] {
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait_ms))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.terminal_usage_last_poll.remove(&key);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn prompt_attach_files_for_pane(
         &mut self,
         host_id: String,

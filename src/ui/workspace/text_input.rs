@@ -29,6 +29,7 @@ pub(super) struct TextInputView {
     pub(super) on_cancel: Option<Box<dyn Fn(&mut Window, &mut gpui::App)>>,
     pub(super) on_tab: Option<Box<dyn Fn(bool, &mut Window, &mut gpui::App)>>,
     pub(super) on_paste: Option<Box<dyn Fn(&mut Window, &mut gpui::App) -> bool>>,
+    pub(super) on_arrow_up_down: Option<Box<dyn Fn(bool, &mut Window, &mut gpui::App) -> bool>>,
 }
 
 impl TextInputView {
@@ -67,6 +68,7 @@ impl TextInputView {
             on_cancel: None,
             on_tab: None,
             on_paste: None,
+            on_arrow_up_down: None,
         }
     }
 
@@ -605,6 +607,20 @@ impl Render for TextInputView {
                     "v" if primary_mod || ks.modifiers.control => {
                         cx.stop_propagation();
                         this.paste_from_clipboard(window, cx);
+                    }
+                    "up" => {
+                        if let Some(ref cb) = this.on_arrow_up_down {
+                            if cb(false, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        }
+                    }
+                    "down" => {
+                        if let Some(ref cb) = this.on_arrow_up_down {
+                            if cb(true, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        }
                     }
                     "left" => {
                         cx.stop_propagation();

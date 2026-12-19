@@ -144,6 +144,11 @@ pub struct WorkspaceView {
     agent_chats: HashMap<(String, String), Entity<AgentChatPaneView>>,
     agent_chat_panes: HashSet<(String, String)>,
     agent_chat_cache: Arc<retty_core::agent_chat::TranscriptTailCache>,
+    terminal_agent_usage: HashMap<(String, String), retty_core::agent_chat::AgentUsageSummary>,
+    terminal_usage_in_flight: HashSet<(String, String)>,
+    terminal_usage_last_poll: HashMap<(String, String), std::time::Instant>,
+    terminal_usage_was_working: HashMap<(String, String), bool>,
+    terminal_usage_agy_retried: HashSet<(String, String)>,
     tab_scroll_handle: ScrollHandle,
     /// When true, the next render focuses the active TerminalView's focus_handle (unless an overlay is open).
     pending_terminal_focus: bool,
@@ -532,6 +537,11 @@ impl WorkspaceView {
             agent_chats: HashMap::new(),
             agent_chat_panes,
             agent_chat_cache: Arc::new(retty_core::agent_chat::TranscriptTailCache::default()),
+            terminal_agent_usage: HashMap::new(),
+            terminal_usage_in_flight: HashSet::new(),
+            terminal_usage_last_poll: HashMap::new(),
+            terminal_usage_was_working: HashMap::new(),
+            terminal_usage_agy_retried: HashSet::new(),
             tab_scroll_handle: ScrollHandle::new(),
             pending_terminal_focus: true,
             was_overlay_open: false,
@@ -1443,6 +1453,25 @@ impl Render for WorkspaceView {
                 if this.is_sidebar_filter_focused(w, cx) {
                     let input = this.sidebar_filter_input.clone();
                     input.update(cx, |inp, cx| inp.paste_from_clipboard(w, cx));
+                    return;
+                }
+                // Route directly to whichever AgentChatPaneView (or its composer) currently holds
+                // focus, even if clicking the composer didn't update `focused_block_id` in splits.
+                let focused_chat = this.agent_chats.iter().find_map(|(k, chat)| {
+                    if !this.agent_chat_panes.contains(k) {
+                        return None;
+                    }
+                    let c = chat.read(cx);
+                    if c.composer.read(cx).focus_handle.is_focused(w)
+                        || c.chat_focus_handle.is_focused(w)
+                    {
+                        Some(chat.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(chat) = focused_chat {
+                    chat.update(cx, |v, cx| v.paste_into_composer(w, cx));
                     return;
                 }
                 if let (Some(hid), Some(bid)) = (this.selected_host_id.clone(), this.focused_block_id.clone()) {

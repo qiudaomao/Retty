@@ -3,8 +3,10 @@ use gpui::{
     ClipboardEntry, FontStyle, HighlightStyle, RenderImage, StyledText, UnderlineStyle,
 };
 use retty_core::agent_chat::{
-    format_duration, AgentConversationSnapshot, AgentImageRef, AgentKind, AgentSessionCandidate,
-    AgentTaskItem, AgentTaskStatus, AgentToolCall, AgentTurn, TimelineBlock, ToolCategory,
+    classify_slash_command, extract_vt_screen_lines, format_compact_tokens, format_duration,
+    slash_commands_for_agent, AgentConversationSnapshot, AgentImageRef, AgentKind,
+    AgentSessionCandidate, AgentTaskItem, AgentTaskStatus, AgentToolCall, AgentTurn,
+    QuotaWindow, SlashCommandKind, SlashCommandSpec, TimelineBlock, ToolCategory,
     TranscriptTailCache,
 };
 use retty_core::state::host::FileAttachment;
@@ -34,8 +36,20 @@ pub(super) enum AgentChatPaneEvent {
 struct PendingChatAttachment {
     id: u64,
     name: String,
+    is_image: bool,
+    byte_len: Option<usize>,
     attachment: FileAttachment,
     preview: Option<Arc<RenderImage>>,
+}
+
+fn format_byte_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", (bytes + 512) / 1024)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 #[derive(Clone)]
@@ -45,6 +59,13 @@ struct PendingUserPrompt {
     attachments: Vec<(String, Option<Arc<RenderImage>>)>,
     turn_count_before: usize,
     sent_at: Instant,
+}
+
+#[derive(Clone)]
+struct QueuedUserMessage {
+    id: u64,
+    text: String,
+    attachments: Vec<PendingChatAttachment>,
 }
 
 #[derive(Clone, Debug)]
@@ -110,11 +131,19 @@ pub(super) struct AgentChatPaneView {
     live_layouts: Rc<RefCell<HashMap<String, gpui::TextLayout>>>,
     session_menu_open: bool,
     tasks_expanded: Option<bool>,
+    inline_vt_open: bool,
+    inline_vt_cmd_label: Option<String>,
+    inline_vt_focus_handle: FocusHandle,
+    slash_selected_idx: usize,
+    slash_menu_dismissed: bool,
     inspected_group: Option<(String, Vec<AgentToolCall>, Option<u64>)>,
     expanded_turns: HashSet<String>,
     did_auto_expand_turn: Option<String>,
     pending_prompts: Vec<PendingUserPrompt>,
     next_pending_id: u64,
+    queued_messages: Vec<QueuedUserMessage>,
+    next_queued_id: u64,
+    queue_flush_scheduled: bool,
     pending_attachments: Vec<PendingChatAttachment>,
     next_attachment_id: u64,
     burst_until: Option<Instant>,
@@ -161,13 +190,45 @@ impl AgentChatPaneView {
             let weak_submit = weak_self.clone();
             input.on_submit = Some(Box::new(move |text, window, cx| {
                 let _ = weak_submit.update(cx, |this, cx| {
+                    // If the slash-command autocomplete menu is open for a partial command,
+                    // pressing Enter selects & runs (or inserts args-hint) the highlighted command.
+                    if this.try_accept_slash_selection(true, window, cx) {
+                        return;
+                    }
                     this.submit_prompt(text, window, cx);
                 });
+            }));
+            let weak_change = weak_self.clone();
+            input.on_change = Some(Box::new(move |_text, _window, cx| {
+                let _ = weak_change.update(cx, |this, cx| {
+                    this.slash_selected_idx = 0;
+                    this.slash_menu_dismissed = false;
+                    cx.notify();
+                });
+            }));
+            let weak_tab = weak_self.clone();
+            input.on_tab = Some(Box::new(move |_shift, window, cx| {
+                let _ = weak_tab.update(cx, |this, cx| {
+                    this.try_accept_slash_selection(false, window, cx);
+                });
+            }));
+            let weak_arrow = weak_self.clone();
+            input.on_arrow_up_down = Some(Box::new(move |is_down, _window, cx| {
+                weak_arrow
+                    .update(cx, |this, cx| this.move_slash_selection(is_down, cx))
+                    .unwrap_or(false)
             }));
             let weak_cancel = weak_self.clone();
             input.on_cancel = Some(Box::new(move |_window, cx| {
                 let _ = weak_cancel.update(cx, |this, cx| {
-                    if this.inspected_group.is_some() || this.session_menu_open {
+                    let has_slash = !this.filtered_slash_commands(cx).is_empty();
+                    if has_slash && !this.slash_menu_dismissed {
+                        this.slash_menu_dismissed = true;
+                        cx.notify();
+                    } else if this.inline_vt_open {
+                        this.inline_vt_open = false;
+                        cx.notify();
+                    } else if this.inspected_group.is_some() || this.session_menu_open {
                         this.inspected_group = None;
                         this.session_menu_open = false;
                         cx.notify();
@@ -197,7 +258,9 @@ impl AgentChatPaneView {
                         let in_burst = view
                             .burst_until
                             .is_some_and(|t| Instant::now() < t);
-                        if in_burst || view.status_state.as_deref() == Some("blocked") {
+                        if view.inline_vt_open {
+                            300
+                        } else if in_burst || view.status_state.as_deref() == Some("blocked") {
                             500
                         } else if view.status_state.as_deref() == Some("working") {
                             1200
@@ -253,11 +316,19 @@ impl AgentChatPaneView {
             live_layouts: Rc::new(RefCell::new(HashMap::new())),
             session_menu_open: false,
             tasks_expanded: None,
+            inline_vt_open: false,
+            inline_vt_cmd_label: None,
+            inline_vt_focus_handle: cx.focus_handle(),
+            slash_selected_idx: 0,
+            slash_menu_dismissed: false,
             inspected_group: None,
             expanded_turns: HashSet::new(),
             did_auto_expand_turn: None,
             pending_prompts: Vec::new(),
             next_pending_id: 1,
+            queued_messages: Vec::new(),
+            next_queued_id: 1,
+            queue_flush_scheduled: false,
             pending_attachments: Vec::new(),
             next_attachment_id: 1,
             burst_until: None,
@@ -286,6 +357,14 @@ impl AgentChatPaneView {
         } else {
             format!("Message {name}… (Enter to send)").into()
         }
+    }
+
+    pub(super) fn latest_usage(&self) -> Option<retty_core::agent_chat::AgentUsageSummary> {
+        self.snapshot
+            .as_ref()
+            .and_then(|s| s.usage.as_ref())
+            .filter(|u| !u.is_empty())
+            .cloned()
     }
 
     pub(super) fn sync_context(
@@ -330,6 +409,35 @@ impl AgentChatPaneView {
         if became_visible {
             self.trigger_refresh(false, self.snapshot.is_none(), cx);
         }
+        if !self.is_agent_busy() && !self.queued_messages.is_empty() && !self.queue_flush_scheduled
+        {
+            self.schedule_queue_flush(cx);
+        }
+    }
+
+    fn is_agent_busy(&self) -> bool {
+        matches!(self.status_state.as_deref(), Some("working") | Some("blocked"))
+    }
+
+    fn schedule_queue_flush(&mut self, cx: &mut Context<Self>) {
+        if self.queue_flush_scheduled || self.queued_messages.is_empty() {
+            return;
+        }
+        self.queue_flush_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.queue_flush_scheduled = false;
+                if view.is_agent_busy() || view.queued_messages.is_empty() {
+                    return;
+                }
+                let next = view.queued_messages.remove(0);
+                view.dispatch_prompt_now(next.text, next.attachments, cx);
+            });
+        })
+        .detach();
     }
 
     pub(super) fn trigger_refresh(
@@ -557,30 +665,32 @@ impl AgentChatPaneView {
     }
 
     pub(super) fn try_paste_attachments_from_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(item) = cx.read_from_clipboard() else {
-            return false;
-        };
-
-        // 1. Copied files (Finder Cmd+C / Explorer Ctrl+C)
-        let mut paths: Vec<PathBuf> = Vec::new();
-        for entry in &item.entries {
-            if let ClipboardEntry::ExternalPaths(ep) = entry {
-                paths.extend(ep.0.iter().cloned());
-            }
-        }
-        if !paths.is_empty() {
-            self.stage_local_paths(paths, cx);
-            return true;
-        }
-
-        // 2. In-memory clipboard images (screenshots, browser Copy Image, Preview, Snipping Tool)
-        for entry in &item.entries {
-            if let ClipboardEntry::Image(img) = entry {
-                if let Some((name, bytes)) = crate::ui::terminal_view::normalize_clipboard_image(img) {
-                    self.stage_clipboard_image(name, bytes, cx);
-                    return true;
+        if let Some(item) = cx.read_from_clipboard() {
+            // 1. Copied files (Finder Cmd+C / Explorer Ctrl+C)
+            let mut paths: Vec<PathBuf> = Vec::new();
+            for entry in &item.entries {
+                if let ClipboardEntry::ExternalPaths(ep) = entry {
+                    paths.extend(ep.0.iter().cloned());
                 }
             }
+            if !paths.is_empty() {
+                self.stage_local_paths(paths, cx);
+                return true;
+            }
+
+            // 2. In-memory clipboard images (screenshots, browser Copy Image, Preview, Snipping Tool).
+            //    Uses `read_clipboard_image` so macOS pasteboards carrying both PNG/TIFF and
+            //    plain-text metadata (Chrome/Safari/WeChat/Snipaste/CleanShot) are handled reliably.
+            if let Some((name, bytes)) = crate::ui::terminal_view::read_clipboard_image(&item) {
+                self.stage_clipboard_image(name, bytes, cx);
+                return true;
+            }
+            return false;
+        }
+
+        if let Some((name, bytes)) = crate::ui::terminal_view::read_macos_pasteboard_image() {
+            self.stage_clipboard_image(name, bytes, cx);
+            return true;
         }
         false
     }
@@ -599,10 +709,13 @@ impl AgentChatPaneView {
             let id = self.next_attachment_id;
             self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
             let is_img = retty_core::image_preview::is_image_extension(&name);
+            let byte_len = std::fs::metadata(&path).ok().map(|m| m.len() as usize);
             let path_for_thumb = path.clone();
             self.pending_attachments.push(PendingChatAttachment {
                 id,
                 name,
+                is_image: is_img,
+                byte_len,
                 attachment: FileAttachment::LocalPath(path),
                 preview: None,
             });
@@ -642,22 +755,16 @@ impl AgentChatPaneView {
     fn stage_clipboard_image(&mut self, name: String, bytes: Vec<u8>, cx: &mut Context<Self>) {
         let id = self.next_attachment_id;
         self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
+        let byte_len = Some(bytes.len());
         let bytes_for_thumb = bytes.clone();
         self.pending_attachments.push(PendingChatAttachment {
             id,
-            name,
-            attachment: FileAttachment::Bytes {
-                name: format!("clipboard-{id}.png"),
-                bytes,
-            },
+            name: name.clone(),
+            is_image: true,
+            byte_len,
+            attachment: FileAttachment::Bytes { name, bytes },
             preview: None,
         });
-        // Preserve original normalized filename on the attachment payload
-        if let Some(last) = self.pending_attachments.last_mut() {
-            if let FileAttachment::Bytes { name: ref mut n, .. } = last.attachment {
-                *n = last.name.clone();
-            }
-        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             let decoded = cx
@@ -688,12 +795,116 @@ impl AgentChatPaneView {
         cx.notify();
     }
 
+    fn filtered_slash_commands(&self, cx: &gpui::App) -> Vec<SlashCommandSpec> {
+        if self.slash_menu_dismissed {
+            return Vec::new();
+        }
+        let draft = self.composer.read(cx).text.as_str();
+        let trimmed = draft.trim_start();
+        if !trimmed.starts_with('/') || trimmed.contains('\n') || trimmed.contains(' ') {
+            return Vec::new();
+        }
+        let query = trimmed.to_ascii_lowercase();
+        let all = slash_commands_for_agent(self.active_agent_kind());
+        let mut prefix_matches = Vec::new();
+        let mut sub_matches = Vec::new();
+        for cmd in all {
+            let cl = cmd.command.to_ascii_lowercase();
+            if cl.starts_with(&query) {
+                prefix_matches.push(cmd);
+            } else if query.len() > 1
+                && (cl.contains(&query[1..])
+                    || cmd.description.to_ascii_lowercase().contains(&query[1..]))
+            {
+                sub_matches.push(cmd);
+            }
+        }
+        prefix_matches.extend(sub_matches);
+        prefix_matches.truncate(8);
+        prefix_matches
+    }
+
+    fn move_slash_selection(&mut self, is_down: bool, cx: &mut Context<Self>) -> bool {
+        let matches = self.filtered_slash_commands(cx);
+        if matches.is_empty() {
+            return false;
+        }
+        let len = matches.len();
+        if is_down {
+            self.slash_selected_idx = (self.slash_selected_idx + 1) % len;
+        } else {
+            self.slash_selected_idx = (self.slash_selected_idx + len - 1) % len;
+        }
+        cx.notify();
+        true
+    }
+
+    fn try_accept_slash_selection(
+        &mut self,
+        execute_if_no_args: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let matches = self.filtered_slash_commands(cx);
+        if matches.is_empty() {
+            return false;
+        }
+        let idx = self.slash_selected_idx.min(matches.len() - 1);
+        let picked = matches[idx].clone();
+        let current = self.composer.read(cx).text.trim().to_string();
+        if execute_if_no_args && (picked.args_hint.is_none() || current.eq_ignore_ascii_case(picked.command)) {
+            self.slash_menu_dismissed = true;
+            self.submit_prompt(picked.command.to_string(), window, cx);
+            return true;
+        }
+        let fill = if picked.args_hint.is_some() {
+            format!("{} ", picked.command)
+        } else {
+            picked.command.to_string()
+        };
+        let composer = self.composer.clone();
+        self.slash_menu_dismissed = true;
+        window.defer(cx, move |window, cx| {
+            composer.update(cx, |input, cx| {
+                input.set_text(fill, cx);
+                window.focus(&input.focus_handle, cx);
+            });
+        });
+        cx.notify();
+        true
+    }
+
+    fn run_slash_command_now(
+        &mut self,
+        cmd: &SlashCommandSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.slash_menu_dismissed = true;
+        if cmd.args_hint.is_some() && cmd.kind == SlashCommandKind::Prompt {
+            let fill = format!("{} ", cmd.command);
+            let composer = self.composer.clone();
+            window.defer(cx, move |window, cx| {
+                composer.update(cx, |input, cx| {
+                    input.set_text(fill, cx);
+                    window.focus(&input.focus_handle, cx);
+                });
+            });
+            cx.notify();
+        } else {
+            self.submit_prompt(cmd.command.to_string(), window, cx);
+        }
+    }
+
     fn submit_prompt(&mut self, raw_text: String, window: &mut Window, cx: &mut Context<Self>) {
         let trimmed = raw_text.trim().to_string();
         if trimmed.is_empty() && self.pending_attachments.is_empty() {
             return;
         }
         let staged = std::mem::take(&mut self.pending_attachments);
+        self.slash_menu_dismissed = false;
+        self.slash_selected_idx = 0;
+
         // Defer clearing `TextInputView` so invoking from `on_submit` (inside `TextInputView`'s
         // own `on_key_down` borrow) never causes a re-entrant entity update panic.
         let composer = self.composer.clone();
@@ -702,6 +913,90 @@ impl AgentChatPaneView {
                 input.set_text(String::new(), cx);
             });
         });
+
+        let slash_kind = if staged.is_empty() {
+            classify_slash_command(&trimmed)
+        } else {
+            None
+        };
+
+        // Interactive TUI commands (/model, /resume, /cost, /status, /context, /permissions, etc.):
+        // dispatch via raw keystrokes and open the inline interactive VT panel right inside Chat.
+        if slash_kind == Some(SlashCommandKind::Interactive) {
+            self.inline_vt_open = true;
+            self.inline_vt_cmd_label = Some(trimmed.clone());
+            self.burst_until = Some(Instant::now() + Duration::from_secs(15));
+            self.backend.agent_chat_send_prompt(
+                self.host_id.clone(),
+                self.session_id.clone(),
+                self.block_id.clone(),
+                trimmed,
+            );
+            let vt_focus = self.inline_vt_focus_handle.clone();
+            window.defer(cx, move |window, cx| {
+                window.focus(&vt_focus, cx);
+            });
+            cx.notify();
+            return;
+        }
+
+        // Session-reset commands (/clear, /new): dispatch and re-discover the fresh session.
+        if slash_kind == Some(SlashCommandKind::SessionReset) {
+            self.inline_vt_open = false;
+            self.inline_vt_cmd_label = None;
+            if let Some(ref p) = self.selected_session_path {
+                self.cache.reset_path(&self.host_id, p);
+            }
+            self.selected_session_id = None;
+            self.selected_session_path = None;
+            self.snapshot = None;
+            self.pending_prompts.clear();
+            self.burst_until = Some(Instant::now() + Duration::from_secs(10));
+            self.backend.agent_chat_send_prompt(
+                self.host_id.clone(),
+                self.session_id.clone(),
+                self.block_id.clone(),
+                trimmed,
+            );
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(750))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.trigger_refresh(true, true, cx);
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        // Queue normal prompts while the agent is busy (or behind existing queued items)
+        // so the user can edit, reorder/remove, or click "Send now" to steer immediately.
+        if slash_kind.is_none() && (self.is_agent_busy() || !self.queued_messages.is_empty()) {
+            let qid = self.next_queued_id;
+            self.next_queued_id = self.next_queued_id.wrapping_add(1);
+            self.queued_messages.push(QueuedUserMessage {
+                id: qid,
+                text: trimmed,
+                attachments: staged,
+            });
+            cx.notify();
+            return;
+        }
+
+        self.dispatch_prompt_now(trimmed, staged, cx);
+    }
+
+    fn dispatch_prompt_now(
+        &mut self,
+        trimmed: String,
+        staged: Vec<PendingChatAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        if trimmed.is_empty() && staged.is_empty() {
+            return;
+        }
         let pid = self.next_pending_id;
         self.next_pending_id = self.next_pending_id.wrapping_add(1);
         let turn_count_before = self.snapshot.as_ref().map(|s| s.turns.len()).unwrap_or(0);
@@ -736,6 +1031,47 @@ impl AgentChatPaneView {
                 file_attachments,
             );
         }
+        cx.notify();
+    }
+
+    fn edit_queued_message(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.queued_messages.iter().position(|q| q.id == id) else {
+            return;
+        };
+        let item = self.queued_messages.remove(pos);
+        if !item.attachments.is_empty() {
+            let mut merged = item.attachments;
+            merged.append(&mut self.pending_attachments);
+            self.pending_attachments = merged;
+        }
+        let current = self.composer.read(cx).text.trim().to_string();
+        let next_text = if current.is_empty() {
+            item.text
+        } else if item.text.is_empty() {
+            current
+        } else {
+            format!("{}\n{current}", item.text)
+        };
+        let composer = self.composer.clone();
+        window.defer(cx, move |window, cx| {
+            composer.update(cx, |input, cx| {
+                input.set_text(next_text, cx);
+                window.focus(&input.focus_handle, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    fn send_queued_message_now(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(pos) = self.queued_messages.iter().position(|q| q.id == id) else {
+            return;
+        };
+        let item = self.queued_messages.remove(pos);
+        self.dispatch_prompt_now(item.text, item.attachments, cx);
+    }
+
+    fn remove_queued_message(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.queued_messages.retain(|q| q.id != id);
         cx.notify();
     }
 
@@ -933,196 +1269,6 @@ impl AgentChatPaneView {
         self.render_selectable_styled(block_key, plain, highlights, cx)
     }
 
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = self.theme;
-        let lang = self.lang;
-        let kind = self.active_agent_kind();
-        let session_title = self
-            .snapshot
-            .as_ref()
-            .map(|s| s.title.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                if !self.pane_title.trim().is_empty() {
-                    Some(self.pane_title.clone())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| kind.display_name().to_string());
-
-        let status_pill: Option<(&'static str, u32)> = match self.status_state.as_deref() {
-            Some("working") => Some((lang.pick("Working", "运行中"), t.working)),
-            Some("blocked") => Some((lang.pick("Needs input", "等待确认"), t.blocked)),
-            Some("error") => Some((lang.pick("Error", "出错"), t.error)),
-            Some("done") => Some((lang.pick("Done", "已完成"), t.online)),
-            _ => None,
-        };
-
-        let hid = self.host_id.clone();
-        let bid = self.block_id.clone();
-
-        div()
-            .w_full()
-            .h(px(36.0))
-            .px(px(12.0))
-            .flex_shrink_0()
-            .bg(rgba(if t.dark { 0xFFFFFF06 } else { 0x00000004 }))
-            .border_b_1()
-            .border_color(rgb(t.border_subtle))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("chat-sess-btn-{bid}")))
-                            .max_w(px(320.0))
-                            .px(px(7.0))
-                            .py(px(3.5))
-                            .rounded(px(7.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.session_menu_open = !this.session_menu_open;
-                                if this.session_menu_open {
-                                    this.load_session_list(cx);
-                                }
-                                cx.notify();
-                            }))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(program_badge(kind.glyph_key(), &t))
-                            .child(
-                                div()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.text))
-                                    .child(session_title),
-                            )
-                            .child(icon_arrow_down(t.text_dim, 12.0)),
-                    )
-                    .when_some(status_pill, |el, (lbl, color)| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(99.0))
-                                .bg(rgba((color << 8) | if t.dark { 0x28 } else { 0x1E }))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.5))
-                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(color)))
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(color))
-                                        .child(lbl),
-                                ),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .when(self.copied_key.as_deref() == Some("__selection__"), |el| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(99.0))
-                                .bg(rgba((t.online << 8) | if t.dark { 0x26 } else { 0x1C }))
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(icon_check(t.online, 10.5))
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(t.online))
-                                        .child(lang.pick("Copied", "已复制")),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("chat-refresh-{bid}")))
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .tooltip(hover_tooltip(
-                                lang.pick("Refresh transcript", "刷新对话记录"),
-                                None,
-                                t,
-                            ))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_refresh(true, false, cx);
-                            }))
-                            .child(icon_refresh(
-                                if self.is_refreshing {
-                                    t.accent
-                                } else {
-                                    t.text_dim
-                                },
-                                13.0,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("chat-to-term-{bid}")))
-                            .px(px(8.0))
-                            .py(px(3.5))
-                            .rounded(px(6.0))
-                            .bg(rgba(if t.dark { 0xFFFFFF10 } else { 0x0000000A }))
-                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |_this, _, _, cx| {
-                                cx.emit(AgentChatPaneEvent::SwitchToTerminal {
-                                    host_id: hid.clone(),
-                                    block_id: bid.clone(),
-                                });
-                            }))
-                            .child(icon_terminal(t.text_dim, 12.5))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(t.text))
-                                    .child(lang.pick("Terminal", "终端")),
-                            ),
-                    ),
-            )
-    }
-
     fn render_blocked_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.status_state.as_deref() != Some("blocked") {
             return None;
@@ -1281,32 +1427,98 @@ impl AgentChatPaneView {
 
         let mut col = div().w_full().flex().flex_col().gap(px(10.0));
 
-        // 1. User prompt bubble (right-aligned pill)
-        if !turn.user_text.trim().is_empty() {
-            col = col.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_end()
-                    .child(
-                        div()
-                            .max_w(px(560.0))
-                            .px(px(13.0))
-                            .py(px(8.5))
-                            .rounded(px(14.0))
-                            .bg(rgba((t.accent << 8) | if t.dark { 0x2E } else { 0x1D }))
-                            .border_1()
-                            .border_color(rgba((t.accent << 8) | if t.dark { 0x4A } else { 0x36 }))
-                            .text_size(px(13.0))
-                            .line_height(px(19.0))
-                            .text_color(rgb(t.text))
-                            .child(self.render_selectable_plain(
-                                format!("usr-{turn_id}"),
-                                turn.user_text.clone(),
-                                cx,
-                            )),
-                    ),
-            );
+        // 1. User prompt bubble (right-aligned pill, including attached user images)
+        let has_user_text = !turn.user_text.trim().is_empty();
+        let has_user_images = !turn.user_images.is_empty();
+        if has_user_text || has_user_images {
+            let hid_u = self.host_id.clone();
+            let bid_u = self.block_id.clone();
+            let cwd_u = cwd.clone();
+            let mut bubble = div()
+                .max_w(px(560.0))
+                .px(px(13.0))
+                .py(px(8.5))
+                .rounded(px(14.0))
+                .bg(rgba((t.accent << 8) | if t.dark { 0x2E } else { 0x1D }))
+                .border_1()
+                .border_color(rgba((t.accent << 8) | if t.dark { 0x4A } else { 0x36 }))
+                .flex()
+                .flex_col()
+                .gap(px(7.0));
+
+            if has_user_images {
+                bubble = bubble.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(turn.user_images.iter().enumerate().map(|(i, img_ref)| {
+                            let path = img_ref.path.clone();
+                            let caption = if !img_ref.filename.is_empty() {
+                                img_ref.filename.clone()
+                            } else {
+                                retty_core::image_preview::display_filename(&path)
+                            };
+                            let decoded = self.thumb_cache.get(&path).cloned();
+                            let hid_c = hid_u.clone();
+                            let bid_c = bid_u.clone();
+                            let cwd_c = cwd_u.clone();
+                            let path_c = path.clone();
+
+                            div()
+                                .id(SharedString::from(format!("usr-img-{turn_id}-{i}")))
+                                .w(px(72.0))
+                                .h(px(72.0))
+                                .flex_shrink_0()
+                                .rounded(px(8.0))
+                                .overflow_hidden()
+                                .bg(rgb(t.sidebar_bg))
+                                .border_1()
+                                .border_color(rgb(t.border))
+                                .cursor_pointer()
+                                .hover(move |s| s.border_color(rgb(t.accent)))
+                                .tooltip(hover_tooltip(caption, None, t))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(AgentChatPaneEvent::OpenImagePreview {
+                                        host_id: hid_c.clone(),
+                                        block_id: bid_c.clone(),
+                                        path: path_c.clone(),
+                                        cwd: cwd_c.clone(),
+                                    });
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if let Some(render_img) = decoded {
+                                    gpui::img(render_img)
+                                        .w(px(72.0))
+                                        .h(px(72.0))
+                                        .object_fit(gpui::ObjectFit::Cover)
+                                        .into_any_element()
+                                } else {
+                                    icon_image(t.text_faint, 20.0).into_any_element()
+                                })
+                        })),
+                );
+            }
+
+            if has_user_text {
+                bubble = bubble.child(
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(19.0))
+                        .text_color(rgb(t.text))
+                        .child(self.render_selectable_plain(
+                            format!("usr-{turn_id}"),
+                            turn.user_text.clone(),
+                            cx,
+                        )),
+                );
+            }
+
+            col = col.child(div().w_full().flex().justify_end().child(bubble));
         }
 
         // 2. Collapsible Sheprd-style Turn Work Summary Header
@@ -1526,8 +1738,8 @@ impl AgentChatPaneView {
             col = col.child(rail_col);
         }
 
-        // 4. Turn-level Image Carousel (when collapsed or user images attached)
-        let mut turn_images: Vec<AgentImageRef> = turn.user_images.clone();
+        // 4. Turn-level Image Carousel (timeline images when collapsed)
+        let mut turn_images: Vec<AgentImageRef> = Vec::new();
         if !expanded {
             for b in &turn.timeline {
                 if let TimelineBlock::StepGroup { images, .. } = b {
@@ -2104,6 +2316,9 @@ impl AgentChatPaneView {
             .iter()
             .find(|item| item.status == AgentTaskStatus::InProgress);
         let all_done = done_count == total;
+        if all_done && !self.pending_prompts.is_empty() {
+            return None;
+        }
         let expanded = self.tasks_expanded.unwrap_or(active_item.is_some());
         let badge_col = if all_done {
             t.online
@@ -2213,13 +2428,72 @@ impl AgentChatPaneView {
         let show_stop = is_working && !has_payload;
         let hid = self.host_id.clone();
         let bid = self.block_id.clone();
+        let upload_status = self
+            .backend
+            .terminal_state(&self.host_id, &self.block_id)
+            .and_then(|st| st.upload_status());
+        let att_count = self.pending_attachments.len();
+        let img_count = self
+            .pending_attachments
+            .iter()
+            .filter(|a| a.is_image)
+            .count();
 
         div()
             .w_full()
             .flex_shrink_0()
             .px(px(12.0))
             .pt(px(6.0))
-            .pb(px(10.0))
+            .pb(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .when_some(upload_status, |el, msg| {
+                let is_err = msg.to_ascii_lowercase().contains("fail")
+                    || msg.to_ascii_lowercase().contains("error");
+                let is_done = msg.to_ascii_lowercase().starts_with("attached")
+                    || msg.to_ascii_lowercase().starts_with("uploaded");
+                let badge_col = if is_err {
+                    t.error
+                } else if is_done {
+                    t.online
+                } else {
+                    t.accent
+                };
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(rgba((badge_col << 8) | if t.dark { 0x22 } else { 0x16 }))
+                        .border_1()
+                        .border_color(rgba((badge_col << 8) | 0x48))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(if is_done {
+                            icon_check(badge_col, 11.5).into_any_element()
+                        } else {
+                            div()
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .rounded_full()
+                                .bg(rgb(badge_col))
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(badge_col))
+                                .child(msg),
+                        ),
+                )
+            })
             .child(
                 div()
                     .w_full()
@@ -2233,108 +2507,237 @@ impl AgentChatPaneView {
                     .flex_col()
                     .gap(px(6.0))
                     .when(!self.pending_attachments.is_empty(), |card| {
+                        let summary_lbl = if matches!(lang, Lang::Zh) {
+                            if img_count == att_count {
+                                format!("已附加 {att_count} 张图片 · 发送时自动上传")
+                            } else {
+                                format!("已附加 {att_count} 个附件 · 发送时自动上传")
+                            }
+                        } else if img_count == att_count {
+                            format!(
+                                "{att_count} {} attached · uploads on send",
+                                if att_count == 1 { "image" } else { "images" }
+                            )
+                        } else {
+                            format!(
+                                "{att_count} {} attached · uploads on send",
+                                if att_count == 1 { "file" } else { "files" }
+                            )
+                        };
                         card.child(
                             div()
                                 .w_full()
                                 .px(px(2.0))
-                                .pt(px(3.0))
+                                .pt(px(2.0))
                                 .flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .children(self.pending_attachments.iter().map(|att| {
-                                    let att_id = att.id;
-                                    if let Some(ref thumb) = att.preview {
-                                        div()
-                                            .id(SharedString::from(format!("chat-att-{att_id}")))
-                                            .relative()
-                                            .w(px(54.0))
-                                            .h(px(54.0))
-                                            .rounded(px(8.0))
-                                            .overflow_hidden()
-                                            .border_1()
-                                            .border_color(rgb(t.border))
-                                            .bg(rgb(t.pane_bg))
-                                            .tooltip(hover_tooltip(att.name.clone(), None, t))
-                                            .child(
-                                                gpui::img(thumb.clone())
-                                                    .size_full()
-                                                    .object_fit(gpui::ObjectFit::Cover),
-                                            )
-                                            .child(
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(t.online)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(t.text_dim))
+                                                        .child(summary_lbl),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "chat-att-clear-{}",
+                                                    self.block_id
+                                                )))
+                                                .px(px(5.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(t.text_faint))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.pending_attachments.clear();
+                                                    cx.notify();
+                                                }))
+                                                .child(lang.pick("Clear", "清空")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .children(self.pending_attachments.iter().map(|att| {
+                                            let att_id = att.id;
+                                            let size_lbl = att.byte_len.map(format_byte_size);
+                                            if att.is_image {
                                                 div()
                                                     .id(SharedString::from(format!(
-                                                        "chat-att-rm-{att_id}"
+                                                        "chat-att-{att_id}"
                                                     )))
-                                                    .absolute()
-                                                    .top(px(2.0))
-                                                    .right(px(2.0))
-                                                    .w(px(16.0))
-                                                    .h(px(16.0))
-                                                    .rounded_full()
-                                                    .bg(rgba(0x000000B8))
-                                                    .hover(|s| s.bg(rgb(t.error)))
-                                                    .cursor_pointer()
+                                                    .relative()
+                                                    .w(px(60.0))
+                                                    .h(px(60.0))
+                                                    .rounded(px(8.0))
+                                                    .overflow_hidden()
+                                                    .border_1()
+                                                    .border_color(rgb(t.border))
+                                                    .bg(rgb(t.pane_bg))
+                                                    .tooltip(hover_tooltip(
+                                                        att.name.clone(),
+                                                        size_lbl.clone(),
+                                                        t,
+                                                    ))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation();
+                                                    .child(if let Some(ref thumb) = att.preview {
+                                                        gpui::img(thumb.clone())
+                                                            .size_full()
+                                                            .object_fit(gpui::ObjectFit::Cover)
+                                                            .into_any_element()
+                                                    } else {
+                                                        icon_image(t.text_dim, 20.0)
+                                                            .into_any_element()
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.remove_pending_attachment(att_id, cx);
-                                                    }))
-                                                    .child(icon_close(0xFFFFFF, 9.0)),
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .id(SharedString::from(format!("chat-att-{att_id}")))
-                                            .max_w(px(190.0))
-                                            .px(px(8.0))
-                                            .py(px(4.5))
-                                            .rounded(px(8.0))
-                                            .bg(rgb(t.pane_bg))
-                                            .border_1()
-                                            .border_color(rgb(t.border_subtle))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(icon_paperclip(t.text_dim, 11.5))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .truncate()
-                                                    .text_size(px(11.0))
-                                                    .text_color(rgb(t.text))
-                                                    .child(att.name.clone()),
-                                            )
-                                            .child(
+                                                    .when_some(size_lbl, |el, sz| {
+                                                        el.child(
+                                                            div()
+                                                                .absolute()
+                                                                .bottom(px(2.0))
+                                                                .left(px(2.0))
+                                                                .px(px(4.0))
+                                                                .py(px(0.5))
+                                                                .rounded(px(4.0))
+                                                                .bg(rgba(0x000000B0))
+                                                                .text_size(px(8.5))
+                                                                .text_color(rgb(0xFFFFFF))
+                                                                .child(sz),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "chat-att-rm-{att_id}"
+                                                            )))
+                                                            .absolute()
+                                                            .top(px(2.0))
+                                                            .right(px(2.0))
+                                                            .w(px(16.0))
+                                                            .h(px(16.0))
+                                                            .rounded_full()
+                                                            .bg(rgba(0x000000B8))
+                                                            .hover(|s| s.bg(rgb(t.error)))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.remove_pending_attachment(
+                                                                        att_id, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(icon_close(0xFFFFFF, 9.0)),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
                                                 div()
                                                     .id(SharedString::from(format!(
-                                                        "chat-att-rm-{att_id}"
+                                                        "chat-att-{att_id}"
                                                     )))
-                                                    .w(px(16.0))
-                                                    .h(px(16.0))
-                                                    .flex_shrink_0()
-                                                    .rounded_full()
-                                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                                    .cursor_pointer()
+                                                    .max_w(px(210.0))
+                                                    .px(px(8.0))
+                                                    .py(px(4.5))
+                                                    .rounded(px(8.0))
+                                                    .bg(rgb(t.pane_bg))
+                                                    .border_1()
+                                                    .border_color(rgb(t.border_subtle))
                                                     .flex()
                                                     .items_center()
-                                                    .justify_center()
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation();
+                                                    .gap(px(5.0))
+                                                    .child(icon_paperclip(t.text_dim, 11.5))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .truncate()
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(t.text))
+                                                            .child(att.name.clone()),
+                                                    )
+                                                    .when_some(size_lbl, |el, sz| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(px(9.5))
+                                                                .text_color(rgb(t.text_faint))
+                                                                .child(sz),
+                                                        )
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.remove_pending_attachment(att_id, cx);
-                                                    }))
-                                                    .child(icon_close(t.text_dim, 9.5)),
-                                            )
-                                            .into_any_element()
-                                    }
-                                })),
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "chat-att-rm-{att_id}"
+                                                            )))
+                                                            .w(px(16.0))
+                                                            .h(px(16.0))
+                                                            .flex_shrink_0()
+                                                            .rounded_full()
+                                                            .hover(move |s| {
+                                                                s.bg(rgb(t.sidebar_hover))
+                                                            })
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.remove_pending_attachment(
+                                                                        att_id, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(icon_close(t.text_dim, 9.5)),
+                                                    )
+                                                    .into_any_element()
+                                            }
+                                        })),
+                                ),
                         )
                     })
                     .child(
@@ -2374,6 +2777,44 @@ impl AgentChatPaneView {
                                     .justify_center()
                                     .child(icon_paperclip(t.text_dim, 14.5)),
                             )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("chat-inline-vt-toggle-{}", self.block_id)))
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(8.0))
+                                    .when(self.inline_vt_open, |el| {
+                                        el.bg(rgba((t.accent << 8) | if t.dark { 0x30 } else { 0x22 }))
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .tooltip(hover_tooltip(
+                                        lang.pick(
+                                            "Toggle inline interactive VT (/model, /status, /cost)",
+                                            "展开/收起内嵌终端（交互 /命令）",
+                                        ),
+                                        None,
+                                        t,
+                                    ))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.inline_vt_open = !this.inline_vt_open;
+                                        if this.inline_vt_open {
+                                            window.focus(&this.inline_vt_focus_handle, cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon_terminal(
+                                        if self.inline_vt_open { t.accent } else { t.text_dim },
+                                        13.5,
+                                    )),
+                            )
                             .child(div().flex_1().min_w(px(0.0)).child(self.composer.clone()))
                             .child(
                                 div()
@@ -2393,6 +2834,11 @@ impl AgentChatPaneView {
                                     .tooltip(hover_tooltip(
                                         if show_stop {
                                             lang.pick("Stop agent (Ctrl+C)", "停止 Agent (Ctrl+C)")
+                                        } else if self.is_agent_busy() || !self.queued_messages.is_empty() {
+                                            lang.pick(
+                                                "Queue follow-up message",
+                                                "加入待发送队列（空闲时自动发送）",
+                                            )
                                         } else {
                                             lang.pick("Send prompt", "发送消息")
                                         },
@@ -2429,6 +2875,975 @@ impl AgentChatPaneView {
                             ),
                     ),
             )
+            .child(self.render_footer_strip(cx))
+    }
+
+    fn render_slash_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let matches = self.filtered_slash_commands(cx);
+        if matches.is_empty() {
+            return None;
+        }
+        let t = self.theme;
+        let lang = self.lang;
+        let selected = self.slash_selected_idx.min(matches.len() - 1);
+
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .pb(px(2.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("chat-slash-menu-{}", self.block_id)))
+                        .w_full()
+                        .max_h(px(236.0))
+                        .overflow_y_scroll()
+                        .p(px(5.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(t.sidebar_bg))
+                        .border_1()
+                        .border_color(rgb(t.border))
+                        .shadow_md()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.text_faint))
+                                        .child(lang.pick("Slash Commands", "斜杠命令")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(t.text_faint))
+                                        .child("↑↓ · Tab · ⏎ · Esc"),
+                                ),
+                        )
+                        .children(matches.into_iter().enumerate().map(|(i, cmd)| {
+                            let is_sel = i == selected;
+                            let cmd_click = cmd.clone();
+                            div()
+                                .id(SharedString::from(format!(
+                                    "slash-item-{}-{i}",
+                                    self.block_id
+                                )))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(6.5))
+                                .cursor_pointer()
+                                .when(is_sel, |el| {
+                                    el.bg(rgba((t.accent << 8) | if t.dark { 0x2C } else { 0x1E }))
+                                })
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.run_slash_command_now(&cmd_click, window, cx);
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w(px(0.0))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(self.font_family.clone())
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(if is_sel { t.accent } else { t.text }))
+                                                .child(cmd.command),
+                                        )
+                                        .when_some(cmd.args_hint, |el, hint| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(self.font_family.clone())
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(t.text_faint))
+                                                    .child(hint),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(t.text_dim))
+                                                .child(cmd.description),
+                                        ),
+                                )
+                                .when(cmd.kind == SlashCommandKind::Interactive, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgba(if t.dark { 0xFFFFFF10 } else { 0x0000000A }))
+                                            .font_family(self.font_family.clone())
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(t.text_dim))
+                                            .child("VT"),
+                                    )
+                                })
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_inline_vt_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.inline_vt_open {
+            return None;
+        }
+        let t = self.theme;
+        let lang = self.lang;
+        let hid = self.host_id.clone();
+        let bid = self.block_id.clone();
+
+        // Read directly from the live in-memory libghostty-vt frame for 0ms interactive updates,
+        // falling back to snapshot.vt_screen_lines if terminal_state is temporarily absent.
+        let lines: Vec<String> = self
+            .backend
+            .terminal_state(&self.host_id, &self.block_id)
+            .map(|st| extract_vt_screen_lines(&st.snapshot_frame().plain_text(), 22))
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                self.snapshot
+                    .as_ref()
+                    .map(|s| s.vt_screen_lines.clone())
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or_default();
+
+        let title_label = self
+            .inline_vt_cmd_label
+            .clone()
+            .unwrap_or_else(|| lang.pick("Inline Terminal", "内嵌终端").to_string());
+        let vt_bg = rgb(if t.dark { 0x0B0E14 } else { 0x151921 });
+        let vt_fg = rgb(0xDCE4F0);
+
+        let key_btn = |id_suffix: &str,
+                       label: &'static str,
+                       seq: &'static str,
+                       primary: bool| {
+            div()
+                .id(SharedString::from(format!(
+                    "ivt-k-{id_suffix}-{}",
+                    self.block_id
+                )))
+                .px(px(7.5))
+                .py(px(3.0))
+                .rounded(px(5.5))
+                .bg(if primary {
+                    rgb(t.accent).into()
+                } else {
+                    rgba(if t.dark { 0xFFFFFF10 } else { 0x0000000C })
+                })
+                .hover(move |s| {
+                    s.bg(if primary {
+                        rgb(t.accent)
+                    } else {
+                        rgb(t.sidebar_hover)
+                    })
+                })
+                .cursor_pointer()
+                .font_family(self.font_family.clone())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if primary { 0xFFFFFF } else { t.text }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.inline_vt_focus_handle, cx);
+                    this.send_quick_input(seq, cx);
+                }))
+                .child(label)
+        };
+
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .pt(px(4.0))
+                .pb(px(2.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("chat-inline-vt-{}", self.block_id)))
+                        .track_focus(&self.inline_vt_focus_handle)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.focus(&this.inline_vt_focus_handle, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                            let ks = &ev.keystroke;
+                            if ks.modifiers.control && ks.key.eq_ignore_ascii_case("c") {
+                                this.send_quick_input("\x03", cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                            let seq: Option<String> = match ks.key.to_ascii_lowercase().as_str() {
+                                "up" => Some("\x1b[A".to_string()),
+                                "down" => Some("\x1b[B".to_string()),
+                                "right" => Some("\x1b[C".to_string()),
+                                "left" => Some("\x1b[D".to_string()),
+                                "enter" | "return" => Some("\r".to_string()),
+                                "tab" => Some(if ks.modifiers.shift { "\x1b[Z" } else { "\t" }.to_string()),
+                                "escape" => Some("\x1b".to_string()),
+                                "backspace" => Some("\x7f".to_string()),
+                                "space" => Some(" ".to_string()),
+                                _ => ks
+                                    .key_char
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty() && !ks.modifiers.platform && !ks.modifiers.control)
+                                    .map(String::from),
+                            };
+                            if let Some(s) = seq {
+                                this.backend.send(HostCommand::WriteBlock {
+                                    host_id: this.host_id.clone(),
+                                    session_id: this.session_id.clone(),
+                                    block_id: this.block_id.clone(),
+                                    text: s,
+                                });
+                                this.burst_until = Some(Instant::now() + Duration::from_secs(10));
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .w_full()
+                        .rounded(px(10.0))
+                        .bg(rgb(t.sidebar_bg))
+                        .border_1()
+                        .border_color(rgba((t.accent << 8) | if t.dark { 0x66 } else { 0x48 }))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            // Header
+                            div()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(5.5))
+                                .border_b_1()
+                                .border_color(rgb(t.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w(px(0.0))
+                                        .child(
+                                            div()
+                                                .w(px(6.5))
+                                                .h(px(6.5))
+                                                .rounded_full()
+                                                .bg(rgb(t.online)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(self.font_family.clone())
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(t.text))
+                                                .child(title_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(t.text_faint))
+                                                .child(lang.pick(
+                                                    "Click to focus · ↑↓ ⏎ Esc",
+                                                    "点击聚焦 · ↑↓ ⏎ Esc",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "ivt-open-full-{}",
+                                                    self.block_id
+                                                )))
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(t.text_dim))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(AgentChatPaneEvent::SwitchToTerminal {
+                                                        host_id: hid.clone(),
+                                                        block_id: bid.clone(),
+                                                    });
+                                                }))
+                                                .child(lang.pick("Full Terminal", "完整终端")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "ivt-close-{}",
+                                                    self.block_id
+                                                )))
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .rounded(px(5.0))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.inline_vt_open = false;
+                                                    this.inline_vt_cmd_label = None;
+                                                    cx.notify();
+                                                }))
+                                                .child(icon_close(t.text_dim, 11.0)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            // Live monospace VT screen viewport
+                            div()
+                                .id(SharedString::from(format!(
+                                    "ivt-scroll-{}",
+                                    self.block_id
+                                )))
+                                .w_full()
+                                .max_h(px(210.0))
+                                .overflow_y_scroll()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .bg(vt_bg)
+                                .font_family(self.font_family.clone())
+                                .text_size(px(11.0))
+                                .line_height(px(15.5))
+                                .text_color(vt_fg)
+                                .child(if lines.is_empty() {
+                                    lang.pick("Waiting for terminal output…", "等待终端输出…")
+                                        .to_string()
+                                } else {
+                                    lines.join("\n")
+                                }),
+                        )
+                        .child(
+                            // Touch/click control bar
+                            div()
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .border_t_1()
+                                .border_color(rgb(t.border_subtle))
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(4.5))
+                                .child(key_btn("up", "↑", "\x1b[A", false))
+                                .child(key_btn("down", "↓", "\x1b[B", false))
+                                .child(key_btn("left", "←", "\x1b[D", false))
+                                .child(key_btn("right", "→", "\x1b[C", false))
+                                .child(key_btn("tab", "Tab", "\t", false))
+                                .child(key_btn("space", "Space", " ", false))
+                                .child(key_btn("enter", "⏎", "\r", true))
+                                .child(key_btn("esc", "Esc", "\x1b", false))
+                                .child(key_btn("ctrlc", "Ctrl+C", "\x03", false)),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_footer_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+        let usage = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.usage.as_ref())
+            .filter(|u| !u.is_empty());
+        let t = self.theme;
+        let lang = self.lang;
+        let kind = self.active_agent_kind();
+        let bid = self.block_id.clone();
+
+        let short_model = usage
+            .and_then(|u| u.model.as_deref())
+            .map(format_short_model_name);
+        let usage_cmd = match kind {
+            AgentKind::Codex => "/status",
+            _ => "/usage",
+        };
+        let status_dot: Option<u32> = match self.status_state.as_deref() {
+            Some("working") => Some(t.working),
+            Some("blocked") => Some(t.blocked),
+            Some("error") => Some(t.error),
+            _ => None,
+        };
+        let session_label = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.title.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| lang.pick("Sessions", "会话列表").to_string());
+
+        let meter_bar = |pct: u8, width: f32| {
+            let clamped = pct.min(100) as f32;
+            let fill_w = (width * (clamped / 100.0)).max(if pct > 0 { 2.0 } else { 0.0 });
+            let fill_col = if pct >= 90 {
+                t.error
+            } else if pct >= 70 {
+                t.blocked
+            } else {
+                t.online
+            };
+            div()
+                .w(px(width))
+                .h(px(4.5))
+                .rounded_full()
+                .bg(rgba(if t.dark { 0xFFFFFF18 } else { 0x00000014 }))
+                .overflow_hidden()
+                .child(div().h_full().w(px(fill_w)).rounded_full().bg(rgb(fill_col)))
+        };
+
+        div()
+            .w_full()
+            .pt(px(2.0))
+            .px(px(2.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                // Left: compact session switcher + refresh + optional copied badge
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-sess-btn-{bid}")))
+                            .max_w(px(210.0))
+                            .px(px(5.0))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .tooltip(hover_tooltip(
+                                lang.pick("Switch agent session", "切换 Agent 会话"),
+                                None,
+                                t,
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.session_menu_open = !this.session_menu_open;
+                                if this.session_menu_open {
+                                    this.load_session_list(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.5))
+                            .when_some(status_dot, |el, col| {
+                                el.child(
+                                    div()
+                                        .w(px(5.5))
+                                        .h(px(5.5))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(col)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(t.text_dim))
+                                    .child(session_label),
+                            )
+                            .child(icon_arrow_down(t.text_faint, 10.0)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-refresh-{bid}")))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex_shrink_0()
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(hover_tooltip(
+                                lang.pick("Refresh transcript", "刷新对话记录"),
+                                None,
+                                t,
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_refresh(true, false, cx);
+                            }))
+                            .child(icon_refresh(
+                                if self.is_refreshing {
+                                    t.accent
+                                } else {
+                                    t.text_faint
+                                },
+                                11.0,
+                            )),
+                    )
+                    .when(self.copied_key.as_deref() == Some("__selection__"), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.5))
+                                .py(px(1.0))
+                                .rounded(px(99.0))
+                                .bg(rgba((t.online << 8) | if t.dark { 0x26 } else { 0x1C }))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(icon_check(t.online, 9.5))
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.online))
+                                        .child(lang.pick("Copied", "已复制")),
+                                ),
+                        )
+                    }),
+            )
+            .when_some(usage, |row, usage| {
+                row.child(
+                    // Right: plan badge + short model + context progress bar + subscription quota mini-bars + cost
+                    div()
+                        .id(SharedString::from(format!("chat-usage-bar-{bid}")))
+                        .flex_shrink_0()
+                        .px(px(4.0))
+                        .py(px(1.5))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                        .tooltip(hover_tooltip(
+                            lang.pick(
+                                "Click to inspect account usage / limits in inline VT",
+                                "点击在内嵌终端查看账号用量 / 配额",
+                            ),
+                            Some(usage_cmd.to_string()),
+                            t,
+                        ))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.submit_prompt(usage_cmd.to_string(), window, cx);
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .when_some(usage.plan_label.clone(), |el, plan| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(4.5))
+                                    .py(px(0.5))
+                                    .rounded(px(4.0))
+                                    .bg(rgba((t.accent << 8) | if t.dark { 0x2A } else { 0x1C }))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.accent))
+                                    .child(plan),
+                            )
+                        })
+                        .when_some(short_model, |el, m| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(t.text_dim))
+                                    .child(m),
+                            )
+                        })
+                        .when_some(usage.context_percent, |el, ctx_pct| {
+                            let ctx_text = if usage.context_tokens > 0 {
+                                format!(
+                                    "ctx {ctx_pct}% ({})",
+                                    format_compact_tokens(usage.context_tokens)
+                                )
+                            } else {
+                                format!("ctx {ctx_pct}%")
+                            };
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(meter_bar(ctx_pct, 34.0))
+                                    .child(
+                                        div()
+                                            .font_family(self.font_family.clone())
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(ctx_text),
+                                    ),
+                            )
+                        })
+                        .when(
+                            usage.context_percent.is_none() && usage.context_tokens > 0,
+                            |el| {
+                                el.child(
+                                    div()
+                                        .font_family(self.font_family.clone())
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(t.text_dim))
+                                        .child(format!(
+                                            "{} tok",
+                                            format_compact_tokens(usage.context_tokens)
+                                        )),
+                                )
+                            },
+                        )
+                        .children(usage.quota_windows.iter().take(2).map(|qw: &QuotaWindow| {
+                            let label_txt = if let Some(ref rh) = qw.reset_hint {
+                                format!("{} {}% ({rh})", qw.label, qw.used_percent)
+                            } else {
+                                format!("{} {}%", qw.label, qw.used_percent)
+                            };
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(meter_bar(qw.used_percent, 28.0))
+                                .child(
+                                    div()
+                                        .font_family(self.font_family.clone())
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(if qw.used_percent >= 85 {
+                                            t.blocked
+                                        } else {
+                                            t.text_dim
+                                        }))
+                                        .child(label_txt),
+                                )
+                        }))
+                        .when(usage.quota_windows.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px(px(4.5))
+                                    .py(px(0.5))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(if t.dark { 0xFFFFFF0E } else { 0x0000000A }))
+                                    .font_family(self.font_family.clone())
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(t.text_faint))
+                                    .child(usage_cmd),
+                            )
+                        })
+                        .when_some(
+                            usage
+                                .cost_label
+                                .as_ref()
+                                .filter(|c| c.as_str() != "$0.00")
+                                .cloned(),
+                            |el, cost| {
+                                el.child(
+                                    div()
+                                        .font_family(self.font_family.clone())
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(t.text_faint))
+                                        .child(cost),
+                                )
+                            },
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_queued_messages_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.queued_messages.is_empty() {
+            return None;
+        }
+        let t = self.theme;
+        let lang = self.lang;
+        let count = self.queued_messages.len();
+        let header_lbl = if matches!(lang, Lang::Zh) {
+            format!("待发送队列 ({count})")
+        } else {
+            format!("Queued ({count})")
+        };
+
+        Some(
+            div()
+                .mx(px(12.0))
+                .mt(px(4.0))
+                .flex_shrink_0()
+                .rounded(px(10.0))
+                .bg(rgb(t.sidebar_bg))
+                .border_1()
+                .border_color(rgba((t.accent << 8) | if t.dark { 0x44 } else { 0x32 }))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .bg(rgba((t.accent << 8) | if t.dark { 0x16 } else { 0x0E }))
+                        .border_b_1()
+                        .border_color(rgb(t.border_subtle))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(rgb(t.accent)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.text))
+                                        .child(header_lbl),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(t.text_faint))
+                                .child(lang.pick(
+                                    "Auto-sends when idle",
+                                    "空闲时自动发送",
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("queued-list-{}", self.block_id)))
+                        .w_full()
+                        .max_h(px(104.0))
+                        .overflow_y_scroll()
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.5))
+                        .children(self.queued_messages.iter().enumerate().map(|(idx, q)| {
+                            let qid = q.id;
+                            let first_thumb = q
+                                .attachments
+                                .iter()
+                                .find_map(|a| a.preview.clone());
+                            let att_count = q.attachments.len();
+                            let preview_text = if !q.text.is_empty() {
+                                q.text.clone()
+                            } else if matches!(lang, Lang::Zh) {
+                                format!("[{att_count} 个附件]")
+                            } else {
+                                format!("[{att_count} {}]", if att_count == 1 { "attachment" } else { "attachments" })
+                            };
+
+                            div()
+                                .id(SharedString::from(format!("queued-row-{qid}")))
+                                .w_full()
+                                .px(px(7.0))
+                                .py(px(5.0))
+                                .rounded(px(7.0))
+                                .bg(rgba(if t.dark { 0xFFFFFF07 } else { 0x00000005 }))
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    div()
+                                        .w(px(16.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.text_faint))
+                                        .child(format!("{}.", idx + 1)),
+                                )
+                                .when_some(first_thumb, |el, thumb| {
+                                    el.child(
+                                        div()
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(5.0))
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(rgb(t.border_subtle))
+                                            .child(
+                                                gpui::img(thumb)
+                                                    .size_full()
+                                                    .object_fit(gpui::ObjectFit::Cover),
+                                            ),
+                                    )
+                                })
+                                .when(att_count > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(4.5))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgba(if t.dark { 0xFFFFFF10 } else { 0x0000000A }))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.5))
+                                            .child(icon_paperclip(t.text_dim, 9.5))
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(format!("{att_count}")),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(t.text))
+                                        .child(preview_text),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("queued-edit-{qid}")))
+                                                .w(px(22.0))
+                                                .h(px(22.0))
+                                                .rounded(px(5.5))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                .tooltip(hover_tooltip(
+                                                    lang.pick("Edit in composer", "编辑消息"),
+                                                    None,
+                                                    t,
+                                                ))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.edit_queued_message(qid, window, cx);
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon_edit(t.text_dim, 11.5)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("queued-send-{qid}")))
+                                                .px(px(6.5))
+                                                .h(px(22.0))
+                                                .rounded(px(5.5))
+                                                .bg(rgba((t.accent << 8) | if t.dark { 0x30 } else { 0x20 }))
+                                                .hover(move |s| s.bg(rgb(t.accent)))
+                                                .cursor_pointer()
+                                                .tooltip(hover_tooltip(
+                                                    lang.pick(
+                                                        "Send immediately (steer now)",
+                                                        "立即发送",
+                                                    ),
+                                                    None,
+                                                    t,
+                                                ))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.send_queued_message_now(qid, cx);
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .child(icon_send_up(t.accent, 11.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(t.accent))
+                                                        .child(lang.pick("Send", "发送")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("queued-rm-{qid}")))
+                                                .w(px(20.0))
+                                                .h(px(20.0))
+                                                .rounded(px(5.5))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                .tooltip(hover_tooltip(
+                                                    lang.pick("Remove from queue", "移除"),
+                                                    None,
+                                                    t,
+                                                ))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_queued_message(qid, cx);
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon_close(t.text_faint, 10.0)),
+                                        ),
+                                )
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_session_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2459,7 +3874,7 @@ impl AgentChatPaneView {
                     div()
                         .id(SharedString::from(format!("sess-dd-panel-{}", self.block_id)))
                         .absolute()
-                        .top(px(40.0))
+                        .bottom(px(46.0))
                         .left(px(12.0))
                         .w(px(340.0))
                         .max_h(px(320.0))
@@ -3078,6 +4493,17 @@ impl Render for AgentChatPaneView {
                                                 .child(pending.text.clone()),
                                         )
                                     })
+                                    .when(pending.text.is_empty() && !pending.attachments.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(t.text_dim))
+                                                .child(lang.pick(
+                                                    "Uploading & sending…",
+                                                    "正在上传并发送…",
+                                                )),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .w(px(6.0))
@@ -3215,7 +4641,6 @@ impl Render for AgentChatPaneView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(self.render_top_bar(cx))
             .when_some(self.render_blocked_banner(cx), |el, banner| el.child(banner))
             .child(
                 div()
@@ -3268,7 +4693,10 @@ impl Render for AgentChatPaneView {
                         )
                     }),
             )
+            .when_some(self.render_inline_vt_panel(cx), |el, vt| el.child(vt))
             .when_some(self.render_tasks_card(cx), |el, card| el.child(card))
+            .when_some(self.render_queued_messages_card(cx), |el, q| el.child(q))
+            .when_some(self.render_slash_menu(cx), |el, menu| el.child(menu))
             .child(self.render_composer(cx))
             .when_some(self.render_session_dropdown(cx), |el, dd| el.child(dd))
             .when_some(self.render_step_inspector(cx), |el, insp| el.child(insp))
@@ -3281,6 +4709,38 @@ impl Render for AgentChatPaneView {
 
 fn normalize_prompt(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn format_short_model_name(raw: &str) -> String {
+    let t = raw.trim();
+    let low = t.to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("claude-") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if parts.len() >= 3 && parts[1].chars().all(|c| c.is_ascii_digit()) {
+            let fam = match parts[0] {
+                "opus" => "Opus",
+                "sonnet" => "Sonnet",
+                "haiku" => "Haiku",
+                other => other,
+            };
+            return format!("{fam} {}.{}", parts[1], parts[2]);
+        }
+    }
+    if low.starts_with("gemini-") {
+        let pretty: Vec<String> = t
+            .split('-')
+            .take(3)
+            .map(|p| {
+                let mut ch = p.chars();
+                match ch.next() {
+                    Some(c) => format!("{}{}", c.to_ascii_uppercase(), ch.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect();
+        return pretty.join(" ");
+    }
+    t.chars().take(24).collect()
 }
 
 fn format_work_summary(turn: &AgentTurn, lang: Lang) -> String {

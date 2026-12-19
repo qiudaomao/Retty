@@ -209,6 +209,81 @@ pub struct AgentTaskItem {
     pub status: AgentTaskStatus,
 }
 
+/// A subscription rate-limit / quota window (e.g. Claude Pro/Max `5h` / `7d`, Codex Plus/Pro `5h` / `Weekly`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    pub label: String,
+    /// Percentage used in `0..=100`.
+    pub used_percent: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_hint: Option<String>,
+}
+
+/// Compact context, token, and subscription account quota summary rendered in the bottom Chat bar.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUsageSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Subscription plan badge when detected (e.g. `"Max"`, `"Pro"`, `"Plus"`, `"Team"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_label: Option<String>,
+    /// Latest turn context size (input + cache_read + cache_creation tokens).
+    #[serde(default)]
+    pub context_tokens: u64,
+    /// Context window capacity in tokens (e.g. 200_000 or 1_000_000) when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// Percentage of context window currently used (`0..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_percent: Option<u8>,
+    /// Cumulative input + cache tokens across the loaded transcript.
+    #[serde(default)]
+    pub total_input_tokens: u64,
+    /// Cumulative output tokens across the loaded transcript.
+    #[serde(default)]
+    pub total_output_tokens: u64,
+    /// Optional formatted cost string (e.g. `"$1.24"`) when reported by the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_label: Option<String>,
+    /// Subscription rate-limit / quota windows (e.g. `5h`, `7d`).
+    #[serde(default)]
+    pub quota_windows: Vec<QuotaWindow>,
+}
+
+impl AgentUsageSummary {
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none()
+            && self.plan_label.is_none()
+            && self.context_tokens == 0
+            && self.context_percent.is_none()
+            && self.total_input_tokens == 0
+            && self.total_output_tokens == 0
+            && self.cost_label.is_none()
+            && self.quota_windows.is_empty()
+    }
+}
+
+/// Behavior category for agent `/commands` dispatched from Chat mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlashCommandKind {
+    /// Prompt-style command that runs as a conversation turn (e.g. `/plan`, `/review`, `/goal`).
+    Prompt,
+    /// Interactive TUI picker or terminal-only status output (e.g. `/model`, `/resume`, `/cost`, `/status`).
+    Interactive,
+    /// Resets/starts a new transcript session (e.g. `/clear`, `/new`).
+    SessionReset,
+}
+
+/// Autocomplete metadata for a built-in agent `/command`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommandSpec {
+    pub command: &'static str,
+    pub description: &'static str,
+    pub kind: SlashCommandKind,
+    pub args_hint: Option<&'static str>,
+}
+
 /// Full normalized conversation snapshot consumed by iOS, Android, and Desktop UIs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConversationSnapshot {
@@ -233,6 +308,13 @@ pub struct AgentConversationSnapshot {
     /// Latest live task / checklist / plan items reported by the agent.
     #[serde(default)]
     pub tasks: Vec<AgentTaskItem>,
+    /// Compact context, token, and subscription account quota summary for the bottom Chat bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AgentUsageSummary>,
+    /// Preserved live VT screen lines (bottom rows, right-trimmed) for the inline interactive VT
+    /// panel when driving `/model`, `/resume`, `/cost`, `/status`, `/permissions`, etc.
+    #[serde(default)]
+    pub vt_screen_lines: Vec<String>,
 }
 
 /// Capability flags exposed to the UI so both TranscriptPty and future ACP drivers

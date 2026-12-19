@@ -2,7 +2,7 @@
 //! (`local://`, `herdr-core` `machine.exec`, and `ssh://` via `russh` / OpenSSH).
 
 use crate::agent_chat::model::{
-    AgentConversationSnapshot, AgentKind, AgentSessionCandidate,
+    AgentConversationSnapshot, AgentKind, AgentSessionCandidate, AgentUsageSummary, QuotaWindow,
 };
 use crate::agent_chat::parser::parse_transcript;
 use crate::state::host::Backend;
@@ -11,22 +11,43 @@ use base64::Engine as _;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const MAX_LOCAL_INITIAL_BYTES: usize = 12_000_000;
 const MAX_INITIAL_BYTES: usize = 4_000_000;
 const MAX_CHUNK_BYTES: usize = 4_000_000;
 const MAX_CACHED_BUFFER_BYTES: usize = 16_000_000;
+const QUOTA_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const AGY_USAGE_PROBE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
-/// In-memory incremental tail cache keyed by `(host_id, session_path)`.
+/// In-memory incremental tail cache keyed by `(host_id, session_path)`, plus a sticky
+/// per-`(host_id, AgentKind)` cache of scraped subscription quota windows (`5h`, `7d`) so
+/// values captured from `/usage`, `/status`, or `agy usage --json` remain visible in the bar.
 #[derive(Default)]
 pub struct TranscriptTailCache {
     entries: Mutex<HashMap<(String, String), CachedTranscript>>,
+    quotas: Mutex<HashMap<(String, AgentKind), CachedQuota>>,
+    agy_probe_state: Mutex<HashMap<String, AgyProbeState>>,
+}
+
+#[derive(Clone)]
+struct AgyProbeState {
+    last_probed_at: Instant,
+    last_activity_sig: String,
 }
 
 #[derive(Clone, Default)]
 struct CachedTranscript {
     byte_offset: u64,
     buffer: String,
+}
+
+#[derive(Clone)]
+struct CachedQuota {
+    plan_label: Option<String>,
+    quota_windows: Vec<QuotaWindow>,
+    cost_label: Option<String>,
+    updated_at: Instant,
 }
 
 impl TranscriptTailCache {
@@ -38,12 +59,236 @@ impl TranscriptTailCache {
         if let Ok(mut guard) = self.entries.lock() {
             guard.retain(|(h, _), _| h != host_id);
         }
+        if let Ok(mut guard) = self.quotas.lock() {
+            guard.retain(|(h, _), _| h != host_id);
+        }
+        if let Ok(mut guard) = self.agy_probe_state.lock() {
+            guard.remove(host_id);
+        }
     }
 
     pub fn reset_path(&self, host_id: &str, session_path: &str) {
         if let Ok(mut guard) = self.entries.lock() {
             guard.remove(&(host_id.to_string(), session_path.to_string()));
         }
+    }
+
+    /// Store freshly probed quota windows (e.g. from background `agy usage --json`).
+    pub fn store_quota(
+        &self,
+        host_id: &str,
+        agent: AgentKind,
+        plan_label: Option<String>,
+        quota_windows: Vec<QuotaWindow>,
+    ) {
+        if agent == AgentKind::Unknown || quota_windows.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.quotas.lock() {
+            let key = (host_id.to_string(), agent);
+            let existing_cost = guard.get(&key).and_then(|c| c.cost_label.clone());
+            let existing_plan = guard.get(&key).and_then(|c| c.plan_label.clone());
+            guard.insert(
+                key,
+                CachedQuota {
+                    plan_label: plan_label.or(existing_plan),
+                    quota_windows,
+                    cost_label: existing_cost,
+                    updated_at: Instant::now(),
+                },
+            );
+        }
+    }
+
+    fn claim_agy_probe_slot(&self, host_id: &str, activity_sig: &str, is_working: bool) -> bool {
+        let Ok(mut guard) = self.agy_probe_state.lock() else {
+            return false;
+        };
+        if let Some(prev) = guard.get(host_id) {
+            // Turn-driven + 5-minute cooldown:
+            // - Never re-poll while idle with no new turn completed.
+            // - Never re-poll mid-turn; wait until the turn settles.
+            // - Always enforce at least 5 minutes between calls per host.
+            if is_working
+                || prev.last_activity_sig == activity_sig
+                || prev.last_probed_at.elapsed() < AGY_USAGE_PROBE_COOLDOWN
+            {
+                return false;
+            }
+        }
+        guard.insert(
+            host_id.to_string(),
+            AgyProbeState {
+                last_probed_at: Instant::now(),
+                last_activity_sig: activity_sig.to_string(),
+            },
+        );
+        true
+    }
+
+    /// Persist freshly scraped `5h` / `7d` quota windows (and plan badge) for `(host_id, agent)`,
+    /// or backfill them from the cache when the `/usage` TUI screen is no longer open.
+    pub fn merge_and_cache_quota(
+        &self,
+        host_id: &str,
+        agent: AgentKind,
+        usage: &mut Option<AgentUsageSummary>,
+    ) {
+        if agent == AgentKind::Unknown {
+            return;
+        }
+        let key = (host_id.to_string(), agent);
+        let Ok(mut guard) = self.quotas.lock() else {
+            return;
+        };
+
+        let has_fresh_quota = usage
+            .as_ref()
+            .is_some_and(|u| !u.quota_windows.is_empty());
+
+        if has_fresh_quota {
+            if let Some(u) = usage.as_ref() {
+                guard.insert(
+                    key,
+                    CachedQuota {
+                        plan_label: u.plan_label.clone(),
+                        quota_windows: u.quota_windows.clone(),
+                        cost_label: u.cost_label.clone(),
+                        updated_at: Instant::now(),
+                    },
+                );
+            }
+            return;
+        }
+
+        if let Some(cached) = guard.get(&key) {
+            if cached.updated_at.elapsed() <= QUOTA_CACHE_TTL && !cached.quota_windows.is_empty() {
+                let target = usage.get_or_insert_with(AgentUsageSummary::default);
+                if target.plan_label.is_none() {
+                    target.plan_label = cached.plan_label.clone();
+                }
+                if target.cost_label.is_none() {
+                    target.cost_label = cached.cost_label.clone();
+                }
+                for qw in &cached.quota_windows {
+                    if !target.quota_windows.iter().any(|w| w.label == qw.label) {
+                        target.quota_windows.push(qw.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Non-blocking, turn-driven background probe of `agy usage --json`:
+/// - Runs once when an Antigravity chat pane first loads on a host.
+/// - Afterward, only re-probes once a turn completes AND at least 5 minutes have elapsed.
+/// - Zero background calls while idle.
+pub fn spawn_agy_usage_probe_if_needed(
+    backend: &Arc<Backend>,
+    cache: &Arc<TranscriptTailCache>,
+    host_id: &str,
+    active_model: Option<&str>,
+    activity_sig: &str,
+    is_working: bool,
+) {
+    if !cache.claim_agy_probe_slot(host_id, activity_sig, is_working) {
+        return;
+    }
+    let backend = backend.clone();
+    let cache = cache.clone();
+    let host_id = host_id.to_string();
+    let model_owned = active_model.map(String::from);
+
+    tokio::spawn(async move {
+        let json_opt: Option<String> = {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            if backend.is_local_host(&host_id) {
+                run_local_agy_usage_json().await
+            } else if backend.rex_fs_anchor(&host_id).is_some_and(|(_, _, _, direct)| direct) {
+                None
+            } else {
+                let script = r#"PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH" agy usage --json 2>/dev/null"#;
+                match backend.exec_host_shell(&host_id, script, &[], 8, 128 * 1024).await {
+                    Ok((0, stdout)) if !stdout.is_empty() => {
+                        let s = String::from_utf8_lossy(&stdout).into_owned();
+                        if s.trim().is_empty() { None } else { Some(s) }
+                    }
+                    _ => None,
+                }
+            }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                if backend.rex_fs_anchor(&host_id).is_some_and(|(_, _, _, direct)| direct) {
+                    None
+                } else {
+                    let script = r#"PATH="$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH" agy usage --json 2>/dev/null"#;
+                    match backend.exec_host_shell(&host_id, script, &[], 8, 128 * 1024).await {
+                        Ok((0, stdout)) if !stdout.is_empty() => {
+                            let s = String::from_utf8_lossy(&stdout).into_owned();
+                            if s.trim().is_empty() { None } else { Some(s) }
+                        }
+                        _ => None,
+                    }
+                }
+            }
+        };
+
+        if let Some(json) = json_opt {
+            if let Some(windows) =
+                crate::agent_chat::parse_agy_usage_json(&json, model_owned.as_deref())
+            {
+                cache.store_quota(&host_id, AgentKind::Agy, None, windows);
+            }
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn run_local_agy_usage_json() -> Option<String> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        #[cfg(target_os = "windows")]
+        {
+            candidates.push(home.join(".local").join("bin").join("agy.exe"));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            candidates.push(home.join(".local").join("bin").join("agy"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(std::path::PathBuf::from("/opt/homebrew/bin/agy"));
+        candidates.push(std::path::PathBuf::from("/usr/local/bin/agy"));
+    }
+    let bin = candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from("agy"));
+
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["usage", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(8), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).into_owned();
+    if s.trim().is_empty() {
+        None
+    } else {
+        Some(s)
     }
 }
 
@@ -392,21 +637,46 @@ pub async fn fetch_transcript_snapshot(
             .map_err(|_| anyhow!("Transcript cache lock poisoned"))?;
         let entry = guard.entry(key).or_default();
         if reset || prev_offset == 0 {
-            entry.buffer = chunk_text;
-        } else if !chunk_text.is_empty() {
-            if !entry.buffer.is_empty() && !entry.buffer.ends_with('\n') {
-                entry.buffer.push('\n');
+            if reset || file_bytes >= entry.byte_offset {
+                entry.buffer = chunk_text;
+                entry.byte_offset = file_bytes;
             }
-            entry.buffer.push_str(&chunk_text);
-            // Keep memory bounded on ultra-long sessions by trimming oldest lines cleanly
-            if entry.buffer.len() > MAX_CACHED_BUFFER_BYTES {
-                let trim_at = entry.buffer.len() - MAX_CACHED_BUFFER_BYTES;
-                if let Some(nl) = entry.buffer[trim_at..].find('\n') {
-                    entry.buffer.drain(..trim_at + nl + 1);
+        } else if entry.byte_offset == prev_offset {
+            if !chunk_text.is_empty() {
+                if !entry.buffer.is_empty() && !entry.buffer.ends_with('\n') {
+                    entry.buffer.push('\n');
+                }
+                entry.buffer.push_str(&chunk_text);
+                // Keep memory bounded on ultra-long sessions by trimming oldest lines cleanly
+                if entry.buffer.len() > MAX_CACHED_BUFFER_BYTES {
+                    let trim_at = entry.buffer.len() - MAX_CACHED_BUFFER_BYTES;
+                    if let Some(nl) = entry.buffer[trim_at..].find('\n') {
+                        entry.buffer.drain(..trim_at + nl + 1);
+                    }
                 }
             }
+            entry.byte_offset = file_bytes;
+        } else if file_bytes > entry.byte_offset && prev_offset < entry.byte_offset && !chunk_text.is_empty() {
+            // A concurrent tail already appended up to `entry.byte_offset`; only append the
+            // strictly newer bytes beyond `entry.byte_offset` so lines are never duplicated.
+            let overlap = (entry.byte_offset - prev_offset) as usize;
+            if overlap < chunk_text.len() && chunk_text.is_char_boundary(overlap) {
+                let tail_slice = &chunk_text[overlap..];
+                if !tail_slice.is_empty() {
+                    if !entry.buffer.is_empty() && !entry.buffer.ends_with('\n') {
+                        entry.buffer.push('\n');
+                    }
+                    entry.buffer.push_str(tail_slice);
+                    if entry.buffer.len() > MAX_CACHED_BUFFER_BYTES {
+                        let trim_at = entry.buffer.len() - MAX_CACHED_BUFFER_BYTES;
+                        if let Some(nl) = entry.buffer[trim_at..].find('\n') {
+                            entry.buffer.drain(..trim_at + nl + 1);
+                        }
+                    }
+                }
+                entry.byte_offset = file_bytes;
+            }
         }
-        entry.byte_offset = file_bytes;
         entry.buffer.clone()
     };
 
@@ -689,6 +959,7 @@ if not hint or hint == "agy":
         os.path.join(home, ".gemini", "antigravity"),
     ]
     meta_by_id = {}
+    subagent_ids = set()
     for root in agy_roots:
         db = os.path.join(root, "conversation_summaries.db")
         if not os.path.isfile(db):
@@ -698,11 +969,12 @@ if not hint or hint == "agy":
             cur = con.cursor()
             rows = cur.execute(
                 "SELECT conversation_id, title, workspace_uris, parent_conversation_id "
-                "FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 80"
+                "FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 200"
             ).fetchall()
             con.close()
             for cid, t, uris_raw, parent in rows:
                 if parent:
+                    subagent_ids.add(cid)
                     continue
                 ws_list = []
                 if isinstance(uris_raw, str) and uris_raw.strip().startswith("["):
@@ -718,7 +990,7 @@ if not hint or hint == "agy":
     for root in agy_roots:
         afiles.extend(glob.glob(os.path.join(root, "brain", "*", ".system_generated", "logs", "transcript.jsonl")))
     afiles.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
-    for f in afiles[:40]:
+    for f in afiles[:60]:
         if f in seen_paths:
             continue
         try:
@@ -727,6 +999,8 @@ if not hint or hint == "agy":
                 continue
             brain_dir = os.path.dirname(os.path.dirname(os.path.dirname(f)))
             cid = os.path.basename(brain_dir)
+            if cid in subagent_ids:
+                continue
             title, ws_list = meta_by_id.get(cid, ("", []))
             fcwd = ""
             best_rank = 0
@@ -739,6 +1013,20 @@ if not hint or hint == "agy":
                     best_rank = r
                     fcwd = nu
             if not title:
+                is_subagent_file = False
+                with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                    for i, line in enumerate(fh):
+                        if i > 20:
+                            break
+                        try:
+                            o = json.loads(line)
+                        except Exception:
+                            continue
+                        if i == 0 and o.get("type") == "SYSTEM_MESSAGE":
+                            is_subagent_file = True
+                            break
+                if is_subagent_file:
+                    continue
                 with open(f, "r", encoding="utf-8", errors="replace") as fh:
                     for i, line in enumerate(fh):
                         if i > 20:
@@ -1185,7 +1473,28 @@ pub(crate) fn discover_local_sessions_in_home(
     }
 
     // 3. Antigravity CLI (`agy`): <home>/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl
-    let agy_root = home.join(".gemini").join("antigravity-cli").join("brain");
+    let agy_cli_dir = home.join(".gemini").join("antigravity-cli");
+    let mut agy_history_cwd: HashMap<String, String> = HashMap::new();
+    let hist_path = agy_cli_dir.join("history.jsonl");
+    if hist_path.is_file() {
+        let hist_tail = read_tail_decoded_text(&hist_path, 96 * 1024);
+        for line in hist_tail.lines().rev() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                continue;
+            };
+            if let (Some(cid), Some(ws)) = (
+                v.get("conversationId").and_then(|x| x.as_str()),
+                v.get("workspace").and_then(|x| x.as_str()),
+            ) {
+                if !cid.is_empty() && !ws.is_empty() {
+                    agy_history_cwd
+                        .entry(cid.to_string())
+                        .or_insert_with(|| ws.to_string());
+                }
+            }
+        }
+    }
+    let agy_root = agy_cli_dir.join("brain");
     if let Ok(conv_dirs) = std::fs::read_dir(&agy_root) {
         let mut files: Vec<(u64, u64, String, std::path::PathBuf)> = Vec::new();
         for ent in conv_dirs.flatten() {
@@ -1202,10 +1511,18 @@ pub(crate) fn discover_local_sessions_in_home(
             }
         }
         files.sort_by(|a, b| b.0.cmp(&a.0));
-        for (mod_ms, bytes, conv_id, p) in files.into_iter().take(40) {
+        for (mod_ms, bytes, conv_id, p) in files.into_iter().take(60) {
             let mut title = String::new();
-            let mut cand_cwd: Option<String> = None;
+            let mut cand_cwd: Option<String> = agy_history_cwd.get(&conv_id).cloned();
             let head_lines = read_head_lines(&p, 65_536);
+            // Skip internal subagent transcripts (their first line is SYSTEM_MESSAGE, not USER_INPUT)
+            if let Some(first_line) = head_lines.first() {
+                if let Ok(v0) = serde_json::from_str::<serde_json::Value>(first_line.trim()) {
+                    if v0.get("type").and_then(|x| x.as_str()) == Some("SYSTEM_MESSAGE") {
+                        continue;
+                    }
+                }
+            }
             for line in &head_lines {
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
                     continue;
@@ -2051,8 +2368,53 @@ async fn discover_rex_ws_sessions(
         }
     }
 
-    // 3. Antigravity CLI (`agy`): ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl
+    // 3. Antigravity CLI (`agy`): read ~/.gemini/antigravity-cli/history.jsonl tail FIRST so we
+    //    always discover the newest real user conversations (never truncated by alphabetical UUID
+    //    listing of `brain/`, and never polluted by internal subagent transcripts).
     if want_agy {
+        let mut ordered_cids: Vec<(String, Option<String>, u64)> = Vec::new();
+        let mut seen_cids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        if let Ok((_, _, hist_bytes)) = fs
+            .download_file(
+                host_id,
+                base_url,
+                session_id,
+                block_id,
+                "~/.gemini/antigravity-cli/history.jsonl",
+                96 * 1024,
+                true,
+                None,
+            )
+            .await
+        {
+            for line in String::from_utf8_lossy(&hist_bytes).lines().rev() {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                    continue;
+                };
+                let Some(cid) = v
+                    .get("conversationId")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if seen_cids.insert(cid.to_string()) {
+                    let ws = v
+                        .get("workspace")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let ts = v.get("timestamp").and_then(|x| x.as_u64()).unwrap_or(0);
+                    ordered_cids.push((cid.to_string(), ws, ts));
+                    if ordered_cids.len() >= 25 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut base_brain = "~/.gemini/antigravity-cli/brain".to_string();
         if let Ok(brain_res) = fs
             .list_dir(
                 host_id,
@@ -2066,51 +2428,127 @@ async fn discover_rex_ws_sessions(
             .await
         {
             if brain_res.status == "ok" {
-                let base_brain = if brain_res.path.is_empty() {
-                    "~/.gemini/antigravity-cli/brain".to_string()
-                } else {
-                    brain_res.path
-                };
-                for ent in brain_res
-                    .entries
-                    .into_iter()
-                    .filter(|e| !e.file && !e.name.starts_with('.'))
-                    .take(20)
-                {
-                    let conv_dir = join_rex_path(&base_brain, &ent.name);
-                    let sys_dir = join_rex_path(&conv_dir, ".system_generated");
-                    let logs_dir = join_rex_path(&sys_dir, "logs");
-                    let tpath = join_rex_path(&logs_dir, "transcript.jsonl");
-                    let Ok((size, truncated, tail_bytes)) = fs
-                        .download_file(
-                            host_id,
-                            base_url,
-                            session_id,
-                            block_id,
-                            &tpath,
-                            96 * 1024,
-                            true,
-                            None,
-                        )
-                        .await
-                    else {
-                        continue;
-                    };
-                    if size == 0 {
-                        continue;
+                if !brain_res.path.is_empty() {
+                    base_brain = brain_res.path;
+                }
+                if ordered_cids.len() < 12 {
+                    for ent in brain_res
+                        .entries
+                        .into_iter()
+                        .filter(|e| !e.file && !e.name.starts_with('.'))
+                    {
+                        if seen_cids.insert(ent.name.clone()) {
+                            ordered_cids.push((ent.name, None, 0));
+                            if ordered_cids.len() >= 20 {
+                                break;
+                            }
+                        }
                     }
-                    let text = String::from_utf8_lossy(&tail_bytes);
-                    let mut title = String::new();
-                    let mut cand_cwd: Option<String> = None;
-                    let mut mod_ms = 0u64;
-                    let mut decoded_parts = Vec::new();
-                    for line in text.lines() {
+                }
+            }
+        }
+
+        for (cid, hist_ws, hist_ts) in ordered_cids {
+            let conv_dir = join_rex_path(&base_brain, &cid);
+            let sys_dir = join_rex_path(&conv_dir, ".system_generated");
+            let logs_dir = join_rex_path(&sys_dir, "logs");
+            let tpath = join_rex_path(&logs_dir, "transcript.jsonl");
+            let Ok((size, truncated, tail_bytes)) = fs
+                .download_file(
+                    host_id,
+                    base_url,
+                    session_id,
+                    block_id,
+                    &tpath,
+                    96 * 1024,
+                    true,
+                    None,
+                )
+                .await
+            else {
+                continue;
+            };
+            if size == 0 {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&tail_bytes);
+            if !truncated {
+                if let Some(first_line) = text.lines().find(|l| !l.trim().is_empty()) {
+                    if let Ok(v0) = serde_json::from_str::<serde_json::Value>(first_line.trim()) {
+                        if v0.get("type").and_then(|x| x.as_str()) == Some("SYSTEM_MESSAGE") {
+                            continue;
+                        }
+                    }
+                }
+            }
+            let mut title = String::new();
+            let mut cand_cwd: Option<String> = hist_ws;
+            let mut mod_ms = hist_ts;
+            let mut decoded_parts = Vec::new();
+            for line in text.lines() {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                    continue;
+                };
+                if let Some(ts) = v.get("created_at").and_then(|x| x.as_str()).and_then(parse_iso_timestamp_ms) {
+                    mod_ms = mod_ms.max(ts);
+                }
+                if title.is_empty() && v.get("type").and_then(|x| x.as_str()) == Some("USER_INPUT") {
+                    if let Some(raw) = v.get("content").and_then(|x| x.as_str()) {
+                        let body = if let Some(start) = raw.find("<USER_REQUEST>") {
+                            let after = &raw[start + "<USER_REQUEST>".len()..];
+                            after.split("</USER_REQUEST>").next().unwrap_or(after)
+                        } else {
+                            raw
+                        };
+                        title = first_line_clean(body, 64);
+                    }
+                }
+                if cand_cwd.is_none() {
+                    if let Some(raw) = v.get("content").and_then(|x| x.as_str()) {
+                        for marker in ["Command Working Directory:", "Active Workspaces:"] {
+                            if let Some(pos) = raw.find(marker) {
+                                let after = &raw[pos + marker.len()..];
+                                for l in after.lines().take(3) {
+                                    let t = l.trim().trim_start_matches('-').trim();
+                                    if t.starts_with('/') || looks_like_windows_path(t) {
+                                        cand_cwd = Some(t.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !fps_low.is_empty() {
+                    collect_json_strings(&v, &mut decoded_parts, 0);
+                }
+            }
+            if truncated && (cand_cwd.is_none() || title.is_empty()) {
+                if let Ok((_, _, head_bytes)) = fs
+                    .download_file(
+                        host_id,
+                        base_url,
+                        session_id,
+                        block_id,
+                        &tpath,
+                        24 * 1024,
+                        false,
+                        None,
+                    )
+                    .await
+                {
+                    let head_text = String::from_utf8_lossy(&head_bytes);
+                    if let Some(first_line) = head_text.lines().find(|l| !l.trim().is_empty()) {
+                        if let Ok(v0) = serde_json::from_str::<serde_json::Value>(first_line.trim()) {
+                            if v0.get("type").and_then(|x| x.as_str()) == Some("SYSTEM_MESSAGE") {
+                                continue;
+                            }
+                        }
+                    }
+                    for line in head_text.lines() {
                         let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
                             continue;
                         };
-                        if let Some(ts) = v.get("created_at").and_then(|x| x.as_str()).and_then(parse_iso_timestamp_ms) {
-                            mod_ms = mod_ms.max(ts);
-                        }
                         if title.is_empty() && v.get("type").and_then(|x| x.as_str()) == Some("USER_INPUT") {
                             if let Some(raw) = v.get("content").and_then(|x| x.as_str()) {
                                 let body = if let Some(start) = raw.find("<USER_REQUEST>") {
@@ -2138,91 +2576,40 @@ async fn discover_rex_ws_sessions(
                                 }
                             }
                         }
-                        if !fps_low.is_empty() {
-                            collect_json_strings(&v, &mut decoded_parts, 0);
+                        if cand_cwd.is_some() && !title.is_empty() {
+                            break;
                         }
                     }
-                    if truncated && (cand_cwd.is_none() || title.is_empty()) {
-                        if let Ok((_, _, head_bytes)) = fs
-                            .download_file(
-                                host_id,
-                                base_url,
-                                session_id,
-                                block_id,
-                                &tpath,
-                                24 * 1024,
-                                false,
-                                None,
-                            )
-                            .await
-                        {
-                            for line in String::from_utf8_lossy(&head_bytes).lines() {
-                                let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-                                    continue;
-                                };
-                                if title.is_empty() && v.get("type").and_then(|x| x.as_str()) == Some("USER_INPUT") {
-                                    if let Some(raw) = v.get("content").and_then(|x| x.as_str()) {
-                                        let body = if let Some(start) = raw.find("<USER_REQUEST>") {
-                                            let after = &raw[start + "<USER_REQUEST>".len()..];
-                                            after.split("</USER_REQUEST>").next().unwrap_or(after)
-                                        } else {
-                                            raw
-                                        };
-                                        title = first_line_clean(body, 64);
-                                    }
-                                }
-                                if cand_cwd.is_none() {
-                                    if let Some(raw) = v.get("content").and_then(|x| x.as_str()) {
-                                        for marker in ["Command Working Directory:", "Active Workspaces:"] {
-                                            if let Some(pos) = raw.find(marker) {
-                                                let after = &raw[pos + marker.len()..];
-                                                for l in after.lines().take(3) {
-                                                    let t = l.trim().trim_start_matches('-').trim();
-                                                    if t.starts_with('/') || looks_like_windows_path(t) {
-                                                        cand_cwd = Some(t.to_string());
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if cand_cwd.is_some() && !title.is_empty() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if cand_cwd.is_none() && !target_cwd.is_empty() {
-                        let norm_target = normalize_path_for_compare(target_cwd);
-                        let norm_tail = text.replace("\\\\", "/").replace('\\', "/");
-                        let matched = if cfg!(windows) || looks_like_windows_path(target_cwd) {
-                            norm_tail.to_ascii_lowercase().contains(&norm_target)
-                        } else {
-                            norm_tail.contains(&norm_target)
-                        };
-                        if matched {
-                            cand_cwd = Some(target_cwd.to_string());
-                        }
-                    }
-                    let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
-                    found.push(Scored {
-                        cand: AgentSessionCandidate {
-                            id: ent.name,
-                            agent: AgentKind::Agy,
-                            path: tpath,
-                            title: if title.is_empty() { "Antigravity".into() } else { title },
-                            cwd: cand_cwd,
-                            modified_ms: mod_ms,
-                            file_bytes: size,
-                            cwd_match: cwd_rank > 0,
-                        },
-                        cwd_rank,
-                        score: 0,
-                        tail_lower: decoded_parts.join("\n").to_ascii_lowercase(),
-                    });
                 }
             }
+            if cand_cwd.is_none() && !target_cwd.is_empty() {
+                let norm_target = normalize_path_for_compare(target_cwd);
+                let norm_tail = text.replace("\\\\", "/").replace('\\', "/");
+                let matched = if cfg!(windows) || looks_like_windows_path(target_cwd) {
+                    norm_tail.to_ascii_lowercase().contains(&norm_target)
+                } else {
+                    norm_tail.contains(&norm_target)
+                };
+                if matched {
+                    cand_cwd = Some(target_cwd.to_string());
+                }
+            }
+            let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+            found.push(Scored {
+                cand: AgentSessionCandidate {
+                    id: cid,
+                    agent: AgentKind::Agy,
+                    path: tpath,
+                    title: if title.is_empty() { "Antigravity".into() } else { title },
+                    cwd: cand_cwd,
+                    modified_ms: mod_ms,
+                    file_bytes: size,
+                    cwd_match: cwd_rank > 0,
+                },
+                cwd_rank,
+                score: 0,
+                tail_lower: decoded_parts.join("\n").to_ascii_lowercase(),
+            });
         }
     }
 
