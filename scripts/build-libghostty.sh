@@ -15,7 +15,7 @@ fi
 git -C "$WORK/ghostty" fetch -q origin "$COMMIT" 2>/dev/null || true
 git -C "$WORK/ghostty" checkout -q "$COMMIT"
 
-(cd "$WORK/ghostty" && zig build -Demit-lib-vt=true -Demit-xcframework=false -Doptimize=ReleaseFast --prefix "$WORK/out")
+(cd "$WORK/ghostty" && zig build -Demit-lib-vt=true -Demit-xcframework=false -Doptimize=ReleaseFast -Dcpu=baseline --prefix "$WORK/out")
 
 clang -dynamiclib -O2 \
   -Wl,-all_load "$WORK/out/lib/libghostty-vt.a" \

@@ -23,7 +23,7 @@ if [ ! -d "$WORK/ghostty/.git" ]; then
 fi
 git -C "$WORK/ghostty" checkout -f -q "$COMMIT"
 
-(cd "$WORK/ghostty" && zig build -Demit-lib-vt=true -Demit-xcframework=false -Doptimize=ReleaseFast --prefix "$WORK/out")
+(cd "$WORK/ghostty" && zig build -Demit-lib-vt=true -Demit-xcframework=false -Doptimize=ReleaseFast -Dcpu=baseline --prefix "$WORK/out")
 
 cp "$WORK/out/lib/libghostty-vt.a" "$OUT_DIR/libghostty_vt.a"
 ls -lh "$OUT_DIR/libghostty_vt.a"
