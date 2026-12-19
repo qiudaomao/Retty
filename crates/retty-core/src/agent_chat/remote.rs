@@ -2695,6 +2695,296 @@ async fn tail_rex_ws_file(
     ))
 }
 
+// =============================================================================
+// Workspace File Discovery for `@` File-Reference Autocomplete
+// =============================================================================
+
+const WORKSPACE_FILES_TTL_SECS: u64 = 25;
+const WORKSPACE_FILES_MAX_COUNT: usize = 2000;
+
+static WORKSPACE_FILES_CACHE: std::sync::OnceLock<
+    Mutex<HashMap<(String, String), (std::time::Instant, Vec<String>)>>,
+> = std::sync::OnceLock::new();
+
+fn workspace_files_cache(
+) -> &'static Mutex<HashMap<(String, String), (std::time::Instant, Vec<String>)>> {
+    WORKSPACE_FILES_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn should_skip_workspace_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | "build"
+            | ".build"
+            | "dist"
+            | ".gradle"
+            | "__pycache__"
+            | ".venv"
+            | "venv"
+            | ".next"
+            | ".nuxt"
+            | "DerivedData"
+            | "Pods"
+            | ".idea"
+            | ".cache"
+            | ".cargo"
+            | ".turbo"
+    )
+}
+
+/// List relative workspace files inside `cwd` on `host_id` for `@` mention autocomplete.
+/// Cached in-memory for 25 seconds per `(host_id, cwd)` and works across Local, Rex WebSocket,
+/// remote Windows, and remote POSIX (SSH / `herdr-core`) hosts.
+pub async fn list_workspace_files(
+    backend: &Arc<Backend>,
+    host_id: &str,
+    cwd: Option<&str>,
+) -> Result<Vec<String>> {
+    let norm_cwd = cwd
+        .and_then(crate::state::host::normalize_pwd_path)
+        .unwrap_or_else(|| ".".to_string());
+    let cache_key = (host_id.to_string(), norm_cwd.clone());
+    if let Ok(guard) = workspace_files_cache().lock() {
+        if let Some((at, list)) = guard.get(&cache_key) {
+            if !list.is_empty() && at.elapsed().as_secs() < WORKSPACE_FILES_TTL_SECS {
+                return Ok(list.clone());
+            }
+        }
+    }
+
+    let files = list_workspace_files_uncached(backend, host_id, &norm_cwd).await?;
+    if !files.is_empty() {
+        if let Ok(mut guard) = workspace_files_cache().lock() {
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            guard.insert(cache_key, (std::time::Instant::now(), files.clone()));
+        }
+    }
+    Ok(files)
+}
+
+async fn list_workspace_files_uncached(
+    backend: &Arc<Backend>,
+    host_id: &str,
+    cwd: &str,
+) -> Result<Vec<String>> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if backend.is_local_host(host_id) {
+        let cwd_owned = cwd.to_string();
+        return tokio::task::spawn_blocking(move || Ok(list_local_workspace_files(&cwd_owned)))
+            .await
+            .map_err(|e| anyhow!("Local workspace file scan failed: {e}"))?;
+    }
+
+    if let Some((base_url, sid, bid, true)) = backend.rex_fs_anchor(host_id) {
+        return list_rex_ws_workspace_files(&backend.rex_fs, host_id, &base_url, &sid, &bid, cwd)
+            .await;
+    }
+
+    let is_windows_remote = backend.host_remote_os(host_id) == crate::shells::RemoteOs::Windows
+        || looks_like_windows_path(cwd);
+    if is_windows_remote {
+        if let Ok(list) = list_remote_windows_workspace_files(backend, host_id, cwd).await {
+            return Ok(list);
+        }
+    } else if let Ok(list) = list_remote_posix_workspace_files(backend, host_id, cwd).await {
+        return Ok(list);
+    }
+
+    if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
+        return list_rex_ws_workspace_files(&backend.rex_fs, host_id, &base_url, &sid, &bid, cwd)
+            .await;
+    }
+
+    Ok(Vec::new())
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn list_local_workspace_files(cwd: &str) -> Vec<String> {
+    use std::path::PathBuf;
+    let cleaned = crate::state::host::normalize_pwd_path(cwd).unwrap_or_else(|| cwd.to_string());
+    let root = if cleaned == "~" {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+    } else if let Some(rest) = cleaned.strip_prefix("~/") {
+        dirs::home_dir()
+            .map(|h| h.join(rest))
+            .unwrap_or_else(|| PathBuf::from(&cleaned))
+    } else {
+        PathBuf::from(&cleaned)
+    };
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut queue: std::collections::VecDeque<(PathBuf, String, usize)> =
+        std::collections::VecDeque::new();
+    queue.push_back((root, String::new(), 0));
+
+    while let Some((dir, rel_prefix, depth)) = queue.pop_front() {
+        if out.len() >= WORKSPACE_FILES_MAX_COUNT || depth > 6 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<(String, PathBuf, bool)> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.is_empty() || name == ".DS_Store" {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let is_dir = ft.is_dir();
+            if is_dir && should_skip_workspace_dir(&name) {
+                continue;
+            }
+            children.push((name, entry.path(), is_dir));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path, is_dir) in children {
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if is_dir {
+                if depth < 6 {
+                    queue.push_back((path, rel, depth + 1));
+                }
+            } else {
+                out.push(rel);
+                if out.len() >= WORKSPACE_FILES_MAX_COUNT {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn list_rex_ws_workspace_files(
+    pool: &Arc<crate::rex::fs::RexFsPool>,
+    host_id: &str,
+    base_url: &str,
+    session_id: &str,
+    block_id: &str,
+    cwd: &str,
+) -> Result<Vec<String>> {
+    let root = cwd.trim_end_matches('/');
+    let root_path = if root.is_empty() { "/" } else { root };
+    let mut out: Vec<String> = Vec::new();
+    let mut queue: std::collections::VecDeque<(String, String, usize)> =
+        std::collections::VecDeque::new();
+    queue.push_back((root_path.to_string(), String::new(), 0));
+    let mut visited_dirs: usize = 0;
+
+    while let Some((dir, rel_prefix, depth)) = queue.pop_front() {
+        if out.len() >= 1000 || visited_dirs >= 48 || depth > 4 {
+            break;
+        }
+        visited_dirs += 1;
+        let Ok(resp) = pool
+            .list_dir(host_id, base_url, session_id, block_id, &dir, true, None)
+            .await
+        else {
+            continue;
+        };
+        let mut entries = resp.entries;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for ent in entries {
+            let name = ent.name.trim_end_matches('/');
+            if name.is_empty() || name == "." || name == ".." || name == ".DS_Store" {
+                continue;
+            }
+            let rel = if rel_prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if ent.file {
+                out.push(rel);
+                if out.len() >= 1000 {
+                    break;
+                }
+            } else if !should_skip_workspace_dir(name) && depth < 4 {
+                let next_dir = if dir == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{dir}/{name}")
+                };
+                queue.push_back((next_dir, rel, depth + 1));
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn list_remote_posix_workspace_files(
+    backend: &Arc<Backend>,
+    host_id: &str,
+    cwd: &str,
+) -> Result<Vec<String>> {
+    let script = r#"
+d="$1"
+case "$d" in
+  "~") d="$HOME" ;;
+  "~/"*) d="$HOME/${d#~/}" ;;
+esac
+[ -d "$d" ] || exit 0
+if command -v git >/dev/null 2>&1 && git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git -C "$d" ls-files --cached --others --exclude-standard 2>/dev/null | head -n 2000
+else
+  cd "$d" && find . -maxdepth 5 \
+    \( -name .git -o -name node_modules -o -name target -o -name build -o -name .build -o -name dist -o -name .gradle -o -name __pycache__ -o -name .venv -o -name .next -o -name DerivedData -o -name Pods \) -prune \
+    -o -type f -print 2>/dev/null | sed 's|^\./||' | head -n 2000
+fi
+"#;
+    let (_code, stdout) = backend
+        .exec_host_shell(host_id, script, &[cwd], 8, 512 * 1024)
+        .await?;
+    let mut files: Vec<String> = String::from_utf8_lossy(&stdout)
+        .lines()
+        .map(|l| l.trim().trim_start_matches("./").to_string())
+        .filter(|l| !l.is_empty() && !l.ends_with(".DS_Store"))
+        .take(WORKSPACE_FILES_MAX_COUNT)
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+async fn list_remote_windows_workspace_files(
+    backend: &Arc<Backend>,
+    host_id: &str,
+    cwd: &str,
+) -> Result<Vec<String>> {
+    let escaped = cwd.replace('\'', "''");
+    let ps = format!(
+        r#"$d = '{escaped}'; if (-not (Test-Path -LiteralPath $d)) {{ exit 0 }}; $out = & git -C $d ls-files --cached --others --exclude-standard 2>$null; if ($LASTEXITCODE -eq 0 -and $out) {{ $out | Select-Object -First 2000 }} else {{ $root = (Resolve-Path -LiteralPath $d).Path.TrimEnd('\','/'); Get-ChildItem -LiteralPath $d -Recurse -File -Depth 4 -ErrorAction SilentlyContinue | Where-Object {{ $_.FullName -notmatch '\\(\.git|node_modules|target|build|\.build|dist|__pycache__|\.venv)\\' }} | Select-Object -First 2000 | ForEach-Object {{ $_.FullName.Substring($root.Length + 1).Replace('\','/') }} }}"#
+    );
+    let (_code, stdout) = backend
+        .exec_host_powershell(host_id, &ps, 8, 512 * 1024)
+        .await?;
+    let mut files: Vec<String> = String::from_utf8_lossy(&stdout)
+        .lines()
+        .map(|l| l.trim().replace('\\', "/"))
+        .filter(|l| !l.is_empty())
+        .take(WORKSPACE_FILES_MAX_COUNT)
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2863,5 +3153,26 @@ mod tests {
                 assert!(chunk2.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn list_local_workspace_files_handles_osc7_file_uri_and_skips_ignored_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "retty-ws-files-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::create_dir_all(base.join("node_modules/pkg")).unwrap();
+        std::fs::write(base.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(base.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(base.join("node_modules/pkg/index.js"), "").unwrap();
+
+        let uri = format!("file://test-host{}", base.to_string_lossy());
+        let files = list_local_workspace_files(&uri);
+        assert!(files.contains(&"Cargo.toml".to_string()), "got: {files:?}");
+        assert!(files.contains(&"src/main.rs".to_string()), "got: {files:?}");
+        assert!(!files.iter().any(|f| f.contains("node_modules")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

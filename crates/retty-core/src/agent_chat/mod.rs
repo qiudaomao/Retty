@@ -22,8 +22,138 @@ pub use model::{
 };
 pub use parser::{detect_agent_from_jsonl, format_duration, parse_transcript};
 pub use remote::{
-    discover_host_sessions, encode_thumbnail_jpeg, fetch_transcript_snapshot, TranscriptTailCache,
+    discover_host_sessions, encode_thumbnail_jpeg, fetch_transcript_snapshot, list_workspace_files,
+    TranscriptTailCache,
 };
+
+/// A workspace file candidate surfaced by `@` file-mention autocomplete in Agent Chat.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileMentionCandidate {
+    /// Relative POSIX path from the pane's working directory (e.g. `src/ui/workspace/panes.rs`).
+    pub path: String,
+    /// Final component (e.g. `panes.rs`).
+    pub name: String,
+    /// Relative parent directory (empty for root-level files).
+    pub parent: String,
+}
+
+/// Detect an active trailing `@query` file mention token in a chat composer draft.
+/// Returns `(at_byte_index, query_without_at)` only when `@` starts a token (at start of string
+/// or preceded by whitespace / opening punctuation), avoiding false triggers on email addresses.
+pub fn active_at_mention(draft: &str) -> Option<(usize, &str)> {
+    let mut at_idx: Option<usize> = None;
+    for (idx, ch) in draft.char_indices().rev() {
+        if ch == '@' {
+            let prev_ok = if idx == 0 {
+                true
+            } else {
+                draft[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|p| p.is_whitespace() || matches!(p, '(' | '[' | '{' | '"' | '\'' | '`'))
+            };
+            if prev_ok {
+                at_idx = Some(idx);
+            }
+            break;
+        }
+        if ch.is_whitespace() {
+            break;
+        }
+    }
+    let idx = at_idx?;
+    let query = &draft[idx + 1..];
+    if query.contains('\n') || query.contains('\r') {
+        return None;
+    }
+    Some((idx, query))
+}
+
+/// Replace an active `@query` span at `at_byte_idx` with `@rel_path ` (quoting if whitespace).
+pub fn format_at_mention_replacement(draft: &str, at_byte_idx: usize, rel_path: &str) -> String {
+    let prefix = if at_byte_idx <= draft.len() && draft.is_char_boundary(at_byte_idx) {
+        &draft[..at_byte_idx]
+    } else {
+        draft
+    };
+    if rel_path.chars().any(char::is_whitespace) {
+        format!("{prefix}@\"{rel_path}\" ")
+    } else {
+        format!("{prefix}@{rel_path} ")
+    }
+}
+
+/// Rank and filter relative workspace paths for `@query` file-mention autocomplete.
+pub fn filter_file_mentions(
+    files: &[String],
+    query: &str,
+    limit: usize,
+) -> Vec<FileMentionCandidate> {
+    if limit == 0 || files.is_empty() {
+        return Vec::new();
+    }
+    let q = query.trim().trim_start_matches("./").to_ascii_lowercase();
+    let mut scored: Vec<(i32, usize, &String)> = Vec::new();
+
+    for path in files {
+        let depth = path.bytes().filter(|&b| b == b'/').count();
+        if q.is_empty() {
+            scored.push((0, depth, path));
+            continue;
+        }
+        let low = path.to_ascii_lowercase();
+        let name_low = low.rsplit('/').next().unwrap_or(&low);
+        let score = if name_low == q {
+            1000
+        } else if name_low.starts_with(&q) {
+            850 - (name_low.len().min(80) as i32)
+        } else if let Some(pos) = name_low.find(&q) {
+            650 - (pos.min(80) as i32) - (name_low.len().min(80) as i32)
+        } else if let Some(pos) = low.find(&q) {
+            450 - (pos.min(120) as i32) - (depth.min(20) as i32 * 5)
+        } else if let Some(span) = fuzzy_subsequence_span(&low, &q) {
+            250 - (span.min(180) as i32) - (depth.min(20) as i32 * 4)
+        } else {
+            continue;
+        };
+        scored.push((score, depth, path));
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+    scored.truncate(limit);
+    scored
+        .into_iter()
+        .map(|(_, _, p)| {
+            let (parent, name) = match p.rsplit_once('/') {
+                Some((dir, file)) => (dir.to_string(), file.to_string()),
+                None => (String::new(), p.clone()),
+            };
+            FileMentionCandidate {
+                path: p.clone(),
+                name,
+                parent,
+            }
+        })
+        .collect()
+}
+
+fn fuzzy_subsequence_span(haystack: &str, needle: &str) -> Option<usize> {
+    let mut n_chars = needle.chars();
+    let mut target = n_chars.next()?;
+    let mut first_pos: Option<usize> = None;
+    for (idx, ch) in haystack.char_indices() {
+        if ch == target {
+            if first_pos.is_none() {
+                first_pos = Some(idx);
+            }
+            match n_chars.next() {
+                Some(next) => target = next,
+                None => return Some(idx - first_pos.unwrap_or(0)),
+            }
+        }
+    }
+    None
+}
 
 /// Detect whether a terminal pane is currently running a supported AI coding agent
 /// (Claude Code, Codex, or Antigravity `agy`) from its live `BlockMeta`.
@@ -942,5 +1072,35 @@ mod tests {
         assert_eq!(avu.quota_windows.len(), 2);
         assert_eq!(avu.quota_windows.iter().find(|w| w.label == "7d").unwrap().used_percent, 82);
         assert_eq!(avu.quota_windows.iter().find(|w| w.label == "5h").unwrap().used_percent, 8);
+    }
+
+    #[test]
+    fn parses_and_scores_at_file_mentions() {
+        assert_eq!(active_at_mention("@"), Some((0, "")));
+        assert_eq!(active_at_mention("check @panes"), Some((6, "panes")));
+        assert_eq!(active_at_mention("email user@example.com"), None);
+        assert_eq!(active_at_mention("done @panes.rs "), None);
+        assert_eq!(
+            format_at_mention_replacement("check @pan", 6, "src/ui/workspace/panes.rs"),
+            "check @src/ui/workspace/panes.rs "
+        );
+        assert_eq!(
+            format_at_mention_replacement("@", 0, "docs/my file.md"),
+            "@\"docs/my file.md\" "
+        );
+
+        let files = vec![
+            "Cargo.toml".to_string(),
+            "src/ui/workspace/panes.rs".to_string(),
+            "src/ui/workspace/agent_chat.rs".to_string(),
+            "iOS/Retty/UI/AgentChatView.swift".to_string(),
+        ];
+        let m = filter_file_mentions(&files, "panes", 5);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].name, "panes.rs");
+        assert_eq!(m[0].parent, "src/ui/workspace");
+
+        let fuzzy = filter_file_mentions(&files, "acv", 5);
+        assert_eq!(fuzzy[0].name, "AgentChatView.swift");
     }
 }

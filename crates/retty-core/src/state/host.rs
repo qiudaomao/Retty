@@ -1612,6 +1612,36 @@ impl Backend {
         rx
     }
 
+    /// List relative workspace file paths inside the pane's current working directory
+    /// for `@` file-mention autocomplete in Agent Chat.
+    pub fn agent_chat_list_files(
+        self: &Arc<Self>,
+        host_id: String,
+        block_id: String,
+        cwd_hint: Option<String>,
+    ) -> async_channel::Receiver<anyhow::Result<Vec<String>>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let b = self.clone();
+        self.rt.spawn(async move {
+            let cwd = b
+                .snapshots()
+                .into_iter()
+                .find(|h| h.config.id == host_id)
+                .and_then(|h| h.blocks.get(&block_id).and_then(|m| m.pwd.clone()))
+                .and_then(|raw| normalize_pwd_path(&raw))
+                .or_else(|| {
+                    b.terminal_state(&host_id, &block_id)
+                        .and_then(|st| st.pwd())
+                        .and_then(|raw| normalize_pwd_path(&raw))
+                })
+                .or_else(|| cwd_hint.as_deref().and_then(normalize_pwd_path));
+            let res =
+                crate::agent_chat::list_workspace_files(&b, &host_id, cwd.as_deref()).await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
     /// Fetch (incrementally tailed) normalized Agent Chat snapshot for `(host_id, block_id)`,
     /// automatically enriching `live_tail_lines` from the live VT frame while `working`/`blocked`.
     #[allow(clippy::too_many_arguments)]

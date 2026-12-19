@@ -3,11 +3,12 @@ use gpui::{
     ClipboardEntry, FontStyle, HighlightStyle, RenderImage, StyledText, UnderlineStyle,
 };
 use retty_core::agent_chat::{
-    classify_slash_command, extract_vt_screen_lines, format_compact_tokens, format_duration,
+    active_at_mention, classify_slash_command, extract_vt_screen_lines, filter_file_mentions,
+    format_at_mention_replacement, format_compact_tokens, format_duration,
     slash_commands_for_agent, AgentConversationSnapshot, AgentImageRef, AgentKind,
     AgentSessionCandidate, AgentTaskItem, AgentTaskStatus, AgentToolCall, AgentTurn,
-    QuotaWindow, SlashCommandKind, SlashCommandSpec, TimelineBlock, ToolCategory,
-    TranscriptTailCache,
+    FileMentionCandidate, QuotaWindow, SlashCommandKind, SlashCommandSpec, TimelineBlock,
+    ToolCategory, TranscriptTailCache,
 };
 use retty_core::state::host::FileAttachment;
 use std::ops::Range;
@@ -123,6 +124,7 @@ pub(super) struct AgentChatPaneView {
 
     // Interactive UI state
     pub(super) composer: Entity<TextInputView>,
+    draft_text: String,
     pub(super) chat_focus_handle: FocusHandle,
     pub(super) copy_on_select: bool,
     pub(super) font_family: SharedString,
@@ -136,6 +138,11 @@ pub(super) struct AgentChatPaneView {
     inline_vt_focus_handle: FocusHandle,
     slash_selected_idx: usize,
     slash_menu_dismissed: bool,
+    workspace_files: Vec<String>,
+    workspace_files_cwd: Option<String>,
+    workspace_files_loading: bool,
+    at_selected_idx: usize,
+    at_menu_dismissed: bool,
     inspected_group: Option<(String, Vec<AgentToolCall>, Option<u64>)>,
     expanded_turns: HashSet<String>,
     did_auto_expand_turn: Option<String>,
@@ -190,6 +197,12 @@ impl AgentChatPaneView {
             let weak_submit = weak_self.clone();
             input.on_submit = Some(Box::new(move |text, window, cx| {
                 let _ = weak_submit.update(cx, |this, cx| {
+                    this.draft_text = text.clone();
+                    // If the `@file` autocomplete menu is open, Enter inserts the selected file
+                    // path into the composer without submitting the prompt.
+                    if this.try_accept_at_selection(window, cx) {
+                        return;
+                    }
                     // If the slash-command autocomplete menu is open for a partial command,
                     // pressing Enter selects & runs (or inserts args-hint) the highlighted command.
                     if this.try_accept_slash_selection(true, window, cx) {
@@ -199,30 +212,43 @@ impl AgentChatPaneView {
                 });
             }));
             let weak_change = weak_self.clone();
-            input.on_change = Some(Box::new(move |_text, _window, cx| {
+            input.on_change = Some(Box::new(move |text, _window, cx| {
                 let _ = weak_change.update(cx, |this, cx| {
+                    this.draft_text = text;
                     this.slash_selected_idx = 0;
                     this.slash_menu_dismissed = false;
+                    this.at_selected_idx = 0;
+                    this.at_menu_dismissed = false;
+                    if active_at_mention(&this.draft_text).is_some() {
+                        this.ensure_workspace_files_loaded(cx);
+                    }
                     cx.notify();
                 });
             }));
             let weak_tab = weak_self.clone();
             input.on_tab = Some(Box::new(move |_shift, window, cx| {
                 let _ = weak_tab.update(cx, |this, cx| {
+                    if this.try_accept_at_selection(window, cx) {
+                        return;
+                    }
                     this.try_accept_slash_selection(false, window, cx);
                 });
             }));
             let weak_arrow = weak_self.clone();
             input.on_arrow_up_down = Some(Box::new(move |is_down, _window, cx| {
                 weak_arrow
-                    .update(cx, |this, cx| this.move_slash_selection(is_down, cx))
+                    .update(cx, |this, cx| this.move_menu_selection(is_down, cx))
                     .unwrap_or(false)
             }));
             let weak_cancel = weak_self.clone();
             input.on_cancel = Some(Box::new(move |_window, cx| {
                 let _ = weak_cancel.update(cx, |this, cx| {
-                    let has_slash = !this.filtered_slash_commands(cx).is_empty();
-                    if has_slash && !this.slash_menu_dismissed {
+                    let has_at = this.filtered_at_mentions().is_some();
+                    let has_slash = !this.filtered_slash_commands().is_empty();
+                    if has_at && !this.at_menu_dismissed {
+                        this.at_menu_dismissed = true;
+                        cx.notify();
+                    } else if has_slash && !this.slash_menu_dismissed {
                         this.slash_menu_dismissed = true;
                         cx.notify();
                     } else if this.inline_vt_open {
@@ -308,6 +334,7 @@ impl AgentChatPaneView {
             is_refreshing: false,
             error_message: None,
             composer,
+            draft_text: String::new(),
             chat_focus_handle: cx.focus_handle(),
             copy_on_select: true,
             font_family: default_mono_font_family().into(),
@@ -321,6 +348,11 @@ impl AgentChatPaneView {
             inline_vt_focus_handle: cx.focus_handle(),
             slash_selected_idx: 0,
             slash_menu_dismissed: false,
+            workspace_files: Vec::new(),
+            workspace_files_cwd: None,
+            workspace_files_loading: false,
+            at_selected_idx: 0,
+            at_menu_dismissed: false,
             inspected_group: None,
             expanded_turns: HashSet::new(),
             did_auto_expand_turn: None,
@@ -795,12 +827,11 @@ impl AgentChatPaneView {
         cx.notify();
     }
 
-    fn filtered_slash_commands(&self, cx: &gpui::App) -> Vec<SlashCommandSpec> {
+    fn filtered_slash_commands(&self) -> Vec<SlashCommandSpec> {
         if self.slash_menu_dismissed {
             return Vec::new();
         }
-        let draft = self.composer.read(cx).text.as_str();
-        let trimmed = draft.trim_start();
+        let trimmed = self.draft_text.trim_start();
         if !trimmed.starts_with('/') || trimmed.contains('\n') || trimmed.contains(' ') {
             return Vec::new();
         }
@@ -824,8 +855,61 @@ impl AgentChatPaneView {
         prefix_matches
     }
 
-    fn move_slash_selection(&mut self, is_down: bool, cx: &mut Context<Self>) -> bool {
-        let matches = self.filtered_slash_commands(cx);
+    fn ensure_workspace_files_loaded(&mut self, cx: &mut Context<Self>) {
+        let cur_cwd = self
+            .cwd
+            .clone()
+            .or_else(|| self.snapshot.as_ref().and_then(|s| s.cwd.clone()));
+        if self.workspace_files_loading {
+            return;
+        }
+        if !self.workspace_files.is_empty() && self.workspace_files_cwd == cur_cwd {
+            return;
+        }
+        self.workspace_files_loading = true;
+        self.workspace_files_cwd = cur_cwd.clone();
+        let rx = self.backend.agent_chat_list_files(
+            self.host_id.clone(),
+            self.block_id.clone(),
+            cur_cwd.clone(),
+        );
+        cx.spawn(async move |this, cx| {
+            let res = rx.recv().await.ok().and_then(|r| r.ok());
+            let _ = this.update(cx, |view, cx| {
+                view.workspace_files_loading = false;
+                if let Some(files) = res {
+                    view.workspace_files = files;
+                    view.workspace_files_cwd = cur_cwd;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn filtered_at_mentions(&self) -> Option<(usize, Vec<FileMentionCandidate>)> {
+        if self.at_menu_dismissed {
+            return None;
+        }
+        let (at_idx, query) = active_at_mention(&self.draft_text)?;
+        let matches = filter_file_mentions(&self.workspace_files, query, 10);
+        Some((at_idx, matches))
+    }
+
+    fn move_menu_selection(&mut self, is_down: bool, cx: &mut Context<Self>) -> bool {
+        if let Some((_, matches)) = self.filtered_at_mentions() {
+            if !matches.is_empty() {
+                let len = matches.len();
+                if is_down {
+                    self.at_selected_idx = (self.at_selected_idx + 1) % len;
+                } else {
+                    self.at_selected_idx = (self.at_selected_idx + len - 1) % len;
+                }
+                cx.notify();
+                return true;
+            }
+        }
+        let matches = self.filtered_slash_commands();
         if matches.is_empty() {
             return false;
         }
@@ -839,19 +923,53 @@ impl AgentChatPaneView {
         true
     }
 
+    fn apply_at_mention(
+        &mut self,
+        at_idx: usize,
+        rel_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_text = format_at_mention_replacement(&self.draft_text, at_idx, rel_path);
+        self.draft_text = next_text.clone();
+        self.at_selected_idx = 0;
+        self.at_menu_dismissed = true;
+        let composer = self.composer.clone();
+        window.defer(cx, move |window, cx| {
+            composer.update(cx, |input, cx| {
+                input.set_text(next_text, cx);
+                window.focus(&input.focus_handle, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    fn try_accept_at_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((at_idx, matches)) = self.filtered_at_mentions() else {
+            return false;
+        };
+        if matches.is_empty() {
+            return false;
+        }
+        let idx = self.at_selected_idx.min(matches.len() - 1);
+        let picked = matches[idx].path.clone();
+        self.apply_at_mention(at_idx, &picked, window, cx);
+        true
+    }
+
     fn try_accept_slash_selection(
         &mut self,
         execute_if_no_args: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let matches = self.filtered_slash_commands(cx);
+        let matches = self.filtered_slash_commands();
         if matches.is_empty() {
             return false;
         }
         let idx = self.slash_selected_idx.min(matches.len() - 1);
         let picked = matches[idx].clone();
-        let current = self.composer.read(cx).text.trim().to_string();
+        let current = self.draft_text.trim().to_string();
         if execute_if_no_args && (picked.args_hint.is_none() || current.eq_ignore_ascii_case(picked.command)) {
             self.slash_menu_dismissed = true;
             self.submit_prompt(picked.command.to_string(), window, cx);
@@ -862,6 +980,7 @@ impl AgentChatPaneView {
         } else {
             picked.command.to_string()
         };
+        self.draft_text = fill.clone();
         let composer = self.composer.clone();
         self.slash_menu_dismissed = true;
         window.defer(cx, move |window, cx| {
@@ -883,6 +1002,7 @@ impl AgentChatPaneView {
         self.slash_menu_dismissed = true;
         if cmd.args_hint.is_some() && cmd.kind == SlashCommandKind::Prompt {
             let fill = format!("{} ", cmd.command);
+            self.draft_text = fill.clone();
             let composer = self.composer.clone();
             window.defer(cx, move |window, cx| {
                 composer.update(cx, |input, cx| {
@@ -902,8 +1022,11 @@ impl AgentChatPaneView {
             return;
         }
         let staged = std::mem::take(&mut self.pending_attachments);
+        self.draft_text.clear();
         self.slash_menu_dismissed = false;
         self.slash_selected_idx = 0;
+        self.at_menu_dismissed = false;
+        self.at_selected_idx = 0;
 
         // Defer clearing `TextInputView` so invoking from `on_submit` (inside `TextInputView`'s
         // own `on_key_down` borrow) never causes a re-entrant entity update panic.
@@ -1044,7 +1167,7 @@ impl AgentChatPaneView {
             merged.append(&mut self.pending_attachments);
             self.pending_attachments = merged;
         }
-        let current = self.composer.read(cx).text.trim().to_string();
+        let current = self.draft_text.trim().to_string();
         let next_text = if current.is_empty() {
             item.text
         } else if item.text.is_empty() {
@@ -1052,6 +1175,7 @@ impl AgentChatPaneView {
         } else {
             format!("{}\n{current}", item.text)
         };
+        self.draft_text = next_text.clone();
         let composer = self.composer.clone();
         window.defer(cx, move |window, cx| {
             composer.update(cx, |input, cx| {
@@ -2878,8 +3002,130 @@ impl AgentChatPaneView {
             .child(self.render_footer_strip(cx))
     }
 
+    fn render_at_mention_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (at_idx, matches) = self.filtered_at_mentions()?;
+        if matches.is_empty() && !self.workspace_files_loading {
+            return None;
+        }
+        let t = self.theme;
+        let lang = self.lang;
+        let selected = if matches.is_empty() {
+            0
+        } else {
+            self.at_selected_idx.min(matches.len() - 1)
+        };
+
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .pb(px(2.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("chat-at-menu-{}", self.block_id)))
+                        .w_full()
+                        .max_h(px(236.0))
+                        .overflow_y_scroll()
+                        .p(px(5.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(t.sidebar_bg))
+                        .border_1()
+                        .border_color(rgb(t.border))
+                        .shadow_md()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t.text_faint))
+                                        .child(lang.pick("Files (@ mention)", "引用文件 (@)")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(t.text_faint))
+                                        .child("↑↓ · Tab · ⏎ · Esc"),
+                                ),
+                        )
+                        .when(matches.is_empty() && self.workspace_files_loading, |el| {
+                            el.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(t.text_dim))
+                                    .child(lang.pick("Scanning workspace files…", "正在扫描工作区文件…")),
+                            )
+                        })
+                        .children(matches.into_iter().enumerate().map(|(i, item)| {
+                            let is_sel = i == selected;
+                            let path_click = item.path.clone();
+                            div()
+                                .id(SharedString::from(format!(
+                                    "at-item-{}-{i}",
+                                    self.block_id
+                                )))
+                                .px(px(8.0))
+                                .py(px(4.5))
+                                .rounded(px(6.5))
+                                .cursor_pointer()
+                                .when(is_sel, |el| {
+                                    el.bg(rgba((t.accent << 8) | if t.dark { 0x2C } else { 0x1E }))
+                                })
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_at_mention(at_idx, &path_click, window, cx);
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w(px(0.0))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(self.font_family.clone())
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(if is_sel { t.accent } else { t.text }))
+                                                .child(item.name),
+                                        )
+                                        .when(!item.parent.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .min_w(px(0.0))
+                                                    .truncate()
+                                                    .font_family(self.font_family.clone())
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(t.text_faint))
+                                                    .child(item.parent),
+                                            )
+                                        }),
+                                )
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_slash_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let matches = self.filtered_slash_commands(cx);
+        let matches = self.filtered_slash_commands();
         if matches.is_empty() {
             return None;
         }
@@ -4696,6 +4942,7 @@ impl Render for AgentChatPaneView {
             .when_some(self.render_inline_vt_panel(cx), |el, vt| el.child(vt))
             .when_some(self.render_tasks_card(cx), |el, card| el.child(card))
             .when_some(self.render_queued_messages_card(cx), |el, q| el.child(q))
+            .when_some(self.render_at_mention_menu(cx), |el, menu| el.child(menu))
             .when_some(self.render_slash_menu(cx), |el, menu| el.child(menu))
             .child(self.render_composer(cx))
             .when_some(self.render_session_dropdown(cx), |el, dd| el.child(dd))
