@@ -30,7 +30,7 @@ $CargoToml = Get-Content (Join-Path $Root "Cargo.toml") -Raw
 if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
     $Version = $Matches[1]
 } else {
-    $Version = "0.1.15"
+    $Version = "0.1.16"
 }
 
 # Locate Inno Setup 6 compiler (ISCC.exe)
