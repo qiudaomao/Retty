@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
@@ -97,9 +97,51 @@ pub const RETTY_LAYOUT_DOC_NAME: &str = "retty-layout";
 impl HerdrClient {
     /// Connect to a `herdr-core` daemon at `local://`, `unix:///path`, or `ssh://[user@]host[:port]`
     /// and complete the `hello {"framed": true, "generation": 1}` handshake.
+    /// For `ssh://` targets, automatically falls back from Unix `sh` syntax to Windows-compatible
+    /// `herdr-core` / `hc` commands (including `%LOCALAPPDATA%\Programs\herdr-core\herdr-core.exe`).
     pub async fn connect(url: &str) -> Result<Self> {
-        let (mut io, mut stderr) = open_herdr_io(url).await?;
+        if let Some(ssh_target) = url.strip_prefix("ssh://") {
+            let dialects = ordered_herdr_ssh_dialects(ssh_target);
+            let mut last_err: Option<anyhow::Error> = None;
+            for (idx, dialect) in dialects.iter().copied().enumerate() {
+                let has_next = idx + 1 < dialects.len();
+                let (io, stderr) = match open_ssh_herdr_with_cmd(ssh_target, dialect.command()).await {
+                    Ok(pair) => pair,
+                    Err(err) => return Err(err),
+                };
+                match Self::connect_with_io(url, io, stderr).await {
+                    Ok(client) => {
+                        remember_herdr_ssh_dialect(ssh_target, dialect);
+                        return Ok(client);
+                    }
+                    Err((err, retryable)) => {
+                        if has_next && retryable {
+                            log::debug!(
+                                "herdr-core SSH dialect {:?} failed for {} ({err:#}); trying next dialect",
+                                dialect,
+                                ssh_target
+                            );
+                            last_err = Some(err);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            return Err(last_err.unwrap_or_else(|| anyhow!("SSH {url}: herdr-core connection failed")));
+        }
 
+        let (io, stderr) = open_herdr_io(url).await?;
+        Self::connect_with_io(url, io, stderr)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    async fn connect_with_io(
+        url: &str,
+        mut io: BoxedHerdrIo,
+        mut stderr: Option<tokio::process::ChildStderr>,
+    ) -> std::result::Result<Self, (anyhow::Error, bool)> {
         // 1. Plain newline-delimited JSON-RPC `hello` requesting framed mode
         let hello_req = json!({
             "jsonrpc": "2.0",
@@ -110,21 +152,23 @@ impl HerdrClient {
                 "generation": 1
             }
         });
-        let mut line = serde_json::to_vec(&hello_req)?;
+        let mut line = serde_json::to_vec(&hello_req).map_err(|e| (e.into(), false))?;
         line.push(b'\n');
         if let Err(err) = io.write_all(&line).await {
             let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+            let retryable = !is_herdr_ssh_transport_or_auth_error(&se);
             if !se.is_empty() {
-                return Err(anyhow!("SSH {url}:\n{se}"));
+                return Err((anyhow!("SSH {url}:\n{se}"), retryable));
             }
-            return Err(err).context("send herdr-core hello");
+            return Err((anyhow!(err).context("send herdr-core hello"), retryable));
         }
         if let Err(err) = io.flush().await {
             let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+            let retryable = !is_herdr_ssh_transport_or_auth_error(&se);
             if !se.is_empty() {
-                return Err(anyhow!("SSH {url}:\n{se}"));
+                return Err((anyhow!("SSH {url}:\n{se}"), retryable));
             }
-            return Err(err.into());
+            return Err((err.into(), retryable));
         }
 
         let (read_half, mut write_half) = tokio::io::split(io);
@@ -134,46 +178,55 @@ impl HerdrClient {
             Ok(n) => n,
             Err(err) => {
                 let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+                let retryable = !is_herdr_ssh_transport_or_auth_error(&se);
                 if !se.is_empty() {
-                    return Err(anyhow!("SSH {url}:\n{se}"));
+                    return Err((anyhow!("SSH {url}:\n{se}"), retryable));
                 }
-                return Err(err).context("read herdr-core hello reply");
+                return Err((anyhow!(err).context("read herdr-core hello reply"), retryable));
             }
         };
         if n == 0 {
             let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+            let retryable = !is_herdr_ssh_transport_or_auth_error(&se);
             if !se.is_empty() {
-                return Err(anyhow!("SSH {url}:\n{se}"));
+                return Err((anyhow!("SSH {url}:\n{se}"), retryable));
             }
-            return Err(anyhow!("herdr-core closed connection during hello"));
+            return Err((anyhow!("herdr-core closed connection during hello"), retryable));
         }
         let reply: Value = match serde_json::from_str(reply_line.trim()) {
             Ok(v) => v,
             Err(err) => {
                 let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+                let retryable = !is_herdr_ssh_transport_or_auth_error(&se);
                 if !se.is_empty() {
-                    return Err(anyhow!(
-                        "invalid herdr-core hello JSON: {}\n{se}",
-                        reply_line.trim()
+                    return Err((
+                        anyhow!(
+                            "invalid herdr-core hello JSON: {}\n{se}",
+                            reply_line.trim()
+                        ),
+                        retryable,
                     ));
                 }
-                return Err(err)
-                    .with_context(|| format!("invalid herdr-core hello JSON: {}", reply_line.trim()));
+                return Err((
+                    anyhow!(err).context(format!("invalid herdr-core hello JSON: {}", reply_line.trim())),
+                    retryable,
+                ));
             }
         };
         // Connected cleanly — drop stderr pipe handle (or keep it drained on background task if needed)
         drop(stderr);
         if let Some(err) = reply.get("error") {
-            return Err(anyhow!("herdr-core hello failed: {err}"));
+            return Err((anyhow!("herdr-core hello failed: {err}"), false));
         }
         let hello: HcHelloResult = serde_json::from_value(
             reply
                 .get("result")
                 .cloned()
-                .ok_or_else(|| anyhow!("missing hello result"))?,
-        )?;
+                .ok_or_else(|| (anyhow!("missing hello result"), false))?,
+        )
+        .map_err(|e| (e.into(), false))?;
         if !hello.framed {
-            return Err(anyhow!("herdr-core declined framed mode"));
+            return Err((anyhow!("herdr-core declined framed mode"), false));
         }
 
         // 2. Switch to framed mode: spawn dedicated writer + reader tasks
@@ -839,7 +892,7 @@ async fn open_herdr_io(url: &str) -> Result<(BoxedHerdrIo, Option<tokio::process
         return Ok((Box::pin(stream), None));
     }
     if let Some(ssh_target) = url.strip_prefix("ssh://") {
-        return open_ssh_herdr(ssh_target).await;
+        return open_ssh_herdr_with_cmd(ssh_target, REMOTE_HERDR_CONNECT_CMD_UNIX).await;
     }
     Err(anyhow!(
         "Unsupported herdr-core URL: {url} (use ssh://user@host, local://, or unix://)"
@@ -883,96 +936,196 @@ async fn open_local_herdr() -> Result<BoxedHerdrIo> {
     }))
 }
 
-const REMOTE_HERDR_CONNECT_CMD: &str =
+const REMOTE_HERDR_CONNECT_CMD_UNIX: &str =
     "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
      if command -v hc >/dev/null 2>&1; then exec hc connect; \
      elif command -v herdr-core >/dev/null 2>&1; then exec herdr-core connect; \
      else echo 'herdr-core/hc not found on remote PATH' >&2; exit 127; fi";
 
-async fn open_ssh_herdr(
+/// Direct invocation that works on Windows (`cmd.exe` and PowerShell) as well as Unix when on `PATH`.
+const REMOTE_HERDR_CONNECT_CMD_DIRECT_HERDR: &str = "herdr-core connect";
+const REMOTE_HERDR_CONNECT_CMD_DIRECT_HC: &str = "hc connect";
+
+/// Windows `cmd.exe` fallbacks when `herdr-core.exe` / `hc.exe` is in `%LOCALAPPDATA%\Programs\herdr-core`.
+const REMOTE_HERDR_CONNECT_CMD_WIN_CMD_HERDR: &str =
+    "\"%LOCALAPPDATA%\\Programs\\herdr-core\\herdr-core.exe\" connect";
+const REMOTE_HERDR_CONNECT_CMD_WIN_CMD_HC: &str =
+    "\"%LOCALAPPDATA%\\Programs\\herdr-core\\hc.exe\" connect";
+
+/// Windows PowerShell fallback when OpenSSH's DefaultShell is PowerShell and binary is not on `PATH`.
+const REMOTE_HERDR_CONNECT_CMD_WIN_PS_HERDR: &str =
+    "& \"$env:LOCALAPPDATA\\Programs\\herdr-core\\herdr-core.exe\" connect";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HerdrSshDialect {
+    UnixSh,
+    DirectHerdrCore,
+    DirectHc,
+    WindowsCmdProgramsHerdrCore,
+    WindowsCmdProgramsHc,
+    WindowsPsProgramsHerdrCore,
+}
+
+impl HerdrSshDialect {
+    const ALL: [Self; 6] = [
+        Self::UnixSh,
+        Self::DirectHerdrCore,
+        Self::DirectHc,
+        Self::WindowsCmdProgramsHerdrCore,
+        Self::WindowsCmdProgramsHc,
+        Self::WindowsPsProgramsHerdrCore,
+    ];
+
+    fn command(self) -> &'static str {
+        match self {
+            Self::UnixSh => REMOTE_HERDR_CONNECT_CMD_UNIX,
+            Self::DirectHerdrCore => REMOTE_HERDR_CONNECT_CMD_DIRECT_HERDR,
+            Self::DirectHc => REMOTE_HERDR_CONNECT_CMD_DIRECT_HC,
+            Self::WindowsCmdProgramsHerdrCore => REMOTE_HERDR_CONNECT_CMD_WIN_CMD_HERDR,
+            Self::WindowsCmdProgramsHc => REMOTE_HERDR_CONNECT_CMD_WIN_CMD_HC,
+            Self::WindowsPsProgramsHerdrCore => REMOTE_HERDR_CONNECT_CMD_WIN_PS_HERDR,
+        }
+    }
+}
+
+fn herdr_ssh_dialect_cache() -> &'static StdMutex<HashMap<String, HerdrSshDialect>> {
+    static CACHE: OnceLock<StdMutex<HashMap<String, HerdrSshDialect>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn herdr_dialect_cache_key(ssh_target_raw: &str) -> String {
+    ssh_target_raw.trim().to_ascii_lowercase()
+}
+
+fn ordered_herdr_ssh_dialects(ssh_target_raw: &str) -> Vec<HerdrSshDialect> {
+    let cached = herdr_ssh_dialect_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&herdr_dialect_cache_key(ssh_target_raw)).copied());
+    let mut order = Vec::with_capacity(HerdrSshDialect::ALL.len());
+    if let Some(d) = cached {
+        order.push(d);
+    }
+    for d in HerdrSshDialect::ALL {
+        if !order.contains(&d) {
+            order.push(d);
+        }
+    }
+    order
+}
+
+fn remember_herdr_ssh_dialect(ssh_target_raw: &str, dialect: HerdrSshDialect) {
+    if let Ok(mut m) = herdr_ssh_dialect_cache().lock() {
+        m.insert(herdr_dialect_cache_key(ssh_target_raw), dialect);
+    }
+}
+
+fn is_herdr_ssh_transport_or_auth_error(stderr_text: &str) -> bool {
+    let low = stderr_text.to_ascii_lowercase();
+    [
+        "permission denied",
+        "authentication failed",
+        "too many authentication failures",
+        "connection refused",
+        "connection timed out",
+        "operation timed out",
+        "could not resolve hostname",
+        "nodename nor servname",
+        "no route to host",
+        "network is unreachable",
+        "host key verification failed",
+        "kex_exchange_identification",
+        "bad configuration option",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
+async fn open_ssh_herdr_with_cmd(
     ssh_target_raw: &str,
+    remote_cmd: &str,
 ) -> Result<(BoxedHerdrIo, Option<tokio::process::ChildStderr>)> {
     #[cfg(feature = "mobile-ssh")]
     {
-        let stream = crate::ssh_russh::exec_stream(ssh_target_raw, REMOTE_HERDR_CONNECT_CMD).await?;
+        let stream = crate::ssh_russh::exec_stream(ssh_target_raw, remote_cmd).await?;
         return Ok((Box::pin(stream), None));
     }
 
     #[cfg(not(feature = "mobile-ssh"))]
     {
         let (ssh_target, jump_host) = crate::config::split_ssh_authority_and_jump(ssh_target_raw);
-    let (user, host, port) = parse_ssh_target(ssh_target)?;
-    let mut cmd = Command::new("ssh");
-    cmd.arg("-T")
-        .arg("-o")
-        .arg("ConnectTimeout=10")
-        .arg("-o")
-        .arg("ServerAliveInterval=15")
-        .arg("-o")
-        .arg("ServerAliveCountMax=3");
-    crate::ssh::configure_ssh_auth(&mut cmd, ssh_target_raw);
+        let (user, host, port) = parse_ssh_target(ssh_target)?;
+        let mut cmd = Command::new("ssh");
+        cmd.arg("-T")
+            .arg("-o")
+            .arg("ConnectTimeout=10")
+            .arg("-o")
+            .arg("ServerAliveInterval=15")
+            .arg("-o")
+            .arg("ServerAliveCountMax=3");
+        crate::ssh::configure_ssh_auth(&mut cmd, ssh_target_raw);
 
-    if let Some(jump) = jump_host {
-        let norm_jump = crate::config::normalize_jump_host(jump)
-            .map_err(|e| anyhow!(e))?;
-        if let Some(j) = norm_jump {
-            cmd.arg("-J").arg(j);
+        if let Some(jump) = jump_host {
+            let norm_jump = crate::config::normalize_jump_host(jump)
+                .map_err(|e| anyhow!(e))?;
+            if let Some(j) = norm_jump {
+                cmd.arg("-J").arg(j);
+            }
         }
-    }
 
-    #[cfg(unix)]
-    {
-        use std::hash::{Hash, Hasher};
-        let ctl_dir = dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("retty-ssh");
-        let _ = std::fs::create_dir_all(&ctl_dir);
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        ssh_target_raw.hash(&mut hasher);
-        let ctl_path = ctl_dir.join(format!("hc-{:016x}", hasher.finish()));
-        cmd.arg("-o")
-            .arg("ControlMaster=auto")
-            .arg("-o")
-            .arg("ControlPersist=120s")
-            .arg("-o")
-            .arg(format!("ControlPath={}", ctl_path.display()));
-    }
+        #[cfg(unix)]
+        {
+            use std::hash::{Hash, Hasher};
+            let ctl_dir = dirs::cache_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("retty-ssh");
+            let _ = std::fs::create_dir_all(&ctl_dir);
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            ssh_target_raw.hash(&mut hasher);
+            let ctl_path = ctl_dir.join(format!("hc-{:016x}", hasher.finish()));
+            cmd.arg("-o")
+                .arg("ControlMaster=auto")
+                .arg("-o")
+                .arg("ControlPersist=120s")
+                .arg("-o")
+                .arg(format!("ControlPath={}", ctl_path.display()));
+        }
 
-    if let Some(p) = port {
-        cmd.arg("-p").arg(p.to_string());
-    }
-    let dest = match user {
-        Some(u) => format!("{u}@{host}"),
-        None => host,
-    };
-    cmd.arg(&dest).arg(REMOTE_HERDR_CONNECT_CMD);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+        if let Some(p) = port {
+            cmd.arg("-p").arg(p.to_string());
+        }
+        let dest = match user {
+            Some(u) => format!("{u}@{host}"),
+            None => host,
+        };
+        cmd.arg(&dest).arg(remote_cmd);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawn ssh {dest} hc connect"))?;
-    let stdin = child.stdin.take().ok_or_else(|| anyhow!("missing ssh stdin"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("missing ssh stdout"))?;
-    let stderr = child.stderr.take();
-    Ok((
-        Box::pin(ChildStdioIo {
-            _child: child,
-            stdout,
-            stdin,
-        }),
-        stderr,
-    ))
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawn ssh {dest} hc connect"))?;
+        let stdin = child.stdin.take().ok_or_else(|| anyhow!("missing ssh stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("missing ssh stdout"))?;
+        let stderr = child.stderr.take();
+        Ok((
+            Box::pin(ChildStdioIo {
+                _child: child,
+                stdout,
+                stdin,
+            }),
+            stderr,
+        ))
     }
 }
 
@@ -1220,5 +1373,68 @@ mod tests {
             output.contains("[?997;2n"),
             "expected terminal process to receive light color scheme report CSI ? 997 ; 2 n, got: {output:?}"
         );
+    }
+
+    #[test]
+    fn herdr_ssh_dialect_fallback_and_cache() {
+        let host = "test-herdr-win@192.0.2.88";
+        let initial = ordered_herdr_ssh_dialects(host);
+        assert_eq!(initial[0], HerdrSshDialect::UnixSh);
+        assert!(initial.contains(&HerdrSshDialect::WindowsCmdProgramsHerdrCore));
+        assert!(HerdrSshDialect::WindowsCmdProgramsHerdrCore
+            .command()
+            .contains("%LOCALAPPDATA%\\Programs\\herdr-core\\herdr-core.exe"));
+
+        remember_herdr_ssh_dialect(host, HerdrSshDialect::WindowsCmdProgramsHerdrCore);
+        let cached = ordered_herdr_ssh_dialects(host);
+        assert_eq!(cached[0], HerdrSshDialect::WindowsCmdProgramsHerdrCore);
+        assert_eq!(cached.len(), HerdrSshDialect::ALL.len());
+
+        assert!(is_herdr_ssh_transport_or_auth_error(
+            "zfu@192.168.23.4: Permission denied (publickey)."
+        ));
+        assert!(!is_herdr_ssh_transport_or_auth_error(
+            "'export' is not recognized as an internal or external command"
+        ));
+    }
+
+    #[tokio::test]
+    async fn herdr_windows_cmd_garbage_hello_is_retryable() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let _ = server_io
+                .write_all(
+                    b"'export' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n",
+                )
+                .await;
+            let _ = server_io.shutdown().await;
+        });
+
+        let (_, retryable) = HerdrClient::connect_with_io("ssh://test@win", Box::pin(client_io), None)
+            .await
+            .err()
+            .expect("expected invalid hello JSON error");
+        assert!(retryable, "expected dialect mismatch hello error to be retryable");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_ssh_herdr_connect_smoke() {
+        let url = std::env::var("RETTY_TEST_HERDR_SSH_URL")
+            .expect("set RETTY_TEST_HERDR_SSH_URL=ssh://user@host");
+        let target = url.strip_prefix("ssh://").expect("must start with ssh://");
+        let client1 = HerdrClient::connect(&url)
+            .await
+            .expect("first HerdrClient::connect failed");
+        assert!(client1.hello.framed);
+        let cached = ordered_herdr_ssh_dialects(target)[0];
+        println!(
+            "Connected to herdr-core at {url} ({}) using dialect: {cached:?}",
+            client1.hello.core.name
+        );
+        let client2 = HerdrClient::connect(&url)
+            .await
+            .expect("second (cached) HerdrClient::connect failed");
+        assert!(client2.hello.framed);
     }
 }
