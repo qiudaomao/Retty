@@ -738,10 +738,19 @@ def norm_path(p):
         return ""
     p = p.strip()
     if p.startswith("file://"):
-        p = unquote(p[7:])
-        if p.startswith("localhost/"):
-            p = "/" + p[10:]
-    if p.startswith("~/"):
+        rest = p[7:]
+        slash = rest.find("/")
+        if slash != -1:
+            after_host = unquote(rest[slash + 1:])
+            if len(after_host) >= 2 and after_host[0].isalpha() and after_host[1] == ":":
+                p = after_host
+            else:
+                p = "/" + after_host
+        else:
+            p = unquote(rest)
+    if p == "~":
+        p = home
+    elif p.startswith("~/"):
         p = os.path.join(home, p[2:])
     return os.path.normpath(p).rstrip("/")
 
@@ -985,6 +994,37 @@ if not hint or hint == "agy":
                 meta_by_id[cid] = (t or "", ws_list)
         except Exception:
             pass
+        # Also read history.jsonl tail so recent conversations missing from SQLite still get workspace CWD.
+        hist_file = os.path.join(root, "history.jsonl")
+        if os.path.isfile(hist_file):
+            try:
+                hsz = os.path.getsize(hist_file)
+                with open(hist_file, "rb") as hfh:
+                    if hsz > 512 * 1024:
+                        hfh.seek(hsz - 512 * 1024)
+                        hraw = hfh.read(512 * 1024)
+                        nl = hraw.find(b"\n")
+                        if nl != -1:
+                            hraw = hraw[nl + 1:]
+                    else:
+                        hraw = hfh.read()
+                for hline in reversed(hraw.decode("utf-8", errors="replace").splitlines()):
+                    hline = hline.strip()
+                    if not hline.startswith("{"):
+                        continue
+                    try:
+                        ho = json.loads(hline)
+                    except Exception:
+                        continue
+                    hcid = ho.get("conversationId") or ""
+                    hws = ho.get("workspace") or ""
+                    if hcid and hws:
+                        prev_t, prev_ws = meta_by_id.get(hcid, ("", []))
+                        if hws not in prev_ws:
+                            prev_ws = [hws] + list(prev_ws)
+                            meta_by_id[hcid] = (prev_t, prev_ws)
+            except Exception:
+                pass
 
     afiles = []
     for root in agy_roots:
@@ -1068,11 +1108,14 @@ results.sort(
 for idx, r in enumerate(results):
     score = 0
     if hint and r["agent"] == hint:
-        score += 120
+        score += 400
     if r["_cwd_rank"] == 2:
-        score += 90
+        score += 2000
     elif r["_cwd_rank"] == 1:
-        score += 30
+        score += 600
+    elif target_cwd and r.get("cwd"):
+        # Known different workspace: heavily penalize so another project's transcript cannot hijack this pane.
+        score -= 2000
 
     cand_title = norm_title(r["title"])
     if target_title and len(target_title) >= 4 and cand_title and len(cand_title) >= 4:
@@ -1183,7 +1226,9 @@ fn looks_like_windows_path(p: &str) -> bool {
 }
 
 fn normalize_path_for_compare(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
+    let cleaned = crate::state::host::normalize_pwd_path(raw)
+        .unwrap_or_else(|| raw.trim().to_string());
+    let mut s = cleaned.trim().replace('\\', "/");
     // Strip Windows extended-length prefix \\?\ -> //?/
     if let Some(rest) = s.strip_prefix("//?/") {
         s = rest.to_string();
@@ -1195,15 +1240,79 @@ fn normalize_path_for_compare(raw: &str) -> String {
         }
         s.pop();
     }
-    if cfg!(windows) || looks_like_windows_path(raw) {
+    if cfg!(windows) || looks_like_windows_path(&s) {
         s.to_ascii_lowercase()
     } else {
         s
     }
 }
 
-fn cwd_match_rank(cand_cwd: Option<&str>, target_cwd: &str) -> i32 {
-    if target_cwd.is_empty() {
+/// Expand a leading `~` or `~/` using an explicit home directory path if known.
+fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> String {
+    let cleaned = crate::state::host::normalize_pwd_path(raw)
+        .unwrap_or_else(|| raw.trim().to_string());
+    let trimmed = cleaned.trim();
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        let h_trim = h.trim_end_matches(['/', '\\']);
+        if trimmed == "~" {
+            return h_trim.to_string();
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+            return format!("{h_trim}/{rest}");
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Strip a standard OS home directory prefix (`/Users/<name>`, `/home/<name>`, `/var/home/<name>`,
+/// `/root`, or `<drive>:/users/<name>`) from an already-normalized path so `~/proj/foo` can be
+/// compared reliably against `/Users/alice/proj/foo` even when the remote `$HOME` is unknown.
+fn strip_home_prefix_to_tilde(norm_path: &str) -> Option<String> {
+    if norm_path == "~" || norm_path.starts_with("~/") {
+        return Some(norm_path.to_string());
+    }
+    let parts: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 && (parts[0] == "Users" || parts[0] == "home") {
+        let rest = &parts[2..];
+        return Some(if rest.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rest.join("/"))
+        });
+    }
+    if parts.len() >= 3 && parts[0] == "var" && parts[1] == "home" {
+        let rest = &parts[3..];
+        return Some(if rest.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rest.join("/"))
+        });
+    }
+    if !parts.is_empty() && parts[0] == "root" {
+        let rest = &parts[1..];
+        return Some(if rest.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rest.join("/"))
+        });
+    }
+    if parts.len() >= 3
+        && parts[0].len() == 2
+        && parts[0].as_bytes()[1] == b':'
+        && parts[1].eq_ignore_ascii_case("users")
+    {
+        let rest = &parts[3..];
+        return Some(if rest.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", rest.join("/"))
+        });
+    }
+    None
+}
+
+pub(crate) fn cwd_match_rank(cand_cwd: Option<&str>, target_cwd: &str) -> i32 {
+    if target_cwd.trim().is_empty() {
         return 0;
     }
     let Some(c_raw) = cand_cwd.filter(|s| !s.trim().is_empty()) else {
@@ -1212,12 +1321,61 @@ fn cwd_match_rank(cand_cwd: Option<&str>, target_cwd: &str) -> i32 {
     let c = normalize_path_for_compare(c_raw);
     let t = normalize_path_for_compare(target_cwd);
     if c == t {
-        2
-    } else if c.starts_with(&format!("{t}/")) || t.starts_with(&format!("{c}/")) {
-        1
-    } else {
-        0
+        return 2;
     }
+    if c.starts_with(&format!("{t}/")) || t.starts_with(&format!("{c}/")) {
+        return 1;
+    }
+    if t.starts_with("~/") || t == "~" || c.starts_with("~/") || c == "~" {
+        if let (Some(ct), Some(tt)) = (
+            strip_home_prefix_to_tilde(&c),
+            strip_home_prefix_to_tilde(&t),
+        ) {
+            let (ct_cmp, tt_cmp) = if cfg!(windows)
+                || looks_like_windows_path(c_raw)
+                || looks_like_windows_path(target_cwd)
+            {
+                (ct.to_ascii_lowercase(), tt.to_ascii_lowercase())
+            } else {
+                (ct, tt)
+            };
+            if ct_cmp == tt_cmp {
+                return 2;
+            }
+            if ct_cmp.starts_with(&format!("{tt_cmp}/"))
+                || tt_cmp.starts_with(&format!("{ct_cmp}/"))
+            {
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+/// Read raw JSONL lines from the tail of a local file without stripping JSON structure.
+fn read_tail_raw_lines(path: &std::path::Path, max_bytes: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let truncated = size > max_bytes as u64;
+    if truncated {
+        let _ = f.seek(SeekFrom::Start(size - max_bytes as u64));
+    }
+    let mut buf = vec![0u8; (size as usize).min(max_bytes)];
+    let n = f.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    let mut slice: &[u8] = &buf;
+    if truncated {
+        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            slice = &slice[nl + 1..];
+        }
+    }
+    String::from_utf8_lossy(slice)
+        .lines()
+        .map(String::from)
+        .collect()
 }
 
 fn mtime_ms(meta: &std::fs::Metadata) -> u64 {
@@ -1308,7 +1466,9 @@ pub(crate) fn discover_local_sessions_in_home(
     pane_title: Option<&str>,
     screen_fingerprints: &[String],
 ) -> Vec<AgentSessionCandidate> {
-    let target_cwd = cwd.unwrap_or("").trim();
+    let home_str = home.to_string_lossy();
+    let target_cwd_owned = expand_tilde_with_home(cwd.unwrap_or(""), Some(home_str.as_ref()));
+    let target_cwd = target_cwd_owned.as_str();
     let title_low = pane_title.unwrap_or("").trim().to_ascii_lowercase();
     let fps_low: Vec<String> = screen_fingerprints
         .iter()
@@ -1477,8 +1637,8 @@ pub(crate) fn discover_local_sessions_in_home(
     let mut agy_history_cwd: HashMap<String, String> = HashMap::new();
     let hist_path = agy_cli_dir.join("history.jsonl");
     if hist_path.is_file() {
-        let hist_tail = read_tail_decoded_text(&hist_path, 96 * 1024);
-        for line in hist_tail.lines().rev() {
+        let hist_lines = read_tail_raw_lines(&hist_path, 512 * 1024);
+        for line in hist_lines.iter().rev() {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
                 continue;
             };
@@ -1596,8 +1756,9 @@ pub(crate) fn discover_local_sessions_in_home(
             score += 400;
         }
         score += match item.cwd_rank {
-            2 => 260,
-            1 => 110,
+            2 => 2000,
+            1 => 600,
+            _ if !target_cwd.is_empty() && item.cand.cwd.is_some() => -2000,
             _ => 0,
         };
         if !title_low.is_empty() {
@@ -1731,8 +1892,15 @@ $items = New-Object System.Collections.Generic.List[object]
 
 function NormPath([string]$p) {{
   if ([string]::IsNullOrWhiteSpace($p)) {{ return '' }}
-  return $p.Trim().Replace('\','/').TrimEnd('/').ToLowerInvariant()
+  $s = $p.Trim()
+  if ($s -match '^file://[^/]*/(.+)$') {{
+    $s = [System.Uri]::UnescapeDataString($Matches[1])
+  }}
+  if ($s -eq '~') {{ $s = $homeDir }}
+  elseif ($s.StartsWith('~/') -or $s.StartsWith('~\')) {{ $s = Join-Path $homeDir $s.Substring(2) }}
+  return $s.Replace('\','/').TrimEnd('/').ToLowerInvariant()
 }}
+$targetCwd = NormPath ({cwd_ps})
 function CwdRank([string]$c) {{
   if (-not $targetCwd -or -not $c) {{ return 0 }}
   $nc = NormPath $c
@@ -1797,13 +1965,22 @@ if (Test-Path $codexRoot) {{
 }}
 
 # 3. Antigravity (agy)
+$agyHistCwd = @{{}}
+$agyHistFile = Join-Path $homeDir '.gemini\antigravity-cli\history.jsonl'
+if (Test-Path $agyHistFile) {{
+  foreach ($hl in (Get-Content -LiteralPath $agyHistFile -Tail 800 -Encoding UTF8)) {{
+    if (-not $hl.TrimStart().StartsWith('{{')) {{ continue }}
+    try {{ $ho = ConvertFrom-Json $hl }} catch {{ continue }}
+    if ($ho.conversationId -and $ho.workspace) {{ $agyHistCwd[[string]$ho.conversationId] = [string]$ho.workspace }}
+  }}
+}}
 $agyRoot = Join-Path $homeDir '.gemini\antigravity-cli\brain'
 if (Test-Path $agyRoot) {{
   Get-ChildItem -Path $agyRoot -Directory | ForEach-Object {{
     $tp = Join-Path $_.FullName '.system_generated\logs\transcript.jsonl'
     if (Test-Path $tp) {{
       $fi = Get-Item -LiteralPath $tp
-      $titleVal = ''; $cwdVal = $null
+      $titleVal = ''; $cwdVal = $agyHistCwd[$_.Name]
       foreach ($l in (Get-Content -LiteralPath $tp -TotalCount 12 -Encoding UTF8)) {{
         if (-not $l.TrimStart().StartsWith('{{')) {{ continue }}
         try {{ $o = ConvertFrom-Json $l }} catch {{ continue }}
@@ -1831,7 +2008,7 @@ if (Test-Path $agyRoot) {{
 $scored = foreach ($it in $items) {{
   $s = 0
   if ($hint -and $it.agent -eq $hint) {{ $s += 400 }}
-  if ($it._cwd_rank -eq 2) {{ $s += 260 }} elseif ($it._cwd_rank -eq 1) {{ $s += 110 }}
+  if ($it._cwd_rank -eq 2) {{ $s += 2000 }} elseif ($it._cwd_rank -eq 1) {{ $s += 600 }} elseif ($targetCwd -and $it.cwd) {{ $s -= 2000 }}
   if ($paneTitle -and $it.title) {{
     $tl = $it.title.ToLowerInvariant()
     if ($tl.Length -ge 4 -and ($paneTitle.Contains($tl) -or $tl.Contains($paneTitle))) {{ $s += 180 }}
@@ -2002,7 +2179,9 @@ async fn discover_rex_ws_sessions(
 ) -> Result<Vec<AgentSessionCandidate>> {
     use crate::rex::fs::join_rex_path;
 
-    let target_cwd = cwd.unwrap_or("").trim();
+    let mut target_cwd_owned = crate::state::host::normalize_pwd_path(cwd.unwrap_or(""))
+        .unwrap_or_else(|| cwd.unwrap_or("").trim().to_string());
+    let mut remote_home: Option<String> = None;
     let title_low = pane_title.unwrap_or("").trim().to_ascii_lowercase();
     let fps_low: Vec<String> = screen_fingerprints
         .iter()
@@ -2030,6 +2209,20 @@ async fn discover_rex_ws_sessions(
             .await
         {
             if proj_res.status == "ok" {
+                if remote_home.is_none() {
+                    if let Some(h) = proj_res
+                        .path
+                        .strip_suffix("/.claude/projects")
+                        .or_else(|| proj_res.path.strip_suffix("\\.claude\\projects"))
+                    {
+                        if !h.is_empty() {
+                            remote_home = Some(h.to_string());
+                            target_cwd_owned =
+                                expand_tilde_with_home(&target_cwd_owned, remote_home.as_deref());
+                        }
+                    }
+                }
+                let target_cwd = target_cwd_owned.as_str();
                 let target_slug = if target_cwd.is_empty() {
                     String::new()
                 } else {
@@ -2209,6 +2402,20 @@ async fn discover_rex_ws_sessions(
             .await
         {
             if years_res.status == "ok" {
+                if remote_home.is_none() {
+                    if let Some(h) = years_res
+                        .path
+                        .strip_suffix("/.codex/sessions")
+                        .or_else(|| years_res.path.strip_suffix("\\.codex\\sessions"))
+                    {
+                        if !h.is_empty() {
+                            remote_home = Some(h.to_string());
+                            target_cwd_owned =
+                                expand_tilde_with_home(&target_cwd_owned, remote_home.as_deref());
+                        }
+                    }
+                }
+                let target_cwd = target_cwd_owned.as_str();
                 let base_codex = if years_res.path.is_empty() {
                     "~/.codex/sessions".to_string()
                 } else {
@@ -2372,7 +2579,52 @@ async fn discover_rex_ws_sessions(
     //    always discover the newest real user conversations (never truncated by alphabetical UUID
     //    listing of `brain/`, and never polluted by internal subagent transcripts).
     if want_agy {
-        let mut ordered_cids: Vec<(String, Option<String>, u64)> = Vec::new();
+        let mut base_brain = "~/.gemini/antigravity-cli/brain".to_string();
+        let mut brain_dir_entries: Vec<String> = Vec::new();
+        if let Ok(brain_res) = fs
+            .list_dir(
+                host_id,
+                base_url,
+                session_id,
+                block_id,
+                "~/.gemini/antigravity-cli/brain",
+                false,
+                None,
+            )
+            .await
+        {
+            if brain_res.status == "ok" {
+                if !brain_res.path.is_empty() {
+                    if remote_home.is_none() {
+                        if let Some(h) = brain_res
+                            .path
+                            .strip_suffix("/.gemini/antigravity-cli/brain")
+                            .or_else(|| {
+                                brain_res.path.strip_suffix("\\.gemini\\antigravity-cli\\brain")
+                            })
+                        {
+                            if !h.is_empty() {
+                                remote_home = Some(h.to_string());
+                                target_cwd_owned = expand_tilde_with_home(
+                                    &target_cwd_owned,
+                                    remote_home.as_deref(),
+                                );
+                            }
+                        }
+                    }
+                    base_brain = brain_res.path;
+                }
+                brain_dir_entries = brain_res
+                    .entries
+                    .into_iter()
+                    .filter(|e| !e.file && !e.name.starts_with('.'))
+                    .map(|e| e.name)
+                    .collect();
+            }
+        }
+        let target_cwd = target_cwd_owned.as_str();
+
+        let mut all_hist_cids: Vec<(String, Option<String>, u64, i32)> = Vec::new();
         let mut seen_cids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         if let Ok((_, _, hist_bytes)) = fs
@@ -2382,7 +2634,7 @@ async fn discover_rex_ws_sessions(
                 session_id,
                 block_id,
                 "~/.gemini/antigravity-cli/history.jsonl",
-                96 * 1024,
+                512 * 1024,
                 true,
                 None,
             )
@@ -2406,43 +2658,26 @@ async fn discover_rex_ws_sessions(
                         .filter(|s| !s.is_empty())
                         .map(String::from);
                     let ts = v.get("timestamp").and_then(|x| x.as_u64()).unwrap_or(0);
-                    ordered_cids.push((cid.to_string(), ws, ts));
-                    if ordered_cids.len() >= 25 {
-                        break;
-                    }
+                    let rank = cwd_match_rank(ws.as_deref(), target_cwd);
+                    all_hist_cids.push((cid.to_string(), ws, ts, rank));
                 }
             }
         }
+        // Prioritize workspace-matching conversations BEFORE truncating so older active panes
+        // (e.g. clipboardSync) are never evicted by newer conversations from other workspaces.
+        all_hist_cids.sort_by(|a, b| (b.3, b.2).cmp(&(a.3, a.2)));
+        let mut ordered_cids: Vec<(String, Option<String>, u64)> = all_hist_cids
+            .into_iter()
+            .take(25)
+            .map(|(cid, ws, ts, _)| (cid, ws, ts))
+            .collect();
 
-        let mut base_brain = "~/.gemini/antigravity-cli/brain".to_string();
-        if let Ok(brain_res) = fs
-            .list_dir(
-                host_id,
-                base_url,
-                session_id,
-                block_id,
-                "~/.gemini/antigravity-cli/brain",
-                false,
-                None,
-            )
-            .await
-        {
-            if brain_res.status == "ok" {
-                if !brain_res.path.is_empty() {
-                    base_brain = brain_res.path;
-                }
-                if ordered_cids.len() < 12 {
-                    for ent in brain_res
-                        .entries
-                        .into_iter()
-                        .filter(|e| !e.file && !e.name.starts_with('.'))
-                    {
-                        if seen_cids.insert(ent.name.clone()) {
-                            ordered_cids.push((ent.name, None, 0));
-                            if ordered_cids.len() >= 20 {
-                                break;
-                            }
-                        }
+        if ordered_cids.len() < 12 {
+            for name in brain_dir_entries {
+                if seen_cids.insert(name.clone()) {
+                    ordered_cids.push((name, None, 0));
+                    if ordered_cids.len() >= 20 {
+                        break;
                     }
                 }
             }
@@ -2613,14 +2848,16 @@ async fn discover_rex_ws_sessions(
         }
     }
 
+    let target_cwd = target_cwd_owned.as_str();
     for item in &mut found {
         let mut score = 0i64;
         if agent_hint != AgentKind::Unknown && item.cand.agent == agent_hint {
             score += 400;
         }
         score += match item.cwd_rank {
-            2 => 260,
-            1 => 110,
+            2 => 2000,
+            1 => 600,
+            _ if !target_cwd.is_empty() && item.cand.cwd.is_some() => -2000,
             _ => 0,
         };
         if !title_low.is_empty() {
@@ -3173,6 +3410,113 @@ mod tests {
         assert!(files.contains(&"Cargo.toml".to_string()), "got: {files:?}");
         assert!(files.contains(&"src/main.rs".to_string()), "got: {files:?}");
         assert!(!files.iter().any(|f| f.contains("node_modules")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cwd_match_rank_handles_tilde_osc7_and_isolates_different_workspaces() {
+        assert_eq!(
+            cwd_match_rank(Some("/Users/zfu/proj/clipboardSync"), "~/proj/clipboardSync/"),
+            2
+        );
+        assert_eq!(
+            cwd_match_rank(
+                Some("/Users/zfu/proj/clipboardSync"),
+                "file://Mac.local/Users/zfu/proj/clipboardSync/"
+            ),
+            2
+        );
+        assert_eq!(
+            cwd_match_rank(Some("/var/home/ps5/proj/clipboardSync"), "~/proj/clipboardSync"),
+            2
+        );
+        assert_eq!(
+            cwd_match_rank(
+                Some("C:\\Users\\zfu\\proj\\clipboardSync"),
+                "~/proj/clipboardSync"
+            ),
+            2
+        );
+        assert_eq!(
+            cwd_match_rank(Some("/Users/zfu/proj/clipboardSync/ui"), "~/proj/clipboardSync"),
+            1
+        );
+        // Must NEVER match a different workspace
+        assert_eq!(
+            cwd_match_rank(Some("/Users/zfu/proj/ios_proj/fuzhuo.me"), "~/proj/clipboardSync/"),
+            0
+        );
+    }
+
+    #[test]
+    fn agy_history_jsonl_and_tilde_cwd_prevent_cross_workspace_hijack() {
+        let base = std::env::temp_dir().join(format!(
+            "retty-agy-ws-iso-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let agy_cli = base.join(".gemini").join("antigravity-cli");
+        let clip_logs = agy_cli
+            .join("brain")
+            .join("conv-clip")
+            .join(".system_generated")
+            .join("logs");
+        let fuzhuo_logs = agy_cli
+            .join("brain")
+            .join("conv-fuzhuo")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&clip_logs).unwrap();
+        std::fs::create_dir_all(&fuzhuo_logs).unwrap();
+
+        let clip_ws = base.join("proj").join("clipboardSync");
+        let fuzhuo_ws = base.join("proj").join("ios_proj").join("fuzhuo.me");
+
+        // Write clipboardSync first (older), then fuzhuo.me second (newer)
+        std::fs::write(
+            clip_logs.join("transcript.jsonl"),
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Fix tray icon</USER_REQUEST>\"}\n",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            fuzhuo_logs.join("transcript.jsonl"),
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Update fuzhuo.me landing page</USER_REQUEST>\"}\n",
+        )
+        .unwrap();
+
+        let hist = format!(
+            "{{\"display\":\"Fix tray icon\",\"timestamp\":1000,\"workspace\":{},\"conversationId\":\"conv-clip\"}}\n{{\"display\":\"Update fuzhuo.me\",\"timestamp\":2000,\"workspace\":{},\"conversationId\":\"conv-fuzhuo\"}}\n",
+            serde_json::to_string(&clip_ws.to_string_lossy().to_string()).unwrap(),
+            serde_json::to_string(&fuzhuo_ws.to_string_lossy().to_string()).unwrap(),
+        );
+        std::fs::write(agy_cli.join("history.jsonl"), hist).unwrap();
+
+        // Pane in ~/proj/clipboardSync/ MUST pick conv-clip even though conv-fuzhuo is newer
+        let cands = discover_local_sessions_in_home(
+            &base,
+            Some("~/proj/clipboardSync/"),
+            AgentKind::Agy,
+            Some("Antigravity ~/proj/clipboardSync"),
+            &[],
+        );
+        assert!(!cands.is_empty());
+        assert_eq!(cands[0].id, "conv-clip", "got: {cands:?}");
+        assert!(cands[0].cwd_match);
+
+        // Pane in a brand-new workspace MUST NOT mark fuzhuo.me or clipboardSync as cwd_match
+        let brand_new = discover_local_sessions_in_home(
+            &base,
+            Some("~/proj/brand_new_repo/"),
+            AgentKind::Agy,
+            Some("Antigravity ~/proj/brand_new_repo"),
+            &[],
+        );
+        assert!(
+            brand_new.iter().all(|c| !c.cwd_match && c.cwd.is_some()),
+            "expected no workspace match, got: {brand_new:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1664,7 +1664,13 @@ impl Backend {
                     .into_iter()
                     .find(|h| h.config.id == host_id)
                     .and_then(|h| h.blocks.get(&block_id).cloned());
-                let cwd = meta.as_ref().and_then(|m| m.pwd.clone());
+                let term_state = b.terminal_state(&host_id, &block_id);
+                let term_pwd = term_state.as_ref().and_then(|t| t.pwd());
+                let cwd = meta
+                    .as_ref()
+                    .and_then(|m| m.pwd.as_deref())
+                    .and_then(normalize_pwd_path)
+                    .or_else(|| term_pwd.as_deref().and_then(normalize_pwd_path));
                 let title = meta.as_ref().map(|m| m.title.clone());
                 let status_state = meta
                     .as_ref()
@@ -1674,9 +1680,7 @@ impl Backend {
                 let mut kind = agent_kind.unwrap_or_else(|| {
                     crate::agent_chat::detect_pane_agent(meta.as_ref())
                 });
-                let live_plain = b
-                    .terminal_state(&host_id, &block_id)
-                    .map(|t| t.snapshot_frame().plain_text());
+                let live_plain = term_state.map(|t| t.snapshot_frame().plain_text());
                 if kind == crate::agent_chat::AgentKind::Unknown {
                     if let Some(ref plain) = live_plain {
                         kind = crate::agent_chat::detect_agent_from_screen(plain);
@@ -1688,14 +1692,14 @@ impl Backend {
                     .unwrap_or_default();
 
                 let mut available_sessions = Vec::new();
-                let (resolved_path, resolved_sid, resolved_kind, fallback_title) =
+                let resolved: Option<(String, String, crate::agent_chat::AgentKind, String)> =
                     if let Some(p) = session_path.filter(|s| !s.trim().is_empty()) {
-                        (
+                        Some((
                             p,
                             session_id.unwrap_or_default(),
                             kind,
                             title.clone().unwrap_or_default(),
-                        )
+                        ))
                     } else {
                         let candidates = crate::agent_chat::discover_host_sessions(
                             &b,
@@ -1706,40 +1710,70 @@ impl Backend {
                             &fingerprints,
                         )
                         .await?;
+                        let has_target_cwd =
+                            cwd.as_deref().is_some_and(|s| !s.trim().is_empty());
                         let picked = if let Some(ref want_sid) = session_id {
+                            candidates.iter().find(|c| &c.id == want_sid)
+                        } else if has_target_cwd {
+                            // Never auto-bind a pane to a transcript whose known workspace belongs
+                            // to a different project (prevents cross-workspace conversation leaks).
                             candidates
                                 .iter()
-                                .find(|c| &c.id == want_sid)
-                                .or_else(|| candidates.first())
+                                .find(|c| c.cwd_match)
+                                .or_else(|| candidates.iter().find(|c| c.cwd.is_none()))
                         } else {
                             candidates.first()
                         };
-                        let Some(cand) = picked.cloned() else {
-                            return Err(anyhow::anyhow!(
-                                "No matching agent transcript found for this pane"
-                            ));
-                        };
+                        let picked_owned = picked.cloned();
                         available_sessions = candidates;
-                        let ft = if cand.title.trim().is_empty() {
-                            title.clone().unwrap_or_default()
-                        } else {
-                            cand.title.clone()
-                        };
-                        (cand.path, cand.id, cand.agent, ft)
+                        picked_owned.map(|cand| {
+                            let ft = if cand.title.trim().is_empty() {
+                                title.clone().unwrap_or_default()
+                            } else {
+                                cand.title.clone()
+                            };
+                            (cand.path, cand.id, cand.agent, ft)
+                        })
                     };
 
-                let mut snap = crate::agent_chat::fetch_transcript_snapshot(
-                    &b,
-                    &cache,
-                    &host_id,
-                    &resolved_sid,
-                    &resolved_path,
+                let mut snap = if let Some((
+                    resolved_path,
+                    resolved_sid,
                     resolved_kind,
-                    &fallback_title,
-                    is_working,
-                    force_reload,
-                )
-                .await?;
+                    fallback_title,
+                )) = resolved
+                {
+                    crate::agent_chat::fetch_transcript_snapshot(
+                        &b,
+                        &cache,
+                        &host_id,
+                        &resolved_sid,
+                        &resolved_path,
+                        resolved_kind,
+                        &fallback_title,
+                        is_working,
+                        force_reload,
+                    )
+                    .await?
+                } else {
+                    crate::agent_chat::AgentConversationSnapshot {
+                        session_id: String::new(),
+                        session_path: String::new(),
+                        agent: kind,
+                        driver: crate::agent_chat::AgentChatDriverKind::TranscriptPty,
+                        title: title.clone().unwrap_or_default(),
+                        model: None,
+                        cwd: cwd.clone(),
+                        file_bytes: 0,
+                        total_steps: 0,
+                        turns: Vec::new(),
+                        available_sessions: Vec::new(),
+                        live_tail_lines: Vec::new(),
+                        tasks: Vec::new(),
+                        usage: None,
+                        vt_screen_lines: Vec::new(),
+                    }
+                };
                 if snap.cwd.is_none() {
                     snap.cwd = cwd;
                 }
