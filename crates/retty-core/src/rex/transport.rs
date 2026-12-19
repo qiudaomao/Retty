@@ -1,9 +1,11 @@
 use anyhow::{anyhow, Context, Result};
 use futures_util::{Sink, Stream};
 use http::Request;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -217,9 +219,11 @@ fn find_local_rex_binary() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     if let Some(local_app) = dirs::data_local_dir() {
         for rel in [
+            "Superlogical\\Rex\\bin\\rex.exe",
             "Superlogical\\Rex\\bin\\rex-server.exe",
             "Superlogical\\Rex\\rex.com",
             "Superlogical\\Rex\\rex.exe",
+            "Programs\\Rex\\bin\\rex.exe",
             "Programs\\Rex\\bin\\rex-server.exe",
             "Programs\\Rex\\rex.exe",
         ] {
@@ -232,7 +236,7 @@ fn find_local_rex_binary() -> Option<PathBuf> {
     None
 }
 
-const REMOTE_DIAL_STDIO_CMD: &str = concat!(
+const REMOTE_DIAL_STDIO_CMD_UNIX: &str = concat!(
     "sh -c 'export PATH=\"$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:",
     "/nix/var/nix/profiles/default/bin:",
     "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS\"; ",
@@ -240,90 +244,243 @@ const REMOTE_DIAL_STDIO_CMD: &str = concat!(
     "echo \"rex was not found on this machine\" >&2; exit 127'"
 );
 
+/// Direct invocation that works on Windows (`cmd.exe` and PowerShell) as well as Unix whenever
+/// `rex` / `rex.exe` is already on `PATH`.
+const REMOTE_DIAL_STDIO_CMD_DIRECT: &str = "rex __internal dial-stdio";
+
+/// Windows `cmd.exe` fallback when `rex.exe` is installed in `%LOCALAPPDATA%` but missing from `PATH`.
+const REMOTE_DIAL_STDIO_CMD_WIN_CMD: &str =
+    "\"%LOCALAPPDATA%\\Superlogical\\Rex\\bin\\rex.exe\" __internal dial-stdio";
+
+/// Windows PowerShell fallback when OpenSSH's DefaultShell is PowerShell and `rex.exe` is not on `PATH`.
+const REMOTE_DIAL_STDIO_CMD_WIN_PS: &str =
+    "& \"$env:LOCALAPPDATA\\Superlogical\\Rex\\bin\\rex.exe\" __internal dial-stdio";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SshDialDialect {
+    UnixSh,
+    DirectRex,
+    WindowsCmdLocalAppData,
+    WindowsPsLocalAppData,
+}
+
+impl SshDialDialect {
+    const ALL: [Self; 4] = [
+        Self::UnixSh,
+        Self::DirectRex,
+        Self::WindowsCmdLocalAppData,
+        Self::WindowsPsLocalAppData,
+    ];
+
+    fn command(self) -> &'static str {
+        match self {
+            Self::UnixSh => REMOTE_DIAL_STDIO_CMD_UNIX,
+            Self::DirectRex => REMOTE_DIAL_STDIO_CMD_DIRECT,
+            Self::WindowsCmdLocalAppData => REMOTE_DIAL_STDIO_CMD_WIN_CMD,
+            Self::WindowsPsLocalAppData => REMOTE_DIAL_STDIO_CMD_WIN_PS,
+        }
+    }
+}
+
+fn ssh_dialect_cache() -> &'static Mutex<HashMap<String, SshDialDialect>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, SshDialDialect>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dialect_cache_key(ssh_authority_raw: &str) -> String {
+    ssh_authority_raw.trim().to_ascii_lowercase()
+}
+
+fn ordered_ssh_dialects(ssh_authority_raw: &str) -> Vec<SshDialDialect> {
+    let cached = ssh_dialect_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&dialect_cache_key(ssh_authority_raw)).copied());
+    let mut order = Vec::with_capacity(SshDialDialect::ALL.len());
+    if let Some(d) = cached {
+        order.push(d);
+    }
+    for d in SshDialDialect::ALL {
+        if !order.contains(&d) {
+            order.push(d);
+        }
+    }
+    order
+}
+
+fn remember_ssh_dialect(ssh_authority_raw: &str, dialect: SshDialDialect) {
+    if let Ok(mut m) = ssh_dialect_cache().lock() {
+        m.insert(dialect_cache_key(ssh_authority_raw), dialect);
+    }
+}
+
+/// Returns `true` when an SSH stderr log clearly indicates a transport or authentication failure
+/// (so retrying alternate remote shell dialects cannot succeed).
+fn is_ssh_transport_or_auth_error(stderr_text: &str) -> bool {
+    let low = stderr_text.to_ascii_lowercase();
+    [
+        "permission denied",
+        "authentication failed",
+        "too many authentication failures",
+        "connection refused",
+        "connection timed out",
+        "operation timed out",
+        "could not resolve hostname",
+        "nodename nor servname",
+        "no route to host",
+        "network is unreachable",
+        "host key verification failed",
+        "kex_exchange_identification",
+        "bad configuration option",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
+/// Returns `true` when a WebSocket handshake error over SSH stdio is consistent with a remote shell
+/// dialect mismatch (for example, Windows `cmd.exe` printing `'sh' is not recognized...` to stdout,
+/// causing `httparse error: invalid HTTP version`, or exiting immediately with EOF).
+fn is_retryable_dialect_ws_error(err: &tokio_tungstenite::tungstenite::Error) -> bool {
+    use tokio_tungstenite::tungstenite::Error as WsErr;
+    matches!(err, WsErr::Protocol(_) | WsErr::HttpFormat(_) | WsErr::Io(_))
+}
+
 /// Connect to a remote Rex server over SSH.
 /// On mobile (`mobile-ssh` feature), uses in-process `russh`; on desktop, uses OpenSSH (`ssh`).
+/// Automatically falls back from Unix `sh -c` to Windows-compatible `rex __internal dial-stdio`
+/// commands when targeting Windows OpenSSH hosts (`cmd.exe` or PowerShell).
 async fn connect_ssh_ws(ssh_authority_raw: &str, path: &str, subprotocol: &str) -> Result<RexWebSocket> {
+    let dialects = ordered_ssh_dialects(ssh_authority_raw);
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for (idx, dialect) in dialects.iter().copied().enumerate() {
+        let has_next = idx + 1 < dialects.len();
+        match connect_ssh_ws_with_cmd(ssh_authority_raw, path, subprotocol, dialect.command()).await {
+            Ok(ws) => {
+                remember_ssh_dialect(ssh_authority_raw, dialect);
+                return Ok(ws);
+            }
+            Err((err, retryable)) => {
+                if has_next && retryable {
+                    log::debug!(
+                        "SSH dial dialect {:?} failed for {} ({err:#}); trying next dialect",
+                        dialect,
+                        ssh_authority_raw
+                    );
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("SSH ssh://{ssh_authority_raw}: connection failed")))
+}
+
+async fn connect_ssh_ws_with_cmd(
+    ssh_authority_raw: &str,
+    path: &str,
+    subprotocol: &str,
+    remote_cmd: &str,
+) -> std::result::Result<RexWebSocket, (anyhow::Error, bool)> {
     #[cfg(feature = "mobile-ssh")]
     {
-        let stream = crate::ssh_russh::exec_stream(ssh_authority_raw, REMOTE_DIAL_STDIO_CMD).await?;
-        let req = ws_request(&format!("ws://127.0.0.1:7297{path}"), "127.0.0.1:7297", subprotocol)?;
+        let stream = crate::ssh_russh::exec_stream(ssh_authority_raw, remote_cmd)
+            .await
+            .map_err(|e| (e, false))?;
+        let req = ws_request(&format!("ws://127.0.0.1:7297{path}"), "127.0.0.1:7297", subprotocol)
+            .map_err(|e| (e, false))?;
         let (ws, _) = tokio_tungstenite::client_async_with_config(req, stream, Some(unlimited_ws_config()))
             .await
-            .map_err(|err| anyhow!("SSH ssh://{ssh_authority_raw}: {err}"))?;
+            .map_err(|err| {
+                let retryable = is_retryable_dialect_ws_error(&err);
+                (anyhow!("SSH ssh://{ssh_authority_raw}: {err}"), retryable)
+            })?;
         return Ok(Box::pin(ws));
     }
 
     #[cfg(not(feature = "mobile-ssh"))]
     {
         let (ssh_authority, jump_host) = crate::config::split_ssh_authority_and_jump(ssh_authority_raw);
-    let target = format!("ssh://{ssh_authority}");
-    let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-T",
-        "-o",
-        "ClearAllForwardings=yes",
-        "-o",
-        "ForwardAgent=no",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-        "-o",
-        "ConnectTimeout=10",
-    ]);
-    crate::ssh::configure_ssh_auth(&mut cmd, ssh_authority_raw);
-    if let Some(jump) = jump_host {
-        let norm_jump = crate::config::normalize_jump_host(jump)
-            .map_err(|e| anyhow!(e))?;
-        if let Some(j) = norm_jump {
-            cmd.arg("-J").arg(j);
-        }
-    }
-    #[cfg(unix)]
-    {
-        if let Some(ctl) = ssh_control_path(ssh_authority_raw) {
-            cmd.args([
-                "-o",
-                "ControlMaster=auto",
-                "-o",
-                &format!("ControlPath={}", ctl.display()),
-                "-o",
-                "ControlPersist=60",
-            ]);
-        }
-    }
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.arg("--")
-        .arg(&target)
-        .arg(REMOTE_DIAL_STDIO_CMD)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawning ssh to {target}"))?;
-    let stdin = child.stdin.take().ok_or_else(|| anyhow!("missing ssh stdin"))?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow!("missing ssh stdout"))?;
-    let mut stderr = child.stderr.take();
-    let stream = ChildStdioStream { _child: child, stdout, stdin };
-    let req = ws_request(&format!("ws://127.0.0.1:7297{path}"), "127.0.0.1:7297", subprotocol)?;
-    match tokio_tungstenite::client_async_with_config(req, stream, Some(unlimited_ws_config())).await {
-        Ok((ws, _)) => Ok(Box::pin(ws)),
-        Err(err) => {
-            let err_text = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
-            if !err_text.is_empty() {
-                Err(anyhow!("SSH {target}:\n{err_text}"))
-            } else {
-                Err(anyhow!("SSH {target}: {err}"))
+        let target = format!("ssh://{ssh_authority}");
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-T",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "ConnectTimeout=10",
+        ]);
+        crate::ssh::configure_ssh_auth(&mut cmd, ssh_authority_raw);
+        if let Some(jump) = jump_host {
+            let norm_jump = crate::config::normalize_jump_host(jump)
+                .map_err(|e| (anyhow!(e), false))?;
+            if let Some(j) = norm_jump {
+                cmd.arg("-J").arg(j);
             }
         }
-    }
+        #[cfg(unix)]
+        {
+            if let Some(ctl) = ssh_control_path(ssh_authority_raw) {
+                cmd.args([
+                    "-o",
+                    "ControlMaster=auto",
+                    "-o",
+                    &format!("ControlPath={}", ctl.display()),
+                    "-o",
+                    "ControlPersist=60",
+                ]);
+            }
+        }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.arg("--")
+            .arg(&target)
+            .arg(remote_cmd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawning ssh to {target}"))
+            .map_err(|e| (e, false))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| (anyhow!("missing ssh stdin"), false))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| (anyhow!("missing ssh stdout"), false))?;
+        let mut stderr = child.stderr.take();
+        let stream = ChildStdioStream { _child: child, stdout, stdin };
+        let req = ws_request(&format!("ws://127.0.0.1:7297{path}"), "127.0.0.1:7297", subprotocol)
+            .map_err(|e| (e, false))?;
+        match tokio_tungstenite::client_async_with_config(req, stream, Some(unlimited_ws_config())).await {
+            Ok((ws, _)) => Ok(Box::pin(ws)),
+            Err(err) => {
+                let err_text = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+                let retryable = is_retryable_dialect_ws_error(&err)
+                    && !is_ssh_transport_or_auth_error(&err_text);
+                if !err_text.is_empty() {
+                    Err((anyhow!("SSH {target}:\n{err_text}"), retryable))
+                } else {
+                    Err((anyhow!("SSH {target}: {err}"), retryable))
+                }
+            }
+        }
     }
 }
 
@@ -364,5 +521,96 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn windows_cmd_sh_missing_error_is_retryable() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let _ = server_io
+                .write_all(
+                    b"'sh' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n",
+                )
+                .await;
+            let _ = server_io.shutdown().await;
+        });
+
+        let req = ws_request("ws://127.0.0.1:7297/api/control", "127.0.0.1:7297", "rex.control.v1")
+            .unwrap();
+        let err = tokio_tungstenite::client_async_with_config(req, client_io, Some(unlimited_ws_config()))
+            .await
+            .err()
+            .expect("expected handshake error");
+        assert!(
+            is_retryable_dialect_ws_error(&err),
+            "expected retryable dialect error, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn immediate_eof_error_is_retryable() {
+        let (client_io, mut server_io) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            let _ = server_io.shutdown().await;
+        });
+
+        let req = ws_request("ws://127.0.0.1:7297/api/control", "127.0.0.1:7297", "rex.control.v1")
+            .unwrap();
+        let err = tokio_tungstenite::client_async_with_config(req, client_io, Some(unlimited_ws_config()))
+            .await
+            .err()
+            .expect("expected EOF error");
+        assert!(
+            is_retryable_dialect_ws_error(&err),
+            "expected retryable EOF error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn ssh_auth_errors_are_not_retried_across_dialects() {
+        assert!(is_ssh_transport_or_auth_error(
+            "zfu@192.168.23.4: Permission denied (publickey,password)."
+        ));
+        assert!(is_ssh_transport_or_auth_error(
+            "ssh: connect to host 192.168.23.4 port 22: Connection refused"
+        ));
+        assert!(!is_ssh_transport_or_auth_error(""));
+        assert!(!is_ssh_transport_or_auth_error(
+            "'sh' is not recognized as an internal or external command"
+        ));
+        assert!(!is_ssh_transport_or_auth_error(
+            "rex was not found on this machine"
+        ));
+    }
+
+    #[test]
+    fn dialect_cache_prioritizes_last_working_dialect() {
+        let host = "test-win-cache-host@192.0.2.99";
+        assert_eq!(ordered_ssh_dialects(host)[0], SshDialDialect::UnixSh);
+        remember_ssh_dialect(host, SshDialDialect::DirectRex);
+        let order = ordered_ssh_dialects(host);
+        assert_eq!(order[0], SshDialDialect::DirectRex);
+        assert_eq!(order.len(), SshDialDialect::ALL.len());
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_ssh_connect_ws_smoke() {
+        let url = std::env::var("RETTY_TEST_SSH_URL").expect("set RETTY_TEST_SSH_URL=ssh://user@host");
+        let auth = url.strip_prefix("ssh://").expect("must start with ssh://");
+        let _ws1 = connect_ws(&url, "/api/control", "rex.control.v1")
+            .await
+            .expect("first connect_ws failed");
+        let cached = ordered_ssh_dialects(auth)[0];
+        println!("Connected to {url} using dialect: {cached:?}");
+        let _ws2 = connect_ws(&url, "/api/control", "rex.control.v1")
+            .await
+            .expect("second (cached) connect_ws failed");
     }
 }
