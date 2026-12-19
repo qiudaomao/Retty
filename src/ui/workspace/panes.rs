@@ -1141,10 +1141,6 @@ impl WorkspaceView {
                     // is running in this pane and currently in Terminal mode — Chat mode shows its
                     // own usage bar in the bottom footer).
                     .when_some(terminal_usage, |el, usage| {
-                        let usage_cmd = match agent_kind_hint {
-                            retty_core::agent_chat::AgentKind::Codex => "/status",
-                            _ => "/usage",
-                        };
                         let short_model = usage
                             .model
                             .as_deref()
@@ -1197,15 +1193,13 @@ impl WorkspaceView {
                             }
                         }
                         let tip_title = if tip_parts.is_empty() {
-                            format!("Run {usage_cmd} in terminal")
+                            lang.pick("Agent Usage", "Agent 用量").to_string()
                         } else {
                             tip_parts.join(" · ")
                         };
-                        let tip_sub = if matches!(lang, Lang::Zh) {
-                            format!("点击在终端执行 {usage_cmd}")
-                        } else {
-                            format!("Click to run {usage_cmd} in terminal")
-                        };
+                        let tip_sub = lang
+                            .pick("Click to refresh usage", "点击刷新用量")
+                            .to_string();
 
                         let mut meter_rows: Vec<(String, u8)> = Vec::new();
                         if let Some(ctx_pct) = usage.context_percent {
@@ -1293,12 +1287,11 @@ impl WorkspaceView {
                                 .tooltip(hover_tooltip(tip_title, Some(tip_sub), t))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.trigger_terminal_usage_command(
+                                    this.refresh_terminal_usage(
                                         hid_u.clone(),
                                         sid_u.clone(),
                                         wid_u.clone(),
                                         bid_u.clone(),
-                                        agent_kind_hint,
                                         cx,
                                     );
                                 }))
@@ -1318,7 +1311,9 @@ impl WorkspaceView {
                                             )
                                         )
                                     } else {
-                                        usage_cmd.to_string()
+                                        short_model
+                                            .clone()
+                                            .unwrap_or_else(|| "usage".to_string())
                                     };
                                     pill.h(px(21.0)).child(
                                         div()

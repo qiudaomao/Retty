@@ -3050,6 +3050,23 @@ impl WorkspaceView {
                 AgentChatPaneEvent::AttachFiles { host_id, block_id } => {
                     this.prompt_attach_files_for_pane(host_id.clone(), block_id.clone(), cx);
                 }
+                AgentChatPaneEvent::FocusPane { host_id, block_id } => {
+                    let changed = this.selected_host_id.as_deref() != Some(host_id.as_str())
+                        || this.focused_block_id.as_deref() != Some(block_id.as_str());
+                    if changed {
+                        this.selected_host_id = Some(host_id.clone());
+                        this.focused_block_id = Some(block_id.clone());
+                        if let (Some(sid), Some(wid)) = (
+                            this.selected_session_id.clone(),
+                            this.selected_window_id.clone(),
+                        ) {
+                            this.window_focused_block
+                                .insert((host_id.clone(), sid, wid), block_id.clone());
+                        }
+                        this.record_selection_memory();
+                        cx.notify();
+                    }
+                }
             }
         })
         .detach();
@@ -3172,46 +3189,27 @@ impl WorkspaceView {
         self.terminal_agent_usage.get(&key).cloned()
     }
 
-    pub(super) fn trigger_terminal_usage_command(
+    /// Silently refresh terminal-mode agent usage metrics without injecting slash commands
+    /// (such as `/usage`) into the pane's PTY.
+    pub(super) fn refresh_terminal_usage(
         &mut self,
         host_id: String,
         session_id: String,
         window_id: String,
         block_id: String,
-        agent_kind: retty_core::agent_chat::AgentKind,
         cx: &mut Context<Self>,
     ) {
-        let cmd = match agent_kind {
-            retty_core::agent_chat::AgentKind::Codex => "/status",
-            _ => "/usage",
-        };
         self.focus_pane(
             host_id.clone(),
-            session_id.clone(),
+            session_id,
             window_id,
             block_id.clone(),
             cx,
         );
-        self.backend.agent_chat_send_prompt(
-            host_id.clone(),
-            session_id,
-            block_id.clone(),
-            cmd.to_string(),
-        );
         let key = (host_id, block_id);
         self.terminal_usage_last_poll.remove(&key);
-        cx.spawn(async move |this, cx| {
-            for wait_ms in [1400u64, 2400u64] {
-                cx.background_executor()
-                    .timer(Duration::from_millis(wait_ms))
-                    .await;
-                let _ = this.update(cx, |view, cx| {
-                    view.terminal_usage_last_poll.remove(&key);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.terminal_usage_agy_retried.remove(&key);
+        cx.notify();
     }
 
     pub(super) fn prompt_attach_files_for_pane(

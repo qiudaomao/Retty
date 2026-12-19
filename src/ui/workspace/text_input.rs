@@ -30,6 +30,7 @@ pub(super) struct TextInputView {
     pub(super) on_tab: Option<Box<dyn Fn(bool, &mut Window, &mut gpui::App)>>,
     pub(super) on_paste: Option<Box<dyn Fn(&mut Window, &mut gpui::App) -> bool>>,
     pub(super) on_arrow_up_down: Option<Box<dyn Fn(bool, &mut Window, &mut gpui::App) -> bool>>,
+    pub(super) on_focus: Option<Box<dyn Fn(&mut Window, &mut gpui::App)>>,
 }
 
 impl TextInputView {
@@ -69,6 +70,7 @@ impl TextInputView {
             on_tab: None,
             on_paste: None,
             on_arrow_up_down: None,
+            on_focus: None,
         }
     }
 
@@ -507,6 +509,9 @@ impl Render for TextInputView {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
+                    if let Some(ref cb) = this.on_focus {
+                        cb(window, cx);
+                    }
                     if ev.click_count >= 2 {
                         this.select_all();
                         this.mouse_selecting = false;

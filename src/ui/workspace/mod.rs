@@ -105,6 +105,7 @@ pub struct WorkspaceView {
     sidebar_filter_query: String,
     sidebar_filter_input: Entity<TextInputView>,
     collapsed_hosts: HashSet<String>,
+    collapsed_sessions: HashSet<(String, String)>,
     collapsing_hosts: HashSet<String>,
     host_expand_gen: HashMap<String, usize>,
 
@@ -510,6 +511,7 @@ impl WorkspaceView {
             sidebar_filter_query: String::new(),
             sidebar_filter_input,
             collapsed_hosts: HashSet::new(),
+            collapsed_sessions: HashSet::new(),
             collapsing_hosts: HashSet::new(),
             host_expand_gen: HashMap::new(),
             context_menu: None,
@@ -851,6 +853,36 @@ impl WorkspaceView {
         }
         if !self.pending_terminal_focus && self.is_sidebar_filter_focused(window, cx) {
             return;
+        }
+        if !self.pending_terminal_focus {
+            // If the user explicitly clicked into another split pane's Chat composer or transcript,
+            // respect that focus and sync `focused_block_id` instead of snapping focus back.
+            let active_chat_key = self.agent_chats.iter().find_map(|(k, chat)| {
+                let c = chat.read(cx);
+                let comp_h = c.composer_focus_handle(cx);
+                if comp_h.is_focused(window) || c.chat_focus_handle.is_focused(window) {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some((chat_hid, chat_bid)) = active_chat_key {
+                if self.selected_host_id.as_deref() != Some(chat_hid.as_str())
+                    || self.focused_block_id.as_deref() != Some(chat_bid.as_str())
+                {
+                    self.selected_host_id = Some(chat_hid.clone());
+                    self.focused_block_id = Some(chat_bid.clone());
+                    if let (Some(sid), Some(wid)) = (
+                        self.selected_session_id.clone(),
+                        self.selected_window_id.clone(),
+                    ) {
+                        self.window_focused_block
+                            .insert((chat_hid, sid, wid), chat_bid);
+                    }
+                    self.record_selection_memory();
+                }
+                return;
+            }
         }
         if let (Some(hid), Some(bid)) = (
             self.selected_host_id.as_deref(),

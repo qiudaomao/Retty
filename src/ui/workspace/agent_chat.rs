@@ -31,6 +31,10 @@ pub(super) enum AgentChatPaneEvent {
         host_id: String,
         block_id: String,
     },
+    FocusPane {
+        host_id: String,
+        block_id: String,
+    },
 }
 
 #[derive(Clone)]
@@ -252,6 +256,9 @@ impl AgentChatPaneView {
                         this.slash_menu_dismissed = true;
                         cx.notify();
                     } else if this.inline_vt_open {
+                        if this.inline_vt_cmd_label.take().is_some() {
+                            this.send_quick_input("\x1b", cx);
+                        }
                         this.inline_vt_open = false;
                         cx.notify();
                     } else if this.inspected_group.is_some() || this.session_menu_open {
@@ -266,6 +273,15 @@ impl AgentChatPaneView {
                 weak_paste
                     .update(cx, |this, cx| this.try_paste_attachments_from_clipboard(cx))
                     .unwrap_or(false)
+            }));
+            let weak_focus = weak_self.clone();
+            input.on_focus = Some(Box::new(move |_window, cx| {
+                let _ = weak_focus.update(cx, |this, cx| {
+                    cx.emit(AgentChatPaneEvent::FocusPane {
+                        host_id: this.host_id.clone(),
+                        block_id: this.block_id.clone(),
+                    });
+                });
             }));
             input
         });
@@ -1292,6 +1308,10 @@ impl AgentChatPaneView {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     window.focus(&this.chat_focus_handle, cx);
+                    cx.emit(AgentChatPaneEvent::FocusPane {
+                        host_id: this.host_id.clone(),
+                        block_id: this.block_id.clone(),
+                    });
                     let idx = closest_char_index(&layout_down, &plain_down, ev.position);
                     if ev.click_count >= 3 {
                         this.selection = Some(ChatTextSelection {
@@ -3472,8 +3492,10 @@ impl AgentChatPaneView {
                                                     cx.stop_propagation();
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
+                                                    if this.inline_vt_cmd_label.take().is_some() {
+                                                        this.send_quick_input("\x1b", cx);
+                                                    }
                                                     this.inline_vt_open = false;
-                                                    this.inline_vt_cmd_label = None;
                                                     cx.notify();
                                                 }))
                                                 .child(icon_close(t.text_dim, 11.0)),
@@ -3707,15 +3729,15 @@ impl AgentChatPaneView {
                         .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                         .tooltip(hover_tooltip(
                             lang.pick(
-                                "Click to inspect account usage / limits in inline VT",
-                                "点击在内嵌终端查看账号用量 / 配额",
+                                "Click to refresh usage & quota",
+                                "点击刷新用量与配额",
                             ),
-                            Some(usage_cmd.to_string()),
+                            None,
                             t,
                         ))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.submit_prompt(usage_cmd.to_string(), window, cx);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.trigger_refresh(true, false, cx);
                         }))
                         .flex()
                         .items_center()

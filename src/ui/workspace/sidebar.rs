@@ -272,13 +272,15 @@ impl WorkspaceView {
                         sessions_to_show
                             .iter()
                             .map(|s| {
-                                let s_sel = selected_hid.as_deref() == Some(hid.as_str())
-                                    && selected_sid.as_deref() == Some(s.session_id.as_str());
-                                if s_sel || has_filter_query {
+                                let s_collapsed = !has_filter_query
+                                    && self
+                                        .collapsed_sessions
+                                        .contains(&(hid.clone(), s.session_id.clone()));
+                                if !s_collapsed {
                                     host.views
                                         .get(&s.session_id)
-                                        .map(|v| v.windows.len() + 1)
-                                        .unwrap_or(0)
+                                        .map(|v| v.windows.len().max(1))
+                                        .unwrap_or(1)
                                 } else {
                                     0
                                 }
@@ -287,8 +289,8 @@ impl WorkspaceView {
                     } else {
                         0
                     };
-                    let est_list_h = ((sessions_to_show.len().max(1) as f32) * 38.0
-                        + (vertical_tab_rows as f32) * 30.0
+                    let est_list_h = ((sessions_to_show.len().max(1) as f32) * 34.0
+                        + (vertical_tab_rows as f32) * 35.0
                         + 12.0)
                         .max(44.0);
                     let session_rows_el = div()
@@ -448,10 +450,10 @@ impl WorkspaceView {
                             } else {
                                 Vec::new()
                             };
-                            let show_vertical_tabs_for_session =
-                                vertical_tabs && (is_sel || has_filter_query);
-                            let session_has_expanded_tabs = show_vertical_tabs_for_session
-                                && (win_count > 0 || !exiting_tabs_for_session.is_empty());
+                            let is_sess_collapsed = vertical_tabs
+                                && !has_filter_query
+                                && self.collapsed_sessions.contains(&(hid.clone(), sid.clone()));
+                            let show_vertical_tabs_for_session = vertical_tabs && !is_sess_collapsed;
                             let sess_group = SharedString::from(format!("sess-grp-{hid}-{sid}"));
                             let hid_new_tab = hid.clone();
                             let sid_new_tab = sid.clone();
@@ -468,201 +470,222 @@ impl WorkspaceView {
                             let sc_new_tab_tip = sc_new_tab.clone();
                             let sc_new_float_tip = sc_new_float.clone();
                             let sc_close_tab_tip = sc_close_tab.clone();
-                            let row = div()
-                                .id(SharedString::from(format!("sess-{hid}-{sid}")))
-                                .group(sess_group.clone())
-                                .h(px(32.0))
-                                .my(px(2.0))
-                                .px(px(10.0))
-                                .rounded(px(999.0))
-                                .border_1()
-                                .when(is_sel && !session_has_expanded_tabs, |el| {
-                                    el.bg(rgb(sel_pill_bg))
-                                        .border_color(rgb(t.border_subtle))
-                                        .shadow_xs()
-                                })
-                                .when(is_sel && session_has_expanded_tabs, |el| {
-                                    el.bg(if t.dark {
-                                        rgba(0xFFFFFF0E)
-                                    } else {
-                                        rgba(0x0000000A)
+                            let hid_sess_toggle = hid.clone();
+                            let sid_sess_toggle = sid.clone();
+                            let hid_empty_nt = hid.clone();
+                            let sid_empty_nt = sid.clone();
+
+                            let session_block: AnyElement = if vertical_tabs {
+                                // Flat vertical-tab mode (matching Desktop's airy ungrouped pill look):
+                                // Top Host header -> flat text Session header -> full-width pill Tab rows.
+                                let flat_sess_hdr = div()
+                                    .id(SharedString::from(format!("sess-{hid}-{sid}")))
+                                    .group(sess_group.clone())
+                                    .h(px(26.0))
+                                    .mt(px(4.0))
+                                    .px(px(10.0))
+                                    .rounded(px(7.0))
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .when(!subtitle.is_empty(), |el| {
+                                        el.tooltip(hover_tooltip(subtitle, None, t))
                                     })
-                                    .border_color(rgba(0x00000000))
-                                })
-                                .when(!is_sel, |el| {
-                                    el.border_color(rgba(0x00000000))
-                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                })
-                                .when(!subtitle.is_empty(), |el| {
-                                    el.tooltip(hover_tooltip(subtitle, None, t))
-                                })
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .on_drag(drag_payload, move |drag, _, _, cx| {
-                                    cx.new(|_| DragGhostView {
-                                        title: drag.label.clone().into(),
-                                        subtitle: drag_sub.into(),
-                                        program: None,
-                                        theme: t,
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .on_drag(drag_payload, move |drag, _, _, cx| {
+                                        cx.new(|_| DragGhostView {
+                                            title: drag.label.clone().into(),
+                                            subtitle: drag_sub.into(),
+                                            program: None,
+                                            theme: t,
+                                        })
                                     })
-                                })
-                                .drag_over::<DragSession>(move |style, drag, _, _| {
-                                    if drag.host_id == hid_check && drag.session_id != sid_check {
-                                        if should_insert_after(&sids_chk, &drag.session_id, &sid_check) {
-                                            style.border_b_2().border_color(rgb(t.accent))
-                                        } else {
-                                            style.border_t_2().border_color(rgb(t.accent))
-                                        }
-                                    } else {
-                                        style
-                                    }
-                                })
-                                .on_drop(cx.listener(move |this, drag: &DragSession, _, _| {
-                                    if drag.host_id != hid_drop || drag.session_id == sid_drop {
-                                        return;
-                                    }
-                                    if let Some(before) = compute_smart_reorder_before(&sids_drop, &drag.session_id, &sid_drop) {
-                                        this.backend.send(HostCommand::MoveSession {
-                                            host_id: hid_drop.clone(),
-                                            session_id: drag.session_id.clone(),
-                                            before_session_id: before,
-                                        });
-                                    }
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.open_context_menu(
-                                            ev.position,
-                                            ContextMenuKind::Session {
-                                                host_id: hid_ctx.clone(),
-                                                session_id: sid_ctx.clone(),
-                                                current_label: lbl_ctx.clone(),
-                                                git_repo: ctx_git_repo.clone(),
-                                            },
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_session(hid_click.clone(), sid_click.clone(), cx);
-                                    this.focus_active_terminal_after_switch(window, cx);
-                                }))
-                                .child(vertical_session_badges(
-                                    &session_icon_candidates,
-                                    &t,
-                                    session_icon_badge,
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .overflow_hidden()
-                                        .text_size(px(12.5))
-                                        .font_weight(if is_sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                                        .text_color(rgb(if is_sel { t.text } else { t.text_dim }))
-                                        .truncate()
-                                        .child(label),
-                                )
-                                .when_some(sync_tag, |el, tag| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .h(px(15.0))
-                                            .px(px(4.5))
-                                            .rounded(px(4.0))
-                                            .bg(if is_sel {
-                                                rgba((t.accent << 8) | 0x24)
+                                    .drag_over::<DragSession>(move |style, drag, _, _| {
+                                        if drag.host_id == hid_check && drag.session_id != sid_check {
+                                            if should_insert_after(&sids_chk, &drag.session_id, &sid_check) {
+                                                style.border_b_2().border_color(rgb(t.accent))
                                             } else {
-                                                rgba((t.accent << 8) | 0x14)
-                                            })
+                                                style.border_t_2().border_color(rgb(t.accent))
+                                            }
+                                        } else {
+                                            style
+                                        }
+                                    })
+                                    .on_drop(cx.listener(move |this, drag: &DragSession, _, _| {
+                                        if drag.host_id != hid_drop || drag.session_id == sid_drop {
+                                            return;
+                                        }
+                                        if let Some(before) = compute_smart_reorder_before(
+                                            &sids_drop,
+                                            &drag.session_id,
+                                            &sid_drop,
+                                        ) {
+                                            this.backend.send(HostCommand::MoveSession {
+                                                host_id: hid_drop.clone(),
+                                                session_id: drag.session_id.clone(),
+                                                before_session_id: before,
+                                            });
+                                        }
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_context_menu(
+                                                ev.position,
+                                                ContextMenuKind::Session {
+                                                    host_id: hid_ctx.clone(),
+                                                    session_id: sid_ctx.clone(),
+                                                    current_label: lbl_ctx.clone(),
+                                                    git_repo: ctx_git_repo.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let key = (hid_sess_toggle.clone(), sid_sess_toggle.clone());
+                                        if !this.collapsed_sessions.remove(&key) {
+                                            this.collapsed_sessions.insert(key);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(t.text_dim))
+                                            .truncate()
+                                            .child(label),
+                                    )
+                                    .when_some(sync_tag, |el, tag| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(14.0))
+                                                .px(px(4.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgba((t.accent << 8) | 0x16))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.accent))
+                                                .opacity(0.88)
+                                                .child(tag),
+                                        )
+                                    })
+                                    .when(session_any_working && is_sess_collapsed, |el| {
+                                        let dots = div()
+                                            .flex_shrink_0()
+                                            .w(px(14.0))
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(9.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(t.accent))
-                                            .opacity(0.88)
-                                            .child(tag),
-                                    )
-                                })
-                                .when(session_any_working, |el| {
-                                    let dots = div()
-                                        .flex_shrink_0()
-                                        .w(px(16.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(t.working))
-                                        .child("···");
-                                    el.child(dots.opacity(sidebar_work_alpha))
-                                })
-                                .when(vertical_tabs && is_sel, |el| {
-                                    el.child(
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(t.working))
+                                            .child("···");
+                                        el.child(dots.opacity(sidebar_work_alpha))
+                                    })
+                                    .when(is_sess_collapsed && win_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .min_w(px(18.0))
+                                                .h(px(16.0))
+                                                .px(px(4.5))
+                                                .rounded(px(99.0))
+                                                .bg(rgb(t.sidebar_hover))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(t.text_faint))
+                                                .child(format!("{win_count}")),
+                                        )
+                                    })
+                                    .child(
                                         div()
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
                                             .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "vtab-new-float-{hid_new_flt}-{sid_new_flt}"
-                                                    )))
-                                                    .w(px(20.0))
-                                                    .h(px(20.0))
-                                                    .rounded(px(6.0))
-                                                    .opacity(0.0)
-                                                    .group_hover(sess_group.clone(), |s| s.opacity(1.0))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(rgb(t.sidebar_active)))
-                                                    .tooltip(hover_tooltip(
-                                                        lang.pick("New Floating Pane", "新建悬浮窗格"),
-                                                        sc_new_float_tip.clone(),
-                                                        t,
-                                                    ))
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation()
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, _| {
-                                                        let shell =
-                                                            this.default_shell_for_host(&hid_new_flt);
-                                                        this.pending_focus_new_block = Some((
-                                                            hid_new_flt.clone(),
-                                                            sid_new_flt.clone(),
-                                                        ));
-                                                        this.backend.send(
-                                                            HostCommand::NewFloatingPane {
-                                                                host_id: hid_new_flt.clone(),
-                                                                session_id: sid_new_flt.clone(),
-                                                                window_id: this
-                                                                    .selected_window_id
-                                                                    .clone(),
-                                                                anchor_block_id: this
-                                                                    .focused_block_id
-                                                                    .clone(),
-                                                                shell,
+                                            .when(is_sel, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "vtab-new-float-{hid_new_flt}-{sid_new_flt}"
+                                                        )))
+                                                        .w(px(19.0))
+                                                        .h(px(19.0))
+                                                        .rounded(px(5.0))
+                                                        .opacity(0.65)
+                                                        .group_hover(sess_group.clone(), |s| {
+                                                            s.opacity(1.0)
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                                        .tooltip(hover_tooltip(
+                                                            lang.pick(
+                                                                "New Floating Pane",
+                                                                "新建悬浮窗格",
+                                                            ),
+                                                            sc_new_float_tip.clone(),
+                                                            t,
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, _| {
+                                                                let shell = this
+                                                                    .default_shell_for_host(
+                                                                        &hid_new_flt,
+                                                                    );
+                                                                this.pending_focus_new_block =
+                                                                    Some((
+                                                                        hid_new_flt.clone(),
+                                                                        sid_new_flt.clone(),
+                                                                    ));
+                                                                this.backend.send(
+                                                                    HostCommand::NewFloatingPane {
+                                                                        host_id: hid_new_flt.clone(),
+                                                                        session_id: sid_new_flt
+                                                                            .clone(),
+                                                                        window_id: this
+                                                                            .selected_window_id
+                                                                            .clone(),
+                                                                        anchor_block_id: this
+                                                                            .focused_block_id
+                                                                            .clone(),
+                                                                        shell,
+                                                                    },
+                                                                );
                                                             },
-                                                        );
-                                                    }))
-                                                    .child(icon_new_float(t.text_dim)),
-                                            )
+                                                        ))
+                                                        .child(icon_new_float(t.text_dim)),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!(
                                                         "vtab-new-tab-{hid_new_tab}-{sid_new_tab}"
                                                     )))
-                                                    .w(px(20.0))
-                                                    .h(px(20.0))
-                                                    .rounded(px(6.0))
+                                                    .w(px(19.0))
+                                                    .h(px(19.0))
+                                                    .rounded(px(5.0))
+                                                    .opacity(0.65)
+                                                    .group_hover(sess_group.clone(), |s| s.opacity(1.0))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -784,57 +807,74 @@ impl WorkspaceView {
                                                             shell,
                                                         });
                                                     }))
-                                                    .child(icon_plus(t.text_dim, 12.5)),
+                                                    .child(icon_plus(t.text_dim, 12.0)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(19.0))
+                                                    .h(px(19.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .opacity(0.72)
+                                                    .group_hover(sess_group.clone(), |s| s.opacity(1.0))
+                                                    .child(if is_sess_collapsed {
+                                                        icon_chevron_right(t.text_dim, 12.5)
+                                                            .into_any_element()
+                                                    } else {
+                                                        icon_arrow_down(t.text_dim, 12.5)
+                                                            .into_any_element()
+                                                    }),
                                             ),
-                                    )
-                                })
-                                .when(!(vertical_tabs && is_sel) && win_count > 0, |el| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .min_w(px(24.0))
-                                            .h(px(18.0))
-                                            .px(px(5.0))
-                                            .rounded(px(99.0))
-                                            .bg(rgb(if is_sel { t.sidebar_bg } else { t.sidebar_hover }))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(10.0))
-                                            .text_color(rgb(t.text_faint))
-                                            .child(format!("{win_count}")),
-                                    )
-                                });
+                                    );
 
-                            let session_block: AnyElement = if show_vertical_tabs_for_session {
                                 let windows = view.map(|v| v.windows.as_slice()).unwrap_or(&[]);
                                 let ordered_wids: Vec<String> =
                                     windows.iter().map(|w| w.window_id.clone()).collect();
-                                let vtab_rail = if t.dark {
-                                    rgba(0xFFFFFF18)
-                                } else {
-                                    rgba(0x00000018)
-                                };
-                                let vtab_active_border = if t.dark {
-                                    rgba(0xFFFFFF1C)
-                                } else {
-                                    rgba((t.border << 8) | 0xA8)
-                                };
                                 let hid_vtab_end_chk = hid.clone();
                                 let sid_vtab_end_chk = sid.clone();
                                 let hid_vtab_end_drop = hid.clone();
                                 let sid_vtab_end_drop = sid.clone();
 
                                 let tabs_el = div()
-                                    .ml(px(16.0))
-                                    .pl(px(8.0))
-                                    .mt(px(1.0))
-                                    .mb(px(4.0))
-                                    .border_l_1()
-                                    .border_color(vtab_rail)
+                                    .mb(px(3.0))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(1.5))
+                                    .when(windows.is_empty() && exiting_tabs_for_session.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "vtab-empty-{hid_empty_nt}-{sid_empty_nt}"
+                                                )))
+                                                .h(px(30.0))
+                                                .my(px(1.5))
+                                                .px(px(10.0))
+                                                .rounded(px(999.0))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.select_session(
+                                                        hid_empty_nt.clone(),
+                                                        sid_empty_nt.clone(),
+                                                        cx,
+                                                    );
+                                                    this.focus_active_terminal_after_switch(
+                                                        window, cx,
+                                                    );
+                                                }))
+                                                .child(icon_plus(t.text_faint, 12.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .text_color(rgb(t.text_faint))
+                                                        .child(lang.pick("New Tab", "新建标签页")),
+                                                ),
+                                        )
+                                    })
                                     .children(windows.iter().enumerate().map(|(w_idx, w)| {
                                         let wid = w.window_id.clone();
                                         let is_tab_sel = is_sel
@@ -849,30 +889,17 @@ impl WorkspaceView {
                                         let (tab_primary, tab_subtitle) =
                                             split_window_title_parts(w, meta);
                                         let term_blocks = w.terminal_blocks();
-                                        let mut pane_programs: Vec<String> =
+                                        let mut tab_icon_candidates: Vec<SessionIconCandidate> =
                                             Vec::with_capacity(term_blocks.len());
-                                        if let Some(ref rbid) = rep_bid {
-                                            pane_programs
-                                                .push(program_name(host.blocks.get(rbid)));
-                                        }
-                                        for b in &term_blocks {
-                                            if rep_bid.as_deref() != Some(b.block_id.as_str()) {
-                                                pane_programs.push(program_name(
-                                                    host.blocks.get(&b.block_id),
-                                                ));
-                                            }
-                                        }
-                                        let tab_ring = if is_tab_sel {
-                                            sel_pill_bg
-                                        } else {
-                                            t.sidebar_bg
-                                        };
                                         let mut tab_top_state: Option<String> = None;
                                         let mut tab_top_rank = 0u8;
                                         let mut tab_any_working = false;
                                         let mut tab_has_unseen = false;
+                                        let single_pane = term_blocks.len() == 1;
                                         for b in &term_blocks {
-                                            if let Some(m) = host.blocks.get(&b.block_id) {
+                                            let bm = host.blocks.get(&b.block_id);
+                                            let mut block_unseen = false;
+                                            if let Some(m) = bm {
                                                 if let Some(st) = m.top_status() {
                                                     if st.state == "working" {
                                                         tab_any_working = true;
@@ -888,8 +915,33 @@ impl WorkspaceView {
                                                         == Some(b.block_id.as_str());
                                                 if m.unseen && !viewing_this {
                                                     tab_has_unseen = true;
+                                                    block_unseen = true;
                                                 }
                                             }
+                                            let st = bm.and_then(|m| m.primary_status());
+                                            let status_priority =
+                                                match st.map(|s| s.state.as_str()) {
+                                                    Some("blocked") => 5,
+                                                    Some("error") => 4,
+                                                    Some("working") => 3,
+                                                    _ if block_unseen => 2,
+                                                    Some("done" | "idle") => 1,
+                                                    _ => 0,
+                                                };
+                                            let last_activity_ms = bm
+                                                .map(|m| {
+                                                    m.status_updated_ms().max(m.last_activity_ms)
+                                                })
+                                                .unwrap_or(0);
+                                            let is_active = single_pane
+                                                || rep_bid.as_deref()
+                                                    == Some(b.block_id.as_str());
+                                            tab_icon_candidates.push(SessionIconCandidate {
+                                                program: program_name(bm),
+                                                status_priority,
+                                                last_activity_ms,
+                                                is_active,
+                                            });
                                         }
                                         let tab_icon_badge = resolve_icon_status_kind(
                                             tab_top_state.as_deref(),
@@ -945,13 +997,16 @@ impl WorkspaceView {
                                         let tab_row = div()
                                             .id(SharedString::from(format!("vtab-{hid}-{wid}")))
                                             .group(vtab_group.clone())
-                                            .h(px(28.0))
-                                            .px(px(8.0))
-                                            .rounded(px(8.0))
+                                            .relative()
+                                            .w_full()
+                                            .h(px(32.0))
+                                            .my(px(1.5))
+                                            .px(px(10.0))
+                                            .rounded(px(999.0))
                                             .border_1()
                                             .when(is_tab_sel, |el| {
                                                 el.bg(rgb(sel_pill_bg))
-                                                    .border_color(vtab_active_border)
+                                                    .border_color(rgb(t.border_subtle))
                                                     .shadow_xs()
                                             })
                                             .when(!is_tab_sel, |el| {
@@ -961,7 +1016,7 @@ impl WorkspaceView {
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.5))
+                                            .gap(px(8.0))
                                             .on_drag(drag_tab, move |drag, _, _, cx| {
                                                 cx.new(|_| DragGhostView {
                                                     title: drag.title.clone().into(),
@@ -1103,12 +1158,9 @@ impl WorkspaceView {
                                                 this.select_window(wid_sel.clone(), cx);
                                                 this.focus_active_terminal_after_switch(window, cx);
                                             }))
-                                            .child(stacked_program_badges(
-                                                &pane_programs,
-                                                16.0,
-                                                tab_ring,
+                                            .child(vertical_session_badges(
+                                                &tab_icon_candidates,
                                                 &t,
-                                                true,
                                                 tab_icon_badge,
                                             ))
                                             .child(
@@ -1118,20 +1170,19 @@ impl WorkspaceView {
                                                     .overflow_hidden()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(4.0))
+                                                    .gap(px(4.5))
                                                     .child(
                                                         div()
-                                                            .when(tab_subtitle.is_some(), |el| {
-                                                                el.flex_shrink_0()
-                                                            })
+                                                            .min_w(px(0.0))
+                                                            .truncate()
                                                             .when(tab_subtitle.is_none(), |el| {
-                                                                el.min_w(px(0.0)).truncate()
+                                                                el.flex_1()
                                                             })
-                                                            .text_size(px(11.8))
+                                                            .text_size(px(12.5))
                                                             .font_weight(if is_tab_sel {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
                                                                 FontWeight::MEDIUM
+                                                            } else {
+                                                                FontWeight::NORMAL
                                                             })
                                                             .text_color(rgb(if is_tab_sel {
                                                                 t.text
@@ -1147,7 +1198,7 @@ impl WorkspaceView {
                                                                 .min_w(px(0.0))
                                                                 .overflow_hidden()
                                                                 .truncate()
-                                                                .text_size(px(11.2))
+                                                                .text_size(px(11.5))
                                                                 .font_weight(FontWeight::NORMAL)
                                                                 .text_color(rgb(t.text_faint))
                                                                 .child(sub),
@@ -1158,11 +1209,11 @@ impl WorkspaceView {
                                                 el.child(
                                                     div()
                                                         .flex_shrink_0()
-                                                        .w(px(14.0))
+                                                        .w(px(16.0))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .text_size(px(10.5))
+                                                        .text_size(px(11.0))
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(rgb(t.working))
                                                         .opacity(sidebar_work_alpha)
@@ -1174,10 +1225,17 @@ impl WorkspaceView {
                                                     .id(SharedString::from(format!(
                                                         "vtab-close-{hid_close}-{wid_close}"
                                                     )))
-                                                    .flex_shrink_0()
-                                                    .w(px(18.0))
-                                                    .h(px(18.0))
-                                                    .rounded(px(5.0))
+                                                    .absolute()
+                                                    .right(px(8.0))
+                                                    .top(px(5.0))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(rgb(if is_tab_sel {
+                                                        sel_pill_bg
+                                                    } else {
+                                                        t.sidebar_hover
+                                                    }))
                                                     .opacity(0.0)
                                                     .group_hover(vtab_group.clone(), |s| {
                                                         s.opacity(1.0)
@@ -1219,7 +1277,7 @@ impl WorkspaceView {
                                                     )),
                                                     Animation::new(Duration::from_millis(190))
                                                         .with_easing(ease_out_quint()),
-                                                    |el, d| el.max_h(px(30.0 * d)).opacity(d),
+                                                    |el, d| el.max_h(px(35.0 * d)).opacity(d),
                                                 )
                                                 .into_any_element()
                                         } else {
@@ -1231,18 +1289,28 @@ impl WorkspaceView {
                                             .overflow_hidden()
                                             .child(
                                                 div()
-                                                    .h(px(28.0))
-                                                    .px(px(8.0))
-                                                    .rounded(px(8.0))
+                                                    .h(px(32.0))
+                                                    .my(px(1.5))
+                                                    .px(px(10.0))
+                                                    .rounded(px(999.0))
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(6.5))
-                                                    .child(program_badge(&ex.program, &t))
+                                                    .gap(px(8.0))
+                                                    .child(vertical_session_badges(
+                                                        &[SessionIconCandidate {
+                                                            program: ex.program,
+                                                            status_priority: 0,
+                                                            last_activity_ms: 0,
+                                                            is_active: true,
+                                                        }],
+                                                        &t,
+                                                        None,
+                                                    ))
                                                     .child(
                                                         div()
                                                             .flex_1()
                                                             .min_w(px(0.0))
-                                                            .text_size(px(11.8))
+                                                            .text_size(px(12.5))
                                                             .text_color(rgb(t.text_dim))
                                                             .truncate()
                                                             .child(ex.title),
@@ -1256,7 +1324,7 @@ impl WorkspaceView {
                                                 Animation::new(Duration::from_millis(170))
                                                     .with_easing(ease_out_quint()),
                                                 |el, d| {
-                                                    el.max_h(px(30.0 * (1.0 - d))).opacity(1.0 - d)
+                                                    el.max_h(px(35.0 * (1.0 - d))).opacity(1.0 - d)
                                                 },
                                             )
                                     }))
@@ -1306,11 +1374,170 @@ impl WorkspaceView {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .child(row)
-                                    .when(session_has_expanded_tabs, |el| el.child(tabs_el))
+                                    .child(flat_sess_hdr)
+                                    .when(show_vertical_tabs_for_session, |el| el.child(tabs_el))
                                     .into_any_element()
                             } else {
-                                row.into_any_element()
+                                div()
+                                    .id(SharedString::from(format!("sess-{hid}-{sid}")))
+                                    .group(sess_group.clone())
+                                    .h(px(32.0))
+                                    .my(px(2.0))
+                                    .px(px(10.0))
+                                    .rounded(px(999.0))
+                                    .border_1()
+                                    .when(is_sel, |el| {
+                                        el.bg(rgb(sel_pill_bg))
+                                            .border_color(rgb(t.border_subtle))
+                                            .shadow_xs()
+                                    })
+                                    .when(!is_sel, |el| {
+                                        el.border_color(rgba(0x00000000))
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    })
+                                    .when(!subtitle.is_empty(), |el| {
+                                        el.tooltip(hover_tooltip(subtitle, None, t))
+                                    })
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .on_drag(drag_payload, move |drag, _, _, cx| {
+                                        cx.new(|_| DragGhostView {
+                                            title: drag.label.clone().into(),
+                                            subtitle: drag_sub.into(),
+                                            program: None,
+                                            theme: t,
+                                        })
+                                    })
+                                    .drag_over::<DragSession>(move |style, drag, _, _| {
+                                        if drag.host_id == hid_check && drag.session_id != sid_check {
+                                            if should_insert_after(&sids_chk, &drag.session_id, &sid_check) {
+                                                style.border_b_2().border_color(rgb(t.accent))
+                                            } else {
+                                                style.border_t_2().border_color(rgb(t.accent))
+                                            }
+                                        } else {
+                                            style
+                                        }
+                                    })
+                                    .on_drop(cx.listener(move |this, drag: &DragSession, _, _| {
+                                        if drag.host_id != hid_drop || drag.session_id == sid_drop {
+                                            return;
+                                        }
+                                        if let Some(before) = compute_smart_reorder_before(
+                                            &sids_drop,
+                                            &drag.session_id,
+                                            &sid_drop,
+                                        ) {
+                                            this.backend.send(HostCommand::MoveSession {
+                                                host_id: hid_drop.clone(),
+                                                session_id: drag.session_id.clone(),
+                                                before_session_id: before,
+                                            });
+                                        }
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_context_menu(
+                                                ev.position,
+                                                ContextMenuKind::Session {
+                                                    host_id: hid_ctx.clone(),
+                                                    session_id: sid_ctx.clone(),
+                                                    current_label: lbl_ctx.clone(),
+                                                    git_repo: ctx_git_repo.clone(),
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_session(
+                                            hid_click.clone(),
+                                            sid_click.clone(),
+                                            cx,
+                                        );
+                                        this.focus_active_terminal_after_switch(window, cx);
+                                    }))
+                                    .child(vertical_session_badges(
+                                        &session_icon_candidates,
+                                        &t,
+                                        session_icon_badge,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .text_size(px(12.5))
+                                            .font_weight(if is_sel {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(if is_sel { t.text } else { t.text_dim }))
+                                            .truncate()
+                                            .child(label),
+                                    )
+                                    .when_some(sync_tag, |el, tag| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(15.0))
+                                                .px(px(4.5))
+                                                .rounded(px(4.0))
+                                                .bg(if is_sel {
+                                                    rgba((t.accent << 8) | 0x24)
+                                                } else {
+                                                    rgba((t.accent << 8) | 0x14)
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.accent))
+                                                .opacity(0.88)
+                                                .child(tag),
+                                        )
+                                    })
+                                    .when(session_any_working, |el| {
+                                        let dots = div()
+                                            .flex_shrink_0()
+                                            .w(px(16.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(t.working))
+                                            .child("···");
+                                        el.child(dots.opacity(sidebar_work_alpha))
+                                    })
+                                    .when(win_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .min_w(px(24.0))
+                                                .h(px(18.0))
+                                                .px(px(5.0))
+                                                .rounded(px(99.0))
+                                                .bg(rgb(if is_sel {
+                                                    t.sidebar_bg
+                                                } else {
+                                                    t.sidebar_hover
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(t.text_faint))
+                                                .child(format!("{win_count}")),
+                                        )
+                                    })
+                                    .into_any_element()
                             };
 
                             if is_entering {

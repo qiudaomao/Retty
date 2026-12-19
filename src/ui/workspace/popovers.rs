@@ -2594,11 +2594,6 @@ impl WorkspaceView {
         } else {
             rgba((t.border << 8) | 0xA8)
         };
-        let vtab_rail = if t.dark {
-            rgba(0xFFFFFF18)
-        } else {
-            rgba(0x00000018)
-        };
 
         let mut visible_hosts: Vec<(&HostSnapshot, Vec<&SessionSummary>)> =
             Vec::with_capacity(snapshots.len());
@@ -3067,118 +3062,141 @@ impl WorkspaceView {
                                                 session.label.clone()
                                             };
                                             let sync_tag = session.sync_tag.clone();
-                                            let show_tabs =
-                                                vertical_tabs && (is_sel || has_query) && win_count > 0;
                                             let hid_click = hid.clone();
                                             let sid_click = sid.clone();
                                             let hid_nt = hid.clone();
                                             let sid_nt = sid.clone();
+                                            let hid_nf = hid.clone();
+                                            let sid_nf = sid.clone();
                                             let sc_nt = sc_new_tab.clone();
                                             let sc_ct = sc_close_tab.clone();
 
-                                            let sess_row = div()
-                                                .id(SharedString::from(format!(
-                                                    "sw-sess-{hid}-{sid}"
-                                                )))
-                                                .h(px(32.0))
-                                                .px(px(10.0))
-                                                .rounded(px(9.0))
-                                                .border_1()
-                                                .when(is_sel && !show_tabs, |el| {
-                                                    el.bg(rgb(sel_pill_bg))
-                                                        .border_color(active_pill_border)
-                                                        .shadow_xs()
-                                                })
-                                                .when(is_sel && show_tabs, |el| {
-                                                    el.bg(if t.dark {
-                                                        rgba(0xFFFFFF0E)
-                                                    } else {
-                                                        rgba(0x0000000A)
-                                                    })
-                                                    .border_color(rgba(0x00000000))
-                                                })
-                                                .when(!is_sel, |el| {
-                                                    el.border_color(rgba(0x00000000))
-                                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                                })
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.session_switcher_open = false;
-                                                    this.select_session(
-                                                        hid_click.clone(),
-                                                        sid_click.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(vertical_session_badges(
-                                                    &session_icon_candidates,
-                                                    &t,
-                                                    session_icon_badge,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .overflow_hidden()
-                                                        .text_size(px(12.5))
-                                                        .font_weight(if is_sel {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        })
-                                                        .text_color(rgb(if is_sel {
-                                                            t.text
-                                                        } else {
-                                                            t.text_dim
-                                                        }))
-                                                        .truncate()
-                                                        .child(s_label),
-                                                )
-                                                .when_some(sync_tag, |el, tag| {
-                                                    el.child(
+                                            if vertical_tabs {
+                                                let windows = view
+                                                    .map(|v| v.windows.as_slice())
+                                                    .unwrap_or(&[]);
+                                                let flat_sess_hdr = div()
+                                                    .id(SharedString::from(format!(
+                                                        "sw-sess-{hid}-{sid}"
+                                                    )))
+                                                    .h(px(25.0))
+                                                    .mt(px(4.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(7.0))
+                                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.session_switcher_open = false;
+                                                        this.select_session(
+                                                            hid_click.clone(),
+                                                            sid_click.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(
                                                         div()
-                                                            .flex_shrink_0()
-                                                            .h(px(15.0))
-                                                            .px(px(4.5))
-                                                            .rounded(px(4.0))
-                                                            .bg(rgba((t.accent << 8) | 0x1A))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .text_size(px(9.0))
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .overflow_hidden()
+                                                            .text_size(px(11.5))
                                                             .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(rgb(t.accent))
-                                                            .child(tag),
+                                                            .text_color(rgb(t.text_dim))
+                                                            .truncate()
+                                                            .child(s_label),
                                                     )
-                                                })
-                                                .when(session_any_working, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .w(px(16.0))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .text_size(px(11.0))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(rgb(t.working))
-                                                            .opacity(work_alpha)
-                                                            .child("···"),
-                                                    )
-                                                })
-                                                .when(vertical_tabs && is_sel, |el| {
-                                                    el.child(
+                                                    .when_some(sync_tag, |el, tag| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .h(px(14.0))
+                                                                .px(px(4.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(rgba((t.accent << 8) | 0x16))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(9.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(t.accent))
+                                                                .child(tag),
+                                                        )
+                                                    })
+                                                    .when(is_sel, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "sw-new-float-{hid_nf}-{sid_nf}"
+                                                                )))
+                                                                .flex_shrink_0()
+                                                                .w(px(19.0))
+                                                                .h(px(19.0))
+                                                                .rounded(px(5.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .hover(move |s| {
+                                                                    s.bg(rgb(t.sidebar_active))
+                                                                })
+                                                                .tooltip(hover_tooltip(
+                                                                    lang.pick(
+                                                                        "New Floating Pane",
+                                                                        "新建悬浮窗格",
+                                                                    ),
+                                                                    None,
+                                                                    t,
+                                                                ))
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| cx.stop_propagation(),
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.session_switcher_open =
+                                                                            false;
+                                                                        let shell = this
+                                                                            .default_shell_for_host(
+                                                                                &hid_nf,
+                                                                            );
+                                                                        this.pending_focus_new_block =
+                                                                            Some((
+                                                                                hid_nf.clone(),
+                                                                                sid_nf.clone(),
+                                                                            ));
+                                                                        this.backend.send(
+                                                                            HostCommand::NewFloatingPane {
+                                                                                host_id: hid_nf
+                                                                                    .clone(),
+                                                                                session_id: sid_nf
+                                                                                    .clone(),
+                                                                                window_id: this
+                                                                                    .selected_window_id
+                                                                                    .clone(),
+                                                                                anchor_block_id:
+                                                                                    this.focused_block_id
+                                                                                        .clone(),
+                                                                                shell,
+                                                                            },
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(icon_new_float(t.text_dim)),
+                                                        )
+                                                    })
+                                                    .child(
                                                         div()
                                                             .id(SharedString::from(format!(
                                                                 "sw-new-tab-{hid_nt}-{sid_nt}"
                                                             )))
                                                             .flex_shrink_0()
-                                                            .w(px(20.0))
-                                                            .h(px(20.0))
-                                                            .rounded(px(6.0))
+                                                            .w(px(19.0))
+                                                            .h(px(19.0))
+                                                            .rounded(px(5.0))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
@@ -3224,49 +3242,17 @@ impl WorkspaceView {
                                                                 },
                                                             ))
                                                             .child(icon_plus(t.text_dim, 12.0)),
-                                                    )
-                                                })
-                                                .when(!(vertical_tabs && is_sel) && win_count > 0, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .min_w(px(22.0))
-                                                            .h(px(18.0))
-                                                            .px(px(5.0))
-                                                            .rounded(px(99.0))
-                                                            .bg(rgb(if is_sel {
-                                                                t.sidebar_bg
-                                                            } else {
-                                                                t.sidebar_hover
-                                                            }))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .text_size(px(10.0))
-                                                            .text_color(rgb(t.text_faint))
-                                                            .child(format!("{win_count}")),
-                                                    )
-                                                });
+                                                    );
 
-                                            if show_tabs {
-                                                let windows = view
-                                                    .map(|v| v.windows.as_slice())
-                                                    .unwrap_or(&[]);
                                                 div()
                                                     .flex()
                                                     .flex_col()
-                                                    .child(sess_row)
+                                                    .child(flat_sess_hdr)
                                                     .child(
                                                         div()
-                                                            .ml(px(16.0))
-                                                            .pl(px(8.0))
-                                                            .mt(px(1.5))
-                                                            .mb(px(3.0))
-                                                            .border_l_1()
-                                                            .border_color(vtab_rail)
+                                                            .mb(px(2.0))
                                                             .flex()
                                                             .flex_col()
-                                                            .gap(px(1.5))
                                                             .children(
                                                                 windows.iter().enumerate().map(
                                                                     |(w_idx, w)| {
@@ -3303,55 +3289,26 @@ impl WorkspaceView {
                                                                         );
                                                                         let term_blocks =
                                                                             w.terminal_blocks();
-                                                                        let mut pane_programs: Vec<
-                                                                            String,
+                                                                        let mut tab_icon_candidates: Vec<
+                                                                            SessionIconCandidate,
                                                                         > = Vec::with_capacity(
                                                                             term_blocks.len(),
                                                                         );
-                                                                        if let Some(ref rbid) =
-                                                                            rep_bid
-                                                                        {
-                                                                            pane_programs.push(
-                                                                                program_name(
-                                                                                    host.blocks
-                                                                                        .get(rbid),
-                                                                                ),
-                                                                            );
-                                                                        }
-                                                                        for b in &term_blocks {
-                                                                            if rep_bid.as_deref()
-                                                                                != Some(
-                                                                                    b.block_id
-                                                                                        .as_str(),
-                                                                                )
-                                                                            {
-                                                                                pane_programs.push(
-                                                                                    program_name(
-                                                                                        host.blocks
-                                                                                            .get(
-                                                                                                &b.block_id,
-                                                                                            ),
-                                                                                    ),
-                                                                                );
-                                                                            }
-                                                                        }
-                                                                        let tab_ring =
-                                                                            if is_tab_sel {
-                                                                                sel_pill_bg
-                                                                            } else {
-                                                                                t.sidebar_bg
-                                                                            };
                                                                         let mut tab_top_state: Option<String> = None;
                                                                         let mut tab_top_rank = 0u8;
                                                                         let mut tab_any_working =
                                                                             false;
                                                                         let mut tab_has_unseen =
                                                                             false;
+                                                                        let single_pane =
+                                                                            term_blocks.len() == 1;
                                                                         for b in &term_blocks {
-                                                                            if let Some(m) =
-                                                                                host.blocks
-                                                                                    .get(&b.block_id)
-                                                                            {
+                                                                            let bm = host
+                                                                                .blocks
+                                                                                .get(&b.block_id);
+                                                                            let mut block_unseen =
+                                                                                false;
+                                                                            if let Some(m) = bm {
                                                                                 if let Some(st) =
                                                                                     m.top_status()
                                                                                 {
@@ -3382,8 +3339,57 @@ impl WorkspaceView {
                                                                                 {
                                                                                     tab_has_unseen =
                                                                                         true;
+                                                                                    block_unseen =
+                                                                                        true;
                                                                                 }
                                                                             }
+                                                                            let st = bm.and_then(|m| {
+                                                                                m.primary_status()
+                                                                            });
+                                                                            let status_priority =
+                                                                                match st.map(|s| {
+                                                                                    s.state.as_str()
+                                                                                }) {
+                                                                                    Some(
+                                                                                        "blocked",
+                                                                                    ) => 5,
+                                                                                    Some("error") => {
+                                                                                        4
+                                                                                    }
+                                                                                    Some(
+                                                                                        "working",
+                                                                                    ) => 3,
+                                                                                    _ if block_unseen => {
+                                                                                        2
+                                                                                    }
+                                                                                    Some(
+                                                                                        "done"
+                                                                                        | "idle",
+                                                                                    ) => 1,
+                                                                                    _ => 0,
+                                                                                };
+                                                                            let last_activity_ms = bm
+                                                                                .map(|m| {
+                                                                                    m.status_updated_ms()
+                                                                                        .max(
+                                                                                            m.last_activity_ms,
+                                                                                        )
+                                                                                })
+                                                                                .unwrap_or(0);
+                                                                            let is_active = single_pane
+                                                                                || rep_bid.as_deref()
+                                                                                    == Some(
+                                                                                        b.block_id
+                                                                                            .as_str(),
+                                                                                    );
+                                                                            tab_icon_candidates.push(
+                                                                                SessionIconCandidate {
+                                                                                    program: program_name(bm),
+                                                                                    status_priority,
+                                                                                    last_activity_ms,
+                                                                                    is_active,
+                                                                                },
+                                                                            );
                                                                         }
                                                                         let tab_icon_badge =
                                                                             resolve_icon_status_kind(
@@ -3410,9 +3416,12 @@ impl WorkspaceView {
                                                                             .group(
                                                                                 sw_tab_grp.clone(),
                                                                             )
-                                                                            .h(px(28.0))
-                                                                            .px(px(8.0))
-                                                                            .rounded(px(8.0))
+                                                                            .relative()
+                                                                            .w_full()
+                                                                            .h(px(32.0))
+                                                                            .my(px(1.5))
+                                                                            .px(px(10.0))
+                                                                            .rounded(px(999.0))
                                                                             .border_1()
                                                                             .when(is_tab_sel, |el| {
                                                                                 el.bg(rgb(
@@ -3443,7 +3452,7 @@ impl WorkspaceView {
                                                                             .cursor_pointer()
                                                                             .flex()
                                                                             .items_center()
-                                                                            .gap(px(6.5))
+                                                                            .gap(px(8.0))
                                                                             .on_click(cx.listener(
                                                                                 move |this, _, _, cx| {
                                                                                     this.session_switcher_open = false;
@@ -3456,12 +3465,9 @@ impl WorkspaceView {
                                                                                 },
                                                                             ))
                                                                             .child(
-                                                                                stacked_program_badges(
-                                                                                    &pane_programs,
-                                                                                    16.0,
-                                                                                    tab_ring,
+                                                                                vertical_session_badges(
+                                                                                    &tab_icon_candidates,
                                                                                     &t,
-                                                                                    true,
                                                                                     tab_icon_badge,
                                                                                 ),
                                                                             )
@@ -3472,30 +3478,24 @@ impl WorkspaceView {
                                                                                     .overflow_hidden()
                                                                                     .flex()
                                                                                     .items_center()
-                                                                                    .gap(px(4.0))
+                                                                                    .gap(px(4.5))
                                                                                     .child(
                                                                                         div()
-                                                                                            .when(
-                                                                                                tab_subtitle
-                                                                                                    .is_some(),
-                                                                                                |el| {
-                                                                                                    el.flex_shrink_0()
-                                                                                                },
-                                                                                            )
+                                                                                            .min_w(px(0.0))
+                                                                                            .truncate()
                                                                                             .when(
                                                                                                 tab_subtitle
                                                                                                     .is_none(),
                                                                                                 |el| {
-                                                                                                    el.min_w(px(0.0))
-                                                                                                        .truncate()
+                                                                                                    el.flex_1()
                                                                                                 },
                                                                                             )
-                                                                                            .text_size(px(11.8))
+                                                                                            .text_size(px(12.5))
                                                                                             .font_weight(
                                                                                                 if is_tab_sel {
-                                                                                                    FontWeight::SEMIBOLD
-                                                                                                } else {
                                                                                                     FontWeight::MEDIUM
+                                                                                                } else {
+                                                                                                    FontWeight::NORMAL
                                                                                                 },
                                                                                             )
                                                                                             .text_color(rgb(
@@ -3516,7 +3516,7 @@ impl WorkspaceView {
                                                                                                     .min_w(px(0.0))
                                                                                                     .overflow_hidden()
                                                                                                     .truncate()
-                                                                                                    .text_size(px(11.0))
+                                                                                                    .text_size(px(11.5))
                                                                                                     .text_color(rgb(
                                                                                                         t.text_faint,
                                                                                                     ))
@@ -3548,10 +3548,17 @@ impl WorkspaceView {
                                                                                     .id(SharedString::from(format!(
                                                                                         "sw-tab-close-{hid_cl}-{wid_cl}"
                                                                                     )))
-                                                                                    .flex_shrink_0()
-                                                                                    .w(px(18.0))
-                                                                                    .h(px(18.0))
-                                                                                    .rounded(px(5.0))
+                                                                                    .absolute()
+                                                                                    .right(px(8.0))
+                                                                                    .top(px(5.0))
+                                                                                    .w(px(20.0))
+                                                                                    .h(px(20.0))
+                                                                                    .rounded(px(99.0))
+                                                                                    .bg(rgb(if is_tab_sel {
+                                                                                        sel_pill_bg
+                                                                                    } else {
+                                                                                        t.sidebar_hover
+                                                                                    }))
                                                                                     .opacity(0.0)
                                                                                     .group_hover(
                                                                                         sw_tab_grp.clone(),
@@ -3597,7 +3604,113 @@ impl WorkspaceView {
                                                     )
                                                     .into_any_element()
                                             } else {
-                                                sess_row.into_any_element()
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "sw-sess-{hid}-{sid}"
+                                                    )))
+                                                    .h(px(32.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(999.0))
+                                                    .border_1()
+                                                    .when(is_sel, |el| {
+                                                        el.bg(rgb(sel_pill_bg))
+                                                            .border_color(active_pill_border)
+                                                            .shadow_xs()
+                                                    })
+                                                    .when(!is_sel, |el| {
+                                                        el.border_color(rgba(0x00000000))
+                                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                    })
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.session_switcher_open = false;
+                                                        this.select_session(
+                                                            hid_click.clone(),
+                                                            sid_click.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(vertical_session_badges(
+                                                        &session_icon_candidates,
+                                                        &t,
+                                                        session_icon_badge,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
+                                                            .overflow_hidden()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(if is_sel {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(rgb(if is_sel {
+                                                                t.text
+                                                            } else {
+                                                                t.text_dim
+                                                            }))
+                                                            .truncate()
+                                                            .child(s_label),
+                                                    )
+                                                    .when_some(sync_tag, |el, tag| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .h(px(15.0))
+                                                                .px(px(4.5))
+                                                                .rounded(px(4.0))
+                                                                .bg(rgba((t.accent << 8) | 0x1A))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(9.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(t.accent))
+                                                                .child(tag),
+                                                        )
+                                                    })
+                                                    .when(session_any_working, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .w(px(16.0))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(rgb(t.working))
+                                                                .opacity(work_alpha)
+                                                                .child("···"),
+                                                        )
+                                                    })
+                                                    .when(win_count > 0, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .min_w(px(22.0))
+                                                                .h(px(18.0))
+                                                                .px(px(5.0))
+                                                                .rounded(px(99.0))
+                                                                .bg(rgb(if is_sel {
+                                                                    t.sidebar_bg
+                                                                } else {
+                                                                    t.sidebar_hover
+                                                                }))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_size(px(10.0))
+                                                                .text_color(rgb(t.text_faint))
+                                                                .child(format!("{win_count}")),
+                                                        )
+                                                    })
+                                                    .into_any_element()
                                             }
                                         }))
                                 },
