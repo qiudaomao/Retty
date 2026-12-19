@@ -273,6 +273,8 @@ pub enum SlashCommandKind {
     Interactive,
     /// Resets/starts a new transcript session (e.g. `/clear`, `/new`).
     SessionReset,
+    /// Exits the running agent CLI back to the shell (e.g. `/exit`, `/quit`).
+    Exit,
 }
 
 /// Autocomplete metadata for a built-in agent `/command`.

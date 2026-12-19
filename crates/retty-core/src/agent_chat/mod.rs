@@ -155,12 +155,72 @@ fn fuzzy_subsequence_span(haystack: &str, needle: &str) -> Option<usize> {
     None
 }
 
+fn is_plain_shell_process(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('-');
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    matches!(
+        base,
+        "zsh"
+            | "bash"
+            | "rbash"
+            | "git-bash"
+            | "fish"
+            | "sh"
+            | "ash"
+            | "dash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "nu"
+            | "nushell"
+            | "pwsh"
+            | "pwsh-preview"
+            | "powershell"
+            | "powershell_ise"
+            | "cmd"
+            | "elvish"
+            | "xonsh"
+            | "login"
+    )
+}
+
 /// Detect whether a terminal pane is currently running a supported AI coding agent
 /// (Claude Code, Codex, or Antigravity `agy`) from its live `BlockMeta`.
 pub fn detect_pane_agent(meta: Option<&BlockMeta>) -> AgentKind {
     let Some(m) = meta else {
         return AgentKind::Unknown;
     };
+    if m.exited {
+        return AgentKind::Unknown;
+    }
+
+    // When the live foreground process is already an idle shell (e.g. user ran `/exit` in
+    // Claude/Codex/agy and returned to `zsh`), do NOT trust stale OSC terminal titles or
+    // leftover `done`/`idle` status records — only trust an actively `working`/`blocked` status.
+    let fg_is_plain_shell = m
+        .process
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .is_some_and(is_plain_shell_process);
+    if fg_is_plain_shell {
+        for st in &m.statuses {
+            if matches!(st.state.as_str(), "working" | "blocked") {
+                if let Some(app) = st.effective_app.as_deref().or(st.app.as_deref()) {
+                    let k = AgentKind::parse_hint(app);
+                    if k != AgentKind::Unknown {
+                        return k;
+                    }
+                }
+            }
+        }
+        return AgentKind::Unknown;
+    }
+
     if let Some(app) = m.app() {
         let k = AgentKind::parse_hint(app);
         if k != AgentKind::Unknown {
@@ -334,7 +394,7 @@ fn is_generic_tui_boilerplate(low: &str) -> bool {
 
 /// Built-in slash commands shown in the Chat composer autocomplete menu for each agent.
 pub fn slash_commands_for_agent(agent: AgentKind) -> Vec<SlashCommandSpec> {
-    use SlashCommandKind::{Interactive, Prompt, SessionReset};
+    use SlashCommandKind::{Exit, Interactive, Prompt, SessionReset};
     const CLAUDE: &[SlashCommandSpec] = &[
         SlashCommandSpec { command: "/compact", description: "Compact conversation context", kind: Interactive, args_hint: Some("[instructions]") },
         SlashCommandSpec { command: "/model", description: "Switch active model", kind: Interactive, args_hint: None },
@@ -355,6 +415,7 @@ pub fn slash_commands_for_agent(agent: AgentKind) -> Vec<SlashCommandSpec> {
         SlashCommandSpec { command: "/config", description: "Open Claude Code settings", kind: Interactive, args_hint: None },
         SlashCommandSpec { command: "/init", description: "Initialize project CLAUDE.md", kind: Prompt, args_hint: None },
         SlashCommandSpec { command: "/help", description: "Show available commands", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/exit", description: "Exit agent & return to terminal", kind: Exit, args_hint: None },
     ];
     const CODEX: &[SlashCommandSpec] = &[
         SlashCommandSpec { command: "/model", description: "Choose model & reasoning effort", kind: Interactive, args_hint: None },
@@ -370,6 +431,7 @@ pub fn slash_commands_for_agent(agent: AgentKind) -> Vec<SlashCommandSpec> {
         SlashCommandSpec { command: "/mcp", description: "List configured MCP tools", kind: Interactive, args_hint: None },
         SlashCommandSpec { command: "/init", description: "Create AGENTS.md for this repo", kind: Prompt, args_hint: None },
         SlashCommandSpec { command: "/help", description: "Show Codex slash commands", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/exit", description: "Exit agent & return to terminal", kind: Exit, args_hint: None },
     ];
     const AGY: &[SlashCommandSpec] = &[
         SlashCommandSpec { command: "/compact", description: "Compact & summarize context", kind: Interactive, args_hint: None },
@@ -387,6 +449,7 @@ pub fn slash_commands_for_agent(agent: AgentKind) -> Vec<SlashCommandSpec> {
         SlashCommandSpec { command: "/usage", description: "Show account quota (5h / 7d)", kind: Interactive, args_hint: None },
         SlashCommandSpec { command: "/credits", description: "Show AI credits balance", kind: Interactive, args_hint: None },
         SlashCommandSpec { command: "/help", description: "Show available commands", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/exit", description: "Exit agent & return to terminal", kind: Exit, args_hint: None },
     ];
     match agent {
         AgentKind::Claude => CLAUDE.to_vec(),
@@ -416,6 +479,7 @@ pub fn classify_slash_command(text: &str) -> Option<SlashCommandKind> {
         return None;
     }
     match first_tok.as_str() {
+        "/exit" | "/quit" => Some(SlashCommandKind::Exit),
         "/clear" | "/new" | "/reset" => Some(SlashCommandKind::SessionReset),
         "/model" | "/models" | "/resume" | "/permissions" | "/approvals" | "/mcp" | "/config"
         | "/settings" | "/theme" | "/status" | "/cost" | "/context" | "/usage" | "/credits"
@@ -1001,6 +1065,8 @@ mod tests {
     fn classifies_slash_commands_and_scrapes_vt_subscription_usage() {
         assert_eq!(classify_slash_command("/model"), Some(SlashCommandKind::Interactive));
         assert_eq!(classify_slash_command("/clear"), Some(SlashCommandKind::SessionReset));
+        assert_eq!(classify_slash_command("/exit"), Some(SlashCommandKind::Exit));
+        assert_eq!(classify_slash_command("/quit"), Some(SlashCommandKind::Exit));
         assert_eq!(classify_slash_command("/plan build auth"), Some(SlashCommandKind::Prompt));
         assert_eq!(classify_slash_command("hello /model"), None);
 
@@ -1102,5 +1168,44 @@ mod tests {
 
         let fuzzy = filter_file_mentions(&files, "acv", 5);
         assert_eq!(fuzzy[0].name, "AgentChatView.swift");
+    }
+
+    #[test]
+    fn detect_pane_agent_clears_after_agent_exits_to_idle_shell() {
+        use crate::rex::protocol::ProgramStatus;
+
+        // While running `agy`: detected as Agy
+        let running = BlockMeta {
+            process: Some("agy".to_string()),
+            title: "Antigravity ~/proj/retty".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(Some(&running)), AgentKind::Agy);
+
+        // After `/exit` back to `zsh` with stale OSC title & stale `done` status: must return Unknown
+        let exited_to_shell = BlockMeta {
+            process: Some("zsh".to_string()),
+            argv0: Some("-zsh".to_string()),
+            title: "Antigravity ~/proj/retty".to_string(),
+            statuses: vec![ProgramStatus {
+                app: Some("agy".to_string()),
+                state: "done".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(Some(&exited_to_shell)), AgentKind::Unknown);
+
+        // ConPTY edge case: process reports `pwsh` but status is actively `working`
+        let active_conpty = BlockMeta {
+            process: Some("pwsh.exe".to_string()),
+            statuses: vec![ProgramStatus {
+                app: Some("claude".to_string()),
+                state: "working".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(Some(&active_conpty)), AgentKind::Claude);
     }
 }

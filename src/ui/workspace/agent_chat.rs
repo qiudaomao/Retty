@@ -1059,6 +1059,26 @@ impl AgentChatPaneView {
             None
         };
 
+        // Exit commands (/exit, /quit): send to agent PTY and immediately exit Chat mode back to Terminal.
+        if slash_kind == Some(SlashCommandKind::Exit) {
+            self.inline_vt_open = false;
+            self.inline_vt_cmd_label = None;
+            self.pending_prompts.clear();
+            self.queued_messages.clear();
+            self.backend.agent_chat_send_prompt(
+                self.host_id.clone(),
+                self.session_id.clone(),
+                self.block_id.clone(),
+                trimmed,
+            );
+            cx.emit(AgentChatPaneEvent::SwitchToTerminal {
+                host_id: self.host_id.clone(),
+                block_id: self.block_id.clone(),
+            });
+            cx.notify();
+            return;
+        }
+
         // Interactive TUI commands (/model, /resume, /cost, /status, /context, /permissions, etc.):
         // dispatch via raw keystrokes and open the inline interactive VT panel right inside Chat.
         if slash_kind == Some(SlashCommandKind::Interactive) {

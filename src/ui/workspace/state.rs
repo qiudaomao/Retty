@@ -120,6 +120,8 @@ impl WorkspaceView {
         let mut added_blocks: Vec<(String, String, String, String)> = Vec::new();
         let mut moved_block_ids: Vec<(String, String)> = Vec::new();
         let mut auto_chat_blocks: Vec<(String, String)> = Vec::new();
+        let mut exited_chat_blocks: Vec<(String, String)> = Vec::new();
+        let mut cleared_agent_usage_blocks: Vec<(String, String)> = Vec::new();
         let mut zoom_changed = false;
 
         for h in self.snapshots.iter() {
@@ -130,17 +132,30 @@ impl WorkspaceView {
             let first_load = !self.seeded_hosts.contains(hid);
             let prev_host = prev.iter().find(|p| p.config.id == *hid);
 
-            if !first_load && self.config.auto_switch_agent_chat {
-                for (bid, meta) in &h.blocks {
-                    let cur_agent = retty_core::agent_chat::detect_pane_agent(Some(meta));
-                    if cur_agent != retty_core::agent_chat::AgentKind::Unknown {
-                        let prev_agent = prev_host
-                            .and_then(|ph| ph.blocks.get(bid))
-                            .map(|pm| retty_core::agent_chat::detect_pane_agent(Some(pm)))
-                            .unwrap_or(retty_core::agent_chat::AgentKind::Unknown);
-                        if prev_agent == retty_core::agent_chat::AgentKind::Unknown {
-                            auto_chat_blocks.push((hid.clone(), bid.clone()));
-                        }
+            for (bid, meta) in &h.blocks {
+                let cur_agent = retty_core::agent_chat::detect_pane_agent(Some(meta));
+                let prev_agent = prev_host
+                    .and_then(|ph| ph.blocks.get(bid))
+                    .map(|pm| retty_core::agent_chat::detect_pane_agent(Some(pm)))
+                    .unwrap_or(retty_core::agent_chat::AgentKind::Unknown);
+
+                if !first_load
+                    && self.config.auto_switch_agent_chat
+                    && cur_agent != retty_core::agent_chat::AgentKind::Unknown
+                    && prev_agent == retty_core::agent_chat::AgentKind::Unknown
+                {
+                    auto_chat_blocks.push((hid.clone(), bid.clone()));
+                }
+
+                if cur_agent == retty_core::agent_chat::AgentKind::Unknown {
+                    let key = (hid.clone(), bid.clone());
+                    if (first_load || prev_agent != retty_core::agent_chat::AgentKind::Unknown)
+                        && self.agent_chat_panes.contains(&key)
+                    {
+                        exited_chat_blocks.push(key.clone());
+                    }
+                    if prev_agent != retty_core::agent_chat::AgentKind::Unknown {
+                        cleared_agent_usage_blocks.push(key);
                     }
                 }
             }
@@ -310,17 +325,32 @@ impl WorkspaceView {
         if zoom_changed {
             self.trigger_zoom_anim();
         }
-        if !auto_chat_blocks.is_empty() {
+        if !auto_chat_blocks.is_empty() || !exited_chat_blocks.is_empty() {
             let mut changed = false;
             for key in auto_chat_blocks {
                 if self.agent_chat_panes.insert(key) {
                     changed = true;
                 }
             }
+            for key in exited_chat_blocks {
+                if self.agent_chat_panes.remove(&key) {
+                    changed = true;
+                }
+                self.agent_chats.remove(&key);
+                self.terminal_agent_usage.remove(&key);
+                self.terminal_usage_last_poll.remove(&key);
+                self.terminal_usage_agy_retried.remove(&key);
+            }
             if changed {
                 self.persist_agent_chat_panes();
                 self.pending_terminal_focus = true;
             }
+        }
+        for key in cleared_agent_usage_blocks {
+            self.agent_chats.remove(&key);
+            self.terminal_agent_usage.remove(&key);
+            self.terminal_usage_last_poll.remove(&key);
+            self.terminal_usage_agy_retried.remove(&key);
         }
         for (hid, bid) in moved_block_ids {
             self.mark_block_moved(hid, bid, cx);
