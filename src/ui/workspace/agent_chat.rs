@@ -645,7 +645,10 @@ impl AgentChatPaneView {
     }
 
     pub(super) fn trigger_usage_slash_probe(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if self.usage_probe_in_flight || self.is_agent_busy() {
+        if self.usage_probe_in_flight
+            || self.is_agent_busy()
+            || self.agent_kind_hint == AgentKind::Unknown
+        {
             return;
         }
         let kind = self.active_agent_kind();
@@ -669,9 +672,23 @@ impl AgentChatPaneView {
             manual,
         );
         cx.spawn(async move |this, cx| {
-            let _ = rx.recv().await;
+            let fresh = rx.recv().await.ok().and_then(|r| r.ok()).flatten();
             let _ = this.update(cx, |view, cx| {
                 view.usage_probe_in_flight = false;
+                if let Some(u) = fresh {
+                    if let Some(ref mut snap) = view.snapshot {
+                        let target = snap.usage.get_or_insert_with(Default::default);
+                        if u.plan_label.is_some() {
+                            target.plan_label = u.plan_label;
+                        }
+                        if !u.quota_windows.is_empty() {
+                            target.quota_windows = u.quota_windows;
+                        }
+                        if u.cost_label.is_some() {
+                            target.cost_label = u.cost_label;
+                        }
+                    }
+                }
                 view.trigger_refresh(true, false, cx);
             });
         })
@@ -703,7 +720,7 @@ impl AgentChatPaneView {
                     return;
                 }
                 let next = view.queued_messages.remove(0);
-                view.dispatch_prompt_now(next.text, next.attachments, cx);
+                view.dispatch_prompt_now(next.text, next.attachments, false, cx);
             });
         })
         .detach();
@@ -1367,13 +1384,14 @@ impl AgentChatPaneView {
             return;
         }
 
-        self.dispatch_prompt_now(trimmed, staged, cx);
+        self.dispatch_prompt_now(trimmed, staged, false, cx);
     }
 
     fn dispatch_prompt_now(
         &mut self,
         trimmed: String,
         staged: Vec<PendingChatAttachment>,
+        send_immediately: bool,
         cx: &mut Context<Self>,
     ) {
         if trimmed.is_empty() && staged.is_empty() {
@@ -1401,20 +1419,32 @@ impl AgentChatPaneView {
         });
         self.burst_until = Some(Instant::now() + Duration::from_secs(12));
         self.needs_scroll_bottom = true;
+        // For `agy` while working, its default Queue mode queues normal `Enter` (`\r`) presses
+        // into `agy`'s own internal queue; sending `Alt+M` (`\x1bm`) steers/sends immediately.
+        let submit_seq = if send_immediately
+            && self.active_agent_kind() == AgentKind::Agy
+            && self.is_agent_busy()
+        {
+            "\x1bm"
+        } else {
+            "\r"
+        };
         if file_attachments.is_empty() {
-            self.backend.agent_chat_send_prompt(
+            self.backend.agent_chat_send_prompt_with_submit(
                 self.host_id.clone(),
                 self.session_id.clone(),
                 self.block_id.clone(),
                 trimmed,
+                submit_seq,
             );
         } else {
-            self.backend.agent_chat_send_prompt_with_attachments(
+            self.backend.agent_chat_send_prompt_with_attachments_and_submit(
                 self.host_id.clone(),
                 self.session_id.clone(),
                 self.block_id.clone(),
                 trimmed,
                 file_attachments,
+                submit_seq,
             );
         }
         cx.notify();
@@ -1454,7 +1484,7 @@ impl AgentChatPaneView {
             return;
         };
         let item = self.queued_messages.remove(pos);
-        self.dispatch_prompt_now(item.text, item.attachments, cx);
+        self.dispatch_prompt_now(item.text, item.attachments, true, cx);
     }
 
     fn remove_queued_message(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -2498,6 +2528,7 @@ impl AgentChatPaneView {
                 col = col.child(
                     div()
                         .w_full()
+                        .min_w(px(0.0))
                         .pl(px(4.0))
                         .flex()
                         .flex_col()
@@ -2572,8 +2603,10 @@ impl AgentChatPaneView {
         div()
             .id(SharedString::from(format!("img-strip-{turn_id}")))
             .w_full()
+            .min_w(px(0.0))
             .pl(px(4.0))
             .overflow_x_scroll()
+            .restrict_scroll_to_axis()
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -2636,7 +2669,7 @@ impl AgentChatPaneView {
         let t = self.theme;
         let lang = self.lang;
         let blocks = parse_markdown_blocks(markdown);
-        let mut root = div().w_full().flex().flex_col().gap(px(7.0));
+        let mut root = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(7.0));
 
         for (idx, block) in blocks.into_iter().enumerate() {
             match block {
@@ -2856,7 +2889,9 @@ impl AgentChatPaneView {
                                 div()
                                     .id(SharedString::from(format!("code-scroll-{scope_id}-{idx}")))
                                     .w_full()
+                                    .min_w(px(0.0))
                                     .overflow_x_scroll()
+                                    .restrict_scroll_to_axis()
                                     .px(px(10.0))
                                     .py(px(8.0))
                                     .font_family(self.font_family.clone())
@@ -2878,24 +2913,33 @@ impl AgentChatPaneView {
                     if col_count == 0 {
                         continue;
                     }
-                    // Precompute fixed column widths (96..250px) so wrapped multi-line cells
-                    // expand row height cleanly with zero overlap.
+                    // Precompute fixed column widths (88..300px) accounting for wide CJK glyphs
+                    // so wrapped multi-line cells expand row height cleanly and wide tables scroll
+                    // horizontally instead of clipping.
+                    let display_units = |s: &str| -> f32 {
+                        s.chars()
+                            .map(|c| if c.is_ascii() { 1.0_f32 } else { 1.65_f32 })
+                            .sum()
+                    };
                     let col_widths: Vec<f32> = (0..col_count)
                         .map(|ci| {
-                            let mut max_chars = headers
+                            let mut max_units = headers
                                 .get(ci)
-                                .map(|s| s.chars().count())
-                                .unwrap_or(0);
+                                .map(|s| display_units(s))
+                                .unwrap_or(0.0);
                             for r in &rows {
                                 if let Some(cell) = r.get(ci) {
-                                    max_chars = max_chars.max(cell.chars().count());
+                                    max_units = max_units.max(display_units(cell));
                                 }
                             }
-                            ((max_chars as f32) * 7.6 + 24.0).clamp(96.0, 250.0)
+                            (max_units * 7.8 + 24.0).clamp(88.0, 300.0)
                         })
                         .collect();
+                    let total_w: f32 = col_widths.iter().sum::<f32>() + 2.0;
 
                     let mut table_col = div()
+                        .w(px(total_w))
+                        .flex_shrink_0()
                         .rounded(px(8.0))
                         .overflow_hidden()
                         .border_1()
@@ -2906,6 +2950,7 @@ impl AgentChatPaneView {
 
                     // Header row
                     let mut hdr_row = div()
+                        .w_full()
                         .flex()
                         .items_stretch()
                         .bg(rgba(if t.dark { 0xFFFFFF0D } else { 0x00000009 }))
@@ -2936,6 +2981,7 @@ impl AgentChatPaneView {
                     // Data rows
                     for (ri, row) in rows.iter().enumerate() {
                         let mut rdiv = div()
+                            .w_full()
                             .flex()
                             .items_stretch()
                             .when(ri > 0, |el| el.border_t_1().border_color(rgb(t.border_subtle)))
@@ -2970,7 +3016,11 @@ impl AgentChatPaneView {
                         div()
                             .id(SharedString::from(format!("tbl-{scope_id}-{idx}")))
                             .w_full()
+                            .min_w(px(0.0))
+                            .flex()
                             .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .pb(px(2.0))
                             .child(table_col),
                     );
                 }
@@ -4545,149 +4595,190 @@ impl AgentChatPaneView {
                                     }),
                             ),
                     )
-                    .when_some(usage.filter(|_| has_usage_metrics), |row, usage| {
-                        row.child(
-                            // Separate Usage / Quota pill
-                            div()
-                                .id(SharedString::from(format!("chat-usage-bar-{bid}")))
-                                .flex_shrink_0()
-                                .px(px(4.5))
-                                .py(px(1.5))
-                                .rounded(px(5.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                .tooltip(hover_tooltip(
-                                    if matches!(lang, Lang::Zh) {
-                                        format!("点击执行 {usage_cmd} 刷新用量与配额")
-                                    } else {
-                                        format!("Click to run {usage_cmd} & refresh quota")
-                                    },
-                                    None,
-                                    t,
-                                ))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.trigger_usage_slash_probe(true, cx);
-                                }))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .when_some(usage.plan_label.clone(), |el, plan| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(4.5))
-                                            .py(px(0.5))
-                                            .rounded(px(4.0))
-                                            .bg(rgba(
-                                                (t.accent << 8)
-                                                    | if t.dark { 0x2A } else { 0x1C },
-                                            ))
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(t.accent))
-                                            .child(plan),
+                    .when(
+                        self.agent_kind_hint != AgentKind::Unknown
+                            && (has_usage_metrics
+                                || matches!(
+                                    kind,
+                                    AgentKind::Agy | AgentKind::Claude | AgentKind::Codex
+                                )),
+                        |row| {
+                            let usage_opt = usage;
+                            let is_probing = self.usage_probe_in_flight;
+                            row.child(
+                                // Separate Usage / Quota pill (only shown when a foreground agent is running)
+                                div()
+                                    .id(SharedString::from(format!("chat-usage-bar-{bid}")))
+                                    .flex_shrink_0()
+                                    .px(px(4.5))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .when(is_probing, |el| {
+                                        el.bg(rgba(
+                                            (t.accent << 8) | if t.dark { 0x24 } else { 0x18 },
+                                        ))
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .tooltip(hover_tooltip(
+                                        if matches!(lang, Lang::Zh) {
+                                            format!("点击执行 {usage_cmd} 刷新用量与配额")
+                                        } else {
+                                            format!("Click to run {usage_cmd} & refresh quota")
+                                        },
+                                        None,
+                                        t,
+                                    ))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.trigger_usage_slash_probe(true, cx);
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when_some(
+                                        usage_opt.and_then(|u| u.plan_label.clone()),
+                                        |el, plan| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(4.5))
+                                                    .py(px(0.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(
+                                                        (t.accent << 8)
+                                                            | if t.dark { 0x2A } else { 0x1C },
+                                                    ))
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(t.accent))
+                                                    .child(plan),
+                                            )
+                                        },
                                     )
-                                })
-                                .when_some(usage.context_percent, |el, ctx_pct| {
-                                    let ctx_text = if usage.context_tokens > 0 {
-                                        format!(
-                                            "ctx {ctx_pct}% ({})",
-                                            format_compact_tokens(usage.context_tokens)
-                                        )
-                                    } else {
-                                        format!("ctx {ctx_pct}%")
-                                    };
-                                    el.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(meter_bar(ctx_pct, 34.0))
-                                            .child(
+                                    .when_some(
+                                        usage_opt.and_then(|u| {
+                                            u.context_percent.map(|p| (p, u.context_tokens))
+                                        }),
+                                        |el, (ctx_pct, ctx_toks)| {
+                                            let ctx_text = if ctx_toks > 0 {
+                                                format!(
+                                                    "ctx {ctx_pct}% ({})",
+                                                    format_compact_tokens(ctx_toks)
+                                                )
+                                            } else {
+                                                format!("ctx {ctx_pct}%")
+                                            };
+                                            el.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(meter_bar(ctx_pct, 34.0))
+                                                    .child(
+                                                        div()
+                                                            .font_family(self.font_family.clone())
+                                                            .text_size(px(10.0))
+                                                            .text_color(rgb(t.text_dim))
+                                                            .child(ctx_text),
+                                                    ),
+                                            )
+                                        },
+                                    )
+                                    .when_some(
+                                        usage_opt.filter(|u| {
+                                            u.context_percent.is_none() && u.context_tokens > 0
+                                        }),
+                                        |el, u| {
+                                            el.child(
                                                 div()
                                                     .font_family(self.font_family.clone())
                                                     .text_size(px(10.0))
                                                     .text_color(rgb(t.text_dim))
-                                                    .child(ctx_text),
-                                            ),
+                                                    .child(format!(
+                                                        "{} tok",
+                                                        format_compact_tokens(u.context_tokens)
+                                                    )),
+                                            )
+                                        },
                                     )
-                                })
-                                .when(
-                                    usage.context_percent.is_none() && usage.context_tokens > 0,
-                                    |el| {
-                                        el.child(
-                                            div()
-                                                .font_family(self.font_family.clone())
-                                                .text_size(px(10.0))
-                                                .text_color(rgb(t.text_dim))
-                                                .child(format!(
-                                                    "{} tok",
-                                                    format_compact_tokens(usage.context_tokens)
-                                                )),
-                                        )
-                                    },
-                                )
-                                .children(usage.quota_windows.iter().take(2).map(
-                                    |qw: &QuotaWindow| {
-                                        let label_txt = if let Some(ref rh) = qw.reset_hint {
-                                            format!("{} {}% ({rh})", qw.label, qw.used_percent)
-                                        } else {
-                                            format!("{} {}%", qw.label, qw.used_percent)
-                                        };
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .child(meter_bar(qw.used_percent, 28.0))
-                                            .child(
+                                    .children(
+                                        usage_opt
+                                            .into_iter()
+                                            .flat_map(|u| u.quota_windows.iter().take(2))
+                                            .map(|qw: &QuotaWindow| {
+                                                let label_txt = if let Some(ref rh) = qw.reset_hint
+                                                {
+                                                    format!(
+                                                        "{} {}% ({rh})",
+                                                        qw.label, qw.used_percent
+                                                    )
+                                                } else {
+                                                    format!("{} {}%", qw.label, qw.used_percent)
+                                                };
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(meter_bar(qw.used_percent, 28.0))
+                                                    .child(
+                                                        div()
+                                                            .font_family(self.font_family.clone())
+                                                            .text_size(px(10.0))
+                                                            .text_color(rgb(
+                                                                if qw.used_percent >= 85 {
+                                                                    t.blocked
+                                                                } else {
+                                                                    t.text_dim
+                                                                },
+                                                            ))
+                                                            .child(label_txt),
+                                                    )
+                                            }),
+                                    )
+                                    .when(
+                                        usage_opt.is_none_or(|u| u.quota_windows.is_empty())
+                                            || is_probing,
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .px(px(4.5))
+                                                    .py(px(0.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(if t.dark {
+                                                        0xFFFFFF0E
+                                                    } else {
+                                                        0x0000000A
+                                                    }))
+                                                    .font_family(self.font_family.clone())
+                                                    .text_size(px(9.5))
+                                                    .text_color(rgb(if is_probing {
+                                                        t.accent
+                                                    } else {
+                                                        t.text_faint
+                                                    }))
+                                                    .child(if is_probing { "..." } else { usage_cmd }),
+                                            )
+                                        },
+                                    )
+                                    .when_some(
+                                        usage_opt
+                                            .and_then(|u| u.cost_label.as_ref())
+                                            .filter(|c| c.as_str() != "$0.00")
+                                            .cloned(),
+                                        |el, cost| {
+                                            el.child(
                                                 div()
                                                     .font_family(self.font_family.clone())
                                                     .text_size(px(10.0))
-                                                    .text_color(rgb(if qw.used_percent >= 85 {
-                                                        t.blocked
-                                                    } else {
-                                                        t.text_dim
-                                                    }))
-                                                    .child(label_txt),
+                                                    .text_color(rgb(t.text_faint))
+                                                    .child(cost),
                                             )
-                                    },
-                                ))
-                                .when(usage.quota_windows.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .px(px(4.5))
-                                            .py(px(0.5))
-                                            .rounded(px(4.0))
-                                            .bg(rgba(if t.dark {
-                                                0xFFFFFF0E
-                                            } else {
-                                                0x0000000A
-                                            }))
-                                            .font_family(self.font_family.clone())
-                                            .text_size(px(9.5))
-                                            .text_color(rgb(t.text_faint))
-                                            .child(usage_cmd),
-                                    )
-                                })
-                                .when_some(
-                                    usage
-                                        .cost_label
-                                        .as_ref()
-                                        .filter(|c| c.as_str() != "$0.00")
-                                        .cloned(),
-                                    |el, cost| {
-                                        el.child(
-                                            div()
-                                                .font_family(self.font_family.clone())
-                                                .text_size(px(10.0))
-                                                .text_color(rgb(t.text_faint))
-                                                .child(cost),
-                                        )
-                                    },
-                                ),
-                        )
-                    }),
+                                        },
+                                    ),
+                            )
+                        },
+                    ),
             )
             .into_any_element()
     }
@@ -4890,10 +4981,19 @@ impl AgentChatPaneView {
                                                 .hover(move |s| s.bg(rgb(t.accent)))
                                                 .cursor_pointer()
                                                 .tooltip(hover_tooltip(
-                                                    lang.pick(
-                                                        "Send immediately (steer now)",
-                                                        "立即发送",
-                                                    ),
+                                                    if self.active_agent_kind() == AgentKind::Agy
+                                                        && self.is_agent_busy()
+                                                    {
+                                                        lang.pick(
+                                                            "Send immediately (Alt+M)",
+                                                            "立即发送 (Alt+M)",
+                                                        )
+                                                    } else {
+                                                        lang.pick(
+                                                            "Send immediately (steer now)",
+                                                            "立即发送",
+                                                        )
+                                                    },
                                                     None,
                                                     t,
                                                 ))

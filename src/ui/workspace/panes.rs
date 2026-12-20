@@ -1150,7 +1150,11 @@ impl WorkspaceView {
                         let sid_u = sid.clone();
                         let wid_u = wid.clone();
                         let bid_u = bid.clone();
-                        let pill_bg: Hsla = if t.dark {
+                        let is_probing_usage =
+                            self.terminal_usage_probing.contains(&(hid.clone(), bid.clone()));
+                        let pill_bg: Hsla = if is_probing_usage {
+                            rgba((t.accent << 8) | if t.dark { 0x24 } else { 0x18 }).into()
+                        } else if t.dark {
                             rgba(0xFFFFFF0C).into()
                         } else {
                             rgba(0x00000008).into()

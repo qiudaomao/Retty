@@ -146,6 +146,7 @@ impl HcStatus {
             title: self.title.clone(),
             msg: self.msg.clone(),
             updated_at: String::new(),
+            owner: None,
         }
     }
 }
@@ -340,6 +341,9 @@ impl HcTerminal {
             unseen,
             seen_done: HashMap::new(),
             last_activity_ms: self.status_ms.unwrap_or(self.created_ms),
+            foreground_pid: None,
+            ancestor_pids: Vec::new(),
+            ancestor_names: Vec::new(),
         }
     }
 }

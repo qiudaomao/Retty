@@ -255,6 +255,14 @@ pub struct BootstrapResult {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStatusOwner {
+    #[serde(default)]
+    pub pid: i32,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgramStatus {
     #[serde(default)]
     pub id: Option<String>,
@@ -274,6 +282,8 @@ pub struct ProgramStatus {
     pub msg: Option<String>,
     #[serde(default)]
     pub updated_at: String,
+    #[serde(default)]
+    pub owner: Option<ProgramStatusOwner>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -304,6 +314,8 @@ pub struct ProcessResult {
     pub foreground: Option<ProcessRef>,
     #[serde(default)]
     pub child: Option<ProcessRef>,
+    #[serde(default)]
+    pub ancestors: Vec<ProcessRef>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

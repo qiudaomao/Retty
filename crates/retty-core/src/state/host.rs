@@ -66,6 +66,12 @@ pub struct BlockMeta {
     pub seen_done: HashMap<Option<String>, String>,
     /// Epoch milliseconds of the most recent status/title/process activity (for secondary recency sorting).
     pub last_activity_ms: u64,
+    /// Live foreground process PID reported by Rex (`process.foreground.pid`), when available.
+    pub foreground_pid: Option<i32>,
+    /// Live ancestor PIDs of the foreground process (`process.ancestors[].pid`), when available.
+    pub ancestor_pids: Vec<i32>,
+    /// Live ancestor process names (`process.ancestors[].name`), when available.
+    pub ancestor_names: Vec<String>,
 }
 
 fn done_status_fingerprint(st: &ProgramStatus) -> String {
@@ -112,19 +118,57 @@ impl BlockMeta {
             }
         }
     }
+    /// Returns `true` when an OSC 7501 `ProgramStatus` record belongs to the currently active
+    /// foreground process tree (either `foreground_pid` or one of `ancestor_pids`).
+    /// When `owner.pid` or foreground process-tree PIDs are unavailable (e.g. `herdr-core` or
+    /// older Rex builds), falls back to allowing active `"working"`/`"blocked"` records or any
+    /// record when foreground is not a plain shell.
+    pub fn status_belongs_to_live_tree(&self, st: &ProgramStatus) -> bool {
+        if let Some(owner) = st.owner.as_ref() {
+            if owner.pid > 0 && (self.foreground_pid.is_some() || !self.ancestor_pids.is_empty()) {
+                return self.foreground_pid == Some(owner.pid)
+                    || self.ancestor_pids.contains(&owner.pid);
+            }
+        }
+        !self.foreground_is_plain_shell() || matches!(st.state.as_str(), "working" | "blocked")
+    }
+
+    /// Prune stale status records whose `owner.pid` is no longer part of the live foreground
+    /// process tree (`foreground_pid` or `ancestor_pids`).
+    pub fn prune_dead_owner_statuses(&mut self) {
+        if self.foreground_pid.is_none() && self.ancestor_pids.is_empty() {
+            return;
+        }
+        let fg_pid = self.foreground_pid;
+        let ancestors = &self.ancestor_pids;
+        self.statuses.retain(|st| {
+            let Some(owner) = st.owner.as_ref() else {
+                return true;
+            };
+            if owner.pid <= 0 {
+                return true;
+            }
+            fg_pid == Some(owner.pid) || ancestors.contains(&owner.pid)
+        });
+    }
+
     pub fn top_status(&self) -> Option<&ProgramStatus> {
         self.statuses
             .iter()
+            .filter(|s| self.status_belongs_to_live_tree(s))
             .max_by_key(|s| status_rank(&s.state))
             .filter(|s| status_rank(&s.state) > 0)
     }
 
     /// Most relevant status record, including `idle` records (ordered by priority then `updated_at`).
     pub fn primary_status(&self) -> Option<&ProgramStatus> {
-        self.statuses.iter().max_by_key(|s| {
-            let ts = parse_rfc3339_ms(&s.updated_at).unwrap_or(0);
-            (status_rank(&s.state), ts)
-        })
+        self.statuses
+            .iter()
+            .filter(|s| self.status_belongs_to_live_tree(s))
+            .max_by_key(|s| {
+                let ts = parse_rfc3339_ms(&s.updated_at).unwrap_or(0);
+                (status_rank(&s.state), ts)
+            })
     }
 
     /// Authoritative status update timestamp in epoch ms (matching Rex's `record.updated_at`,
@@ -160,17 +204,16 @@ impl BlockMeta {
             .is_some_and(is_plain_shell_name)
     }
 
-    /// Returns `true` when any OSC 7501 status record is actively `"working"` or `"blocked"`.
+    /// Returns `true` when any live OSC 7501 status record is actively `"working"` or `"blocked"`.
     pub fn has_active_program_status(&self) -> bool {
-        self.statuses
-            .iter()
-            .any(|s| matches!(s.state.as_str(), "working" | "blocked"))
+        self.statuses.iter().any(|s| {
+            self.status_belongs_to_live_tree(s) && matches!(s.state.as_str(), "working" | "blocked")
+        })
     }
 
     pub fn task_title(&self) -> Option<&str> {
-        let only_active = self.foreground_is_plain_shell();
         self.statuses.iter().find_map(|s| {
-            if only_active && !matches!(s.state.as_str(), "working" | "blocked") {
+            if !self.status_belongs_to_live_tree(s) {
                 return None;
             }
             s.title.as_deref().filter(|t| !t.trim().is_empty())
@@ -178,9 +221,8 @@ impl BlockMeta {
     }
 
     pub fn app(&self) -> Option<&str> {
-        let only_active = self.foreground_is_plain_shell();
         self.statuses.iter().find_map(|s| {
-            if only_active && !matches!(s.state.as_str(), "working" | "blocked") {
+            if !self.status_belongs_to_live_tree(s) {
                 return None;
             }
             s.effective_app.as_deref().or(s.app.as_deref())
@@ -1982,14 +2024,28 @@ impl Backend {
                     block_id: block_id.clone(),
                 };
 
-                let read_plain = |backend: &Arc<Backend>, hid: &str, bid: &str| -> String {
-                    backend
-                        .terminal_state(hid, bid)
-                        .map(|t| t.snapshot_frame().plain_text())
-                        .unwrap_or_default()
+                // Ensure the live VT stream is attached (e.g., in Chat mode on mobile/desktop)
+                // so we can read the real TUI screen before and after typing `/usage`.
+                let term_state = b.ensure_terminal(&host_id, &session_id, &block_id);
+                let read_plain = |ts: &Arc<LiveTerminalState>| -> String {
+                    ts.snapshot_frame().plain_text()
                 };
 
-                let before_plain = read_plain(&b, &host_id, &block_id);
+                let mut before_plain = read_plain(&term_state);
+                if before_plain.trim().is_empty() {
+                    let attach_start = std::time::Instant::now();
+                    while attach_start.elapsed() < Duration::from_millis(1_200) {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        before_plain = read_plain(&term_state);
+                        if !before_plain.trim().is_empty() {
+                            break;
+                        }
+                    }
+                }
+                if before_plain.trim().is_empty() {
+                    return Ok(None);
+                }
+
                 // If the `/usage` / `/status` overlay is already open, scrape it and dismiss cleanly.
                 if crate::agent_chat::looks_like_usage_overlay(&before_plain, agent) {
                     let parsed = crate::agent_chat::extract_vt_usage_and_limits_for_model(
@@ -2018,7 +2074,7 @@ impl Backend {
                             text: "\x1b".to_string(),
                         });
                         tokio::time::sleep(Duration::from_millis(200)).await;
-                        let cur = read_plain(&b, &host_id, &block_id);
+                        let cur = read_plain(&term_state);
                         if !crate::agent_chat::looks_like_usage_overlay(&cur, agent) {
                             break;
                         }
@@ -2039,16 +2095,23 @@ impl Backend {
                     block_id: block_id.clone(),
                     text: cmd.to_string(),
                 });
-                tokio::time::sleep(Duration::from_millis(140)).await;
+                tokio::time::sleep(Duration::from_millis(160)).await;
 
-                // Pre-submit verification: if another client raced or the composer does not hold
-                // the clean single command (e.g. `/usage/usage`), abort and clear instead of
-                // pressing Enter — guarantees `/usage/usage` can NEVER be sent as a chat prompt.
-                let after_type = read_plain(&b, &host_id, &block_id);
+                // Pre-submit verification: if another client raced or the composer holds
+                // duplicated/unrelated text (e.g. `/usage/usage`), abort and clear instead of
+                // pressing Enter. Note: allow slash-command autocomplete dropdown rows such as
+                // `> /usage   Show account quota usage` where `first_tok == cmd`.
+                let after_type = read_plain(&term_state);
                 let draft_after_type = crate::agent_chat::prompt_input_draft_text(&after_type);
                 let bad_draft = draft_after_type.as_deref().is_some_and(|d| {
                     let dl = d.trim().to_ascii_lowercase();
-                    dl != cmd && !cmd.starts_with(&dl)
+                    let first_tok = dl.split_whitespace().next().unwrap_or("");
+                    let has_dup_cmd = dl.matches(cmd).count() >= 2
+                        || (first_tok.len() > cmd.len() && first_tok.starts_with(cmd));
+                    let unrelated = !first_tok.is_empty()
+                        && first_tok != cmd
+                        && !cmd.starts_with(first_tok);
+                    has_dup_cmd || unrelated
                 });
                 if pane_is_busy(&b, &host_id, &block_id) || bad_draft {
                     // Close autocomplete popup + clear the composer line without submitting
@@ -2079,12 +2142,13 @@ impl Backend {
                 let started = std::time::Instant::now();
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 let mut scraped: Option<crate::agent_chat::AgentUsageSummary> = None;
-                let max_wait = Duration::from_millis(4_500);
+                let mut sent_retry_enter = false;
+                let max_wait = Duration::from_millis(if manual { 10_000 } else { 8_000 });
                 while started.elapsed() < max_wait {
                     if pane_is_busy(&b, &host_id, &block_id) {
                         break;
                     }
-                    let now_plain = read_plain(&b, &host_id, &block_id);
+                    let now_plain = read_plain(&term_state);
                     if now_plain != before_plain {
                         let parsed = crate::agent_chat::extract_vt_usage_and_limits_for_model(
                             &now_plain,
@@ -2097,6 +2161,25 @@ impl Backend {
                             if have_both || started.elapsed() >= Duration::from_millis(1_200) {
                                 break;
                             }
+                        } else if !sent_retry_enter && started.elapsed() >= Duration::from_millis(550) {
+                            let now_low = now_plain.to_ascii_lowercase();
+                            let loading_or_overlay =
+                                crate::agent_chat::looks_like_usage_overlay(&now_plain, agent)
+                                    || now_low.contains("fetching")
+                                    || now_low.contains("loading");
+                            let still_exact_cmd =
+                                crate::agent_chat::prompt_input_draft_text(&now_plain)
+                                    .as_deref()
+                                    .is_some_and(|d| d.trim().eq_ignore_ascii_case(cmd));
+                            if !loading_or_overlay && still_exact_cmd {
+                                sent_retry_enter = true;
+                                b.send(HostCommand::WriteBlock {
+                                    host_id: host_id.clone(),
+                                    session_id: session_id.clone(),
+                                    block_id: block_id.clone(),
+                                    text: "\r".to_string(),
+                                });
+                            }
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2108,7 +2191,7 @@ impl Backend {
                     if pane_is_busy(&b, &host_id, &block_id) {
                         break;
                     }
-                    let cur_before = read_plain(&b, &host_id, &block_id);
+                    let cur_before = read_plain(&term_state);
                     let overlay_open =
                         crate::agent_chat::looks_like_usage_overlay(&cur_before, agent);
                     let leftover_cmd = crate::agent_chat::prompt_input_draft_text(&cur_before)
@@ -2135,7 +2218,7 @@ impl Backend {
                     });
                     tokio::time::sleep(Duration::from_millis(220)).await;
                     if leftover_cmd && !pane_is_busy(&b, &host_id, &block_id) {
-                        let cur_after = read_plain(&b, &host_id, &block_id);
+                        let cur_after = read_plain(&term_state);
                         if crate::agent_chat::prompt_input_draft_text(&cur_after)
                             .is_some_and(|d| d.to_ascii_lowercase().contains(cmd))
                         {
@@ -2210,6 +2293,19 @@ impl Backend {
         block_id: String,
         text: String,
     ) {
+        self.agent_chat_send_prompt_with_submit(host_id, session_id, block_id, text, "\r");
+    }
+
+    /// Variant of [`Self::agent_chat_send_prompt`] allowing a custom submit key sequence
+    /// (for example `"\x1bm"` (`Alt+M`) to send immediately while `agy` is busy in Queue mode).
+    pub fn agent_chat_send_prompt_with_submit(
+        self: &Arc<Self>,
+        host_id: String,
+        session_id: String,
+        block_id: String,
+        text: String,
+        submit_seq: &str,
+    ) {
         let is_slash_cmd = text.trim_start().starts_with('/') && !text.contains('\n');
         if is_slash_cmd {
             self.send(HostCommand::WriteBlock {
@@ -2229,6 +2325,11 @@ impl Backend {
                 });
             });
         } else {
+            let submit = if submit_seq.is_empty() {
+                "\r".to_string()
+            } else {
+                submit_seq.to_string()
+            };
             self.send(HostCommand::PasteBlock {
                 host_id: host_id.clone(),
                 session_id: session_id.clone(),
@@ -2242,7 +2343,7 @@ impl Backend {
                     host_id,
                     session_id,
                     block_id,
-                    text: "\r".to_string(),
+                    text: submit,
                 });
             });
         }
@@ -2258,12 +2359,40 @@ impl Backend {
         text: String,
         attachments: Vec<FileAttachment>,
     ) {
+        self.agent_chat_send_prompt_with_attachments_and_submit(
+            host_id,
+            session_id,
+            block_id,
+            text,
+            attachments,
+            "\r",
+        );
+    }
+
+    /// Variant of [`Self::agent_chat_send_prompt_with_attachments`] allowing a custom submit key
+    /// sequence (such as `"\x1bm"` (`Alt+M`) for immediate `agy` mid-turn submission).
+    pub fn agent_chat_send_prompt_with_attachments_and_submit(
+        self: &Arc<Self>,
+        host_id: String,
+        session_id: String,
+        block_id: String,
+        text: String,
+        attachments: Vec<FileAttachment>,
+        submit_seq: &str,
+    ) {
         if attachments.is_empty() {
             if !text.trim().is_empty() {
-                self.agent_chat_send_prompt(host_id, session_id, block_id, text);
+                self.agent_chat_send_prompt_with_submit(
+                    host_id, session_id, block_id, text, submit_seq,
+                );
             }
             return;
         }
+        let submit = if submit_seq.is_empty() {
+            "\r".to_string()
+        } else {
+            submit_seq.to_string()
+        };
         let b = self.clone();
         self.rt.spawn(async move {
             b.handle_attach_files(
@@ -2274,7 +2403,7 @@ impl Backend {
             )
             .await;
             // Give Claude Code / Codex / agy time to ingest the pasted image path(s)
-            // before sending accompanying prompt text and Enter (\r).
+            // before sending accompanying prompt text and submit key (`\r` or `\x1bm`).
             tokio::time::sleep(Duration::from_millis(450)).await;
             let trimmed = text.trim();
             if !trimmed.is_empty() {
@@ -2290,7 +2419,7 @@ impl Backend {
                 host_id,
                 session_id,
                 block_id,
-                text: "\r".to_string(),
+                text: submit,
             });
         });
     }
@@ -2766,10 +2895,39 @@ impl Backend {
                         let next_invoked = fg.and_then(|o| o.get("invoked_path")).and_then(|v| v.as_str()).map(String::from);
                         let next_argv0 = fg.and_then(|o| o.get("argv0")).and_then(|v| v.as_str()).map(String::from);
                         let next_script = fg.and_then(|o| o.get("script")).and_then(|v| v.as_str()).map(String::from);
+                        let next_fg_pid = fg
+                            .and_then(|o| o.get("pid"))
+                            .and_then(|v| v.as_i64())
+                            .map(|p| p as i32)
+                            .filter(|&p| p > 0);
+                        let (next_anc_pids, next_anc_names): (Vec<i32>, Vec<String>) = data
+                            .get("ancestors")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                let mut pids = Vec::with_capacity(arr.len());
+                                let mut names = Vec::with_capacity(arr.len());
+                                for item in arr {
+                                    if let Some(p) = item.get("pid").and_then(|v| v.as_i64()).map(|p| p as i32) {
+                                        if p > 0 {
+                                            pids.push(p);
+                                        }
+                                    }
+                                    if let Some(n) = item.get("name").and_then(|v| v.as_str()) {
+                                        if !n.trim().is_empty() {
+                                            names.push(n.to_string());
+                                        }
+                                    }
+                                }
+                                (pids, names)
+                            })
+                            .unwrap_or_default();
                         if meta.process != next_process
                             || meta.invoked_path != next_invoked
                             || meta.argv0 != next_argv0
                             || meta.script != next_script
+                            || meta.foreground_pid != next_fg_pid
+                            || meta.ancestor_pids != next_anc_pids
+                            || meta.ancestor_names != next_anc_names
                             || meta.exited
                         {
                             let prev_was_shell = meta.foreground_is_plain_shell();
@@ -2779,7 +2937,11 @@ impl Backend {
                             meta.invoked_path = next_invoked;
                             meta.argv0 = next_argv0;
                             meta.script = next_script;
+                            meta.foreground_pid = next_fg_pid;
+                            meta.ancestor_pids = next_anc_pids;
+                            meta.ancestor_names = next_anc_names;
                             meta.exited = false;
+                            meta.prune_dead_owner_statuses();
                             // When a foreground program (such as `agy`, `claude`, `codex`, `opencode`,
                             // `hermes`, `pi`, `omp`, or `nvim`) exits back to an idle shell, clean up
                             // stale non-active status records and leftover OSC titles that the exited
@@ -3018,6 +3180,23 @@ impl Backend {
                                 }
                             }
                         }
+                        meta.foreground_pid = pr
+                            .foreground
+                            .as_ref()
+                            .map(|f| f.pid)
+                            .filter(|&p| p > 0);
+                        meta.ancestor_pids = pr
+                            .ancestors
+                            .iter()
+                            .map(|a| a.pid)
+                            .filter(|&p| p > 0)
+                            .collect();
+                        meta.ancestor_names = pr
+                            .ancestors
+                            .iter()
+                            .map(|a| a.name.clone())
+                            .filter(|n| !n.trim().is_empty())
+                            .collect();
                         meta.process = pr.foreground.as_ref().map(|f| f.name.clone());
                         meta.invoked_path = pr.foreground.as_ref().and_then(|f| f.invoked_path.clone());
                         meta.argv0 = pr.foreground.as_ref().and_then(|f| f.argv0.clone());
@@ -3034,6 +3213,7 @@ impl Backend {
                             meta.last_activity_ms = newest;
                         }
                         meta.statuses = st.records;
+                        meta.prune_dead_owner_statuses();
                         meta.apply_seen_done_mask();
                     }
                 });

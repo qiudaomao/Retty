@@ -3179,6 +3179,7 @@ impl WorkspaceView {
         self.terminal_agent_usage.remove(&key);
         self.terminal_usage_last_poll.remove(&key);
         self.terminal_usage_was_working.remove(&key);
+        self.terminal_usage_probing.remove(&key);
     }
 
     pub(super) fn poll_terminal_agent_usage(
@@ -3286,6 +3287,9 @@ impl WorkspaceView {
             cx,
         );
         let key = (host_id.clone(), block_id.clone());
+        if !self.terminal_usage_probing.insert(key.clone()) {
+            return;
+        }
         let active_model = self
             .terminal_agent_usage
             .get(&key)
@@ -3299,11 +3303,26 @@ impl WorkspaceView {
             active_model,
             true,
         );
-        self.terminal_usage_last_poll.remove(&key);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let _ = rx.recv().await;
+            let fresh = rx.recv().await.ok().and_then(|r| r.ok()).flatten();
             let _ = this.update(cx, |view, cx| {
+                view.terminal_usage_probing.remove(&key);
+                if let Some(u) = fresh {
+                    let entry = view.terminal_agent_usage.entry(key.clone()).or_default();
+                    if u.plan_label.is_some() {
+                        entry.plan_label = u.plan_label;
+                    }
+                    if !u.quota_windows.is_empty() {
+                        entry.quota_windows = u.quota_windows;
+                    }
+                    if u.cost_label.is_some() {
+                        entry.cost_label = u.cost_label;
+                    }
+                    if entry.model.is_none() && u.model.is_some() {
+                        entry.model = u.model;
+                    }
+                }
                 view.terminal_usage_last_poll.remove(&key);
                 cx.notify();
             });

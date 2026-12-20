@@ -155,7 +155,7 @@ fn fuzzy_subsequence_span(haystack: &str, needle: &str) -> Option<usize> {
     None
 }
 
-fn is_plain_shell_process(raw: &str) -> bool {
+fn is_generic_runtime_process(raw: &str) -> bool {
     let trimmed = raw.trim().trim_start_matches('-');
     let base = trimmed
         .rsplit(['/', '\\'])
@@ -163,34 +163,32 @@ fn is_plain_shell_process(raw: &str) -> bool {
         .unwrap_or(trimmed)
         .to_ascii_lowercase();
     let base = base.strip_suffix(".exe").unwrap_or(&base);
-    matches!(
-        base,
-        "zsh"
-            | "bash"
-            | "rbash"
-            | "git-bash"
-            | "fish"
-            | "sh"
-            | "ash"
-            | "dash"
-            | "ksh"
-            | "csh"
-            | "tcsh"
-            | "nu"
-            | "nushell"
-            | "pwsh"
-            | "pwsh-preview"
-            | "powershell"
-            | "powershell_ise"
-            | "cmd"
-            | "elvish"
-            | "xonsh"
-            | "login"
-    )
+    base == "python"
+        || base.starts_with("python2")
+        || base.starts_with("python3")
+        || matches!(
+            base,
+            "node"
+                | "nodejs"
+                | "bun"
+                | "deno"
+                | "pypy"
+                | "pypy3"
+                | "ruby"
+                | "perl"
+                | "env"
+                | "npx"
+                | "uv"
+                | "tsx"
+                | "java"
+                | "javaw"
+                | "dotnet"
+        )
 }
 
 /// Detect whether a terminal pane is currently running a supported AI coding agent
-/// (Claude Code, Codex, or Antigravity `agy`) from its live `BlockMeta`.
+/// (Claude Code, Codex, Antigravity `agy`, OpenCode, Hermes, OMP, or Pi) in its live foreground
+/// process tree from its `BlockMeta`.
 pub fn detect_pane_agent(meta: Option<&BlockMeta>) -> AgentKind {
     let Some(m) = meta else {
         return AgentKind::Unknown;
@@ -199,44 +197,12 @@ pub fn detect_pane_agent(meta: Option<&BlockMeta>) -> AgentKind {
         return AgentKind::Unknown;
     }
 
-    // When the live foreground process is already an idle shell (e.g. user ran `/exit` in
-    // Claude/Codex/agy and returned to `zsh`), do NOT trust stale OSC terminal titles or
-    // leftover `done`/`idle` status records — only trust an actively `working`/`blocked` status.
-    let fg_is_plain_shell = m
-        .process
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .is_some_and(is_plain_shell_process);
-    if fg_is_plain_shell {
-        for st in &m.statuses {
-            if matches!(st.state.as_str(), "working" | "blocked") {
-                if let Some(app) = st.effective_app.as_deref().or(st.app.as_deref()) {
-                    let k = AgentKind::parse_hint(app);
-                    if k != AgentKind::Unknown {
-                        return k;
-                    }
-                }
-            }
-        }
-        return AgentKind::Unknown;
-    }
-
-    if let Some(app) = m.app() {
-        let k = AgentKind::parse_hint(app);
-        if k != AgentKind::Unknown {
-            return k;
-        }
-    }
-    let prog = program_name(Some(m));
-    let k = AgentKind::parse_hint(&prog);
-    if k != AgentKind::Unknown {
-        return k;
-    }
+    // 1. Direct foreground process / invoked path / argv0 / script match.
     for candidate in [
         m.process.as_deref(),
+        m.invoked_path.as_deref(),
         m.argv0.as_deref(),
         m.script.as_deref(),
-        Some(m.title.as_str()),
     ]
     .into_iter()
     .flatten()
@@ -246,7 +212,44 @@ pub fn detect_pane_agent(meta: Option<&BlockMeta>) -> AgentKind {
             return k;
         }
     }
-    AgentKind::Unknown
+
+    // 2. Live-tree OSC 7501 status records (filters out stale/dead-owner status records after exit).
+    for st in &m.statuses {
+        if !m.status_belongs_to_live_tree(st) {
+            continue;
+        }
+        if let Some(app) = st.effective_app.as_deref().or(st.app.as_deref()) {
+            let k = AgentKind::parse_hint(app);
+            if k != AgentKind::Unknown {
+                return k;
+            }
+        }
+    }
+
+    // 3. Live ancestor processes (e.g., an agent running a child `zsh`/`git` tool command).
+    for anc in &m.ancestor_names {
+        let k = AgentKind::parse_hint(anc);
+        if k != AgentKind::Unknown {
+            return k;
+        }
+    }
+
+    // 4. When the live foreground process is known and is NOT a generic runtime wrapper
+    //    (e.g., it is `zsh`, `bash`, `vim`, `nvim`, `ssh`, `git`, `cargo`, `less`), do NOT
+    //    fall back to stale OSC terminal titles left behind by a previously exited agent.
+    if let Some(proc_raw) = m.process.as_deref().filter(|s| !s.trim().is_empty()) {
+        if !is_generic_runtime_process(proc_raw) {
+            return AgentKind::Unknown;
+        }
+    }
+
+    // 5. Fallback for generic runtime wrappers (`node`, `python3`, `bun`, etc.) or missing process info.
+    let prog = program_name(Some(m));
+    let k = AgentKind::parse_hint(&prog);
+    if k != AgentKind::Unknown {
+        return k;
+    }
+    AgentKind::parse_hint(&m.title)
 }
 
 /// Fallback agent detector inspecting the pane's live terminal screen text when `BlockMeta`
@@ -673,7 +676,7 @@ pub fn extract_vt_usage_and_limits_for_model(
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let start = non_empty.len().saturating_sub(36);
+    let start = non_empty.len().saturating_sub(48);
     let screen = &non_empty[start..];
 
     let wants_third_party = active_model.is_some_and(|m| {
@@ -844,7 +847,8 @@ pub fn extract_vt_usage_and_limits_for_model(
             } else {
                 pct
             };
-            let reset_hint = extract_paren_hint(seg_trim);
+            let reset_hint = extract_inline_reset_hint(seg_trim)
+                .or_else(|| extract_paren_hint(seg_trim));
 
             // Context window usage
             if seg_low.contains("ctx") || seg_low.contains("context") {
@@ -922,7 +926,8 @@ pub fn extract_vt_usage_and_limits_for_model(
                     } else {
                         pct
                     };
-                    let reset_hint = extract_paren_hint(line);
+                    let reset_hint = extract_inline_reset_hint(line)
+                        .or_else(|| extract_paren_hint(line));
                     let already_preferred = match lbl {
                         "5h" => agy_captured_preferred_5h,
                         "7d" => agy_captured_preferred_7d,
@@ -1173,6 +1178,13 @@ pub fn looks_like_usage_overlay(plain_text: &str, agent: AgentKind) -> bool {
             low.contains("five hour limit")
                 || low.contains("weekly limit")
                 || low.contains("5-hour limit")
+                || low.contains("model credits")
+                || low.contains("refreshes in")
+                || low.contains("fetching usage")
+                || low.contains("quota info")
+                || low.contains("quota exhausted")
+                || low.contains("quota available")
+                || low.contains("account quota")
                 || (low.contains("gemini models") && low.contains('%'))
                 || (low.contains("quota") && (low.contains("remaining") || low.contains("used")) && low.contains('%'))
         }
@@ -1199,6 +1211,13 @@ pub fn looks_like_usage_overlay(plain_text: &str, agent: AgentKind) -> bool {
     has_modal_cue || agent == AgentKind::Agy
 }
 
+fn is_composer_divider(line: &str) -> bool {
+    let t = line.trim();
+    t.chars().count() >= 8
+        && t.chars()
+            .all(|c| matches!(c, '─' | '═' | '━' | '╌' | '╍' | '┄' | '┅' | '-'))
+}
+
 /// Inspect the bottom prompt line of a live `libghostty-vt` screen and return any user-typed
 /// draft text currently sitting in the agent's composer (ignoring empty placeholders).
 /// Used to guarantee inner `/usage` probes never corrupt typed input or produce `/usage/usage`.
@@ -1209,7 +1228,17 @@ pub fn prompt_input_draft_text(plain_text: &str) -> Option<String> {
         .filter(|l| !l.is_empty())
         .collect();
     let start = non_empty.len().saturating_sub(10);
+    let mut divider_count = 0usize;
     for raw_line in non_empty[start..].iter().rev() {
+        if is_composer_divider(raw_line) {
+            divider_count += 1;
+            if divider_count >= 2 {
+                // Crossed the top horizontal border of the composer box — stop scanning so we
+                // never match historical `> previous message` lines in scrollback.
+                break;
+            }
+            continue;
+        }
         let stripped = raw_line
             .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '┌' | '┐' | '└' | '┘' | '╭' | '╮' | '╰' | '╯' | '─' | '═'))
             .trim();
@@ -1217,6 +1246,8 @@ pub fn prompt_input_draft_text(plain_text: &str) -> Option<String> {
             Some(rest)
         } else if let Some(rest) = stripped.strip_prefix('›') {
             Some(rest)
+        } else if stripped == ">" {
+            Some("")
         } else if let Some(rest) = stripped.strip_prefix("> ") {
             Some(rest)
         } else {
@@ -1515,6 +1546,18 @@ fn find_dollar_amount(s: &str) -> Option<String> {
     None
 }
 
+fn extract_inline_reset_hint(line: &str) -> Option<String> {
+    let low = line.to_ascii_lowercase();
+    for needle in ["refreshes in ", "resets in ", "refreshes ", "resets "] {
+        if let Some(pos) = low.find(needle) {
+            if let Some(hint) = extract_reset_line_hint(&line[pos..]) {
+                return Some(hint);
+            }
+        }
+    }
+    None
+}
+
 fn extract_paren_hint(s: &str) -> Option<String> {
     let start = s.find('(')?;
     let rest = &s[start + 1..];
@@ -1545,6 +1588,7 @@ pub fn resolve_quick_input_bytes(seq: &str) -> &str {
         "backspace" => "\x7f",
         "ctrl_c" => "\x03",
         "ctrl_l" => "\x0c",
+        "alt_m" => "\x1bm",
         other => other,
     }
 }
@@ -2319,5 +2363,132 @@ Would you like to run the following command?
             prompt_input_draft_text("❯ fix the login bug"),
             Some("fix the login bug".to_string())
         );
+
+        // agy 1.6.1 empty `>` composer with a past `> commit` turn right above must return None
+        let agy_idle_screen = "\
+> commit
+● Ran (git commit)
+  Committed cleanly.
+────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────
+? for shortcuts            auto · Gemini Neon · high";
+        assert_eq!(prompt_input_draft_text(agy_idle_screen), None);
+
+        let agy_typed_screen = "\
+> commit
+────────────────────────────────────────────────────
+> check the logs
+────────────────────────────────────────────────────
+? for shortcuts            auto · Gemini Neon · high";
+        assert_eq!(
+            prompt_input_draft_text(agy_typed_screen),
+            Some("check the logs".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_agy_1_6_inline_refreshes_and_decimal_percentages() {
+        let agy_16 = "\
+╭─ Usage ──────────────────────────────────────────╮
+│ Gemini Models                                    │
+│   Five Hour Limit Remaining                      │
+│   ██████████████████░░  89.00%  Refreshes in 2h 55m │
+│   Weekly Limit Remaining                         │
+│   ██████████████████░░  90.5%   Refreshes in 6d 10h │
+│ MODEL CREDITS                                    │
+│ esc to dismiss                                   │
+╰──────────────────────────────────────────────────╯";
+        assert!(looks_like_usage_overlay(agy_16, AgentKind::Agy));
+        let u = extract_vt_usage_and_limits_for_model(
+            agy_16,
+            AgentKind::Agy,
+            Some("Gemini Neon (High)"),
+        );
+        assert_eq!(u.quota_windows.len(), 2);
+        assert_eq!(u.quota_windows[0].label, "5h");
+        assert_eq!(u.quota_windows[0].used_percent, 11);
+        assert_eq!(u.quota_windows[0].reset_hint.as_deref(), Some("2h 55m"));
+        assert_eq!(u.quota_windows[1].label, "7d");
+        assert_eq!(u.quota_windows[1].used_percent, 9);
+        assert_eq!(u.quota_windows[1].reset_hint.as_deref(), Some("6d 10h"));
+    }
+
+    #[test]
+    fn detect_pane_agent_rejects_dead_owner_status_and_non_agent_foreground() {
+        use crate::rex::protocol::{ProgramStatus, ProgramStatusOwner};
+
+        let dead_owner_status = ProgramStatus {
+            state: "idle".into(),
+            app: Some("antigravity".into()),
+            effective_app: Some("antigravity".into()),
+            owner: Some(ProgramStatusOwner {
+                pid: 87677,
+                name: "agy".into(),
+            }),
+            ..Default::default()
+        };
+
+        // Exited back to zsh with stale agy status + title
+        let zsh_after_agy = BlockMeta {
+            process: Some("zsh".into()),
+            foreground_pid: Some(59774),
+            ancestor_pids: vec![59773],
+            ancestor_names: vec!["login".into()],
+            title: "Antigravity".into(),
+            statuses: vec![dead_owner_status.clone()],
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(Some(&zsh_after_agy)), AgentKind::Unknown);
+
+        // User then launched vim or ssh in that same pane: dead agy status + stale title must NOT match!
+        let vim_after_agy = BlockMeta {
+            process: Some("nvim".into()),
+            foreground_pid: Some(60100),
+            ancestor_pids: vec![59774, 59773],
+            ancestor_names: vec!["zsh".into(), "login".into()],
+            title: "Antigravity".into(),
+            statuses: vec![dead_owner_status.clone()],
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(Some(&vim_after_agy)), AgentKind::Unknown);
+
+        // Even an orphaned "working" record with a dead owner PID must not trigger when foreground is ssh
+        let orphaned_working = BlockMeta {
+            process: Some("ssh".into()),
+            foreground_pid: Some(60200),
+            ancestor_pids: vec![59774],
+            ancestor_names: vec!["zsh".into()],
+            statuses: vec![ProgramStatus {
+                state: "working".into(),
+                app: Some("antigravity".into()),
+                owner: Some(ProgramStatusOwner {
+                    pid: 87677,
+                    name: "agy".into(),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(Some(&orphaned_working)), AgentKind::Unknown);
+
+        // Live agy running a child git/zsh tool (agy pid 41121 is in ancestor_pids) MUST still detect Agy!
+        let agy_running_child = BlockMeta {
+            process: Some("git".into()),
+            foreground_pid: Some(41200),
+            ancestor_pids: vec![41121, 43630],
+            ancestor_names: vec!["agy".into(), "zsh".into()],
+            statuses: vec![ProgramStatus {
+                state: "working".into(),
+                app: Some("antigravity".into()),
+                owner: Some(ProgramStatusOwner {
+                    pid: 41121,
+                    name: "agy".into(),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(detect_pane_agent(Some(&agy_running_child)), AgentKind::Agy);
     }
 }
