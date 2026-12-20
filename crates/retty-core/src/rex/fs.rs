@@ -211,7 +211,12 @@ impl RexFsPool {
             .await
             .context("send download HELLO")?;
 
-        let (total_bytes, truncated, buf) = timeout(Duration::from_secs(15), async {
+        let stream_timeout = if max_bytes > 4 * 1024 * 1024 {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(15)
+        };
+        let (total_bytes, truncated, buf) = timeout(stream_timeout, async {
             let mut welcomed = false;
             let mut total: u64 = 0;
             let mut truncated = false;

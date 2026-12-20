@@ -1,6 +1,6 @@
 [package]
 name = "retty-core"
-version = "0.1.21"
+version = "0.1.22"
 edition = "2021"
 license = "Apache-2.0"
 description = "Shared GPUI-free core engine for Retty (libghostty-vt, Rex, herdr-core, SSH, and workspace state)"
@@ -19,6 +19,8 @@ futures-util = "0.3"
 http = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "ico", "bmp", "tiff"] }
 log = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smallvec = "1"

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 /// Backend daemon protocol for a configured host.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostBackend {
     #[default]
@@ -56,6 +56,10 @@ pub struct HostConfig {
     pub ssh_password: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
+    /// Set when the user explicitly confirms adding a duplicate host with the same protocol,
+    /// address, and jump chain ("Add Anyway"), so startup/sync deduplication keeps it intact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_duplicate: bool,
 }
 
 impl HostConfig {
@@ -117,6 +121,7 @@ impl HostConfig {
             jump_hops,
             ssh_password: None,
             icon: None,
+            allow_duplicate: false,
         }
     }
 
@@ -136,6 +141,7 @@ impl HostConfig {
             jump_hops: Vec::new(),
             ssh_password: None,
             icon: Some("laptop".to_string()),
+            allow_duplicate: false,
         }
     }
 
@@ -155,6 +161,7 @@ impl HostConfig {
             jump_hops: Vec::new(),
             ssh_password: None,
             icon: Some("laptop".to_string()),
+            allow_duplicate: false,
         }
     }
 
@@ -219,6 +226,25 @@ impl HostConfig {
     pub fn transport_url(&self) -> String {
         let j = self.effective_jump_host_string();
         ssh_url_with_jump(&self.url, j.as_deref())
+    }
+
+    /// Canonical `(backend, normalized_url, normalized_jump)` identity key used to prevent
+    /// duplicate hosts with the same protocol, address/port, and jump chain while still allowing
+    /// distinct port-forwarded hosts (`host:2222` vs `host:2223`) and identical internal IPs
+    /// reached via different jump bastions.
+    pub fn dedupe_key(&self) -> (HostBackend, String, String) {
+        let normalized = normalize_host_url_for_backend(&self.url, self.backend)
+            .unwrap_or_else(|_| self.url.trim().to_string());
+        let jump = self
+            .effective_jump_host_string()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        (
+            self.backend,
+            normalized.trim().trim_end_matches('/').to_ascii_lowercase(),
+            jump,
+        )
     }
 }
 
@@ -1200,6 +1226,15 @@ impl AppConfig {
 }
 
 impl AppConfig {
+    /// Remove duplicate hosts that share the same protocol (`backend`) and normalized address,
+    /// keeping the first occurrence. Returns `true` if any duplicates were removed.
+    pub fn deduplicate_hosts(&mut self) -> bool {
+        let before = self.hosts.len();
+        let mut seen = std::collections::HashSet::new();
+        self.hosts.retain(|h| h.allow_duplicate || seen.insert(h.dedupe_key()));
+        self.hosts.len() != before
+    }
+
     pub fn config_path() -> PathBuf {
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
         base.join("retty").join("config.json")
@@ -1209,8 +1244,12 @@ impl AppConfig {
         let path = Self::config_path();
         if let Ok(text) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<Self>(&text) {
+                let deduped = cfg.deduplicate_hosts();
                 if cfg.hosts.is_empty() {
                     cfg.hosts.push(HostConfig::local_default());
+                }
+                if deduped {
+                    let _ = cfg.save();
                 }
                 if cfg.font_family.trim().is_empty()
                     || cfg.font_family.eq_ignore_ascii_case("monospace")
@@ -1818,5 +1857,29 @@ mod tests {
             let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
             assert_eq!(reloaded.app_icon, *style);
         }
+    }
+
+    #[test]
+    fn deduplicate_hosts_merges_exact_dupes_while_preserving_ports_protocols_and_jumps() {
+        let mut cfg = AppConfig::default();
+        cfg.hosts = vec![
+            HostConfig::new("mbp-1", "https://mbp.tail.ts.net"),
+            HostConfig::new("mbp-2", "https://mbp.tail.ts.net/"),
+            HostConfig::new("mbp-3", "wss://MBP.TAIL.TS.NET"),
+            // Same IP, different port-forwarded SSH ports -> distinct machines!
+            HostConfig::new("box-a", "ssh://zfu@1.2.3.4:2222"),
+            HostConfig::new("box-b", "ssh://zfu@1.2.3.4:2223"),
+            HostConfig::new("box-a-dup", "ssh://zfu@1.2.3.4:2222"),
+            // Same internal IP via different jump bastions -> distinct machines!
+            HostConfig::new_full("int-a", "ssh://zfu@10.0.0.5", HostBackend::Rex, Some("bastion-a".into())),
+            HostConfig::new_full("int-b", "ssh://zfu@10.0.0.5", HostBackend::Rex, Some("bastion-b".into())),
+            // Same address, different backend protocol (Rex vs herdr-core) -> distinct!
+            HostConfig::new_with_backend("hc", "ssh://zfu@1.2.3.4:2222", HostBackend::HerdrCore),
+        ];
+
+        assert!(cfg.deduplicate_hosts());
+        let labels: Vec<&str> = cfg.hosts.iter().map(|h| h.label.as_str()).collect();
+        assert_eq!(labels, vec!["mbp-1", "box-a", "box-b", "int-a", "int-b", "hc"]);
+        assert!(!cfg.deduplicate_hosts());
     }
 }

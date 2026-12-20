@@ -203,7 +203,7 @@ impl WorkspaceView {
                             } else {
                                 format!("{prog}: {detail}")
                             };
-                            let key = format!("{hid}:{bid}:{}", cur_state.unwrap_or(""));
+                            let key = format!("{bid}:{}", cur_state.unwrap_or(""));
                             crate::notify::send_desktop_notification(&key, &title, &body);
                         }
                     }

@@ -12,6 +12,10 @@ pub enum AgentKind {
     Claude,
     Codex,
     Agy,
+    Omp,
+    Pi,
+    #[serde(rename = "opencode", alias = "open_code")]
+    OpenCode,
     Unknown,
 }
 
@@ -21,6 +25,9 @@ impl AgentKind {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
             AgentKind::Agy => "agy",
+            AgentKind::Omp => "omp",
+            AgentKind::Pi => "pi",
+            AgentKind::OpenCode => "opencode",
             AgentKind::Unknown => "unknown",
         }
     }
@@ -30,6 +37,9 @@ impl AgentKind {
             AgentKind::Claude => "Claude Code",
             AgentKind::Codex => "Codex",
             AgentKind::Agy => "Antigravity",
+            AgentKind::Omp => "Oh My Pi",
+            AgentKind::Pi => "Pi",
+            AgentKind::OpenCode => "OpenCode",
             AgentKind::Unknown => "Agent",
         }
     }
@@ -39,6 +49,8 @@ impl AgentKind {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
             AgentKind::Agy => "antigravity",
+            AgentKind::Omp | AgentKind::Pi => "pi",
+            AgentKind::OpenCode => "opencode",
             AgentKind::Unknown => "terminal",
         }
     }
@@ -48,17 +60,56 @@ impl AgentKind {
         if low.is_empty() {
             return AgentKind::Unknown;
         }
+        let base = low
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&low)
+            .split_whitespace()
+            .next()
+            .unwrap_or(&low);
+        let base = base.strip_suffix(".exe").unwrap_or(base);
         if low.contains("claude") {
             AgentKind::Claude
         } else if low.contains("codex") {
             AgentKind::Codex
-        } else if low == "agy"
+        } else if base == "agy"
             || low.contains("antigravity")
             || low.ends_with("/agy")
             || low.ends_with("\\agy")
             || low.starts_with("agy ")
         {
             AgentKind::Agy
+        } else if base == "opencode"
+            || base.starts_with("opencode-")
+            || base.starts_with("opencode_")
+            || low.contains("opencode")
+        {
+            AgentKind::OpenCode
+        } else if base == "omp"
+            || low.contains("oh-my-pi")
+            || low.contains("oh my pi")
+            || low.ends_with("/omp")
+            || low.ends_with("\\omp")
+            || low.starts_with("omp ")
+            || low.starts_with("omp/")
+            || low.contains("/.omp/")
+            || low.contains("\\.omp\\")
+            || low == "herdr:omp"
+        {
+            AgentKind::Omp
+        } else if base == "pi"
+            || base == "pi-coding-agent"
+            || low.contains("pi-coding-agent")
+            || low.ends_with("/pi")
+            || low.ends_with("\\pi")
+            || low.starts_with("pi ")
+            || low.starts_with("π ")
+            || low == "π"
+            || low.contains("/.pi/")
+            || low.contains("\\.pi\\")
+            || low == "herdr:pi"
+        {
+            AgentKind::Pi
         } else {
             AgentKind::Unknown
         }
@@ -224,6 +275,12 @@ pub struct QuotaWindow {
 pub struct AgentUsageSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Active thinking / reasoning effort level (e.g. `"Off"`, `"Minimal"`, `"Low"`, `"Medium"`, `"High"`, `"XHigh"`, `"Max"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    /// Active interaction/permission mode badge when present (e.g. `"Plan"`, `"Accept Edits"`, `"Bypass"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_label: Option<String>,
     /// Subscription plan badge when detected (e.g. `"Max"`, `"Pro"`, `"Plus"`, `"Team"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_label: Option<String>,
@@ -253,6 +310,8 @@ pub struct AgentUsageSummary {
 impl AgentUsageSummary {
     pub fn is_empty(&self) -> bool {
         self.model.is_none()
+            && self.thinking_level.is_none()
+            && self.mode_label.is_none()
             && self.plan_label.is_none()
             && self.context_tokens == 0
             && self.context_percent.is_none()

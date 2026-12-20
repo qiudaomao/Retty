@@ -34,6 +34,9 @@ enum TaskMutation {
 enum RawEvent {
     Title(String),
     Model(String),
+    ThinkingLevel(String),
+    ModeLabel(String),
+    CostLabel(String),
     Cwd(String),
     Usage {
         context_tokens: u64,
@@ -91,6 +94,8 @@ pub fn parse_transcript(
         AgentKind::Claude => parse_claude_events(raw_jsonl),
         AgentKind::Codex => parse_codex_events(raw_jsonl),
         AgentKind::Agy => parse_agy_events(raw_jsonl),
+        AgentKind::Omp | AgentKind::Pi => parse_pi_family_events(raw_jsonl),
+        AgentKind::OpenCode => parse_opencode_events(raw_jsonl),
         AgentKind::Unknown => {
             // Auto-detect based on first valid JSON line
             let detected = detect_agent_from_jsonl(raw_jsonl);
@@ -98,6 +103,8 @@ pub fn parse_transcript(
                 AgentKind::Claude => parse_claude_events(raw_jsonl),
                 AgentKind::Codex => parse_codex_events(raw_jsonl),
                 AgentKind::Agy => parse_agy_events(raw_jsonl),
+                AgentKind::Omp | AgentKind::Pi => parse_pi_family_events(raw_jsonl),
+                AgentKind::OpenCode => parse_opencode_events(raw_jsonl),
                 AgentKind::Unknown => Vec::new(),
             }
         }
@@ -115,7 +122,8 @@ pub fn parse_transcript(
 }
 
 pub fn detect_agent_from_jsonl(raw_jsonl: &str) -> AgentKind {
-    for line in raw_jsonl.lines().take(25) {
+    let mut saw_pi_family = false;
+    for line in raw_jsonl.lines().take(30) {
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
@@ -135,6 +143,25 @@ pub fn detect_agent_from_jsonl(raw_jsonl: &str) -> AgentKind {
                 "ai-title" | "permission-mode" | "file-history-snapshot" | "assistant" => {
                     return AgentKind::Claude;
                 }
+                "title" | "title_change" | "model_usage" => {
+                    return AgentKind::Omp;
+                }
+                "opencode_session" | "opencode_message" => {
+                    return AgentKind::OpenCode;
+                }
+                "session" | "model_change" | "thinking_level_change" | "compaction"
+                | "branch_summary" | "session_info" => {
+                    if v.get("runtime").is_some() {
+                        return AgentKind::Omp;
+                    }
+                    saw_pi_family = true;
+                }
+                "message" if v.get("message").is_some() => {
+                    if v.get("runtime").is_some() {
+                        return AgentKind::Omp;
+                    }
+                    saw_pi_family = true;
+                }
                 _ => {}
             }
         }
@@ -142,7 +169,11 @@ pub fn detect_agent_from_jsonl(raw_jsonl: &str) -> AgentKind {
             return AgentKind::Agy;
         }
     }
-    AgentKind::Unknown
+    if saw_pi_family {
+        AgentKind::Pi
+    } else {
+        AgentKind::Unknown
+    }
 }
 
 // ============================================================================
@@ -471,6 +502,15 @@ fn parse_codex_events(raw_jsonl: &str) -> Vec<RawEvent> {
                     if let Some(m) = p.get("model").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                         events.push(RawEvent::Model(m.to_string()));
                     }
+                    if let Some(eff) = p
+                        .get("effort")
+                        .or_else(|| p.get("reasoning_effort"))
+                        .or_else(|| p.pointer("/collaboration_mode/settings/reasoning_effort"))
+                        .and_then(|x| x.as_str())
+                        .and_then(crate::agent_chat::normalize_thinking_level)
+                    {
+                        events.push(RawEvent::ThinkingLevel(eff.to_string()));
+                    }
                     if let Some(cwd) = p.get("cwd").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
                         events.push(RawEvent::Cwd(cwd.to_string()));
                     }
@@ -487,6 +527,14 @@ fn parse_codex_events(raw_jsonl: &str) -> Vec<RawEvent> {
                             .and_then(|x| x.as_str())
                         {
                             events.push(RawEvent::Model(m.to_string()));
+                        }
+                        if let Some(eff) = p
+                            .get("thread_settings")
+                            .and_then(|ts| ts.get("reasoning_effort").or_else(|| ts.get("effort")))
+                            .and_then(|x| x.as_str())
+                            .and_then(crate::agent_chat::normalize_thinking_level)
+                        {
+                            events.push(RawEvent::ThinkingLevel(eff.to_string()));
                         }
                     }
                     "user_message" => {
@@ -928,6 +976,949 @@ fn clean_user_prompt(raw: &str) -> String {
 }
 
 // ============================================================================
+// 4. Pi (`pi-coding-agent`) & Oh My Pi (`omp`) JSONL Tree Parser
+// ============================================================================
+
+fn parse_pi_family_events(raw_jsonl: &str) -> Vec<RawEvent> {
+    let mut rows: Vec<Value> = Vec::new();
+    let mut header_title: Option<String> = None;
+    let mut header_cwd: Option<String> = None;
+
+    for line in raw_jsonl.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+            "session" => {
+                if let Some(cwd) = v
+                    .get("cwd")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    header_cwd = Some(cwd.to_string());
+                }
+                continue;
+            }
+            "title" => {
+                if let Some(t) = v
+                    .get("title")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    header_title = Some(t.to_string());
+                }
+                continue;
+            }
+            "session_info" => {
+                if let Some(t) = v
+                    .get("name")
+                    .or_else(|| v.get("title"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    header_title = Some(t.to_string());
+                }
+                continue;
+            }
+            "model_usage" => {
+                // Background auxiliary calls in omp (e.g. composer-prediction); not part of chat.
+                continue;
+            }
+            _ => {}
+        }
+        rows.push(v);
+    }
+
+    // Pi/OMP transcripts form an append-only tree via `id` and `parentId`.
+    // Walk backwards from the latest active leaf to root so abandoned `/tree` branches are excluded.
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut leaf_idx: Option<usize> = None;
+    let mut fallback_leaf_idx: Option<usize> = None;
+
+    for (idx, v) in rows.iter().enumerate() {
+        if let Some(id) = v
+            .get("id")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            by_id.insert(id.to_string(), idx);
+            fallback_leaf_idx = Some(idx);
+            let rtype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            if matches!(
+                rtype,
+                "message"
+                    | "compaction"
+                    | "branch_summary"
+                    | "model_change"
+                    | "thinking_level_change"
+                    | "title_change"
+            ) {
+                leaf_idx = Some(idx);
+            }
+        }
+    }
+
+    let ordered_indices: Vec<usize> = if let Some(start_leaf) = leaf_idx.or(fallback_leaf_idx) {
+        let mut chain: Vec<usize> = Vec::new();
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut cur = Some(start_leaf);
+        while let Some(idx) = cur {
+            if !visited.insert(idx) {
+                break;
+            }
+            chain.push(idx);
+            let parent_id = rows[idx]
+                .get("parentId")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty());
+            cur = parent_id.and_then(|pid| by_id.get(pid).copied());
+        }
+        chain.reverse();
+        chain
+    } else {
+        (0..rows.len()).collect()
+    };
+
+    let mut events = Vec::new();
+    if let Some(cwd) = header_cwd {
+        events.push(RawEvent::Cwd(cwd));
+    }
+    if let Some(t) = header_title {
+        events.push(RawEvent::Title(t));
+    }
+
+    let mut seen_tool_ids: HashSet<String> = HashSet::new();
+
+    for idx in ordered_indices {
+        let v = &rows[idx];
+        let rtype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let entry_ts = parse_pi_timestamp(v);
+
+        match rtype {
+            "title_change" => {
+                if let Some(t) = v
+                    .get("title")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    events.push(RawEvent::Title(t.to_string()));
+                }
+            }
+            "model_change" => {
+                if let Some(model) = v
+                    .get("model")
+                    .or_else(|| v.get("modelId"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    events.push(RawEvent::Model(model.to_string()));
+                }
+            }
+            "thinking_level_change" => {
+                if let Some(lvl) = v
+                    .get("thinkingLevel")
+                    .or_else(|| v.get("thinking_level"))
+                    .and_then(|x| x.as_str())
+                    .and_then(crate::agent_chat::normalize_thinking_level)
+                {
+                    events.push(RawEvent::ThinkingLevel(lvl.to_string()));
+                }
+            }
+            "message" => {
+                let Some(msg) = v.get("message") else {
+                    continue;
+                };
+                let ts_ms = parse_pi_timestamp(msg).or(entry_ts);
+                let role = msg.get("role").and_then(|x| x.as_str()).unwrap_or("");
+
+                match role {
+                    "user" => {
+                        let (mut text, images) = extract_pi_user_content(msg);
+                        if text.is_empty() {
+                            if let Some(rt) = msg.get("richText").and_then(|x| x.as_array()) {
+                                let joined = rt
+                                    .iter()
+                                    .filter_map(|x| x.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                text = clean_user_prompt(&joined);
+                            }
+                        }
+                        if !text.is_empty() || !images.is_empty() {
+                            events.push(RawEvent::UserMessage {
+                                text,
+                                images,
+                                ts_ms,
+                            });
+                        }
+                    }
+                    "assistant" => {
+                        if let Some(model) = msg
+                            .get("model")
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            events.push(RawEvent::Model(model.to_string()));
+                        }
+
+                        if let Some(usage) = msg.get("usage") {
+                            let inp = usage.get("input").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let out = usage.get("output").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let cache_r = usage
+                                .get("cacheRead")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0);
+                            let cache_w = usage
+                                .get("cacheWrite")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0);
+                            let ctx = msg
+                                .get("contextSnapshot")
+                                .and_then(|c| c.get("promptTokens"))
+                                .and_then(|x| x.as_u64())
+                                .filter(|&n| n > 0)
+                                .unwrap_or_else(|| inp.saturating_add(cache_r).saturating_add(cache_w));
+                            let total_in = inp.saturating_add(cache_r).saturating_add(cache_w);
+                            if ctx > 0 || total_in > 0 || out > 0 {
+                                events.push(RawEvent::Usage {
+                                    context_tokens: ctx,
+                                    input_tokens: total_in,
+                                    output_tokens: out,
+                                    context_window: None,
+                                    plan_label: None,
+                                    quota_windows: Vec::new(),
+                                    is_cumulative: false,
+                                });
+                            }
+                        }
+
+                        if let Some(content) = msg.get("content") {
+                            if let Some(s) = content.as_str() {
+                                let t = s.trim();
+                                if !t.is_empty() {
+                                    events.push(RawEvent::AssistantText {
+                                        text: t.to_string(),
+                                        ts_ms,
+                                    });
+                                }
+                            } else if let Some(blocks) = content.as_array() {
+                                for blk in blocks {
+                                    let btype =
+                                        blk.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                                    match btype {
+                                        "thinking" => {
+                                            if let Some(th) = blk
+                                                .get("thinking")
+                                                .or_else(|| blk.get("text"))
+                                                .and_then(|x| x.as_str())
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                events.push(RawEvent::AssistantThinking {
+                                                    text: th.to_string(),
+                                                    ts_ms,
+                                                });
+                                            }
+                                        }
+                                        "text" => {
+                                            if let Some(txt) = blk
+                                                .get("text")
+                                                .and_then(|x| x.as_str())
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                events.push(RawEvent::AssistantText {
+                                                    text: txt.to_string(),
+                                                    ts_ms,
+                                                });
+                                            }
+                                        }
+                                        "toolCall" | "tool_use" => {
+                                            let call_id = blk
+                                                .get("id")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("")
+                                                .to_string();
+                                            if !call_id.is_empty()
+                                                && !seen_tool_ids.insert(call_id.clone())
+                                            {
+                                                continue;
+                                            }
+                                            let name = blk
+                                                .get("name")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("tool")
+                                                .to_string();
+                                            let args_val = match blk
+                                                .get("arguments")
+                                                .or_else(|| blk.get("input"))
+                                            {
+                                                Some(Value::String(s)) => {
+                                                    serde_json::from_str::<Value>(s)
+                                                        .unwrap_or(Value::String(s.clone()))
+                                                }
+                                                Some(other) => other.clone(),
+                                                None => Value::Null,
+                                            };
+                                            if let Some(mutation) =
+                                                extract_task_mutation(&name, &args_val)
+                                            {
+                                                events.push(RawEvent::TaskUpdate(mutation));
+                                            }
+                                            let (
+                                                category,
+                                                mut title,
+                                                input_preview,
+                                                diff_preview,
+                                                images,
+                                            ) = classify_tool_call(&name, &args_val);
+                                            // Prefer omp's concise `intent` label if title fell back to raw tool name
+                                            if title == name {
+                                                if let Some(intent) = blk
+                                                    .get("intent")
+                                                    .and_then(|x| x.as_str())
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                {
+                                                    title = first_line_truncated(intent, 64);
+                                                }
+                                            }
+                                            events.push(RawEvent::ToolCall {
+                                                id: call_id,
+                                                name,
+                                                category,
+                                                title,
+                                                input_preview,
+                                                diff_preview,
+                                                images,
+                                                ts_ms,
+                                            });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "toolResult" => {
+                        let call_id = msg
+                            .get("toolCallId")
+                            .or_else(|| msg.get("tool_use_id"))
+                            .and_then(|x| x.as_str())
+                            .map(String::from);
+                        let is_error = msg
+                            .get("isError")
+                            .or_else(|| msg.get("is_error"))
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        let (mut output_preview, mut images) =
+                            extract_pi_tool_result_content(msg.get("content"));
+                        if let Some(p) = msg
+                            .get("details")
+                            .and_then(|d| d.get("resolvedPath"))
+                            .and_then(|x| x.as_str())
+                            .filter(|p| is_image_extension(p))
+                        {
+                            if let Some(img) = make_image_ref(p, None) {
+                                if !images.iter().any(|i| i.path == img.path) {
+                                    images.push(img);
+                                }
+                            }
+                        }
+                        if output_preview.len() > 2000 {
+                            output_preview = truncate_preview(&output_preview, 2000);
+                        }
+                        events.push(RawEvent::ToolResult {
+                            call_id,
+                            output_preview,
+                            is_error,
+                            images,
+                            ts_ms,
+                        });
+                    }
+                    "bashExecution" => {
+                        let cmd = msg
+                            .get("command")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if !cmd.is_empty() {
+                            let call_id = format!("pi-bash-{idx}");
+                            events.push(RawEvent::ToolCall {
+                                id: call_id.clone(),
+                                name: "bash".to_string(),
+                                category: ToolCategory::Command,
+                                title: first_line_truncated(cmd, 64),
+                                input_preview: truncate_preview(cmd, 800),
+                                diff_preview: None,
+                                images: Vec::new(),
+                                ts_ms,
+                            });
+                            let output = msg
+                                .get("output")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            let exit_code = msg.get("exitCode").and_then(|x| x.as_i64()).unwrap_or(0);
+                            events.push(RawEvent::ToolResult {
+                                call_id: Some(call_id),
+                                output_preview: truncate_preview(output.trim(), 2000),
+                                is_error: exit_code != 0,
+                                images: Vec::new(),
+                                ts_ms,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    events
+}
+
+fn parse_pi_timestamp(v: &Value) -> Option<u64> {
+    let ts = v.get("timestamp")?;
+    if let Some(n) = ts.as_u64() {
+        return Some(n);
+    }
+    if let Some(f) = ts.as_f64() {
+        if f > 0.0 {
+            return Some(f as u64);
+        }
+    }
+    if let Some(s) = ts.as_str() {
+        return parse_iso_ms(s);
+    }
+    None
+}
+
+fn extract_pi_user_content(msg: &Value) -> (String, Vec<AgentImageRef>) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut images: Vec<AgentImageRef> = Vec::new();
+    match msg.get("content") {
+        Some(Value::String(s)) => {
+            let cleaned = clean_user_prompt(s);
+            if !cleaned.is_empty() {
+                parts.push(cleaned);
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let itype = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                match itype {
+                    "text" => {
+                        if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                            let cleaned = clean_user_prompt(t);
+                            if !cleaned.is_empty() {
+                                parts.push(cleaned);
+                            }
+                        }
+                    }
+                    "image" => {
+                        if let Some(p) = item
+                            .get("path")
+                            .or_else(|| item.get("uri"))
+                            .and_then(|x| x.as_str())
+                        {
+                            let mime = item
+                                .get("mimeType")
+                                .or_else(|| item.get("mime_type"))
+                                .and_then(|x| x.as_str())
+                                .map(String::from);
+                            if let Some(img) = make_image_ref(p, mime) {
+                                images.push(img);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    (parts.join("\n"), images)
+}
+
+fn extract_pi_tool_result_content(content: Option<&Value>) -> (String, Vec<AgentImageRef>) {
+    let mut texts: Vec<String> = Vec::new();
+    let mut images: Vec<AgentImageRef> = Vec::new();
+    match content {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if !t.is_empty() {
+                texts.push(t.to_string());
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                match item.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                    "text" => {
+                        if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                            let trimmed = t.trim();
+                            if !trimmed.is_empty() {
+                                texts.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                    "image" => {
+                        if let Some(p) = item
+                            .get("path")
+                            .or_else(|| item.get("uri"))
+                            .and_then(|x| x.as_str())
+                        {
+                            let mime = item
+                                .get("mimeType")
+                                .or_else(|| item.get("mime_type"))
+                                .and_then(|x| x.as_str())
+                                .map(String::from);
+                            if let Some(img) = make_image_ref(p, mime) {
+                                images.push(img);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    (texts.join("\n"), images)
+}
+
+// ============================================================================
+// 5. OpenCode Synthetic JSONL & Export Parser (v2 `session_v2` & legacy v1)
+// ============================================================================
+
+fn parse_opencode_events(raw_jsonl: &str) -> Vec<RawEvent> {
+    let mut events = Vec::new();
+    let trimmed_all = raw_jsonl.trim();
+    if trimmed_all.is_empty() {
+        return events;
+    }
+
+    // Fallback: handle single JSON document from `opencode session export <id>` (`{info, messages}`)
+    if trimmed_all.starts_with('{') && !trimmed_all.contains("\n{\"type\":\"opencode_") {
+        if let Ok(doc) = serde_json::from_str::<Value>(trimmed_all) {
+            if doc.get("info").is_some() && doc.get("messages").and_then(|m| m.as_array()).is_some()
+            {
+                if let Some(info) = doc.get("info") {
+                    push_opencode_session_meta(info, &mut events);
+                }
+                if let Some(msgs) = doc.get("messages").and_then(|m| m.as_array()) {
+                    for m in msgs {
+                        let info = m.get("info").unwrap_or(&Value::Null);
+                        let role = info
+                            .get("role")
+                            .or_else(|| info.get("type"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        let ts_ms = info
+                            .pointer("/time/created")
+                            .and_then(|x| x.as_u64());
+                        let parts = m
+                            .get("parts")
+                            .and_then(|x| x.as_array())
+                            .map(|v| v.as_slice())
+                            .unwrap_or(&[]);
+                        push_opencode_message(role, ts_ms, info, parts, &mut events);
+                    }
+                }
+                return events;
+            }
+        }
+    }
+
+    for line in trimmed_all.lines() {
+        let line = line.trim();
+        if line.is_empty() || !line.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+            "opencode_session" => {
+                push_opencode_session_meta(&v, &mut events);
+            }
+            "opencode_message" => {
+                let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
+                let ts_ms = v.get("time_created").and_then(|x| x.as_u64());
+                let data = v.get("data").unwrap_or(&Value::Null);
+                let parts = v
+                    .get("parts")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| arr.as_slice())
+                    .unwrap_or(&[]);
+                push_opencode_message(role, ts_ms, data, parts, &mut events);
+            }
+            _ => {}
+        }
+    }
+
+    events
+}
+
+fn format_opencode_mode(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let mut chars = t.chars();
+    let first = chars.next()?;
+    Some(format!("{}{}", first.to_ascii_uppercase(), chars.as_str()))
+}
+
+fn extract_opencode_model_and_variant(val: Option<&Value>) -> (Option<String>, Option<String>) {
+    match val {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    return extract_opencode_model_and_variant(Some(&parsed));
+                }
+            }
+            if trimmed.is_empty() {
+                (None, None)
+            } else {
+                (Some(trimmed.to_string()), None)
+            }
+        }
+        Some(Value::Object(map)) => {
+            let id = map
+                .get("id")
+                .or_else(|| map.get("modelID"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let variant = map
+                .get("variant")
+                .and_then(|x| x.as_str())
+                .and_then(crate::agent_chat::normalize_thinking_level)
+                .map(String::from);
+            (id, variant)
+        }
+        _ => (None, None),
+    }
+}
+
+fn push_opencode_session_meta(v: &Value, events: &mut Vec<RawEvent>) {
+    if let Some(title) = v
+        .get("title")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        events.push(RawEvent::Title(title.to_string()));
+    }
+    if let Some(dir) = v
+        .get("directory")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        events.push(RawEvent::Cwd(dir.to_string()));
+    }
+    let (model, variant) = extract_opencode_model_and_variant(v.get("model"));
+    if let Some(m) = model {
+        events.push(RawEvent::Model(m));
+    }
+    if let Some(lvl) = variant {
+        events.push(RawEvent::ThinkingLevel(lvl));
+    }
+    if let Some(mode) = v
+        .get("agent")
+        .and_then(|x| x.as_str())
+        .and_then(format_opencode_mode)
+    {
+        events.push(RawEvent::ModeLabel(mode));
+    }
+    if let Some(cost) = v.get("cost").and_then(|x| x.as_f64()).filter(|&c| c > 0.0001) {
+        events.push(RawEvent::CostLabel(format!("${cost:.2}")));
+    }
+    if let Some(todos) = v.get("todos").and_then(|x| x.as_array()) {
+        let items: Vec<AgentTaskItem> = todos
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                let title = item
+                    .get("content")
+                    .or_else(|| item.get("title"))
+                    .and_then(|x| x.as_str())?
+                    .trim()
+                    .to_string();
+                if title.is_empty() {
+                    return None;
+                }
+                let status = item
+                    .get("status")
+                    .and_then(|x| x.as_str())
+                    .map(parse_task_status)
+                    .unwrap_or(AgentTaskStatus::Pending);
+                Some(AgentTaskItem {
+                    id: format!("oc-todo-{}", i + 1),
+                    title,
+                    active_form: None,
+                    status,
+                })
+            })
+            .collect();
+        if !items.is_empty() {
+            events.push(RawEvent::TaskUpdate(TaskMutation::Replace(items)));
+        }
+    }
+}
+
+fn push_opencode_message(
+    role: &str,
+    ts_ms: Option<u64>,
+    data: &Value,
+    parts: &[Value],
+    events: &mut Vec<RawEvent>,
+) {
+    let ts_ms = ts_ms.or_else(|| data.pointer("/time/created").and_then(|x| x.as_u64()));
+
+    match role {
+        "user" => {
+            let mut texts: Vec<String> = Vec::new();
+            let mut images: Vec<AgentImageRef> = Vec::new();
+
+            if let Some(t) = data
+                .get("text")
+                .and_then(|x| x.as_str())
+                .map(clean_user_prompt)
+                .filter(|s| !s.is_empty())
+            {
+                texts.push(t);
+            }
+            if let Some(files) = data.get("files").and_then(|x| x.as_array()) {
+                for f in files {
+                    if let Some(p) = f
+                        .get("path")
+                        .or_else(|| f.get("url"))
+                        .or_else(|| f.get("filename"))
+                        .and_then(|x| x.as_str())
+                    {
+                        let mime = f.get("mime").and_then(|x| x.as_str()).map(String::from);
+                        if let Some(img) = make_image_ref(p, mime) {
+                            images.push(img);
+                        }
+                    }
+                }
+            }
+            for p in parts {
+                match p.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                    "text" => {
+                        if p.get("synthetic").and_then(|b| b.as_bool()) == Some(true)
+                            || p.get("ignored").and_then(|b| b.as_bool()) == Some(true)
+                        {
+                            continue;
+                        }
+                        if let Some(t) = p
+                            .get("text")
+                            .and_then(|x| x.as_str())
+                            .map(clean_user_prompt)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !texts.contains(&t) {
+                                texts.push(t);
+                            }
+                        }
+                    }
+                    "file" => {
+                        if let Some(path) = p
+                            .get("url")
+                            .or_else(|| p.get("path"))
+                            .or_else(|| p.get("filename"))
+                            .and_then(|x| x.as_str())
+                        {
+                            let mime = p.get("mime").and_then(|x| x.as_str()).map(String::from);
+                            if let Some(img) = make_image_ref(path, mime) {
+                                if !images.iter().any(|i| i.path == img.path) {
+                                    images.push(img);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if !texts.is_empty() || !images.is_empty() {
+                events.push(RawEvent::UserMessage {
+                    text: texts.join("\n"),
+                    images,
+                    ts_ms,
+                });
+            }
+        }
+        "assistant" => {
+            let (model_id, variant) = extract_opencode_model_and_variant(
+                data.get("model").or_else(|| data.get("modelID")),
+            );
+            if let Some(m) = model_id {
+                events.push(RawEvent::Model(m));
+            }
+            if let Some(lvl) = variant {
+                events.push(RawEvent::ThinkingLevel(lvl));
+            }
+            if let Some(mode) = data
+                .get("agent")
+                .and_then(|x| x.as_str())
+                .and_then(format_opencode_mode)
+            {
+                events.push(RawEvent::ModeLabel(mode));
+            }
+            if let Some(tokens) = data.get("tokens") {
+                let inp = tokens.get("input").and_then(|x| x.as_u64()).unwrap_or(0);
+                let out = tokens.get("output").and_then(|x| x.as_u64()).unwrap_or(0);
+                let cache_r = tokens
+                    .pointer("/cache/read")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let cache_w = tokens
+                    .pointer("/cache/write")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let ctx = inp.saturating_add(cache_r).saturating_add(cache_w);
+                if ctx > 0 || out > 0 {
+                    events.push(RawEvent::Usage {
+                        context_tokens: ctx,
+                        input_tokens: ctx,
+                        output_tokens: out,
+                        context_window: None,
+                        plan_label: None,
+                        quota_windows: Vec::new(),
+                        is_cumulative: false,
+                    });
+                }
+            }
+
+            for (p_idx, part) in parts.iter().enumerate() {
+                let ptype = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                let part_ts = part
+                    .pointer("/time/created")
+                    .or_else(|| part.pointer("/time/start"))
+                    .and_then(|x| x.as_u64())
+                    .or(ts_ms);
+                match ptype {
+                    "reasoning" => {
+                        if let Some(th) = part
+                            .get("text")
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            events.push(RawEvent::AssistantThinking {
+                                text: th.to_string(),
+                                ts_ms: part_ts,
+                            });
+                        }
+                    }
+                    "text" => {
+                        if part.get("ignored").and_then(|b| b.as_bool()) == Some(true) {
+                            continue;
+                        }
+                        if let Some(txt) = part
+                            .get("text")
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            events.push(RawEvent::AssistantText {
+                                text: txt.to_string(),
+                                ts_ms: part_ts,
+                            });
+                        }
+                    }
+                    "tool" => {
+                        let name = part
+                            .get("name")
+                            .or_else(|| part.get("tool"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("tool")
+                            .to_string();
+                        let call_id = part
+                            .get("id")
+                            .or_else(|| part.get("callID"))
+                            .and_then(|x| x.as_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("oc-tool-{p_idx}"));
+                        let state = part.get("state").unwrap_or(&Value::Null);
+                        let input = state.get("input").unwrap_or(&Value::Null);
+                        if let Some(mutation) = extract_task_mutation(&name, input) {
+                            events.push(RawEvent::TaskUpdate(mutation));
+                        }
+                        let (category, title, input_preview, diff_preview, images) =
+                            classify_tool_call(&name, input);
+                        events.push(RawEvent::ToolCall {
+                            id: call_id.clone(),
+                            name,
+                            category,
+                            title,
+                            input_preview,
+                            diff_preview,
+                            images,
+                            ts_ms: part_ts,
+                        });
+
+                        let status = state
+                            .get("status")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        if matches!(status, "completed" | "error") {
+                            let is_error = status == "error";
+                            let (mut out_text, out_images) = if is_error {
+                                let err_s = state
+                                    .get("error")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                (err_s, Vec::new())
+                            } else {
+                                extract_pi_tool_result_content(
+                                    state.get("content").or_else(|| state.get("output")),
+                                )
+                            };
+                            if out_text.len() > 2000 {
+                                out_text = truncate_preview(&out_text, 2000);
+                            }
+                            let done_ts = part
+                                .pointer("/time/completed")
+                                .or_else(|| state.pointer("/time/end"))
+                                .and_then(|x| x.as_u64())
+                                .or(part_ts);
+                            events.push(RawEvent::ToolResult {
+                                call_id: Some(call_id),
+                                output_preview: out_text,
+                                is_error,
+                                images: out_images,
+                                ts_ms: done_ts,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// ============================================================================
 // Tool Classification & Image Extraction
 // ============================================================================
 
@@ -1193,6 +2184,8 @@ fn classify_tool_call(
         ToolCategory::WriteFile
     } else if low == "grep"
         || low == "glob"
+        || low == "find"
+        || low == "ls"
         || low == "find_by_name"
         || low == "grep_search"
         || low == "list_dir"
@@ -1218,6 +2211,7 @@ fn classify_tool_call(
             if let Some(desc) = input
                 .get("description")
                 .or_else(|| input.get("toolSummary"))
+                .or_else(|| input.get("i"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
             {
@@ -1291,15 +2285,20 @@ fn extract_diff_preview(input: &Value) -> Option<String> {
         }
     };
 
-    // Claude `Edit` (`old_string`/`new_string`) or `agy` `edit_file` (`Target`/`Replacement`)
+    // Claude `Edit` (`old_string`/`new_string`), `pi`/`omp` `edit` (`oldText`/`newText`),
+    // OpenCode `edit` (`oldString`/`newString`), or `agy` `edit_file` (`Target`/`Replacement`)
     if let (Some(old), Some(new)) = (
         input
             .get("old_string")
+            .or_else(|| input.get("oldText"))
+            .or_else(|| input.get("oldString"))
             .or_else(|| input.get("Target"))
             .or_else(|| input.get("TargetContent"))
             .and_then(|v| v.as_str()),
         input
             .get("new_string")
+            .or_else(|| input.get("newText"))
+            .or_else(|| input.get("newString"))
             .or_else(|| input.get("Replacement"))
             .or_else(|| input.get("ReplacementContent"))
             .and_then(|v| v.as_str()),
@@ -1448,6 +2447,9 @@ fn build_snapshot(
         match ev {
             RawEvent::Title(t) => explicit_title = Some(t),
             RawEvent::Model(m) => model = Some(m),
+            RawEvent::ThinkingLevel(lvl) => usage.thinking_level = Some(lvl),
+            RawEvent::ModeLabel(mode) => usage.mode_label = Some(mode),
+            RawEvent::CostLabel(cost) => usage.cost_label = Some(cost),
             RawEvent::Cwd(c) => cwd = Some(c),
             RawEvent::Usage {
                 context_tokens,
@@ -2268,5 +3270,101 @@ mod tests {
         let agy_followup_snap =
             parse_transcript(AgentKind::Agy, "a2", "/tmp/t2.jsonl", "Agy", agy_followup, 200, false);
         assert!(agy_followup_snap.tasks.is_empty());
+    }
+
+    #[test]
+    fn parses_omp_and_pi_tree_transcripts_ignoring_abandoned_branches() {
+        let jsonl = r#"
+{"type":"title","v":1,"title":"Explain registration flow","source":"auto"}
+{"type":"session","version":3,"id":"s-omp","timestamp":"2026-12-08T07:04:41.100Z","cwd":"/Users/me/proj/app"}
+{"type":"model_change","id":"n1","parentId":null,"timestamp":"2026-12-08T07:04:41.191Z","runtime":{"version":"19.4.7"},"model":"claude-sonnet-4-6"}
+{"type":"message","id":"n2","parentId":"n1","timestamp":"2026-12-08T07:05:00.000Z","runtime":{"version":"19.4.7"},"message":{"role":"user","content":[{"type":"text","text":"Check the auth handler"}],"timestamp":1796713500000}}
+{"type":"message","id":"n_abandoned","parentId":"n2","timestamp":"2026-12-08T07:05:05.000Z","runtime":{"version":"19.4.7"},"message":{"role":"assistant","content":[{"type":"text","text":"Abandoned wrong branch reply"}],"timestamp":1796713505000}}
+{"type":"message","id":"n3","parentId":"n2","timestamp":"2026-12-08T07:05:10.000Z","runtime":{"version":"19.4.7"},"message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"thinking","thinking":"Reading auth.rs"},{"type":"toolCall","id":"call_1","name":"read","arguments":{"i":"Read auth handler","path":"/Users/me/proj/app/src/auth.rs"},"intent":"Read auth handler"},{"type":"toolCall","id":"call_2","name":"edit","arguments":{"path":"/Users/me/proj/app/src/auth.rs","oldText":"let ok = false;","newText":"let ok = true;"}}],"usage":{"input":12000,"output":250,"cacheRead":2000,"cacheWrite":0},"contextSnapshot":{"promptTokens":14000},"timestamp":1796713510000}}
+{"type":"model_usage","id":"n_pred","parentId":"n3","timestamp":"2026-12-08T07:05:11.000Z","runtime":{"version":"19.4.7"},"purpose":"composer-prediction","usage":{"input":0,"output":0}}
+{"type":"message","id":"n4","parentId":"n3","timestamp":"2026-12-08T07:05:12.000Z","runtime":{"version":"19.4.7"},"message":{"role":"toolResult","toolCallId":"call_1","toolName":"read","content":[{"type":"text","text":"fn auth() {}"}],"isError":false,"timestamp":1796713512000}}
+{"type":"message","id":"n5","parentId":"n4","timestamp":"2026-12-08T07:05:14.000Z","runtime":{"version":"19.4.7"},"message":{"role":"toolResult","toolCallId":"call_2","toolName":"edit","content":[{"type":"text","text":"Updated"}],"isError":false,"timestamp":1796713514000}}
+{"type":"message","id":"n6","parentId":"n5","timestamp":"2026-12-08T07:05:20.000Z","runtime":{"version":"19.4.7"},"message":{"role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Fixed `auth.rs`!"}],"usage":{"input":15000,"output":80,"cacheRead":0,"cacheWrite":0},"timestamp":1796713520000}}
+"#;
+
+        assert_eq!(detect_agent_from_jsonl(jsonl), AgentKind::Omp);
+        let snap = parse_transcript(
+            AgentKind::Omp,
+            "s-omp",
+            "/Users/me/.omp/agent/sessions/-proj-app/s-omp.jsonl",
+            "OMP",
+            jsonl,
+            2048,
+            false,
+        );
+        assert_eq!(snap.title, "Explain registration flow");
+        assert_eq!(snap.cwd.as_deref(), Some("/Users/me/proj/app"));
+        assert_eq!(snap.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(snap.turns.len(), 1);
+        let turn = &snap.turns[0];
+        assert_eq!(turn.user_text, "Check the auth handler");
+        assert_eq!(turn.final_response.as_deref(), Some("Fixed `auth.rs`!"));
+        assert!(!format!("{:?}", turn).contains("Abandoned wrong branch reply"));
+        let ws = turn.work_summary.as_ref().unwrap();
+        assert_eq!(ws.step_count, 2);
+        assert_eq!(ws.files_touched, 1);
+        let usage = snap.usage.as_ref().unwrap();
+        assert_eq!(usage.context_tokens, 15_000);
+
+        // Plain `pi` transcript without `runtime` auto-detects as AgentKind::Pi
+        let pi_jsonl = r#"
+{"type":"session","version":3,"id":"s-pi","timestamp":"2026-12-08T08:00:00.000Z","cwd":"/repo/pi"}
+{"type":"session_info","name":"Pi refactor"}
+{"type":"message","id":"p1","parentId":null,"timestamp":"2026-12-08T08:00:01.000Z","message":{"role":"user","content":"Hello pi"}}
+{"type":"message","id":"p2","parentId":"p1","timestamp":"2026-12-08T08:00:03.000Z","message":{"role":"assistant","model":"gpt-5.2","content":[{"type":"text","text":"Hi there!"}]}}
+"#;
+        assert_eq!(detect_agent_from_jsonl(pi_jsonl), AgentKind::Pi);
+        let pi_snap = parse_transcript(AgentKind::Unknown, "s-pi", "/tmp/pi.jsonl", "Pi", pi_jsonl, 512, false);
+        assert_eq!(pi_snap.title, "Pi refactor");
+        assert_eq!(pi_snap.turns.len(), 1);
+        assert_eq!(pi_snap.turns[0].final_response.as_deref(), Some("Hi there!"));
+    }
+
+    #[test]
+    fn parses_opencode_v2_synthetic_jsonl_with_tools_diffs_usage_and_variant() {
+        let jsonl = r#"
+{"type":"opencode_session","id":"ses_abc","title":"SSH support for rex","directory":"/repo/chompy","agent":"build","model":{"id":"gemini-4-neon","providerID":"google-ai-plan","variant":"high"},"cost":0.42,"todos":[{"content":"Add SSH parser","status":"completed"},{"content":"Run APK build","status":"in_progress"}]}
+{"type":"opencode_message","id":"m1","role":"user","time_created":1797259217629,"data":{"text":"Add stacked program icons","files":[]},"parts":[]}
+{"type":"opencode_message","id":"m2","role":"assistant","time_created":1797259423699,"data":{"agent":"build","model":{"id":"gemini-4-neon","providerID":"google-ai-plan","variant":"high"},"tokens":{"input":2310,"output":487,"reasoning":56,"cache":{"read":200000,"write":0}}},"parts":[{"type":"reasoning","text":"Checking Present.kt"},{"type":"tool","id":"call_1","name":"edit","state":{"status":"completed","input":{"path":"app/Present.kt","oldString":"val a = 1","newString":"val a = 2"},"content":[{"type":"text","text":"Edited Present.kt"}]}},{"type":"tool","id":"call_2","name":"shell","state":{"status":"completed","input":{"command":"./gradlew assembleDebug"},"content":[{"type":"text","text":"BUILD SUCCESSFUL"}]}}]}
+{"type":"opencode_message","id":"m3","role":"assistant","time_created":1797259433872,"data":{"agent":"build","model":{"id":"gemini-4-neon","providerID":"google-ai-plan","variant":"high"},"tokens":{"input":2500,"output":220,"cache":{"read":210000,"write":0}}},"parts":[{"type":"text","text":"Implemented stacked icons and verified the APK build."}]}
+"#;
+
+        assert_eq!(detect_agent_from_jsonl(jsonl), AgentKind::OpenCode);
+        let snap = parse_transcript(
+            AgentKind::OpenCode,
+            "ses_abc",
+            "opencode:///Users/me/.local/share/opencode/opencode.db#ses_abc",
+            "OpenCode",
+            jsonl,
+            1024,
+            true,
+        );
+        assert_eq!(snap.title, "SSH support for rex");
+        assert_eq!(snap.cwd.as_deref(), Some("/repo/chompy"));
+        assert_eq!(snap.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(snap.tasks.len(), 2);
+        assert_eq!(snap.tasks[0].status, AgentTaskStatus::Done);
+        assert_eq!(snap.tasks[1].status, AgentTaskStatus::InProgress);
+        assert_eq!(snap.turns.len(), 1);
+        let turn = &snap.turns[0];
+        assert_eq!(turn.user_text, "Add stacked program icons");
+        assert_eq!(
+            turn.final_response.as_deref(),
+            Some("Implemented stacked icons and verified the APK build.")
+        );
+        let ws = turn.work_summary.as_ref().unwrap();
+        assert_eq!(ws.step_count, 2);
+        assert_eq!(ws.files_touched, 1);
+        assert_eq!(ws.commands_count, 1);
+        let usage = snap.usage.as_ref().unwrap();
+        assert_eq!(usage.thinking_level.as_deref(), Some("High"));
+        assert_eq!(usage.mode_label.as_deref(), Some("Build"));
+        assert_eq!(usage.cost_label.as_deref(), Some("$0.42"));
+        assert_eq!(usage.context_tokens, 212_500);
     }
 }

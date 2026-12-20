@@ -10,25 +10,68 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+static OPENCODE_CACHE_BASE: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+fn set_opencode_cache_base_from_quota_path(path: Option<&std::path::Path>) {
+    if let Some(parent) = path.and_then(|p| p.parent()) {
+        let _ = OPENCODE_CACHE_BASE.set(parent.to_path_buf());
+    }
+}
+
+fn opencode_rex_cache_root() -> std::path::PathBuf {
+    if let Some(base) = OPENCODE_CACHE_BASE.get() {
+        return base.join("opencode-rex-cache");
+    }
+    dirs::cache_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("retty-opencode-rex-cache")
+}
 
 const MAX_LOCAL_INITIAL_BYTES: usize = 12_000_000;
 const MAX_INITIAL_BYTES: usize = 4_000_000;
 const MAX_CHUNK_BYTES: usize = 4_000_000;
 const MAX_CACHED_BUFFER_BYTES: usize = 16_000_000;
-const QUOTA_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
-const AUTO_SLASH_USAGE_DEDUPE: Duration = Duration::from_secs(15);
+const QUOTA_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const AUTO_SLASH_USAGE_DEDUPE_MS: u64 = 5 * 60 * 1000;
 
-/// In-memory incremental tail cache keyed by `(host_id, session_path)`, plus a sticky
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn default_quota_cache_path() -> Option<std::path::PathBuf> {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        None
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        dirs::config_dir().map(|d| d.join("retty").join("quota_cache.json"))
+    }
+}
+
+/// In-memory incremental tail cache keyed by `(host_id, session_path)`, plus a persistent
 /// per-`(host_id, AgentKind)` cache of scraped subscription quota windows (`5h`, `7d`) so
-/// values captured from inner `/usage` or `/status` TUI screens remain visible after dismissal.
-#[derive(Default)]
+/// values captured from inner `/usage` or `/status` TUI screens remain visible after dismissal
+/// and survive app restarts.
 pub struct TranscriptTailCache {
     entries: Mutex<HashMap<(String, String), CachedTranscript>>,
     quotas: Mutex<HashMap<(String, AgentKind), CachedQuota>>,
     slash_usage_in_flight: Mutex<HashSet<(String, String)>>,
     slash_usage_last_auto: Mutex<HashMap<(String, String), Instant>>,
+    quota_storage_path: Option<std::path::PathBuf>,
+}
+
+impl Default for TranscriptTailCache {
+    fn default() -> Self {
+        Self::with_storage_path(default_quota_cache_path())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -37,12 +80,23 @@ struct CachedTranscript {
     buffer: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CachedQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     plan_label: Option<String>,
+    #[serde(default)]
     quota_windows: Vec<QuotaWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     cost_label: Option<String>,
-    updated_at: Instant,
+    #[serde(default)]
+    updated_at_ms: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedQuotaEntry {
+    host_id: String,
+    agent: AgentKind,
+    quota: CachedQuota,
 }
 
 impl TranscriptTailCache {
@@ -50,12 +104,73 @@ impl TranscriptTailCache {
         Self::default()
     }
 
+    pub fn with_storage_path(path: Option<std::path::PathBuf>) -> Self {
+        set_opencode_cache_base_from_quota_path(path.as_deref());
+        let mut initial_quotas: HashMap<(String, AgentKind), CachedQuota> = HashMap::new();
+        if let Some(ref p) = path {
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                if let Ok(list) = serde_json::from_str::<Vec<PersistedQuotaEntry>>(&raw) {
+                    let now = now_epoch_ms();
+                    for item in list {
+                        if item.agent != AgentKind::Unknown
+                            && !item.quota.quota_windows.is_empty()
+                            && now.saturating_sub(item.quota.updated_at_ms) <= QUOTA_CACHE_TTL_MS
+                        {
+                            initial_quotas.insert((item.host_id, item.agent), item.quota);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            quotas: Mutex::new(initial_quotas),
+            slash_usage_in_flight: Mutex::new(HashSet::new()),
+            slash_usage_last_auto: Mutex::new(HashMap::new()),
+            quota_storage_path: path,
+        }
+    }
+
+    fn persist_quotas_locked(&self, map: &HashMap<(String, AgentKind), CachedQuota>) {
+        let Some(ref path) = self.quota_storage_path else {
+            return;
+        };
+        let now = now_epoch_ms();
+        let entries: Vec<PersistedQuotaEntry> = map
+            .iter()
+            .filter(|((_, agent), q)| {
+                *agent != AgentKind::Unknown
+                    && !q.quota_windows.is_empty()
+                    && now.saturating_sub(q.updated_at_ms) <= QUOTA_CACHE_TTL_MS
+            })
+            .map(|((host_id, agent), quota)| PersistedQuotaEntry {
+                host_id: host_id.clone(),
+                agent: *agent,
+                quota: quota.clone(),
+            })
+            .collect();
+        let Ok(json) = serde_json::to_string_pretty(&entries) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
     pub fn clear_for_host(&self, host_id: &str) {
         if let Ok(mut guard) = self.entries.lock() {
             guard.retain(|(h, _), _| h != host_id);
         }
         if let Ok(mut guard) = self.quotas.lock() {
+            let before = guard.len();
             guard.retain(|(h, _), _| h != host_id);
+            if guard.len() != before {
+                self.persist_quotas_locked(&guard);
+            }
         }
         if let Ok(mut guard) = self.slash_usage_in_flight.lock() {
             guard.retain(|(h, _)| h != host_id);
@@ -93,9 +208,10 @@ impl TranscriptTailCache {
                     plan_label: plan_label.or(existing_plan),
                     quota_windows,
                     cost_label: cost_label.or(existing_cost),
-                    updated_at: Instant::now(),
+                    updated_at_ms: now_epoch_ms(),
                 },
             );
+            self.persist_quotas_locked(&guard);
         }
     }
 
@@ -110,16 +226,17 @@ impl TranscriptTailCache {
     ) -> bool {
         let pane_key = (host_id.to_string(), block_id.to_string());
         if !manual {
+            let now = now_epoch_ms();
             if let Ok(quotas) = self.quotas.lock() {
                 if let Some(cached) = quotas.get(&(host_id.to_string(), agent)) {
-                    if cached.updated_at.elapsed() < AUTO_SLASH_USAGE_DEDUPE {
+                    if now.saturating_sub(cached.updated_at_ms) < AUTO_SLASH_USAGE_DEDUPE_MS {
                         return false;
                     }
                 }
             }
             if let Ok(last) = self.slash_usage_last_auto.lock() {
                 if let Some(ts) = last.get(&pane_key) {
-                    if ts.elapsed() < AUTO_SLASH_USAGE_DEDUPE {
+                    if ts.elapsed().as_millis() < AUTO_SLASH_USAGE_DEDUPE_MS as u128 {
                         return false;
                     }
                 }
@@ -167,21 +284,31 @@ impl TranscriptTailCache {
 
         if has_fresh_quota {
             if let Some(u) = usage.as_ref() {
+                let changed = guard.get(&key).map_or(true, |prev| {
+                    prev.quota_windows != u.quota_windows
+                        || prev.plan_label != u.plan_label
+                        || prev.cost_label != u.cost_label
+                });
                 guard.insert(
                     key,
                     CachedQuota {
                         plan_label: u.plan_label.clone(),
                         quota_windows: u.quota_windows.clone(),
                         cost_label: u.cost_label.clone(),
-                        updated_at: Instant::now(),
+                        updated_at_ms: now_epoch_ms(),
                     },
                 );
+                if changed {
+                    self.persist_quotas_locked(&guard);
+                }
             }
             return;
         }
 
         if let Some(cached) = guard.get(&key) {
-            if cached.updated_at.elapsed() <= QUOTA_CACHE_TTL && !cached.quota_windows.is_empty() {
+            if now_epoch_ms().saturating_sub(cached.updated_at_ms) <= QUOTA_CACHE_TTL_MS
+                && !cached.quota_windows.is_empty()
+            {
                 let target = usage.get_or_insert_with(AgentUsageSummary::default);
                 if target.plan_label.is_none() {
                     target.plan_label = cached.plan_label.clone();
@@ -387,6 +514,16 @@ struct TailResponse {
     data_b64: String,
 }
 
+/// Parse virtual OpenCode SQLite session paths (`opencode://<db_path>#<session_id>`).
+pub(crate) fn parse_opencode_virtual_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("opencode://")?;
+    let (db_path, session_id) = rest.rsplit_once('#')?;
+    if db_path.trim().is_empty() || session_id.trim().is_empty() {
+        return None;
+    }
+    Some((db_path, session_id))
+}
+
 /// Incrementally tail `session_path` on `host_id` and parse into a normalized conversation snapshot.
 pub async fn fetch_transcript_snapshot(
     backend: &Arc<Backend>,
@@ -399,6 +536,20 @@ pub async fn fetch_transcript_snapshot(
     is_working: bool,
     force_reload: bool,
 ) -> Result<AgentConversationSnapshot> {
+    if let Some((db_path, oc_sid)) = parse_opencode_virtual_path(session_path) {
+        let jsonl = fetch_opencode_session_jsonl(backend, host_id, db_path, oc_sid).await?;
+        let file_bytes = jsonl.len() as u64;
+        return Ok(parse_transcript(
+            AgentKind::OpenCode,
+            if session_id.is_empty() { oc_sid } else { session_id },
+            session_path,
+            fallback_title,
+            &jsonl,
+            file_bytes,
+            is_working,
+        ));
+    }
+
     let key = (host_id.to_string(), session_path.to_string());
     let prev_offset = if force_reload {
         cache.reset_path(host_id, session_path);
@@ -1001,6 +1152,158 @@ if not hint or hint == "agy":
         except Exception:
             continue
 
+# 4. Oh My Pi (`omp`) & Pi (`pi-coding-agent`) JSONL sessions
+pi_family_specs = []
+if not hint or hint == "omp":
+    pi_family_specs.append(("omp", "Oh My Pi", [os.path.join(home, ".omp", "agent", "sessions")]))
+if not hint or hint == "pi":
+    pi_roots = [os.path.join(home, ".pi", "agent", "sessions")]
+    env_sess = os.environ.get("PI_CODING_AGENT_SESSION_DIR", "").strip()
+    env_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+    if env_sess:
+        pi_roots.insert(0, env_sess)
+    if env_dir:
+        pi_roots.insert(0, os.path.join(env_dir, "sessions"))
+    pi_family_specs.append(("pi", "Pi", pi_roots))
+
+# Optional boost from ~/.omp/agent/terminal-sessions/* (line 1 = cwd, line 2 = active jsonl path)
+omp_tty_active = set()
+if not hint or hint == "omp":
+    for tf in glob.glob(os.path.join(home, ".omp", "agent", "terminal-sessions", "*")):
+        try:
+            with open(tf, "r", encoding="utf-8", errors="replace") as fh:
+                lines = [ln.strip() for ln in fh.readlines()[:3]]
+            if len(lines) >= 2 and lines[1].endswith(".jsonl") and os.path.isfile(lines[1]):
+                if not target_cwd or cwd_match_rank(lines[0]) > 0:
+                    omp_tty_active.add(os.path.normpath(lines[1]))
+        except Exception:
+            pass
+
+for agent_key, default_title, roots in pi_family_specs:
+    pfiles = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        pfiles.extend(glob.glob(os.path.join(root, "*", "*.jsonl")))
+        pfiles.extend(glob.glob(os.path.join(root, "*.jsonl")))
+    # Deduplicate and skip hidden lock/temp files
+    pfiles = [p for p in dict.fromkeys(pfiles) if not os.path.basename(p).startswith(".")]
+    pfiles.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
+    for f in pfiles[:40]:
+        if f in seen_paths:
+            continue
+        try:
+            st = os.stat(f)
+            if st.st_size == 0:
+                continue
+            title = ""
+            fcwd = ""
+            sid = os.path.splitext(os.path.basename(f))[0]
+            with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                for i, line in enumerate(fh):
+                    if i > 60:
+                        break
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        o = json.loads(line)
+                    except Exception:
+                        continue
+                    t = o.get("type")
+                    if t == "session":
+                        if not fcwd and isinstance(o.get("cwd"), str) and o["cwd"]:
+                            fcwd = o["cwd"]
+                        if isinstance(o.get("id"), str) and o["id"]:
+                            sid = o["id"]
+                    elif t in ("title", "title_change") and isinstance(o.get("title"), str) and o["title"].strip():
+                        title = clean_title(o["title"])
+                    elif t == "session_info":
+                        nm = o.get("name") or o.get("title") or ""
+                        if isinstance(nm, str) and nm.strip():
+                            title = clean_title(nm)
+                    elif t == "message" and not title:
+                        msg = o.get("message") if isinstance(o.get("message"), dict) else {}
+                        if msg.get("role") == "user":
+                            c = msg.get("content")
+                            if isinstance(c, str):
+                                title = clean_title(c)
+                            elif isinstance(c, list):
+                                for b in c:
+                                    if isinstance(b, dict) and b.get("type") == "text":
+                                        title = clean_title(b.get("text", ""))
+                                        if title:
+                                            break
+                            if not title and isinstance(msg.get("richText"), list) and msg["richText"]:
+                                if isinstance(msg["richText"][0], str):
+                                    title = clean_title(msg["richText"][0])
+            rank = cwd_match_rank(fcwd)
+            seen_paths.add(f)
+            results.append({
+                "id": sid,
+                "agent": agent_key,
+                "path": f,
+                "title": title or default_title,
+                "cwd": fcwd or None,
+                "modified_ms": int(st.st_mtime * 1000),
+                "file_bytes": st.st_size,
+                "cwd_match": rank > 0,
+                "_cwd_rank": rank,
+                "_tty_active": (agent_key == "omp" and os.path.normpath(f) in omp_tty_active),
+            })
+        except Exception:
+            continue
+
+# 5. OpenCode SQLite (~/.local/share/opencode/opencode.db; supports v2 session_v2 and legacy v1 session)
+if not hint or hint == "opencode":
+    oc_dbs = []
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data:
+        oc_dbs.append(os.path.join(xdg_data, "opencode", "opencode.db"))
+    oc_dbs.append(os.path.join(home, ".local", "share", "opencode", "opencode.db"))
+    for db in dict.fromkeys(oc_dbs):
+        if not os.path.isfile(db):
+            continue
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
+            cur = con.cursor()
+            tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            rows = []
+            if "session_v2" in tables:
+                rows = cur.execute(
+                    "SELECT id, title, directory, time_updated, "
+                    "COALESCE(tokens_input,0)+COALESCE(tokens_output,0) "
+                    "FROM session_v2 WHERE parent_id IS NULL AND time_archived IS NULL "
+                    "ORDER BY time_updated DESC LIMIT 30"
+                ).fetchall()
+            if not rows and "session" in tables:
+                rows = cur.execute(
+                    "SELECT id, title, directory, time_updated, "
+                    "COALESCE(tokens_input,0)+COALESCE(tokens_output,0) "
+                    "FROM session WHERE parent_id IS NULL AND time_archived IS NULL "
+                    "ORDER BY time_updated DESC LIMIT 30"
+                ).fetchall()
+            con.close()
+            for sid, stitle, sdir, tup, toks in rows:
+                vpath = f"opencode://{db}#{sid}"
+                if vpath in seen_paths:
+                    continue
+                seen_paths.add(vpath)
+                rank = cwd_match_rank(sdir or "")
+                results.append({
+                    "id": str(sid),
+                    "agent": "opencode",
+                    "path": vpath,
+                    "title": clean_title(stitle or "") or "OpenCode",
+                    "cwd": (sdir or None),
+                    "modified_ms": int(tup or 0),
+                    "file_bytes": max(int(toks or 0), 1),
+                    "cwd_match": rank > 0,
+                    "_cwd_rank": rank,
+                })
+        except Exception:
+            continue
+
 # Pre-sort by (agent match, cwd_rank, mtime) so we inspect the most plausible 18 candidates
 # against the pane's live terminal screen fingerprints + title.
 results.sort(
@@ -1032,7 +1335,7 @@ for idx, r in enumerate(results):
             score += 220
 
     # Score live terminal screen fingerprint overlap on top 18 plausible candidates
-    if fingerprints and idx < 18:
+    if fingerprints and idx < 18 and not r["path"].startswith("opencode://"):
         tail_text = extract_tail_plain_text(r["path"])
         if tail_text:
             hits = 0
@@ -1041,6 +1344,8 @@ for idx, r in enumerate(results):
                     hits += 1
             if hits > 0:
                 score += hits * 200
+    if r.get("_tty_active"):
+        score += 300
     r["_score"] = score
 
 results.sort(key=lambda r: (r["_score"], r["modified_ms"]), reverse=True)
@@ -1049,6 +1354,7 @@ clean_out = []
 for r in results[:15]:
     r.pop("_cwd_rank", None)
     r.pop("_score", None)
+    r.pop("_tty_active", None)
     clean_out.append(r)
 
 print(json.dumps(clean_out, ensure_ascii=False))
@@ -1391,8 +1697,17 @@ pub(crate) fn discover_local_sessions_in_home(
     }
     let mut found: Vec<Scored> = Vec::new();
 
+    let want_claude = matches!(agent_hint, AgentKind::Claude | AgentKind::Unknown);
+    let want_codex = matches!(agent_hint, AgentKind::Codex | AgentKind::Unknown);
+    let want_agy = matches!(agent_hint, AgentKind::Agy | AgentKind::Unknown);
+    let want_omp = matches!(agent_hint, AgentKind::Omp | AgentKind::Unknown);
+    let want_pi = matches!(agent_hint, AgentKind::Pi | AgentKind::Unknown);
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let want_opencode = matches!(agent_hint, AgentKind::OpenCode | AgentKind::Unknown);
+
     // 1. Claude Code: <home>/.claude/projects/*/*.jsonl
     let claude_root = home.join(".claude").join("projects");
+    if want_claude {
     if let Ok(proj_dirs) = std::fs::read_dir(&claude_root) {
         let mut files: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
         for dir in proj_dirs.flatten() {
@@ -1457,10 +1772,11 @@ pub(crate) fn discover_local_sessions_in_home(
             });
         }
     }
+    }
 
     // 2. Codex: <home>/.codex/sessions/*/*/*/*.jsonl (recursive walk up to depth 4)
     let codex_root = home.join(".codex").join("sessions");
-    if codex_root.is_dir() {
+    if want_codex && codex_root.is_dir() {
         let mut files: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
         let mut stack = vec![(codex_root, 0usize)];
         while let Some((dir, depth)) = stack.pop() {
@@ -1540,6 +1856,7 @@ pub(crate) fn discover_local_sessions_in_home(
     }
 
     // 3. Antigravity CLI (`agy`): <home>/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl
+    if want_agy {
     let agy_cli_dir = home.join(".gemini").join("antigravity-cli");
     let mut agy_history_cwd: HashMap<String, String> = HashMap::new();
     let hist_path = agy_cli_dir.join("history.jsonl");
@@ -1655,10 +1972,203 @@ pub(crate) fn discover_local_sessions_in_home(
             });
         }
     }
+    }
+
+    // 4. Oh My Pi (`omp`) & Pi (`pi-coding-agent`):
+    //    <home>/.omp/agent/sessions/*/*.jsonl and <home>/.pi/agent/sessions/*/*.jsonl
+    let mut omp_tty_active: HashSet<String> = HashSet::new();
+    if want_omp {
+        let omp_tty_dir = home.join(".omp").join("agent").join("terminal-sessions");
+        if let Ok(entries) = std::fs::read_dir(&omp_tty_dir) {
+            for ent in entries.flatten() {
+                if let Ok(content) = std::fs::read_to_string(ent.path()) {
+                    let mut lines = content.lines().map(str::trim);
+                    let tty_cwd = lines.next().unwrap_or("");
+                    let tty_path = lines.next().unwrap_or("");
+                    if tty_path.ends_with(".jsonl")
+                        && (target_cwd.is_empty() || cwd_match_rank(Some(tty_cwd), target_cwd) > 0)
+                    {
+                        omp_tty_active.insert(normalize_path_for_compare(tty_path));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut pi_family_roots: Vec<(AgentKind, &'static str, Vec<std::path::PathBuf>)> = Vec::new();
+    if want_omp {
+        pi_family_roots.push((
+            AgentKind::Omp,
+            "Oh My Pi",
+            vec![home.join(".omp").join("agent").join("sessions")],
+        ));
+    }
+    if want_pi {
+        let mut pi_roots = vec![home.join(".pi").join("agent").join("sessions")];
+        if let Ok(custom_sess) = std::env::var("PI_CODING_AGENT_SESSION_DIR") {
+            if !custom_sess.trim().is_empty() {
+                pi_roots.insert(0, std::path::PathBuf::from(custom_sess.trim()));
+            }
+        }
+        if let Ok(custom_dir) = std::env::var("PI_CODING_AGENT_DIR") {
+            if !custom_dir.trim().is_empty() {
+                pi_roots.insert(0, std::path::PathBuf::from(custom_dir.trim()).join("sessions"));
+            }
+        }
+        pi_family_roots.push((AgentKind::Pi, "Pi", pi_roots));
+    }
+
+    for (agent_kind, default_title, roots) in pi_family_roots {
+        let mut files: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
+        let mut seen_local: HashSet<std::path::PathBuf> = HashSet::new();
+        for root in roots {
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if let Ok(meta) = ent.metadata() {
+                        if meta.is_dir() {
+                            if let Ok(sub) = std::fs::read_dir(&p) {
+                                for s_ent in sub.flatten() {
+                                    let sp = s_ent.path();
+                                    let fname = s_ent.file_name();
+                                    let fname_s = fname.to_string_lossy();
+                                    if fname_s.starts_with('.')
+                                        || sp.extension().and_then(|e| e.to_str()) != Some("jsonl")
+                                    {
+                                        continue;
+                                    }
+                                    if let Ok(sm) = s_ent.metadata() {
+                                        if sm.is_file() && sm.len() > 0 && seen_local.insert(sp.clone()) {
+                                            files.push((mtime_ms(&sm), sm.len(), sp));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if meta.is_file() && meta.len() > 0 {
+                            let fname = ent.file_name();
+                            let fname_s = fname.to_string_lossy();
+                            if !fname_s.starts_with('.')
+                                && p.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                                && seen_local.insert(p.clone())
+                            {
+                                files.push((mtime_ms(&meta), meta.len(), p));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (mod_ms, bytes, p) in files.into_iter().take(40) {
+            let mut cand_cwd: Option<String> = None;
+            let mut title = String::new();
+            let mut sid = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(agent_kind.as_str())
+                .to_string();
+            for line in read_head_lines(&p, 65_536) {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                    continue;
+                };
+                match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                    "session" => {
+                        if cand_cwd.is_none() {
+                            if let Some(c) = v.get("cwd").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                cand_cwd = Some(c.to_string());
+                            }
+                        }
+                        if let Some(id) = v.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                            sid = id.to_string();
+                        }
+                    }
+                    "title" | "title_change" => {
+                        if let Some(t) = v.get("title").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                            title = first_line_clean(t, 64);
+                        }
+                    }
+                    "session_info" => {
+                        if let Some(t) = v
+                            .get("name")
+                            .or_else(|| v.get("title"))
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            title = first_line_clean(t, 64);
+                        }
+                    }
+                    "message" if title.is_empty() => {
+                        if v.pointer("/message/role").and_then(|x| x.as_str()) == Some("user") {
+                            if let Some(s) = v.pointer("/message/content").and_then(|x| x.as_str()) {
+                                title = first_line_clean(s, 64);
+                            } else if let Some(arr) = v.pointer("/message/content").and_then(|x| x.as_array()) {
+                                for b in arr {
+                                    if b.get("type").and_then(|x| x.as_str()) == Some("text") {
+                                        if let Some(s) = b.get("text").and_then(|x| x.as_str()) {
+                                            let clean = first_line_clean(s, 64);
+                                            if !clean.is_empty() {
+                                                title = clean;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if title.is_empty() {
+                                if let Some(s) = v.pointer("/message/richText/0").and_then(|x| x.as_str()) {
+                                    title = first_line_clean(s, 64);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+            let p_str = p.to_string_lossy().into_owned();
+            let tty_boost = if agent_kind == AgentKind::Omp
+                && omp_tty_active.contains(&normalize_path_for_compare(&p_str))
+            {
+                300
+            } else {
+                0
+            };
+            found.push(Scored {
+                cand: AgentSessionCandidate {
+                    id: sid,
+                    agent: agent_kind,
+                    path: p_str,
+                    title: if title.is_empty() {
+                        default_title.into()
+                    } else {
+                        title
+                    },
+                    cwd: cand_cwd,
+                    modified_ms: mod_ms,
+                    file_bytes: bytes,
+                    cwd_match: cwd_rank > 0,
+                },
+                cwd_rank,
+                score: tty_boost,
+            });
+        }
+    }
+
+    // 5. OpenCode SQLite (`opencode.db`: supports v2 `session_v2` and legacy v1 `session`)
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if want_opencode {
+        for (cand, cwd_rank) in discover_local_opencode_sessions(home, target_cwd) {
+            found.push(Scored {
+                cand,
+                cwd_rank,
+                score: 0,
+            });
+        }
+    }
 
     // Score & rank (agent hint + CWD + pane title + live VT screen fingerprints)
     for item in &mut found {
-        let mut score = 0i64;
+        let mut score = item.score;
         if agent_hint != AgentKind::Unknown && item.cand.agent == agent_hint {
             score += 400;
         }
@@ -1681,7 +2191,20 @@ pub(crate) fn discover_local_sessions_in_home(
     if !fps_low.is_empty() {
         found.sort_by(|a, b| (b.score, b.cand.modified_ms).cmp(&(a.score, a.cand.modified_ms)));
         for item in found.iter_mut().take(12) {
-            let tail = read_tail_decoded_text(std::path::Path::new(&item.cand.path), 160 * 1024);
+            let tail = if let Some((db_path, oc_sid)) = parse_opencode_virtual_path(&item.cand.path)
+            {
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                {
+                    read_local_opencode_tail_text(db_path, oc_sid)
+                }
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                {
+                    let _ = (db_path, oc_sid);
+                    String::new()
+                }
+            } else {
+                read_tail_decoded_text(std::path::Path::new(&item.cand.path), 160 * 1024)
+            };
             if !tail.is_empty() {
                 let hits = fps_low.iter().filter(|fp| tail.contains(fp.as_str())).count() as i64;
                 item.score += hits * 200;
@@ -1818,7 +2341,7 @@ function CwdRank([string]$c) {{
 
 # 1. Claude Code
 $claudeRoot = Join-Path $homeDir '.claude\projects'
-if (Test-Path $claudeRoot) {{
+if ((-not $hint -or $hint -eq 'claude') -and (Test-Path $claudeRoot)) {{
   Get-ChildItem -Path $claudeRoot -Filter '*.jsonl' -Recurse -File | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 30 | ForEach-Object {{
     $cwdVal = $null; $titleVal = ''
     foreach ($l in (Get-Content -LiteralPath $_.FullName -TotalCount 40 -Encoding UTF8)) {{
@@ -1844,7 +2367,7 @@ if (Test-Path $claudeRoot) {{
 
 # 2. Codex
 $codexRoot = Join-Path $homeDir '.codex\sessions'
-if (Test-Path $codexRoot) {{
+if ((-not $hint -or $hint -eq 'codex') -and (Test-Path $codexRoot)) {{
   Get-ChildItem -Path $codexRoot -Filter '*.jsonl' -Recurse -File | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 30 | ForEach-Object {{
     $cwdVal = $null; $titleVal = ''; $sid = $_.BaseName
     foreach ($l in (Get-Content -LiteralPath $_.FullName -TotalCount 40 -Encoding UTF8)) {{
@@ -1882,7 +2405,7 @@ if (Test-Path $agyHistFile) {{
   }}
 }}
 $agyRoot = Join-Path $homeDir '.gemini\antigravity-cli\brain'
-if (Test-Path $agyRoot) {{
+if ((-not $hint -or $hint -eq 'agy') -and (Test-Path $agyRoot)) {{
   Get-ChildItem -Path $agyRoot -Directory | ForEach-Object {{
     $tp = Join-Path $_.FullName '.system_generated\logs\transcript.jsonl'
     if (Test-Path $tp) {{
@@ -1912,6 +2435,82 @@ if (Test-Path $agyRoot) {{
   }}
 }}
 
+# 4. Oh My Pi (omp) & Pi (pi-coding-agent)
+$piSpecs = @(
+  @{{ agent = 'omp'; def = 'Oh My Pi'; root = (Join-Path $homeDir '.omp\agent\sessions') }},
+  @{{ agent = 'pi'; def = 'Pi'; root = (Join-Path $homeDir '.pi\agent\sessions') }}
+)
+foreach ($spec in $piSpecs) {{
+  if ($hint -and $hint -ne $spec.agent) {{ continue }}
+  if (Test-Path $spec.root) {{
+    Get-ChildItem -Path $spec.root -Filter '*.jsonl' -Recurse -File | Where-Object {{ -not $_.Name.StartsWith('.') }} | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 30 | ForEach-Object {{
+      $cwdVal = $null; $titleVal = ''; $sid = $_.BaseName
+      foreach ($l in (Get-Content -LiteralPath $_.FullName -TotalCount 40 -Encoding UTF8)) {{
+        if (-not $l.TrimStart().StartsWith('{{')) {{ continue }}
+        try {{ $o = ConvertFrom-Json $l }} catch {{ continue }}
+        if ($o.type -eq 'session') {{
+          if ($o.cwd) {{ $cwdVal = [string]$o.cwd }}
+          if ($o.id) {{ $sid = [string]$o.id }}
+        }} elseif (($o.type -eq 'title' -or $o.type -eq 'title_change') -and $o.title) {{
+          $titleVal = ([string]$o.title).Trim()
+        }} elseif ($o.type -eq 'session_info' -and ($o.name -or $o.title)) {{
+          $titleVal = ([string](if ($o.name) {{ $o.name }} else {{ $o.title }})).Trim()
+        }} elseif (-not $titleVal -and $o.type -eq 'message' -and $o.message.role -eq 'user') {{
+          if ($o.message.content -is [string]) {{
+            $titleVal = ($o.message.content -split "`n" | Where-Object {{ $_.Trim() }} | Select-Object -First 1).Trim()
+          }} elseif ($o.message.content) {{
+            foreach ($b in $o.message.content) {{
+              if ($b.type -eq 'text' -and $b.text) {{
+                $titleVal = (([string]$b.text) -split "`n" | Where-Object {{ $_.Trim() }} | Select-Object -First 1).Trim()
+                break
+              }}
+            }}
+          }}
+        }}
+      }}
+      if ($titleVal.Length -gt 64) {{ $titleVal = $titleVal.Substring(0,64) }}
+      $cr = CwdRank $cwdVal
+      $items.Add([pscustomobject]@{{
+        id = $sid; agent = $spec.agent; path = $_.FullName;
+        title = if ($titleVal) {{ $titleVal }} else {{ $spec.def }};
+        cwd = $cwdVal; modified_ms = [int64](($_.LastWriteTimeUtc - $epoch).TotalMilliseconds);
+        file_bytes = [int64]$_.Length; cwd_match = ($cr -gt 0); _cwd_rank = $cr
+      }})
+    }}
+  }}
+}}
+
+# 5. OpenCode SQLite (Windows: %LOCALAPPDATA%\opencode\opencode.db or ~/.local/share/opencode/opencode.db)
+if (-not $hint -or $hint -eq 'opencode') {{
+  $ocDbs = @()
+  if ($env:LOCALAPPDATA) {{ $ocDbs += (Join-Path $env:LOCALAPPDATA 'opencode\opencode.db') }}
+  if ($env:APPDATA) {{ $ocDbs += (Join-Path $env:APPDATA 'opencode\opencode.db') }}
+  $ocDbs += (Join-Path $homeDir '.local\share\opencode\opencode.db')
+  $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+  if (-not $pyCmd) {{ $pyCmd = Get-Command py -ErrorAction SilentlyContinue }}
+  foreach ($db in ($ocDbs | Select-Object -Unique)) {{
+    if (-not (Test-Path $db)) {{ continue }}
+    if ($pyCmd) {{
+      $pyScript = "import json,sqlite3,sys; con=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=2.0); cur=con.cursor(); ts={{r[0] for r in cur.execute(""SELECT name FROM sqlite_master WHERE type='table'"").fetchall()}}; q=""SELECT id,title,directory,time_updated,COALESCE(tokens_input,0)+COALESCE(tokens_output,0) FROM {{}} WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 30""; rows=cur.execute(q.format('session_v2')).fetchall() if 'session_v2' in ts else []; rows=rows or (cur.execute(q.format('session')).fetchall() if 'session' in ts else []); print(json.dumps([{{'id':r[0],'title':r[1] or '','directory':r[2] or '','time_updated':r[3] or 0,'toks':r[4] or 1}} for r in rows]))"
+      $rawOc = & $pyCmd.Source -c $pyScript $db 2>$null
+      if ($rawOc) {{
+        try {{
+          foreach ($r in @(ConvertFrom-Json $rawOc)) {{
+            $cr = CwdRank ([string]$r.directory)
+            $tval = if ($r.title) {{ ([string]$r.title).Trim() }} else {{ 'OpenCode' }}
+            if ($tval.Length -gt 64) {{ $tval = $tval.Substring(0,64) }}
+            $items.Add([pscustomobject]@{{
+              id = [string]$r.id; agent = 'opencode'; path = ('opencode://' + $db + '#' + [string]$r.id);
+              title = $tval; cwd = [string]$r.directory; modified_ms = [int64]$r.time_updated;
+              file_bytes = [int64]([Math]::Max([int64]$r.toks, 1)); cwd_match = ($cr -gt 0); _cwd_rank = $cr
+            }})
+          }}
+        }} catch {{}}
+      }}
+    }}
+  }}
+}}
+
 $scored = foreach ($it in $items) {{
   $s = 0
   if ($hint -and $it.agent -eq $hint) {{ $s += 400 }}
@@ -1920,7 +2519,7 @@ $scored = foreach ($it in $items) {{
     $tl = $it.title.ToLowerInvariant()
     if ($tl.Length -ge 4 -and ($paneTitle.Contains($tl) -or $tl.Contains($paneTitle))) {{ $s += 180 }}
   }}
-  if ($fps.Count -gt 0) {{
+  if ($fps.Count -gt 0 -and -not ([string]$it.path).StartsWith('opencode://')) {{
     $tail = (Get-Content -LiteralPath $it.path -Tail 80 -Encoding UTF8) -join "`n"
     if ($tail) {{
       $tl2 = $tail.ToLowerInvariant()
@@ -2108,6 +2707,9 @@ async fn discover_rex_ws_sessions(
     let want_claude = matches!(agent_hint, AgentKind::Claude | AgentKind::Unknown);
     let want_codex = matches!(agent_hint, AgentKind::Codex | AgentKind::Unknown);
     let want_agy = matches!(agent_hint, AgentKind::Agy | AgentKind::Unknown);
+    let want_omp = matches!(agent_hint, AgentKind::Omp | AgentKind::Unknown);
+    let want_pi = matches!(agent_hint, AgentKind::Pi | AgentKind::Unknown);
+    let want_opencode = matches!(agent_hint, AgentKind::OpenCode | AgentKind::Unknown);
 
     // 1. Claude Code: ~/.claude/projects/*/*.jsonl
     if want_claude {
@@ -2755,6 +3357,377 @@ async fn discover_rex_ws_sessions(
         }
     }
 
+    // 4. Oh My Pi (`omp`) & Pi (`pi-coding-agent`) over Rex WebSocket
+    let pi_ws_specs: &[(bool, AgentKind, &str, &str)] = &[
+        (want_omp, AgentKind::Omp, "Oh My Pi", "~/.omp/agent/sessions"),
+        (want_pi, AgentKind::Pi, "Pi", "~/.pi/agent/sessions"),
+    ];
+    for &(wanted, agent_kind, default_title, root_rel) in pi_ws_specs {
+        if !wanted {
+            continue;
+        }
+        let Ok(root_res) = fs
+            .list_dir(host_id, base_url, session_id, block_id, root_rel, false, None)
+            .await
+        else {
+            continue;
+        };
+        if root_res.status != "ok" {
+            continue;
+        }
+        if remote_home.is_none() {
+            let suffix_posix = root_rel.trim_start_matches('~');
+            let suffix_win = suffix_posix.replace('/', "\\");
+            if let Some(h) = root_res
+                .path
+                .strip_suffix(suffix_posix)
+                .or_else(|| root_res.path.strip_suffix(&suffix_win))
+            {
+                if !h.is_empty() {
+                    remote_home = Some(h.to_string());
+                    target_cwd_owned =
+                        expand_tilde_with_home(&target_cwd_owned, remote_home.as_deref());
+                }
+            }
+        }
+        let target_cwd = target_cwd_owned.as_str();
+        let target_slug = if target_cwd.is_empty() {
+            String::new()
+        } else {
+            encode_claude_project_slug(target_cwd)
+                .trim_matches('-')
+                .to_ascii_lowercase()
+        };
+        let target_leaf = target_cwd
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut proj_dirs: Vec<String> = root_res
+            .entries
+            .into_iter()
+            .filter(|e| !e.file && !e.name.starts_with('.'))
+            .map(|e| e.name)
+            .collect();
+        proj_dirs.sort_by_key(|name| {
+            let nl = name.trim_matches('-').to_ascii_lowercase();
+            if !target_slug.is_empty() && (nl == target_slug || target_slug.ends_with(&nl)) {
+                0
+            } else if !target_leaf.is_empty() && nl.ends_with(&target_leaf) {
+                1
+            } else {
+                2
+            }
+        });
+        let base_root = if root_res.path.is_empty() {
+            root_rel.to_string()
+        } else {
+            root_res.path
+        };
+        for dname in proj_dirs.into_iter().take(6) {
+            let pdir = join_rex_path(&base_root, &dname);
+            let Ok(files_res) = fs
+                .list_dir(host_id, base_url, session_id, block_id, &pdir, true, None)
+                .await
+            else {
+                continue;
+            };
+            if files_res.status != "ok" {
+                continue;
+            }
+            let dir_abs = if files_res.path.is_empty() {
+                pdir
+            } else {
+                files_res.path
+            };
+            let mut jsonl_files: Vec<_> = files_res
+                .entries
+                .into_iter()
+                .filter(|e| e.file && !e.name.starts_with('.') && e.name.ends_with(".jsonl"))
+                .collect();
+            // Filenames begin with ISO timestamp `YYYY-MM-DDTHH-MM-SS...`, so reverse name sort is newest-first
+            jsonl_files.sort_by(|a, b| b.name.cmp(&a.name));
+            for ent in jsonl_files.into_iter().take(8) {
+                let fpath = join_rex_path(&dir_abs, &ent.name);
+                let Ok((size, truncated, tail_bytes)) = fs
+                    .download_file(
+                        host_id,
+                        base_url,
+                        session_id,
+                        block_id,
+                        &fpath,
+                        96 * 1024,
+                        true,
+                        None,
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                if size == 0 {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&tail_bytes);
+                let mut cand_cwd: Option<String> = None;
+                let mut title = String::new();
+                let mut sid = ent.name.trim_end_matches(".jsonl").to_string();
+                let mut mod_ms = 0u64;
+                let mut decoded_parts = Vec::new();
+                for line in text.lines() {
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                        continue;
+                    };
+                    if let Some(ts) = v
+                        .get("timestamp")
+                        .and_then(|x| x.as_str())
+                        .and_then(parse_iso_timestamp_ms)
+                    {
+                        mod_ms = mod_ms.max(ts);
+                    }
+                    match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                        "session" => {
+                            if cand_cwd.is_none() {
+                                if let Some(c) = v.get("cwd").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                    cand_cwd = Some(c.to_string());
+                                }
+                            }
+                            if let Some(id) = v.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                sid = id.to_string();
+                            }
+                        }
+                        "title" | "title_change" => {
+                            if let Some(t) = v.get("title").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                                title = first_line_clean(t, 64);
+                            }
+                        }
+                        "session_info" => {
+                            if let Some(t) = v
+                                .get("name")
+                                .or_else(|| v.get("title"))
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                title = first_line_clean(t, 64);
+                            }
+                        }
+                        "message" if title.is_empty() => {
+                            if v.pointer("/message/role").and_then(|x| x.as_str()) == Some("user") {
+                                if let Some(s) = v.pointer("/message/content").and_then(|x| x.as_str()) {
+                                    title = first_line_clean(s, 64);
+                                } else if let Some(arr) = v.pointer("/message/content").and_then(|x| x.as_array()) {
+                                    for b in arr {
+                                        if b.get("type").and_then(|x| x.as_str()) == Some("text") {
+                                            if let Some(s) = b.get("text").and_then(|x| x.as_str()) {
+                                                let clean = first_line_clean(s, 64);
+                                                if !clean.is_empty() {
+                                                    title = clean;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !fps_low.is_empty() {
+                        collect_json_strings(&v, &mut decoded_parts, 0);
+                    }
+                }
+                if truncated && (cand_cwd.is_none() || title.is_empty()) {
+                    if let Ok((_, _, head_bytes)) = fs
+                        .download_file(
+                            host_id,
+                            base_url,
+                            session_id,
+                            block_id,
+                            &fpath,
+                            16 * 1024,
+                            false,
+                            None,
+                        )
+                        .await
+                    {
+                        for line in String::from_utf8_lossy(&head_bytes).lines() {
+                            let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                                continue;
+                            };
+                            match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                                "session" => {
+                                    if cand_cwd.is_none() {
+                                        if let Some(c) = v.get("cwd").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                            cand_cwd = Some(c.to_string());
+                                        }
+                                    }
+                                    if let Some(id) = v.get("id").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                        sid = id.to_string();
+                                    }
+                                }
+                                "title" | "title_change" => {
+                                    if let Some(t) = v.get("title").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+                                        title = first_line_clean(t, 64);
+                                    }
+                                }
+                                "session_info" => {
+                                    if let Some(t) = v
+                                        .get("name")
+                                        .or_else(|| v.get("title"))
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                    {
+                                        title = first_line_clean(t, 64);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if cand_cwd.is_some() && !title.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+                found.push(Scored {
+                    cand: AgentSessionCandidate {
+                        id: sid,
+                        agent: agent_kind,
+                        path: fpath,
+                        title: if title.is_empty() {
+                            default_title.into()
+                        } else {
+                            title
+                        },
+                        cwd: cand_cwd,
+                        modified_ms: mod_ms,
+                        file_bytes: size,
+                        cwd_match: cwd_rank > 0,
+                    },
+                    cwd_rank,
+                    score: 0,
+                    tail_lower: decoded_parts.join("\n").to_ascii_lowercase(),
+                });
+            }
+        }
+    }
+
+    // 5. OpenCode (`~/.local/share/opencode/opencode.db` or `~/AppData/Local/opencode/opencode.db`)
+    //    Synced cleanly via Rex WS `list_dir` + `download_file` (base DB cached + WAL refreshed).
+    if want_opencode {
+        for oc_dir_rel in ["~/.local/share/opencode", "~/AppData/Local/opencode"] {
+            let Ok(dir_res) = fs
+                .list_dir(host_id, base_url, session_id, block_id, oc_dir_rel, true, None)
+                .await
+            else {
+                continue;
+            };
+            if dir_res.status != "ok" {
+                continue;
+            }
+            if !dir_res.entries.iter().any(|e| e.file && e.name == "opencode.db") {
+                continue;
+            }
+            if remote_home.is_none() {
+                if let Some(h) = dir_res
+                    .path
+                    .strip_suffix("/.local/share/opencode")
+                    .or_else(|| dir_res.path.strip_suffix("\\AppData\\Local\\opencode"))
+                    .or_else(|| dir_res.path.strip_suffix("/AppData/Local/opencode"))
+                {
+                    if !h.is_empty() {
+                        remote_home = Some(h.to_string());
+                        target_cwd_owned =
+                            expand_tilde_with_home(&target_cwd_owned, remote_home.as_deref());
+                    }
+                }
+            }
+            let dir_abs = if dir_res.path.is_empty() {
+                oc_dir_rel.to_string()
+            } else {
+                dir_res.path.clone()
+            };
+            let remote_db_path = join_rex_path(&dir_abs, "opencode.db");
+            let local_db = match sync_rex_ws_opencode_db(
+                fs,
+                host_id,
+                base_url,
+                session_id,
+                block_id,
+                &dir_abs,
+                &remote_db_path,
+                Some(&dir_res.entries),
+                false,
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    log::debug!("OpenCode Rex WS sync failed for {remote_db_path}: {err:#}");
+                    continue;
+                }
+            };
+
+            let target_cwd_for_task = target_cwd_owned.clone();
+            let remote_db_for_task = remote_db_path.clone();
+            let fps_present = !fps_low.is_empty();
+            let mut oc_rows = {
+                let db_clone = local_db.clone();
+                tokio::task::spawn_blocking(move || {
+                    discover_opencode_sessions_in_db(
+                        &db_clone,
+                        &remote_db_for_task,
+                        &target_cwd_for_task,
+                        true,
+                        fps_present,
+                    )
+                })
+                .await
+                .unwrap_or_default()
+            };
+
+            // If cached base DB raced a remote WAL checkpoint, force-refresh full DB once.
+            if oc_rows.is_empty() {
+                if let Ok(fresh_db) = sync_rex_ws_opencode_db(
+                    fs,
+                    host_id,
+                    base_url,
+                    session_id,
+                    block_id,
+                    &dir_abs,
+                    &remote_db_path,
+                    Some(&dir_res.entries),
+                    true,
+                )
+                .await
+                {
+                    let target_cwd_for_task = target_cwd_owned.clone();
+                    let remote_db_for_task = remote_db_path.clone();
+                    oc_rows = tokio::task::spawn_blocking(move || {
+                        discover_opencode_sessions_in_db(
+                            &fresh_db,
+                            &remote_db_for_task,
+                            &target_cwd_for_task,
+                            true,
+                            fps_present,
+                        )
+                    })
+                    .await
+                    .unwrap_or_default();
+                }
+            }
+
+            for (cand, cwd_rank, tail_lower) in oc_rows {
+                found.push(Scored {
+                    cand,
+                    cwd_rank,
+                    score: 0,
+                    tail_lower,
+                });
+            }
+            break;
+        }
+    }
+
     let target_cwd = target_cwd_owned.as_str();
     for item in &mut found {
         let mut score = 0i64;
@@ -3129,6 +4102,1079 @@ async fn list_remote_windows_workspace_files(
     Ok(files)
 }
 
+// ============================================================================
+// OpenCode SQLite Discovery & Session Fetch (v2 `session_v2` + legacy v1)
+// ============================================================================
+
+async fn fetch_opencode_session_jsonl(
+    backend: &Arc<Backend>,
+    host_id: &str,
+    db_path: &str,
+    session_id: &str,
+) -> Result<String> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if backend.is_local_host(host_id) {
+        let db = db_path.to_string();
+        let sid = session_id.to_string();
+        return tokio::task::spawn_blocking(move || read_local_opencode_session_jsonl(&db, &sid))
+            .await
+            .map_err(|e| anyhow!("Local OpenCode SQLite read task failed: {e}"))?;
+    }
+
+    // Direct WebSocket / Tailscale Rex host (ws://, wss://, http://, https://) -> zero SSH!
+    if let Some((base_url, sid, bid, true)) = backend.rex_fs_anchor(host_id) {
+        return fetch_rex_ws_opencode_session(
+            &backend.rex_fs,
+            host_id,
+            &base_url,
+            &sid,
+            &bid,
+            db_path,
+            session_id,
+        )
+        .await;
+    }
+
+    if backend.host_remote_os(host_id) == crate::shells::RemoteOs::Windows
+        || looks_like_windows_path(db_path)
+    {
+        match fetch_remote_windows_opencode_session(backend, host_id, db_path, session_id).await {
+            Ok(v) => return Ok(v),
+            Err(err) => {
+                if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
+                    return fetch_rex_ws_opencode_session(
+                        &backend.rex_fs,
+                        host_id,
+                        &base_url,
+                        &sid,
+                        &bid,
+                        db_path,
+                        session_id,
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let shell_res = backend
+        .exec_host_shell(
+            host_id,
+            FETCH_OPENCODE_SESSION_SH,
+            &[db_path, session_id],
+            14,
+            MAX_CHUNK_BYTES * 2,
+        )
+        .await;
+    let (code, stdout) = match shell_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
+                return fetch_rex_ws_opencode_session(
+                    &backend.rex_fs,
+                    host_id,
+                    &base_url,
+                    &sid,
+                    &bid,
+                    db_path,
+                    session_id,
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
+    if code != 0 && stdout.is_empty() {
+        return Err(anyhow!(
+            "Failed to read OpenCode session {session_id} from {db_path} (exit {code})"
+        ));
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+const MAX_OPENCODE_REX_DB_BYTES: usize = 128 * 1024 * 1024;
+const MAX_OPENCODE_REX_WAL_BYTES: usize = 32 * 1024 * 1024;
+
+struct RexOpencodeMirrorState {
+    last_db_size: u64,
+    last_wal_size: u64,
+    last_synced: Instant,
+}
+
+fn rex_opencode_mirror_locks() -> &'static tokio::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<RexOpencodeMirrorState>>>> {
+    static LOCKS: OnceLock<
+        tokio::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<RexOpencodeMirrorState>>>>,
+    > = OnceLock::new();
+    LOCKS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+fn remote_parent_dir(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if let Some(pos) = trimmed.rfind(['/', '\\']) {
+        if pos == 0 {
+            "/".to_string()
+        } else {
+            trimmed[..pos].to_string()
+        }
+    } else {
+        "~/.local/share/opencode".to_string()
+    }
+}
+
+fn opencode_mirror_dir(host_id: &str, remote_db_path: &str) -> std::path::PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    host_id.hash(&mut h);
+    remote_db_path.hash(&mut h);
+    opencode_rex_cache_root().join(format!("{:016x}", h.finish()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_rex_ws_opencode_db(
+    fs: &crate::rex::fs::RexFsPool,
+    host_id: &str,
+    base_url: &str,
+    session_id: &str,
+    block_id: &str,
+    remote_dir: &str,
+    remote_db_path: &str,
+    known_entries: Option<&[crate::rex::fs::RexFsEntry]>,
+    force_full_db: bool,
+) -> Result<std::path::PathBuf> {
+    use crate::rex::fs::join_rex_path;
+
+    let key = (host_id.to_string(), remote_db_path.to_string());
+    let entry_lock = {
+        let mut map = rex_opencode_mirror_locks().lock().await;
+        map.entry(key)
+            .or_insert_with(|| {
+                Arc::new(tokio::sync::Mutex::new(RexOpencodeMirrorState {
+                    last_db_size: 0,
+                    last_wal_size: 0,
+                    last_synced: Instant::now()
+                        .checked_sub(Duration::from_secs(60))
+                        .unwrap_or_else(Instant::now),
+                }))
+            })
+            .clone()
+    };
+    let mut state = entry_lock.lock().await;
+
+    let owned_entries;
+    let entries: &[crate::rex::fs::RexFsEntry] = if let Some(e) = known_entries {
+        e
+    } else {
+        let dir_res = fs
+            .list_dir(host_id, base_url, session_id, block_id, remote_dir, true, None)
+            .await
+            .with_context(|| format!("list remote OpenCode dir {remote_dir}"))?;
+        if dir_res.status != "ok" {
+            return Err(anyhow!(
+                "remote OpenCode dir {remote_dir} unavailable (status={})",
+                dir_res.status
+            ));
+        }
+        owned_entries = dir_res.entries;
+        &owned_entries
+    };
+
+    let db_entry = entries
+        .iter()
+        .find(|e| e.file && e.name == "opencode.db")
+        .ok_or_else(|| anyhow!("opencode.db not found in {remote_dir}"))?;
+    let db_size_opt = db_entry.size;
+    if let Some(sz) = db_size_opt {
+        if sz > MAX_OPENCODE_REX_DB_BYTES as u64 {
+            return Err(anyhow!(
+                "remote opencode.db is too large ({} MB > {} MB)",
+                sz / (1024 * 1024),
+                MAX_OPENCODE_REX_DB_BYTES / (1024 * 1024)
+            ));
+        }
+    }
+    let wal_entry = entries.iter().find(|e| e.file && e.name == "opencode.db-wal");
+    let wal_size_opt = wal_entry.and_then(|e| e.size);
+
+    let mirror_dir = opencode_mirror_dir(host_id, remote_db_path);
+    std::fs::create_dir_all(&mirror_dir)
+        .with_context(|| format!("create OpenCode mirror dir {}", mirror_dir.display()))?;
+    let local_db = mirror_dir.join("opencode.db");
+    let local_wal = mirror_dir.join("opencode.db-wal");
+    let local_shm = mirror_dir.join("opencode.db-shm");
+
+    let local_db_len = std::fs::metadata(&local_db).map(|m| m.len()).unwrap_or(0);
+    let wal_known_shrank = wal_size_opt.is_some_and(|w| state.last_wal_size > 0 && w < state.last_wal_size);
+    let need_db_check = force_full_db
+        || local_db_len == 0
+        || state.last_db_size == 0
+        || local_db_len != state.last_db_size
+        || db_size_opt.is_some_and(|s| s > 0 && s != state.last_db_size)
+        || wal_known_shrank
+        || state.last_synced.elapsed() >= Duration::from_secs(30);
+
+    let mut base_db_updated = false;
+    if need_db_check {
+        let skip_eq = if !force_full_db
+            && !wal_known_shrank
+            && local_db_len > 0
+            && local_db_len == state.last_db_size
+        {
+            Some(state.last_db_size)
+        } else {
+            None
+        };
+        let (actual_size, truncated, bytes) = fs
+            .download_file(
+                host_id,
+                base_url,
+                session_id,
+                block_id,
+                remote_db_path,
+                MAX_OPENCODE_REX_DB_BYTES,
+                false,
+                skip_eq,
+            )
+            .await
+            .with_context(|| format!("download remote {remote_db_path}"))?;
+        if !bytes.is_empty() {
+            if truncated {
+                return Err(anyhow!(
+                    "incomplete remote opencode.db download ({} bytes, truncated={truncated})",
+                    bytes.len()
+                ));
+            }
+            let tmp = mirror_dir.join("opencode.db.tmp");
+            std::fs::write(&tmp, &bytes)?;
+            std::fs::rename(&tmp, &local_db)?;
+            let _ = std::fs::remove_file(&local_shm);
+            state.last_db_size = actual_size.max(bytes.len() as u64);
+            base_db_updated = true;
+        } else if skip_eq.is_some() && actual_size == local_db_len {
+            state.last_db_size = actual_size;
+        } else {
+            return Err(anyhow!(
+                "empty remote opencode.db download (reported={actual_size})"
+            ));
+        }
+    }
+
+    let wal_present = wal_entry.is_some() && wal_size_opt != Some(0);
+    let wal_within_limit = wal_size_opt.is_none_or(|s| s <= MAX_OPENCODE_REX_WAL_BYTES as u64);
+    let need_wal = wal_present
+        && wal_within_limit
+        && (base_db_updated
+            || force_full_db
+            || !local_wal.is_file()
+            || wal_size_opt.is_some_and(|s| s != state.last_wal_size)
+            || state.last_synced.elapsed() >= Duration::from_secs(2));
+
+    if need_wal {
+        let remote_wal_path = join_rex_path(remote_dir, "opencode.db-wal");
+        match fs
+            .download_file(
+                host_id,
+                base_url,
+                session_id,
+                block_id,
+                &remote_wal_path,
+                MAX_OPENCODE_REX_WAL_BYTES,
+                false,
+                None,
+            )
+            .await
+        {
+            Ok((actual_wal_size, truncated, wal_bytes)) if !truncated => {
+                let wal_len = actual_wal_size.max(wal_bytes.len() as u64);
+                let wal_shrank = state.last_wal_size > 0 && wal_len < state.last_wal_size;
+                if wal_len == 0 {
+                    let _ = std::fs::remove_file(&local_wal);
+                    let _ = std::fs::remove_file(&local_shm);
+                } else {
+                    let tmp = mirror_dir.join("opencode.db-wal.tmp");
+                    std::fs::write(&tmp, &wal_bytes)?;
+                    std::fs::rename(&tmp, &local_wal)?;
+                    let _ = std::fs::remove_file(&local_shm);
+                }
+                state.last_wal_size = wal_len;
+                // If the remote WAL was truncated/checkpointed while we kept an older base DB,
+                // refresh the base DB now so the mirror stays consistent with the new WAL salt.
+                if wal_shrank && !base_db_updated {
+                    if let Ok((actual_db_size, db_trunc, db_bytes)) = fs
+                        .download_file(
+                            host_id,
+                            base_url,
+                            session_id,
+                            block_id,
+                            remote_db_path,
+                            MAX_OPENCODE_REX_DB_BYTES,
+                            false,
+                            None,
+                        )
+                        .await
+                    {
+                        if !db_trunc && !db_bytes.is_empty() {
+                            let tmp = mirror_dir.join("opencode.db.tmp");
+                            if std::fs::write(&tmp, &db_bytes).is_ok()
+                                && std::fs::rename(&tmp, &local_db).is_ok()
+                            {
+                                let _ = std::fs::remove_file(&local_shm);
+                                state.last_db_size = actual_db_size.max(db_bytes.len() as u64);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(&local_wal);
+                let _ = std::fs::remove_file(&local_shm);
+                state.last_wal_size = 0;
+            }
+            Err(err) => {
+                log::debug!("OpenCode WAL download skipped ({remote_wal_path}): {err:#}");
+            }
+        }
+    } else if !wal_present {
+        let _ = std::fs::remove_file(&local_wal);
+        let _ = std::fs::remove_file(&local_shm);
+        state.last_wal_size = 0;
+    }
+
+    state.last_synced = Instant::now();
+    Ok(local_db)
+}
+
+async fn fetch_rex_ws_opencode_session(
+    fs: &crate::rex::fs::RexFsPool,
+    host_id: &str,
+    base_url: &str,
+    session_id: &str,
+    block_id: &str,
+    remote_db_path: &str,
+    oc_session_id: &str,
+) -> Result<String> {
+    let remote_dir = remote_parent_dir(remote_db_path);
+    let local_db = sync_rex_ws_opencode_db(
+        fs,
+        host_id,
+        base_url,
+        session_id,
+        block_id,
+        &remote_dir,
+        remote_db_path,
+        None,
+        false,
+    )
+    .await?;
+
+    let db_str = local_db.to_string_lossy().into_owned();
+    let sid_owned = oc_session_id.to_string();
+    let first_try = tokio::task::spawn_blocking(move || {
+        read_opencode_session_jsonl_in_db(&db_str, &sid_owned, true)
+    })
+    .await
+    .map_err(|e| anyhow!("OpenCode Rex WS SQLite read task failed: {e}"))?;
+
+    if let Ok(ref jsonl) = first_try {
+        if !jsonl.trim().is_empty() {
+            return first_try;
+        }
+    }
+
+    // Retry once with a full DB re-sync in case remote SQLite checkpointed between polls.
+    let fresh_db = sync_rex_ws_opencode_db(
+        fs,
+        host_id,
+        base_url,
+        session_id,
+        block_id,
+        &remote_dir,
+        remote_db_path,
+        None,
+        true,
+    )
+    .await?;
+    let db_str = fresh_db.to_string_lossy().into_owned();
+    let sid_owned = oc_session_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        read_opencode_session_jsonl_in_db(&db_str, &sid_owned, true)
+    })
+    .await
+    .map_err(|e| anyhow!("OpenCode Rex WS SQLite retry read task failed: {e}"))?
+}
+
+const FETCH_OPENCODE_SESSION_SH: &str = r##"
+PY="$(command -v python3 || command -v python)"
+[ -n "$PY" ] || exit 127
+"$PY" - "$1" "$2" <<'PYEOF'
+import json, os, sqlite3, sys
+
+db_path = os.path.expanduser(sys.argv[1])
+sid = sys.argv[2]
+if not os.path.isfile(db_path):
+    sys.exit(0)
+
+con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+cur = con.cursor()
+tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+
+def parse_json_safe(raw):
+    if not raw:
+        return {}
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {}
+
+todos = []
+if "todo" in tables:
+    try:
+        for content, status, priority in cur.execute(
+            "SELECT content, status, priority FROM todo WHERE session_id=? ORDER BY position ASC",
+            (sid,),
+        ).fetchall():
+            todos.append({"content": content, "status": status, "priority": priority})
+    except Exception:
+        pass
+
+out_lines = []
+
+def emit_v2():
+    if "session_v2" not in tables:
+        return False
+    row = cur.execute(
+        "SELECT id, title, directory, agent, model, cost FROM session_v2 WHERE id=?",
+        (sid,),
+    ).fetchone()
+    if not row:
+        return False
+    s_id, title, directory, agent, model_raw, cost = row
+    out_lines.append(json.dumps({
+        "type": "opencode_session",
+        "id": s_id,
+        "title": title or "",
+        "directory": directory or "",
+        "agent": agent or "",
+        "model": parse_json_safe(model_raw) if (model_raw and str(model_raw).strip().startswith("{")) else (model_raw or ""),
+        "cost": float(cost or 0.0),
+        "todos": todos,
+    }, ensure_ascii=False))
+
+    parts_by_msg = {}
+    if "session_part" in tables:
+        for mid, pdata in cur.execute(
+            "SELECT message_id, data FROM session_part WHERE session_id=? ORDER BY message_id ASC, ordinal ASC",
+            (sid,),
+        ).fetchall():
+            parts_by_msg.setdefault(mid, []).append(parse_json_safe(pdata))
+
+    if "session_message" in tables:
+        msgs = cur.execute(
+            "SELECT id, type, time_created, data FROM session_message "
+            "WHERE session_id=? AND type IN ('user', 'assistant') "
+            "ORDER BY seq ASC",
+            (sid,),
+        ).fetchall()
+        if len(msgs) > 600:
+            msgs = msgs[-600:]
+        for mid, mtype, tcreated, mdata in msgs:
+            out_lines.append(json.dumps({
+                "type": "opencode_message",
+                "id": mid,
+                "role": mtype,
+                "time_created": int(tcreated or 0),
+                "data": parse_json_safe(mdata),
+                "parts": parts_by_msg.get(mid, []),
+            }, ensure_ascii=False))
+    return True
+
+def emit_v1():
+    if "session" not in tables:
+        return False
+    row = cur.execute(
+        "SELECT id, title, directory, agent, model, cost FROM session WHERE id=?",
+        (sid,),
+    ).fetchone()
+    if not row:
+        return False
+    s_id, title, directory, agent, model_raw, cost = row
+    out_lines.append(json.dumps({
+        "type": "opencode_session",
+        "id": s_id,
+        "title": title or "",
+        "directory": directory or "",
+        "agent": agent or "",
+        "model": parse_json_safe(model_raw) if (model_raw and str(model_raw).strip().startswith("{")) else (model_raw or ""),
+        "cost": float(cost or 0.0),
+        "todos": todos,
+    }, ensure_ascii=False))
+
+    parts_by_msg = {}
+    if "part" in tables:
+        for mid, pdata in cur.execute(
+            "SELECT message_id, data FROM part WHERE session_id=? ORDER BY time_created ASC, id ASC",
+            (sid,),
+        ).fetchall():
+            parts_by_msg.setdefault(mid, []).append(parse_json_safe(pdata))
+
+    if "message" in tables:
+        msgs = cur.execute(
+            "SELECT id, time_created, data FROM message WHERE session_id=? ORDER BY time_created ASC, id ASC",
+            (sid,),
+        ).fetchall()
+        if len(msgs) > 600:
+            msgs = msgs[-600:]
+        for mid, tcreated, mdata in msgs:
+            d = parse_json_safe(mdata)
+            role = d.get("role") or ""
+            if role in ("user", "assistant"):
+                out_lines.append(json.dumps({
+                    "type": "opencode_message",
+                    "id": mid,
+                    "role": role,
+                    "time_created": int(tcreated or 0),
+                    "data": d,
+                    "parts": parts_by_msg.get(mid, []),
+                }, ensure_ascii=False))
+    return True
+
+if not emit_v2():
+    emit_v1()
+con.close()
+sys.stdout.write("\n".join(out_lines))
+PYEOF
+"##;
+
+async fn fetch_remote_windows_opencode_session(
+    backend: &Arc<Backend>,
+    host_id: &str,
+    db_path: &str,
+    session_id: &str,
+) -> Result<String> {
+    let db_ps = ps_single_quote(db_path);
+    let sid_ps = ps_single_quote(session_id);
+    let script = format!(
+        r#"$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$db = {db_ps}
+$sid = {sid_ps}
+$pyCmd = Get-Command python -ErrorAction SilentlyContinue
+if (-not $pyCmd) {{ $pyCmd = Get-Command py -ErrorAction SilentlyContinue }}
+if ($pyCmd -and (Test-Path $db)) {{
+  $pyCode = @'
+import json, sqlite3, sys
+db, sid = sys.argv[1], sys.argv[2]
+con = sqlite3.connect('file:' + db + '?mode=ro', uri=True, timeout=2.0)
+cur = con.cursor()
+ts = {{r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}}
+def pj(x):
+    if not x: return {{}}
+    try: return json.loads(x)
+    except Exception: return {{}}
+todos = []
+if 'todo' in ts:
+    try:
+        todos = [{{'content':c,'status':s,'priority':p}} for c,s,p in cur.execute("SELECT content,status,priority FROM todo WHERE session_id=? ORDER BY position ASC",(sid,)).fetchall()]
+    except Exception: pass
+out = []
+row = cur.execute("SELECT id,title,directory,agent,model,cost FROM session_v2 WHERE id=?",(sid,)).fetchone() if 'session_v2' in ts else None
+if row:
+    s_id,title,directory,agent,mraw,cost = row
+    out.append(json.dumps({{'type':'opencode_session','id':s_id,'title':title or '','directory':directory or '','agent':agent or '','model':pj(mraw) if (mraw and str(mraw).strip().startswith('{{')) else (mraw or ''),'cost':float(cost or 0.0),'todos':todos}}, ensure_ascii=False))
+    pm = {{}}
+    if 'session_part' in ts:
+        for mid, pd in cur.execute("SELECT message_id, data FROM session_part WHERE session_id=? ORDER BY message_id ASC, ordinal ASC",(sid,)).fetchall():
+            pm.setdefault(mid, []).append(pj(pd))
+    if 'session_message' in ts:
+        msgs = cur.execute("SELECT id,type,time_created,data FROM session_message WHERE session_id=? AND type IN ('user','assistant') ORDER BY seq ASC",(sid,)).fetchall()[-600:]
+        for mid, mt, tc, md in msgs:
+            out.append(json.dumps({{'type':'opencode_message','id':mid,'role':mt,'time_created':int(tc or 0),'data':pj(md),'parts':pm.get(mid,[])}}, ensure_ascii=False))
+elif 'session' in ts:
+    row = cur.execute("SELECT id,title,directory,agent,model,cost FROM session WHERE id=?",(sid,)).fetchone()
+    if row:
+        s_id,title,directory,agent,mraw,cost = row
+        out.append(json.dumps({{'type':'opencode_session','id':s_id,'title':title or '','directory':directory or '','agent':agent or '','model':pj(mraw) if (mraw and str(mraw).strip().startswith('{{')) else (mraw or ''),'cost':float(cost or 0.0),'todos':todos}}, ensure_ascii=False))
+        pm = {{}}
+        if 'part' in ts:
+            for mid, pd in cur.execute("SELECT message_id, data FROM part WHERE session_id=? ORDER BY time_created ASC, id ASC",(sid,)).fetchall():
+                pm.setdefault(mid, []).append(pj(pd))
+        if 'message' in ts:
+            msgs = cur.execute("SELECT id,time_created,data FROM message WHERE session_id=? ORDER BY time_created ASC, id ASC",(sid,)).fetchall()[-600:]
+            for mid, tc, md in msgs:
+                d = pj(md)
+                if d.get('role') in ('user','assistant'):
+                    out.append(json.dumps({{'type':'opencode_message','id':mid,'role':d.get('role'),'time_created':int(tc or 0),'data':d,'parts':pm.get(mid,[])}}, ensure_ascii=False))
+con.close()
+sys.stdout.write("\n".join(out))
+'@
+  & $pyCmd.Source -c $pyCode $db $sid
+}} else {{
+  opencode session export $sid 2>$null
+}}
+"#
+    );
+    let (code, stdout) = backend
+        .exec_host_powershell(host_id, &script, 14, MAX_CHUNK_BYTES * 2)
+        .await?;
+    if code != 0 && stdout.is_empty() {
+        return Err(anyhow!(
+            "Remote Windows OpenCode session fetch failed (exit {code})"
+        ));
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn local_opencode_db_paths(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        let t = xdg.trim();
+        if !t.is_empty() {
+            out.push(std::path::PathBuf::from(t).join("opencode").join("opencode.db"));
+        }
+    }
+    out.push(
+        home.join(".local")
+            .join("share")
+            .join("opencode")
+            .join("opencode.db"),
+    );
+    #[cfg(windows)]
+    {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let t = local_app.trim();
+            if !t.is_empty() {
+                out.push(std::path::PathBuf::from(t).join("opencode").join("opencode.db"));
+            }
+        }
+        if let Ok(app_data) = std::env::var("APPDATA") {
+            let t = app_data.trim();
+            if !t.is_empty() {
+                out.push(std::path::PathBuf::from(t).join("opencode").join("opencode.db"));
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    out.into_iter()
+        .filter(|p| p.is_file() && seen.insert(p.clone()))
+        .collect()
+}
+
+fn sqlite_table_exists(conn: &rusqlite::Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+        [table],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn open_opencode_sqlite_conn(
+    db_path: &std::path::Path,
+    read_write_for_wal: bool,
+) -> Result<rusqlite::Connection> {
+    use rusqlite::{config::DbConfig, Connection, OpenFlags};
+
+    let flags = if read_write_for_wal {
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
+    };
+    let conn = Connection::open_with_flags(db_path, flags)
+        .with_context(|| format!("Failed to open OpenCode DB at {}", db_path.display()))?;
+    let _ = conn.busy_timeout(Duration::from_millis(1500));
+    if read_write_for_wal {
+        // Keep the cached base DB byte-for-byte identical to the remote host so future WAL-only
+        // syncs never hit a WAL salt mismatch after our connection closes.
+        let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+        let _ = conn.pragma_update(None, "query_only", true);
+        let _ = conn.pragma_update(None, "wal_autocheckpoint", 0);
+    }
+    Ok(conn)
+}
+
+fn discover_opencode_sessions_in_db(
+    local_db_path: &std::path::Path,
+    virtual_db_key: &str,
+    target_cwd: &str,
+    read_write_for_wal: bool,
+    include_tail_text: bool,
+) -> Vec<(AgentSessionCandidate, i32, String)> {
+    let Ok(conn) = open_opencode_sqlite_conn(local_db_path, read_write_for_wal) else {
+        return Vec::new();
+    };
+
+    let table = if sqlite_table_exists(&conn, "session_v2") {
+        let cnt: i64 = conn
+            .query_row("SELECT count(*) FROM session_v2", [], |r| r.get(0))
+            .unwrap_or(0);
+        if cnt > 0 {
+            Some("session_v2")
+        } else if sqlite_table_exists(&conn, "session") {
+            Some("session")
+        } else {
+            None
+        }
+    } else if sqlite_table_exists(&conn, "session") {
+        Some("session")
+    } else {
+        None
+    };
+    let Some(tbl) = table else {
+        return Vec::new();
+    };
+
+    let sql = format!(
+        "SELECT id, COALESCE(title, ''), COALESCE(directory, ''), \
+         COALESCE(time_updated, 0), COALESCE(tokens_input, 0) + COALESCE(tokens_output, 0) \
+         FROM {tbl} \
+         WHERE parent_id IS NULL AND time_archived IS NULL \
+         ORDER BY time_updated DESC LIMIT 30"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for row in rows.flatten() {
+        let (sid, raw_title, raw_dir, time_updated, toks) = row;
+        if sid.is_empty() || !seen_ids.insert(sid.clone()) {
+            continue;
+        }
+        let title = first_line_clean(&raw_title, 64);
+        let cand_cwd = if raw_dir.trim().is_empty() {
+            None
+        } else {
+            Some(raw_dir)
+        };
+        let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+        let tail_lower = if include_tail_text {
+            read_opencode_tail_text_on_conn(&conn, &sid)
+        } else {
+            String::new()
+        };
+        out.push((
+            AgentSessionCandidate {
+                id: sid.clone(),
+                agent: AgentKind::OpenCode,
+                path: format!("opencode://{virtual_db_key}#{sid}"),
+                title: if title.is_empty() {
+                    "OpenCode".into()
+                } else {
+                    title
+                },
+                cwd: cand_cwd,
+                modified_ms: time_updated.max(0) as u64,
+                file_bytes: toks.max(1) as u64,
+                cwd_match: cwd_rank > 0,
+            },
+            cwd_rank,
+            tail_lower,
+        ));
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn discover_local_opencode_sessions(
+    home: &std::path::Path,
+    target_cwd: &str,
+) -> Vec<(AgentSessionCandidate, i32)> {
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for db_path in local_opencode_db_paths(home) {
+        let db_str = db_path.to_string_lossy().into_owned();
+        for (cand, cwd_rank, _) in
+            discover_opencode_sessions_in_db(&db_path, &db_str, target_cwd, false, false)
+        {
+            if seen_ids.insert(cand.id.clone()) {
+                out.push((cand, cwd_rank));
+            }
+        }
+    }
+    out
+}
+
+fn read_opencode_tail_text_on_conn(conn: &rusqlite::Connection, session_id: &str) -> String {
+    let mut chunks = Vec::new();
+
+    if sqlite_table_exists(conn, "session_part") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT data FROM session_part WHERE session_id=?1 ORDER BY time_created DESC LIMIT 30",
+        ) {
+            if let Ok(rows) = stmt.query_map([session_id], |r| r.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        collect_json_strings(&v, &mut chunks, 0);
+                    }
+                }
+            }
+        }
+    }
+    if chunks.is_empty() && sqlite_table_exists(conn, "part") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT data FROM part WHERE session_id=?1 ORDER BY time_created DESC LIMIT 30",
+        ) {
+            if let Ok(rows) = stmt.query_map([session_id], |r| r.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        collect_json_strings(&v, &mut chunks, 0);
+                    }
+                }
+            }
+        }
+    }
+    chunks.join("\n").to_ascii_lowercase()
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn read_local_opencode_tail_text(db_path: &str, session_id: &str) -> String {
+    let Ok(conn) = open_opencode_sqlite_conn(std::path::Path::new(db_path), false) else {
+        return String::new();
+    };
+    read_opencode_tail_text_on_conn(&conn, session_id)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) fn read_local_opencode_session_jsonl(db_path: &str, session_id: &str) -> Result<String> {
+    read_opencode_session_jsonl_in_db(db_path, session_id, false)
+}
+
+pub(crate) fn read_opencode_session_jsonl_in_db(
+    db_path: &str,
+    session_id: &str,
+    read_write_for_wal: bool,
+) -> Result<String> {
+    let conn = open_opencode_sqlite_conn(std::path::Path::new(db_path), read_write_for_wal)?;
+
+    let parse_json_or_obj = |raw: &str| -> serde_json::Value {
+        serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}))
+    };
+
+    let mut todos: Vec<serde_json::Value> = Vec::new();
+    if sqlite_table_exists(&conn, "todo") {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT content, status, priority FROM todo WHERE session_id=?1 ORDER BY position ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([session_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (content, status, priority) in rows.flatten() {
+                    todos.push(serde_json::json!({
+                        "content": content,
+                        "status": status,
+                        "priority": priority,
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+
+    // Try v2 (`session_v2` / `session_message` / `session_part`) first
+    let v2_row: Option<(String, String, String, String, String, f64)> =
+        if sqlite_table_exists(&conn, "session_v2") {
+            conn.query_row(
+                "SELECT id, COALESCE(title, ''), COALESCE(directory, ''), \
+                 COALESCE(agent, ''), COALESCE(model, ''), COALESCE(cost, 0.0) \
+                 FROM session_v2 WHERE id=?1",
+                [session_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .ok()
+        } else {
+            None
+        };
+
+    if let Some((sid, title, directory, agent, model_raw, cost)) = v2_row {
+        let model_val = if model_raw.trim().starts_with('{') {
+            parse_json_or_obj(&model_raw)
+        } else {
+            serde_json::Value::String(model_raw)
+        };
+        lines.push(
+            serde_json::json!({
+                "type": "opencode_session",
+                "id": sid,
+                "title": title,
+                "directory": directory,
+                "agent": agent,
+                "model": model_val,
+                "cost": cost,
+                "todos": todos,
+            })
+            .to_string(),
+        );
+
+        let mut parts_by_msg: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        if sqlite_table_exists(&conn, "session_part") {
+            let mut stmt = conn.prepare(
+                "SELECT message_id, data FROM session_part \
+                 WHERE session_id=?1 ORDER BY message_id ASC, ordinal ASC",
+            )?;
+            let rows = stmt.query_map([session_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for (mid, pdata) in rows.flatten() {
+                parts_by_msg
+                    .entry(mid)
+                    .or_default()
+                    .push(parse_json_or_obj(&pdata));
+            }
+        }
+
+        if sqlite_table_exists(&conn, "session_message") {
+            let mut stmt = conn.prepare(
+                "SELECT id, type, COALESCE(time_created, 0), data FROM session_message \
+                 WHERE session_id=?1 AND type IN ('user', 'assistant') \
+                 ORDER BY seq ASC",
+            )?;
+            let all_msgs: Vec<(String, String, i64, String)> = stmt
+                .query_map([session_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .flatten()
+                .collect();
+            let start = all_msgs.len().saturating_sub(600);
+            for (mid, role, tcreated, mdata) in &all_msgs[start..] {
+                let parts = parts_by_msg.remove(mid).unwrap_or_default();
+                lines.push(
+                    serde_json::json!({
+                        "type": "opencode_message",
+                        "id": mid,
+                        "role": role,
+                        "time_created": (*tcreated).max(0) as u64,
+                        "data": parse_json_or_obj(mdata),
+                        "parts": parts,
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        return Ok(lines.join("\n"));
+    }
+
+    // Fallback: legacy v1 (`session` / `message` / `part`)
+    if sqlite_table_exists(&conn, "session") {
+        if let Ok((sid, title, directory, agent, model_raw, cost)) = conn.query_row(
+            "SELECT id, COALESCE(title, ''), COALESCE(directory, ''), \
+             COALESCE(agent, ''), COALESCE(model, ''), COALESCE(cost, 0.0) \
+             FROM session WHERE id=?1",
+            [session_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, f64>(5)?,
+                ))
+            },
+        ) {
+            let model_val = if model_raw.trim().starts_with('{') {
+                parse_json_or_obj(&model_raw)
+            } else {
+                serde_json::Value::String(model_raw)
+            };
+            lines.push(
+                serde_json::json!({
+                    "type": "opencode_session",
+                    "id": sid,
+                    "title": title,
+                    "directory": directory,
+                    "agent": agent,
+                    "model": model_val,
+                    "cost": cost,
+                    "todos": todos,
+                })
+                .to_string(),
+            );
+
+            let mut parts_by_msg: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+            if sqlite_table_exists(&conn, "part") {
+                let mut stmt = conn.prepare(
+                    "SELECT message_id, data FROM part \
+                     WHERE session_id=?1 ORDER BY time_created ASC, id ASC",
+                )?;
+                let rows = stmt.query_map([session_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for (mid, pdata) in rows.flatten() {
+                    parts_by_msg
+                        .entry(mid)
+                        .or_default()
+                        .push(parse_json_or_obj(&pdata));
+                }
+            }
+
+            if sqlite_table_exists(&conn, "message") {
+                let mut stmt = conn.prepare(
+                    "SELECT id, COALESCE(time_created, 0), data FROM message \
+                     WHERE session_id=?1 ORDER BY time_created ASC, id ASC",
+                )?;
+                let all_msgs: Vec<(String, i64, String)> = stmt
+                    .query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .flatten()
+                    .collect();
+                let start = all_msgs.len().saturating_sub(600);
+                for (mid, tcreated, mdata) in &all_msgs[start..] {
+                    let data = parse_json_or_obj(mdata);
+                    let role = data
+                        .get("role")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if matches!(role.as_str(), "user" | "assistant") {
+                        let parts = parts_by_msg.remove(mid).unwrap_or_default();
+                        lines.push(
+                            serde_json::json!({
+                                "type": "opencode_message",
+                                "id": mid,
+                                "role": role,
+                                "time_created": (*tcreated).max(0) as u64,
+                                "data": data,
+                                "parts": parts,
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(lines.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3425,5 +5471,412 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discovers_local_omp_and_pi_sessions_with_tty_boost_and_lock_skip() {
+        let base = std::env::temp_dir().join(format!(
+            "retty-omp-pi-disc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let omp_dir = base
+            .join(".omp")
+            .join("agent")
+            .join("sessions")
+            .join("-proj-app");
+        let omp_tty = base.join(".omp").join("agent").join("terminal-sessions");
+        let pi_dir = base
+            .join(".pi")
+            .join("agent")
+            .join("sessions")
+            .join("--Users-me-proj-app--");
+        std::fs::create_dir_all(&omp_dir).unwrap();
+        std::fs::create_dir_all(&omp_tty).unwrap();
+        std::fs::create_dir_all(&pi_dir).unwrap();
+
+        let ws = base.join("proj").join("app");
+        let ws_str = ws.to_string_lossy().to_string();
+
+        let omp_s1 = omp_dir.join("2026-12-08T07-04-41-100Z_omp-1.jsonl");
+        let omp_s2 = omp_dir.join("2026-12-08T08-00-00-000Z_omp-2.jsonl");
+        let omp_lock = omp_dir.join(".2026-12-08T07-04-41-100Z_omp-1.jsonl.lock.os");
+        std::fs::write(
+            &omp_s1,
+            format!(
+                "{{\"type\":\"title\",\"v\":1,\"title\":\"Active TTY session\"}}\n{{\"type\":\"session\",\"version\":3,\"id\":\"omp-1\",\"cwd\":{}}}\n",
+                serde_json::to_string(&ws_str).unwrap()
+            ),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &omp_s2,
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"omp-2\",\"cwd\":{}}}\n{{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"Newer non-tty\"}}}}\n",
+                serde_json::to_string(&ws_str).unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::write(&omp_lock, "lock").unwrap();
+        std::fs::write(
+            omp_tty.join("ttys042"),
+            format!("{}\n{}\n", ws_str, omp_s1.to_string_lossy()),
+        )
+        .unwrap();
+
+        let pi_s1 = pi_dir.join("2026-12-08T09-00-00-000Z_pi-1.jsonl");
+        std::fs::write(
+            &pi_s1,
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"pi-1\",\"cwd\":{}}}\n{{\"type\":\"session_info\",\"name\":\"Pi task\"}}\n",
+                serde_json::to_string(&ws_str).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let omp_cands = discover_local_sessions_in_home(
+            &base,
+            Some(&ws_str),
+            AgentKind::Omp,
+            None,
+            &[],
+        );
+        assert_eq!(omp_cands[0].agent, AgentKind::Omp);
+        assert_eq!(omp_cands[0].id, "omp-1", "TTY-pinned session should rank first: {omp_cands:?}");
+        assert_eq!(omp_cands[0].title, "Active TTY session");
+        assert!(omp_cands.iter().all(|c| !c.path.contains(".lock")));
+
+        let pi_cands = discover_local_sessions_in_home(
+            &base,
+            Some(&ws_str),
+            AgentKind::Pi,
+            None,
+            &[],
+        );
+        assert_eq!(pi_cands.len(), 1);
+        assert_eq!(pi_cands[0].agent, AgentKind::Pi);
+        assert_eq!(pi_cands[0].id, "pi-1");
+        assert_eq!(pi_cands[0].title, "Pi task");
+
+        // Brand-new Claude pane in the same directory MUST NOT receive OMP/Pi transcripts
+        let claude_cands = discover_local_sessions_in_home(
+            &base,
+            Some(&ws_str),
+            AgentKind::Claude,
+            None,
+            &[],
+        );
+        assert!(claude_cands.is_empty(), "expected no cross-agent candidates, got: {claude_cands:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn discovers_and_reads_local_opencode_v2_sqlite_sessions() {
+        let base = std::env::temp_dir().join(format!(
+            "retty-opencode-sqlite-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let oc_dir = base.join(".local").join("share").join("opencode");
+        std::fs::create_dir_all(&oc_dir).unwrap();
+        let db_path = oc_dir.join("opencode.db");
+        let ws = base.join("proj").join("demo");
+        let ws_str = ws.to_string_lossy().to_string();
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (
+                id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
+                title TEXT, agent TEXT, model TEXT, cost REAL DEFAULT 0,
+                tokens_input INTEGER DEFAULT 0, tokens_output INTEGER DEFAULT 0,
+                time_updated INTEGER NOT NULL, time_archived INTEGER
+             );
+             CREATE TABLE session_message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+                seq INTEGER NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL
+             );
+             CREATE TABLE session_part (
+                message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                type TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL
+             );
+             CREATE TABLE todo (
+                session_id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL,
+                priority TEXT NOT NULL, position INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 (id, parent_id, directory, title, agent, model, cost, tokens_input, tokens_output, time_updated, time_archived)
+             VALUES ('ses_1', NULL, ?1, 'OpenCode SQLite test', 'build', '{\"id\":\"claude-sonnet-4-6\",\"variant\":\"high\"}', 0.15, 5000, 400, 1797259446793, NULL)",
+            [&ws_str],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, data)
+             VALUES ('m1', 'ses_1', 'user', 1, 1797259400000, '{\"text\":\"Check main.rs\",\"files\":[]}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, data)
+             VALUES ('m2', 'ses_1', 'assistant', 2, 1797259410000, '{\"agent\":\"build\",\"model\":{\"id\":\"claude-sonnet-4-6\",\"variant\":\"high\"},\"tokens\":{\"input\":5000,\"output\":400,\"cache\":{\"read\":10000,\"write\":0}}}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_part (message_id, session_id, ordinal, type, time_created, data)
+             VALUES ('m2', 'ses_1', 0, 'text', 1797259410100, '{\"type\":\"text\",\"text\":\"Everything in main.rs looks clean.\"}')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let cands = discover_local_sessions_in_home(
+            &base,
+            Some(&ws_str),
+            AgentKind::OpenCode,
+            None,
+            &[],
+        );
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].agent, AgentKind::OpenCode);
+        assert_eq!(cands[0].id, "ses_1");
+        assert!(cands[0].cwd_match);
+
+        let (parsed_db, parsed_sid) = parse_opencode_virtual_path(&cands[0].path).unwrap();
+        let jsonl = read_local_opencode_session_jsonl(parsed_db, parsed_sid).unwrap();
+        let snap = parse_transcript(
+            AgentKind::OpenCode,
+            parsed_sid,
+            &cands[0].path,
+            "OpenCode",
+            &jsonl,
+            jsonl.len() as u64,
+            false,
+        );
+        assert_eq!(snap.title, "OpenCode SQLite test");
+        assert_eq!(snap.turns.len(), 1);
+        assert_eq!(snap.turns[0].user_text, "Check main.rs");
+        assert_eq!(
+            snap.turns[0].final_response.as_deref(),
+            Some("Everything in main.rs looks clean.")
+        );
+        let usage = snap.usage.as_ref().unwrap();
+        assert_eq!(usage.thinking_level.as_deref(), Some("High"));
+        assert_eq!(usage.mode_label.as_deref(), Some("Build"));
+        assert_eq!(usage.cost_label.as_deref(), Some("$0.15"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn persistent_quota_cache_round_trips_across_restarts_and_dedupes_auto_probe() {
+        let base = std::env::temp_dir().join(format!("retty-quota-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache_file = base.join("quota_cache.json");
+
+        {
+            let c1 = TranscriptTailCache::with_storage_path(Some(cache_file.clone()));
+            c1.store_quota(
+                "local",
+                AgentKind::Agy,
+                Some("Ultra".into()),
+                vec![
+                    QuotaWindow {
+                        label: "5h".into(),
+                        used_percent: 12,
+                        reset_hint: Some("3h 10m".into()),
+                    },
+                    QuotaWindow {
+                        label: "7d".into(),
+                        used_percent: 45,
+                        reset_hint: None,
+                    },
+                ],
+                None,
+            );
+        }
+
+        // Simulate app restart with a brand-new cache reading the same file
+        let c2 = TranscriptTailCache::with_storage_path(Some(cache_file.clone()));
+        let mut usage: Option<AgentUsageSummary> = None;
+        c2.merge_and_cache_quota("local", AgentKind::Agy, &mut usage);
+        let u = usage.expect("restored quota from disk");
+        assert_eq!(u.plan_label.as_deref(), Some("Ultra"));
+        assert_eq!(u.quota_windows.len(), 2);
+        assert_eq!(u.quota_windows[0].used_percent, 12);
+        assert_eq!(u.quota_windows[1].used_percent, 45);
+
+        // Freshly cached quota blocks redundant automatic probe, while manual click still runs
+        assert!(!c2.try_begin_slash_usage_probe("local", "blk-1", AgentKind::Agy, false));
+        assert!(c2.try_begin_slash_usage_probe("local", "blk-1", AgentKind::Agy, true));
+        c2.finish_slash_usage_probe("local", "blk-1");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn opencode_wal_mirror_reads_live_wal_without_mutating_base_db() {
+        let base = std::env::temp_dir().join(format!(
+            "retty-opencode-wal-mirror-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let mirror_dir = base.join("mirror");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&mirror_dir).unwrap();
+
+        let src_db = src_dir.join("opencode.db");
+        let conn = rusqlite::Connection::open(&src_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE session_v2 (
+                 id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+                 agent TEXT, model TEXT, cost REAL, tokens_input INTEGER,
+                 tokens_output INTEGER, time_updated INTEGER, time_archived INTEGER
+             );
+             CREATE TABLE session_message (
+                 id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+                 time_created INTEGER, data TEXT
+             );
+             CREATE TABLE session_part (
+                 message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+                 time_created INTEGER, data TEXT
+             );
+             INSERT INTO session_v2 VALUES ('ses_old', NULL, '/repo', 'Old', 'build', '{}', 0.0, 10, 10, 1000, NULL);",
+        )
+        .unwrap();
+        // Checkpoint schema + old row into base DB, then insert live row ONLY in WAL.
+        let _: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 VALUES ('ses_wal', NULL, '/repo/live', 'Live WAL Session', 'build', '{\"id\":\"gpt-5\"}', 0.05, 100, 50, 2000, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m1', 'ses_wal', 'user', 1, 2000, '{\"text\":\"hello wal\"}')",
+            [],
+        )
+        .unwrap();
+
+        // Copy ONLY opencode.db + opencode.db-wal (no -shm), simulating Rex WS download
+        let m_db = mirror_dir.join("opencode.db");
+        let m_wal = mirror_dir.join("opencode.db-wal");
+        std::fs::copy(&src_db, &m_db).unwrap();
+        std::fs::copy(src_dir.join("opencode.db-wal"), &m_wal).unwrap();
+        let before_bytes = std::fs::read(&m_db).unwrap();
+
+        let rows = discover_opencode_sessions_in_db(
+            &m_db,
+            "/remote/.local/share/opencode/opencode.db",
+            "/repo/live",
+            true,
+            false,
+        );
+        assert!(
+            rows.iter().any(|(c, _, _)| c.id == "ses_wal" && c.title == "Live WAL Session"),
+            "expected live WAL session to be visible in mirror: {rows:?}"
+        );
+
+        let jsonl =
+            read_opencode_session_jsonl_in_db(m_db.to_str().unwrap(), "ses_wal", true).unwrap();
+        assert!(jsonl.contains("hello wal"), "expected WAL message in jsonl: {jsonl}");
+
+        let after_bytes = std::fs::read(&m_db).unwrap();
+        assert_eq!(
+            before_bytes, after_bytes,
+            "mirror read must NOT checkpoint or mutate cached base opencode.db"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_https_rex_ws_opencode_smoke() {
+        let url = std::env::var("RETTY_TEST_HTTPS_URL")
+            .expect("set RETTY_TEST_HTTPS_URL=https://host.tailnet.ts.net");
+        let (ctrl, _ev, _cl) = crate::rex::control::ControlClient::connect(&url, None)
+            .await
+            .expect("connect https rex control");
+        let list: crate::rex::protocol::SessionList = ctrl
+            .call_as("session.list", None)
+            .await
+            .expect("session.list");
+        let sess = list.sessions.first().expect("at least one rex session");
+        let attach: crate::rex::protocol::AttachResult = ctrl
+            .call_as(
+                "session.attach",
+                Some(serde_json::json!({ "session_id": sess.session_id })),
+            )
+            .await
+            .expect("session.attach");
+        let block_id = attach
+            .view
+            .windows
+            .iter()
+            .flat_map(|w| w.terminal_blocks())
+            .next()
+            .map(|b| b.block_id.clone())
+            .expect("at least one terminal block");
+
+        let pool = crate::rex::fs::RexFsPool::new();
+        let cands = discover_rex_ws_sessions(
+            &pool,
+            "tailscale-test",
+            &url,
+            &sess.session_id,
+            &block_id,
+            Some("/Users/zfu/proj/android_proj/retty"),
+            AgentKind::OpenCode,
+            None,
+            &[],
+        )
+        .await
+        .expect("discover_rex_ws_sessions for OpenCode");
+        assert!(!cands.is_empty(), "expected at least one OpenCode candidate");
+        let first = &cands[0];
+        println!(
+            "Discovered OpenCode over HTTPS Rex WS: id={} title={:?} path={} cwd={:?}",
+            first.id, first.title, first.path, first.cwd
+        );
+        let (db_path, oc_sid) = parse_opencode_virtual_path(&first.path).unwrap();
+        let jsonl = fetch_rex_ws_opencode_session(
+            &pool,
+            "tailscale-test",
+            &url,
+            &sess.session_id,
+            &block_id,
+            db_path,
+            oc_sid,
+        )
+        .await
+        .expect("fetch_rex_ws_opencode_session");
+        let snap = parse_transcript(
+            AgentKind::OpenCode,
+            oc_sid,
+            &first.path,
+            &first.title,
+            &jsonl,
+            jsonl.len() as u64,
+            false,
+        );
+        println!(
+            "Loaded OpenCode snapshot over HTTPS Rex WS: title={:?} turns={} model={:?}",
+            snap.title,
+            snap.turns.len(),
+            snap.usage.as_ref().and_then(|u| u.model.as_deref())
+        );
+        assert!(!snap.turns.is_empty(), "expected parsed OpenCode turns");
     }
 }

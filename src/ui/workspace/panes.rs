@@ -1199,6 +1199,9 @@ impl WorkspaceView {
                         };
                         let usage_cmd = match agent_kind_hint {
                             retty_core::agent_chat::AgentKind::Codex => "/status",
+                            retty_core::agent_chat::AgentKind::Omp
+                            | retty_core::agent_chat::AgentKind::Pi => "/session",
+                            retty_core::agent_chat::AgentKind::OpenCode => "/sessions",
                             _ => "/usage",
                         };
                         let tip_sub = if matches!(lang, Lang::Zh) {

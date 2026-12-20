@@ -101,6 +101,19 @@ fn ws_request(ws_url: &str, host_header: &str, subprotocol: &str) -> Result<Requ
         .body(())?)
 }
 
+/// Ensure `rustls` has a process-wide default `CryptoProvider` (`ring`) installed before any
+/// `wss://` / `https://` TLS handshake. Without this, `rustls 0.23`'s `ClientConfig::builder()`
+/// panics inside `tokio-tungstenite` when no crypto provider has been registered yet.
+#[allow(deprecated)]
+pub fn ensure_rustls_crypto_provider() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+    });
+}
+
 async fn connect_http_ws(base_url: &str, path: &str, subprotocol: &str) -> Result<RexWebSocket> {
     let ws_base = if let Some(rest) = base_url.strip_prefix("https://") {
         format!("wss://{rest}")
@@ -109,6 +122,9 @@ async fn connect_http_ws(base_url: &str, path: &str, subprotocol: &str) -> Resul
     } else {
         base_url.to_string()
     };
+    if ws_base.starts_with("wss://") {
+        ensure_rustls_crypto_provider();
+    }
     let full = format!("{}{}", ws_base.trim_end_matches('/'), path);
     let parsed = url::Url::parse(&full)?;
     let host_header = match (parsed.host_str(), parsed.port()) {
@@ -597,6 +613,39 @@ mod tests {
         let order = ordered_ssh_dialects(host);
         assert_eq!(order[0], SshDialDialect::DirectRex);
         assert_eq!(order.len(), SshDialDialect::ALL.len());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn rustls_default_crypto_provider_installs_cleanly() {
+        ensure_rustls_crypto_provider();
+        assert!(
+            rustls::crypto::CryptoProvider::get_default().is_some(),
+            "expected default rustls CryptoProvider to be installed"
+        );
+        let roots = rustls::RootCertStore::empty();
+        let _cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_https_connect_ws_smoke() {
+        let url = std::env::var("RETTY_TEST_HTTPS_URL")
+            .expect("set RETTY_TEST_HTTPS_URL=https://host.tailnet.ts.net");
+        let _ws = connect_ws(&url, "/api/control", "rex.control.v1")
+            .await
+            .expect("https/wss connect_ws failed");
+        let (client, _rx, _closed) = crate::rex::control::ControlClient::connect(&url, None)
+            .await
+            .expect("ControlClient::connect over https failed");
+        println!(
+            "Connected to {url}: client_id={:?} resumed={}",
+            client.welcome.client_id,
+            client.welcome.resumed
+        );
+        drop(client);
     }
 
     #[tokio::test]

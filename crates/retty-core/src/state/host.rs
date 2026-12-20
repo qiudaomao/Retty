@@ -669,7 +669,8 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub fn start(initial_config: AppConfig, default_theme: TerminalThemeSpec) -> Arc<Self> {
+    pub fn start(mut initial_config: AppConfig, default_theme: TerminalThemeSpec) -> Arc<Self> {
+        initial_config.deduplicate_hosts();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(4)
@@ -747,6 +748,55 @@ impl Backend {
 
     pub fn snapshots(&self) -> Vec<HostSnapshot> {
         self.snapshots.read().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Synchronously insert a new host into the visible snapshot list (if no host with
+    /// the same protocol and address already exists) before the async `HostCommand::AddHost`
+    /// spawns its connection loop. Prevents immediate UI/iCloud refreshes from adding duplicates.
+    pub fn add_host_snapshot_now(&self, config: HostConfig) -> bool {
+        let key = config.dedupe_key();
+        let is_local_hc = config.is_local_herdr_core();
+        let mut added = false;
+        if let Ok(mut snaps) = self.snapshots.write() {
+            let dup = snaps.iter().any(|h| {
+                h.config.id == config.id || (!config.allow_duplicate && h.config.dedupe_key() == key)
+            });
+            if !dup {
+                if is_local_hc {
+                    let idx = snaps
+                        .iter()
+                        .position(|h| h.config.is_local_rex())
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    snaps.insert(idx, HostSnapshot::new(config));
+                } else {
+                    snaps.push(HostSnapshot::new(config));
+                }
+                added = true;
+            }
+        }
+        if added {
+            self.notify_ui();
+        }
+        added
+    }
+
+    /// Synchronously drop a host from the visible snapshot list before the async
+    /// `HostCommand::RemoveHost` tears down its background connection tasks.
+    /// Prevents immediate UI/iCloud refreshes from observing a stale removed host.
+    pub fn remove_host_snapshot_now(&self, host_id: &str) {
+        let mut removed_transport_url: Option<String> = None;
+        if let Ok(mut snaps) = self.snapshots.write() {
+            if let Some(h) = snaps.iter().find(|h| h.config.id == host_id) {
+                removed_transport_url = Some(h.config.transport_url());
+            }
+            snaps.retain(|h| h.config.id != host_id);
+        }
+        if let Some(url) = removed_transport_url {
+            crate::ssh::clear_host_auth(&url);
+            crate::ssh::clear_ssh_control_sockets(&url);
+        }
+        self.notify_ui();
     }
 
     pub fn take_worktree_op(&self, request_id: u64) -> Option<WorktreeOpResult> {
@@ -1712,17 +1762,20 @@ impl Backend {
                         .await?;
                         let has_target_cwd =
                             cwd.as_deref().is_some_and(|s| !s.trim().is_empty());
+                        let agent_ok = |c: &crate::agent_chat::AgentSessionCandidate| -> bool {
+                            kind == crate::agent_chat::AgentKind::Unknown || c.agent == kind
+                        };
                         let picked = if let Some(ref want_sid) = session_id {
                             candidates.iter().find(|c| &c.id == want_sid)
                         } else if has_target_cwd {
                             // Never auto-bind a pane to a transcript whose known workspace belongs
-                            // to a different project (prevents cross-workspace conversation leaks).
+                            // to a different project or a different agent kind.
                             candidates
                                 .iter()
-                                .find(|c| c.cwd_match)
-                                .or_else(|| candidates.iter().find(|c| c.cwd.is_none()))
+                                .find(|c| agent_ok(c) && c.cwd_match)
+                                .or_else(|| candidates.iter().find(|c| agent_ok(c) && c.cwd.is_none()))
                         } else {
-                            candidates.first()
+                            candidates.iter().find(|c| agent_ok(c))
                         };
                         let picked_owned = picked.cloned();
                         available_sessions = candidates;
@@ -1842,7 +1895,10 @@ impl Backend {
                     crate::agent_chat::AgentKind::Agy | crate::agent_chat::AgentKind::Claude => {
                         "/usage"
                     }
-                    crate::agent_chat::AgentKind::Unknown => return Ok(None),
+                    crate::agent_chat::AgentKind::Omp
+                    | crate::agent_chat::AgentKind::Pi
+                    | crate::agent_chat::AgentKind::OpenCode
+                    | crate::agent_chat::AgentKind::Unknown => return Ok(None),
                 };
 
                 let pane_is_busy = |backend: &Arc<Backend>, hid: &str, bid: &str| -> bool {
@@ -1890,8 +1946,7 @@ impl Backend {
                 };
 
                 let before_plain = read_plain(&b, &host_id, &block_id);
-                // If the user already has the `/usage` / `/status` overlay open, just scrape it
-                // without injecting another command or dismissing their dialog.
+                // If the `/usage` / `/status` overlay is already open, scrape it and dismiss cleanly.
                 if crate::agent_chat::looks_like_usage_overlay(&before_plain, agent) {
                     let parsed = crate::agent_chat::extract_vt_usage_and_limits_for_model(
                         &before_plain,
@@ -1906,22 +1961,69 @@ impl Backend {
                             parsed.quota_windows.clone(),
                             parsed.cost_label.clone(),
                         );
-                        return Ok(Some(parsed));
                     }
+                    // Dismiss if still open and idle so a stale overlay never lingers in terminal
+                    for _ in 0..3 {
+                        if pane_is_busy(&b, &host_id, &block_id) {
+                            break;
+                        }
+                        b.send(HostCommand::WriteBlock {
+                            host_id: host_id.clone(),
+                            session_id: session_id.clone(),
+                            block_id: block_id.clone(),
+                            text: "\x1b".to_string(),
+                        });
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let cur = read_plain(&b, &host_id, &block_id);
+                        if !crate::agent_chat::looks_like_usage_overlay(&cur, agent) {
+                            break;
+                        }
+                    }
+                    return Ok((!parsed.quota_windows.is_empty()).then_some(parsed));
+                }
+
+                // Pre-flight safety: NEVER inject `/usage` if the user already has draft text
+                // typed on the prompt line (prevents corrupting input or creating `/usage/usage`).
+                if crate::agent_chat::prompt_input_draft_text(&before_plain).is_some() {
                     return Ok(None);
                 }
 
-                // Type the slash command directly into the running agent PTY and press Enter.
+                // Type the slash command directly into the running agent PTY.
                 b.send(HostCommand::WriteBlock {
                     host_id: host_id.clone(),
                     session_id: session_id.clone(),
                     block_id: block_id.clone(),
                     text: cmd.to_string(),
                 });
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                if pane_is_busy(&b, &host_id, &block_id) {
+                tokio::time::sleep(Duration::from_millis(140)).await;
+
+                // Pre-submit verification: if another client raced or the composer does not hold
+                // the clean single command (e.g. `/usage/usage`), abort and clear instead of
+                // pressing Enter — guarantees `/usage/usage` can NEVER be sent as a chat prompt.
+                let after_type = read_plain(&b, &host_id, &block_id);
+                let draft_after_type = crate::agent_chat::prompt_input_draft_text(&after_type);
+                let bad_draft = draft_after_type.as_deref().is_some_and(|d| {
+                    let dl = d.trim().to_ascii_lowercase();
+                    dl != cmd && !cmd.starts_with(&dl)
+                });
+                if pane_is_busy(&b, &host_id, &block_id) || bad_draft {
+                    // Close autocomplete popup + clear the composer line without submitting
+                    b.send(HostCommand::WriteBlock {
+                        host_id: host_id.clone(),
+                        session_id: session_id.clone(),
+                        block_id: block_id.clone(),
+                        text: "\x1b".to_string(),
+                    });
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    b.send(HostCommand::WriteBlock {
+                        host_id: host_id.clone(),
+                        session_id: session_id.clone(),
+                        block_id: block_id.clone(),
+                        text: "\x15".to_string(),
+                    });
                     return Ok(None);
                 }
+
                 b.send(HostCommand::WriteBlock {
                     host_id: host_id.clone(),
                     session_id: session_id.clone(),
@@ -1933,10 +2035,10 @@ impl Backend {
                 let started = std::time::Instant::now();
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 let mut scraped: Option<crate::agent_chat::AgentUsageSummary> = None;
-                let max_wait = Duration::from_millis(4_000);
+                let max_wait = Duration::from_millis(4_500);
                 while started.elapsed() < max_wait {
                     if pane_is_busy(&b, &host_id, &block_id) {
-                        return Ok(None);
+                        break;
                     }
                     let now_plain = read_plain(&b, &host_id, &block_id);
                     if now_plain != before_plain {
@@ -1948,7 +2050,7 @@ impl Backend {
                         if !parsed.quota_windows.is_empty() {
                             let have_both = parsed.quota_windows.len() >= 2;
                             scraped = Some(parsed);
-                            if have_both || started.elapsed() >= Duration::from_millis(1_100) {
+                            if have_both || started.elapsed() >= Duration::from_millis(1_200) {
                                 break;
                             }
                         }
@@ -1956,25 +2058,50 @@ impl Backend {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
 
-                // Cleanly dismiss any open `/usage` / `/status` overlay so it never stays stuck
-                // open in the terminal pane. Only send Esc if the pane is still idle.
-                if !pane_is_busy(&b, &host_id, &block_id) {
-                    b.send(HostCommand::WriteBlock {
-                        host_id: host_id.clone(),
-                        session_id: session_id.clone(),
-                        block_id: block_id.clone(),
-                        text: "\x1b".to_string(),
-                    });
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    if !pane_is_busy(&b, &host_id, &block_id) {
-                        let after_esc = read_plain(&b, &host_id, &block_id);
-                        if crate::agent_chat::looks_like_usage_overlay(&after_esc, agent) {
+                // Guaranteed multi-pass cleanup: dismiss any open `/usage` / `/status` overlay
+                // AND clear any unsubmitted `/usage` text left sitting in the terminal prompt.
+                for pass in 0..5 {
+                    if pane_is_busy(&b, &host_id, &block_id) {
+                        break;
+                    }
+                    let cur_before = read_plain(&b, &host_id, &block_id);
+                    let overlay_open =
+                        crate::agent_chat::looks_like_usage_overlay(&cur_before, agent);
+                    let leftover_cmd = crate::agent_chat::prompt_input_draft_text(&cur_before)
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(cmd));
+                    if !overlay_open && !leftover_cmd {
+                        // On pass 0 only, send one Esc if we scraped quota whose modal header
+                        // scrolled out of view; on later passes the overlay is already gone.
+                        if pass == 0 && scraped.is_some() {
                             b.send(HostCommand::WriteBlock {
                                 host_id: host_id.clone(),
                                 session_id: session_id.clone(),
                                 block_id: block_id.clone(),
                                 text: "\x1b".to_string(),
                             });
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                        }
+                        break;
+                    }
+                    b.send(HostCommand::WriteBlock {
+                        host_id: host_id.clone(),
+                        session_id: session_id.clone(),
+                        block_id: block_id.clone(),
+                        text: "\x1b".to_string(),
+                    });
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    if leftover_cmd && !pane_is_busy(&b, &host_id, &block_id) {
+                        let cur_after = read_plain(&b, &host_id, &block_id);
+                        if crate::agent_chat::prompt_input_draft_text(&cur_after)
+                            .is_some_and(|d| d.to_ascii_lowercase().contains(cmd))
+                        {
+                            b.send(HostCommand::WriteBlock {
+                                host_id: host_id.clone(),
+                                session_id: session_id.clone(),
+                                block_id: block_id.clone(),
+                                text: "\x15".to_string(),
+                            });
+                            tokio::time::sleep(Duration::from_millis(120)).await;
                         }
                     }
                 }
@@ -3926,13 +4053,19 @@ impl Backend {
             }
             HostCommand::AddHost { config } => {
                 let is_local_hc = config.is_local_herdr_core();
-                let mut added = false;
+                let key = config.dedupe_key();
+                let mut should_spawn = false;
                 if let Ok(mut snaps) = self.snapshots.write() {
-                    if !snaps.iter().any(|h| {
-                        h.config.backend == config.backend
-                            && h.config.url.eq_ignore_ascii_case(&config.url)
-                            && h.config.jump_host == config.jump_host
+                    if let Some(existing) = snaps.iter().find(|h| {
+                        h.config.id == config.id
+                            || (!config.allow_duplicate && h.config.dedupe_key() == key)
                     }) {
+                        // Snapshot may already have been pre-inserted synchronously by
+                        // `add_host_snapshot_now` with this exact ID — still spawn its runner once.
+                        if existing.config.id == config.id {
+                            should_spawn = true;
+                        }
+                    } else {
                         if is_local_hc {
                             let idx = snaps
                                 .iter()
@@ -3943,14 +4076,17 @@ impl Backend {
                         } else {
                             snaps.push(HostSnapshot::new(config.clone()));
                         }
-                        added = true;
+                        should_spawn = true;
                     }
                 }
-                if added {
-                    crate::ssh::set_host_auth(&config);
-                    self.persist_hosts_with_dismissed(if is_local_hc { Some(false) } else { None });
-                    self.spawn_host_loop(config);
-                    self.notify_ui();
+                if should_spawn {
+                    let already_running = self.running_hosts.lock().await.contains_key(&config.id);
+                    if !already_running {
+                        crate::ssh::set_host_auth(&config);
+                        self.persist_hosts_with_dismissed(if is_local_hc { Some(false) } else { None });
+                        self.spawn_host_loop(config);
+                        self.notify_ui();
+                    }
                 }
             }
             HostCommand::UpdateHost { config } => {
@@ -4283,6 +4419,7 @@ impl Backend {
                                     jump_host,
                                     ssh_password: None,
                                     icon: remote.icon,
+                                    allow_duplicate: false,
                                 };
                                 self.send(HostCommand::AddHost { config: cfg });
                             }
@@ -7077,6 +7214,7 @@ mod tests {
                 jump_hops: Vec::new(),
                 ssh_password: None,
                 icon: None,
+                allow_duplicate: false,
             }],
             ..AppConfig::default()
         };
@@ -7278,6 +7416,7 @@ mod tests {
             jump_hops: Vec::new(),
             ssh_password: None,
             icon: None,
+            allow_duplicate: false,
         }];
         if local_herdr_available() {
             hosts.push(HostConfig {
@@ -7289,6 +7428,7 @@ mod tests {
                 jump_hops: Vec::new(),
                 ssh_password: None,
                 icon: None,
+                allow_duplicate: false,
             });
         }
         let cfg = AppConfig {

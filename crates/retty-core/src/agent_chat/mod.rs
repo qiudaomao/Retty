@@ -262,6 +262,15 @@ pub fn detect_agent_from_screen(plain_text: &str) -> AgentKind {
     if low.contains("antigravity") || low.contains("gemini 4") || low.contains("agy ") {
         return AgentKind::Agy;
     }
+    if low.contains("oh-my-pi") || low.contains("oh my pi") || low.contains("omp/") {
+        return AgentKind::Omp;
+    }
+    if low.contains("pi-coding-agent") || (low.contains("π") && low.contains("/tree")) {
+        return AgentKind::Pi;
+    }
+    if low.contains("opencode") || (low.contains("ctrl+x") && low.contains("commands")) {
+        return AgentKind::OpenCode;
+    }
     AgentKind::Unknown
 }
 
@@ -451,10 +460,58 @@ pub fn slash_commands_for_agent(agent: AgentKind) -> Vec<SlashCommandSpec> {
         SlashCommandSpec { command: "/help", description: "Show available commands", kind: Interactive, args_hint: None },
         SlashCommandSpec { command: "/exit", description: "Exit agent & return to terminal", kind: Exit, args_hint: None },
     ];
+    const OMP: &[SlashCommandSpec] = &[
+        SlashCommandSpec { command: "/model", description: "Switch active model", kind: Interactive, args_hint: Some("[model]") },
+        SlashCommandSpec { command: "/compact", description: "Compact conversation context", kind: Interactive, args_hint: Some("[instructions]") },
+        SlashCommandSpec { command: "/tree", description: "Browse & switch session branches", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/fork", description: "Fork session from an earlier message", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/new", description: "Start a new conversation", kind: SessionReset, args_hint: None },
+        SlashCommandSpec { command: "/resume", description: "Resume a previous session", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/plan", description: "Enter planning mode", kind: Prompt, args_hint: Some("[task]") },
+        SlashCommandSpec { command: "/thinking", description: "Adjust reasoning thinking level", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/session", description: "Show session info & token usage", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/settings", description: "Open OMP settings", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/mcp", description: "Inspect & manage MCP servers", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/export", description: "Export session transcript", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/reload", description: "Reload extensions, skills & config", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/hotkeys", description: "Show keyboard shortcuts", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/quit", description: "Exit OMP & return to terminal", kind: Exit, args_hint: None },
+    ];
+    const PI: &[SlashCommandSpec] = &[
+        SlashCommandSpec { command: "/model", description: "Switch active model", kind: Interactive, args_hint: Some("[provider/model]") },
+        SlashCommandSpec { command: "/compact", description: "Compact conversation context", kind: Interactive, args_hint: Some("[instructions]") },
+        SlashCommandSpec { command: "/tree", description: "Browse & switch session tree nodes", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/fork", description: "Fork session from an earlier message", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/new", description: "Start a fresh session", kind: SessionReset, args_hint: None },
+        SlashCommandSpec { command: "/resume", description: "Resume a saved session", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/session", description: "Show session stats & path", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/settings", description: "Configure Pi settings", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/name", description: "Set a display name for this session", kind: Interactive, args_hint: Some("<name>") },
+        SlashCommandSpec { command: "/export", description: "Export session to HTML", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/reload", description: "Reload extensions, skills & themes", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/hotkeys", description: "Show keyboard shortcuts", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/quit", description: "Exit Pi & return to terminal", kind: Exit, args_hint: None },
+    ];
+    const OPENCODE: &[SlashCommandSpec] = &[
+        SlashCommandSpec { command: "/models", description: "Switch active model & variant", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/sessions", description: "Browse & switch sessions", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/new", description: "Start a new session", kind: SessionReset, args_hint: None },
+        SlashCommandSpec { command: "/compact", description: "Compact & summarize context", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/undo", description: "Undo last turn & file edits", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/redo", description: "Redo last undone turn", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/thinking", description: "Toggle reasoning display", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/share", description: "Share session link", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/export", description: "Export session transcript", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/help", description: "Show OpenCode commands", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/exit", description: "Exit OpenCode & return to terminal", kind: Exit, args_hint: None },
+    ];
     match agent {
         AgentKind::Claude => CLAUDE.to_vec(),
         AgentKind::Codex => CODEX.to_vec(),
         AgentKind::Agy => AGY.to_vec(),
+        AgentKind::Omp => OMP.to_vec(),
+        AgentKind::Pi => PI.to_vec(),
+        AgentKind::OpenCode => OPENCODE.to_vec(),
         AgentKind::Unknown => CLAUDE.to_vec(),
     }
 }
@@ -485,7 +542,9 @@ pub fn classify_slash_command(text: &str) -> Option<SlashCommandKind> {
         | "/settings" | "/theme" | "/status" | "/cost" | "/context" | "/usage" | "/credits"
         | "/diff" | "/compact" | "/help" | "/memory" | "/agents" | "/hooks" | "/fast"
         | "/effort" | "/login" | "/logout" | "/doctor" | "/stats" | "/vim" | "/export"
-        | "/bug" | "/feedback" | "/sandbox" | "/mention" | "/statusline" => {
+        | "/bug" | "/feedback" | "/sandbox" | "/mention" | "/statusline" | "/tree" | "/fork"
+        | "/session" | "/thinking" | "/reload" | "/hotkeys" | "/name" | "/copy" | "/share"
+        | "/sessions" | "/undo" | "/redo" | "/summarize" => {
             Some(SlashCommandKind::Interactive)
         }
         _ => Some(SlashCommandKind::Prompt),
@@ -539,6 +598,7 @@ pub fn default_context_window_for_model(model: Option<&str>, agent: AgentKind) -
         AgentKind::Claude => Some(200_000),
         AgentKind::Codex => Some(272_000),
         AgentKind::Agy => Some(1_000_000),
+        AgentKind::Omp | AgentKind::Pi | AgentKind::OpenCode => Some(200_000),
         AgentKind::Unknown => None,
     }
 }
@@ -862,7 +922,211 @@ pub fn extract_vt_usage_and_limits_for_model(
     if out.plan_label.is_none() && !out.quota_windows.is_empty() {
         out.plan_label = Some("Sub".to_string());
     }
+
+    // 6. Inspect the bottom status footer lines (last 6 non-empty lines) for live model,
+    //    thinking/effort level, and interaction mode (e.g. Plan / Accept Edits / Bypass).
+    let footer_start = non_empty.len().saturating_sub(6);
+    for raw_line in non_empty[footer_start..].iter().rev() {
+        let line = raw_line
+            .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '┌' | '┐' | '└' | '┘' | '╭' | '╮' | '╰' | '╯' | '─' | '═'))
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if out.mode_label.is_none() {
+            if low.contains("plan mode") {
+                out.mode_label = Some("Plan".to_string());
+            } else if low.contains("accept edits") {
+                out.mode_label = Some("Accept Edits".to_string());
+            } else if low.contains("bypass permissions") {
+                out.mode_label = Some("Bypass".to_string());
+            }
+        }
+        if out.thinking_level.is_none() {
+            out.thinking_level = extract_vt_footer_thinking_level(line);
+        }
+        if out.model.is_none() {
+            out.model = extract_vt_footer_model(line);
+        }
+    }
+    if out.thinking_level.is_none() {
+        if let Some(ref m) = out.model {
+            out.thinking_level = infer_thinking_level_from_model(m);
+        }
+    }
     out
+}
+
+/// Normalize raw thinking / reasoning effort strings across Claude, Codex, Antigravity, OMP, and Pi.
+pub fn normalize_thinking_level(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "disabled" => Some("Off"),
+        "minimal" | "min" => Some("Minimal"),
+        "low" => Some("Low"),
+        "medium" | "med" => Some("Medium"),
+        "high" => Some("High"),
+        "xhigh" | "x-high" | "extra high" | "extra_high" => Some("XHigh"),
+        "max" | "ultrathink" => Some("Max"),
+        _ => None,
+    }
+}
+
+/// Extract an embedded thinking/effort suffix from a model name (e.g. `Gemini 4 Neon (High)` or `gpt-5-xhigh`).
+pub fn infer_thinking_level_from_model(model: &str) -> Option<String> {
+    let low = model.trim().to_ascii_lowercase();
+    for (pat, norm) in [
+        ("(xhigh)", "XHigh"),
+        ("(extra high)", "XHigh"),
+        ("(high)", "High"),
+        ("(medium)", "Medium"),
+        ("(low)", "Low"),
+        ("(minimal)", "Minimal"),
+        ("(max)", "Max"),
+        ("(off)", "Off"),
+    ] {
+        if low.contains(pat) {
+            return Some(norm.to_string());
+        }
+    }
+    for (suffix, norm) in [
+        ("-xhigh", "XHigh"),
+        ("-high", "High"),
+        ("-medium", "Medium"),
+        ("-low", "Low"),
+        ("-minimal", "Minimal"),
+        (":xhigh", "XHigh"),
+        (":high", "High"),
+        (":medium", "Medium"),
+        (":low", "Low"),
+        (":minimal", "Minimal"),
+        (":off", "Off"),
+    ] {
+        if low.ends_with(suffix) {
+            return Some(norm.to_string());
+        }
+    }
+    None
+}
+
+fn extract_vt_footer_thinking_level(line: &str) -> Option<String> {
+    let low = line.to_ascii_lowercase();
+    // Explicit effort/thinking cues (Claude Code `high effort`, `ultrathink`, `thinking: high`)
+    for (needle, norm) in [
+        ("ultrathink", "Max"),
+        ("max effort", "Max"),
+        ("xhigh effort", "XHigh"),
+        ("high effort", "High"),
+        ("medium effort", "Medium"),
+        ("low effort", "Low"),
+        ("effort: max", "Max"),
+        ("effort: xhigh", "XHigh"),
+        ("effort: high", "High"),
+        ("effort: medium", "Medium"),
+        ("effort: low", "Low"),
+        ("thinking: xhigh", "XHigh"),
+        ("thinking: high", "High"),
+        ("thinking: medium", "Medium"),
+        ("thinking: low", "Low"),
+        ("thinking: minimal", "Minimal"),
+        ("thinking: off", "Off"),
+        ("thinking off", "Off"),
+    ] {
+        if low.contains(needle) {
+            return Some(norm.to_string());
+        }
+    }
+    // Delimited status-bar segments (e.g. Pi/OMP `claude-sonnet-4-6 • high`, Codex `gpt-5-codex · medium`)
+    for seg in line.split(['·', '|', '•', '│']) {
+        let seg_trim = seg.trim();
+        if let Some(norm) = normalize_thinking_level(seg_trim) {
+            return Some(norm.to_string());
+        }
+        // e.g. `claude-sonnet-4-6 (high)` or `gpt-5.2-codex high`
+        if let Some(inferred) = infer_thinking_level_from_model(seg_trim) {
+            return Some(inferred);
+        }
+        let tokens: Vec<&str> = seg_trim.split_whitespace().collect();
+        if tokens.len() >= 2 {
+            if let Some(last) = tokens.last() {
+                let cleaned = last.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ','));
+                if let Some(norm) = normalize_thinking_level(cleaned) {
+                    // Guard: only treat trailing level word as thinking level when paired with a model/thinking hint
+                    let seg_low = seg_trim.to_ascii_lowercase();
+                    if seg_low.contains("claude")
+                        || seg_low.contains("gpt")
+                        || seg_low.contains("gemini")
+                        || seg_low.contains("opus")
+                        || seg_low.contains("sonnet")
+                        || seg_low.contains("haiku")
+                        || seg_low.contains("codex")
+                        || seg_low.contains("qwen")
+                        || seg_low.contains("deepseek")
+                        || seg_low.contains("o3")
+                        || seg_low.contains("o4")
+                        || seg_low.contains("think")
+                        || seg_low.contains("effort")
+                        || seg_low.contains("reason")
+                    {
+                        return Some(norm.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_vt_footer_model(line: &str) -> Option<String> {
+    for seg in line.split(['·', '|', '•', '│']) {
+        let s = seg.trim();
+        if s.is_empty() || s.len() > 72 {
+            continue;
+        }
+        let low = s.to_ascii_lowercase();
+        // Skip noisy prose / shortcuts / prompts
+        if low.contains("shift+tab")
+            || low.contains("esc to")
+            || low.contains("ctrl+")
+            || low.contains("http://")
+            || low.contains("https://")
+            || low.contains("error")
+        {
+            continue;
+        }
+        // Friendly display names (e.g. `Gemini 4 Neon (High)`, `Claude Opus 4.6`, `GPT-5.2`)
+        if (low.starts_with("gemini ")
+            || low.starts_with("claude ")
+            || low.starts_with("gpt-")
+            || low.starts_with("opus ")
+            || low.starts_with("sonnet ")
+            || low.starts_with("haiku "))
+            && s.split_whitespace().count() <= 5
+        {
+            return Some(s.to_string());
+        }
+        // Scan individual tokens for provider/model IDs (e.g. `(anthropic) claude-sonnet-4-6`, `openai/gpt-5.2-codex`)
+        for raw_tok in s.split_whitespace() {
+            let tok = raw_tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '`'));
+            let tlow = tok.to_ascii_lowercase();
+            let tail = tlow.rsplit('/').next().unwrap_or(&tlow);
+            let is_model_id = (tail.starts_with("claude-")
+                || tail.starts_with("gpt-")
+                || tail.starts_with("gemini-")
+                || tail.starts_with("o3-")
+                || tail.starts_with("o4-")
+                || tail.starts_with("qwen")
+                || tail.starts_with("deepseek-")
+                || tail.starts_with("kimi-")
+                || tail.starts_with("glm-"))
+                && tail.len() >= 5
+                && tail.chars().any(|c| c.is_ascii_digit());
+            if is_model_id {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Detect whether the live VT screen currently shows an open `/usage` or `/status` TUI modal/overlay.
@@ -884,7 +1148,7 @@ pub fn looks_like_usage_overlay(plain_text: &str, agent: AgentKind) -> bool {
             (low.contains("5h") && low.contains("weekly") && low.contains('%'))
                 || (low.contains("rate limit") && low.contains('%'))
         }
-        AgentKind::Unknown => false,
+        AgentKind::Omp | AgentKind::Pi | AgentKind::OpenCode | AgentKind::Unknown => false,
     };
     if !has_usage_content {
         return false;
@@ -897,6 +1161,58 @@ pub fn looks_like_usage_overlay(plain_text: &str, agent: AgentKind) -> bool {
         || low.contains("╭")
         || low.contains("│");
     has_modal_cue || agent == AgentKind::Agy
+}
+
+/// Inspect the bottom prompt line of a live `libghostty-vt` screen and return any user-typed
+/// draft text currently sitting in the agent's composer (ignoring empty placeholders).
+/// Used to guarantee inner `/usage` probes never corrupt typed input or produce `/usage/usage`.
+pub fn prompt_input_draft_text(plain_text: &str) -> Option<String> {
+    let non_empty: Vec<&str> = plain_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = non_empty.len().saturating_sub(10);
+    for raw_line in non_empty[start..].iter().rev() {
+        let stripped = raw_line
+            .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '┌' | '┐' | '└' | '┘' | '╭' | '╮' | '╰' | '╯' | '─' | '═'))
+            .trim();
+        let after_prompt = if let Some(rest) = stripped.strip_prefix('❯') {
+            Some(rest)
+        } else if let Some(rest) = stripped.strip_prefix('›') {
+            Some(rest)
+        } else if let Some(rest) = stripped.strip_prefix("> ") {
+            Some(rest)
+        } else {
+            None
+        };
+        let Some(rest) = after_prompt else {
+            continue;
+        };
+        let draft = rest.trim();
+        if draft.is_empty() {
+            return None;
+        }
+        let low = draft.to_ascii_lowercase();
+        let is_placeholder = low.starts_with("type a message")
+            || low.starts_with("type your message")
+            || low.starts_with("send a message")
+            || low.starts_with("message ")
+            || low.starts_with("ask anything")
+            || low.starts_with("ask ")
+            || low.starts_with("try \"")
+            || low.starts_with("enter a prompt")
+            || low.starts_with("what can i help")
+            || low.starts_with("press enter")
+            || low == "ready"
+            || low.contains("for commands")
+            || low.contains("for shortcuts");
+        if is_placeholder {
+            return None;
+        }
+        return Some(draft.to_string());
+    }
+    None
 }
 
 /// Parse `agy usage --json` output into normalized `5h` and `7d` [`QuotaWindow`]s
@@ -1064,8 +1380,21 @@ pub fn merge_usage(
     agent: AgentKind,
 ) -> Option<AgentUsageSummary> {
     let mut merged = base.unwrap_or_default();
-    if merged.model.is_none() {
-        merged.model = vt.model.or_else(|| fallback_model.map(String::from));
+    if vt.model.is_some() {
+        merged.model = vt.model;
+    } else if merged.model.is_none() {
+        merged.model = fallback_model.map(String::from);
+    }
+    if vt.thinking_level.is_some() {
+        merged.thinking_level = vt.thinking_level;
+    }
+    if merged.thinking_level.is_none() {
+        if let Some(ref m) = merged.model {
+            merged.thinking_level = infer_thinking_level_from_model(m);
+        }
+    }
+    if vt.mode_label.is_some() {
+        merged.mode_label = vt.mode_label;
     }
     if merged.plan_label.is_none() {
         merged.plan_label = vt.plan_label;
@@ -1175,9 +1504,11 @@ pub fn resolve_quick_input_bytes(seq: &str) -> &str {
         "right" => "\x1b[C",
         "left" => "\x1b[D",
         "tab" => "\t",
+        "shift_tab" => "\x1b[Z",
         "space" => " ",
         "backspace" => "\x7f",
         "ctrl_c" => "\x03",
+        "ctrl_l" => "\x0c",
         other => other,
     }
 }
@@ -1886,5 +2217,63 @@ Would you like to run the following command?
         assert_eq!(claude_3p.quota_windows[0].used_percent, 0);
         assert_eq!(claude_3p.quota_windows[1].label, "7d");
         assert_eq!(claude_3p.quota_windows[1].used_percent, 50);
+    }
+
+    #[test]
+    fn parses_omp_and_pi_hints_without_false_positives() {
+        assert_eq!(AgentKind::parse_hint("omp"), AgentKind::Omp);
+        assert_eq!(AgentKind::parse_hint("/Users/zfu/.local/bin/omp"), AgentKind::Omp);
+        assert_eq!(AgentKind::parse_hint("oh-my-pi"), AgentKind::Omp);
+        assert_eq!(AgentKind::parse_hint("omp/19.4.7"), AgentKind::Omp);
+        assert_eq!(AgentKind::parse_hint("pi"), AgentKind::Pi);
+        assert_eq!(AgentKind::parse_hint("/opt/homebrew/bin/pi"), AgentKind::Pi);
+        assert_eq!(AgentKind::parse_hint("pi-coding-agent"), AgentKind::Pi);
+        assert_eq!(AgentKind::parse_hint("herdr:pi"), AgentKind::Pi);
+        assert_eq!(AgentKind::parse_hint("π my-repo"), AgentKind::Pi);
+        // Must NOT false-match common tools containing `pi` or `omp`
+        assert_eq!(AgentKind::parse_hint("pip"), AgentKind::Unknown);
+        assert_eq!(AgentKind::parse_hint("pip3 install"), AgentKind::Unknown);
+        assert_eq!(AgentKind::parse_hint("copilot"), AgentKind::Unknown);
+        assert_eq!(AgentKind::parse_hint("ping google.com"), AgentKind::Unknown);
+        assert_eq!(AgentKind::parse_hint("compile"), AgentKind::Unknown);
+        assert_eq!(AgentKind::parse_hint("composer"), AgentKind::Unknown);
+        assert_eq!(AgentKind::parse_hint("docker-compose"), AgentKind::Unknown);
+    }
+
+    #[test]
+    fn extracts_live_vt_model_thinking_level_and_mode_across_agents() {
+        let pi_vt = "~/proj/retty (main)\n↑1.2k ↓420 $0.03   (anthropic) claude-sonnet-4-6 • high";
+        let pi_u = extract_vt_usage_and_limits(pi_vt, AgentKind::Pi);
+        assert_eq!(pi_u.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(pi_u.thinking_level.as_deref(), Some("High"));
+
+        let claude_vt = "❯ \n  Claude Opus 4.6 · high effort · plan mode · ctx 18%";
+        let claude_u = extract_vt_usage_and_limits(claude_vt, AgentKind::Claude);
+        assert_eq!(claude_u.model.as_deref(), Some("Claude Opus 4.6"));
+        assert_eq!(claude_u.thinking_level.as_deref(), Some("High"));
+        assert_eq!(claude_u.mode_label.as_deref(), Some("Plan"));
+
+        let agy_vt = "Gemini 4 Neon (High) · ctx 23%";
+        let agy_u = extract_vt_usage_and_limits(agy_vt, AgentKind::Agy);
+        assert_eq!(agy_u.thinking_level.as_deref(), Some("High"));
+    }
+
+    #[test]
+    fn detects_prompt_input_draft_and_ignores_placeholders() {
+        assert_eq!(prompt_input_draft_text("❯ "), None);
+        assert_eq!(prompt_input_draft_text("❯ Type a message or /help for commands"), None);
+        assert_eq!(prompt_input_draft_text("│ ❯ Try \"fix typecheck errors\" │"), None);
+        assert_eq!(
+            prompt_input_draft_text("│ ❯ /usage │"),
+            Some("/usage".to_string())
+        );
+        assert_eq!(
+            prompt_input_draft_text("❯ /usage/usage"),
+            Some("/usage/usage".to_string())
+        );
+        assert_eq!(
+            prompt_input_draft_text("❯ fix the login bug"),
+            Some("fix the login bug".to_string())
+        );
     }
 }

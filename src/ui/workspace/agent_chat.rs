@@ -139,6 +139,7 @@ pub(super) struct AgentChatPaneView {
     chat_text_menu: Option<(Point<Pixels>, String, String)>,
     live_layouts: Rc<RefCell<HashMap<String, gpui::TextLayout>>>,
     session_menu_open: bool,
+    thinking_menu_open: bool,
     tasks_expanded: Option<bool>,
     inline_vt_open: bool,
     inline_vt_cmd_label: Option<String>,
@@ -270,9 +271,13 @@ impl AgentChatPaneView {
                         }
                         this.inline_vt_open = false;
                         cx.notify();
-                    } else if this.inspected_group.is_some() || this.session_menu_open {
+                    } else if this.inspected_group.is_some()
+                        || this.session_menu_open
+                        || this.thinking_menu_open
+                    {
                         this.inspected_group = None;
                         this.session_menu_open = false;
+                        this.thinking_menu_open = false;
                         cx.notify();
                     }
                 });
@@ -393,6 +398,7 @@ impl AgentChatPaneView {
             chat_text_menu: None,
             live_layouts: Rc::new(RefCell::new(HashMap::new())),
             session_menu_open: false,
+            thinking_menu_open: false,
             tasks_expanded: None,
             inline_vt_open: false,
             inline_vt_cmd_label: None,
@@ -521,10 +527,16 @@ impl AgentChatPaneView {
     }
 
     fn schedule_post_turn_usage_probe(&mut self, cx: &mut Context<Self>) {
+        // Only auto-probe from the exact Retty client that initiated this turn in Chat Mode.
+        // Prevents random `/usage` popups when working in another terminal and eliminates
+        // multi-client `/usage/usage` collisions when Desktop + Mobile view the same pane.
+        let initiated_here = std::mem::take(&mut self.sent_prompt_this_turn);
+        if !initiated_here {
+            return;
+        }
         self.post_turn_usage_gen = self.post_turn_usage_gen.wrapping_add(1);
         let gen = self.post_turn_usage_gen;
-        let initiated_here = std::mem::take(&mut self.sent_prompt_this_turn);
-        let delay_ms = if initiated_here { 1_100 } else { 3_200 };
+        let delay_ms = 1_200;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(delay_ms))
@@ -1211,20 +1223,7 @@ impl AgentChatPaneView {
         // Interactive TUI commands (/model, /resume, /cost, /status, /context, /permissions, etc.):
         // dispatch via raw keystrokes and open the inline interactive VT panel right inside Chat.
         if slash_kind == Some(SlashCommandKind::Interactive) {
-            self.inline_vt_open = true;
-            self.inline_vt_cmd_label = Some(trimmed.clone());
-            self.burst_until = Some(Instant::now() + Duration::from_secs(15));
-            self.backend.agent_chat_send_prompt(
-                self.host_id.clone(),
-                self.session_id.clone(),
-                self.block_id.clone(),
-                trimmed,
-            );
-            let vt_focus = self.inline_vt_focus_handle.clone();
-            window.defer(cx, move |window, cx| {
-                window.focus(&vt_focus, cx);
-            });
-            cx.notify();
+            self.open_interactive_slash_command(trimmed, window, cx);
             return;
         }
 
@@ -3764,6 +3763,73 @@ impl AgentChatPaneView {
         )
     }
 
+    fn open_interactive_slash_command(
+        &mut self,
+        cmd: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_menu_open = false;
+        self.thinking_menu_open = false;
+        self.inline_vt_open = true;
+        self.inline_vt_cmd_label = Some(cmd.clone());
+        self.burst_until = Some(Instant::now() + Duration::from_secs(15));
+        self.backend.agent_chat_send_prompt(
+            self.host_id.clone(),
+            self.session_id.clone(),
+            self.block_id.clone(),
+            cmd,
+        );
+        let vt_focus = self.inline_vt_focus_handle.clone();
+        window.defer(cx, move |window, cx| {
+            window.focus(&vt_focus, cx);
+        });
+        cx.notify();
+    }
+
+    fn send_shift_tab_and_refresh(&mut self, cx: &mut Context<Self>) {
+        self.thinking_menu_open = false;
+        self.send_quick_input("\x1b[Z", cx);
+        self.burst_until = Some(Instant::now() + Duration::from_secs(5));
+        cx.spawn(async move |weak, cx| {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let _ = cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |v, cx| v.trigger_refresh(false, false, cx));
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let _ = cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |v, cx| v.trigger_refresh(false, false, cx));
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn send_direct_effort_command(&mut self, level: &str, cx: &mut Context<Self>) {
+        self.thinking_menu_open = false;
+        let cmd = format!("/effort {level}");
+        self.burst_until = Some(Instant::now() + Duration::from_secs(5));
+        self.backend.agent_chat_send_prompt(
+            self.host_id.clone(),
+            self.session_id.clone(),
+            self.block_id.clone(),
+            cmd,
+        );
+        cx.spawn(async move |weak, cx| {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let _ = cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |v, cx| v.trigger_refresh(false, false, cx));
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn render_inline_vt_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.inline_vt_open {
             return None;
@@ -4034,6 +4100,7 @@ impl AgentChatPaneView {
                                 .child(key_btn("left", "←", "\x1b[D", false))
                                 .child(key_btn("right", "→", "\x1b[C", false))
                                 .child(key_btn("tab", "Tab", "\t", false))
+                                .child(key_btn("stab", "⇧Tab", "\x1b[Z", false))
                                 .child(key_btn("space", "Space", " ", false))
                                 .child(key_btn("enter", "⏎", "\r", true))
                                 .child(key_btn("esc", "Esc", "\x1b", false))
@@ -4057,10 +4124,40 @@ impl AgentChatPaneView {
 
         let short_model = usage
             .and_then(|u| u.model.as_deref())
+            .or_else(|| self.snapshot.as_ref().and_then(|s| s.model.as_deref()))
             .map(format_short_model_name);
+        let thinking_label = usage.and_then(|u| u.thinking_level.clone());
+        let mode_label = usage.and_then(|u| u.mode_label.clone());
         let usage_cmd = match kind {
             AgentKind::Codex => "/status",
+            AgentKind::Omp | AgentKind::Pi => "/session",
+            AgentKind::OpenCode => "/sessions",
             _ => "/usage",
+        };
+        let model_cmd = match kind {
+            AgentKind::OpenCode => "/models",
+            _ => "/model",
+        };
+        let has_usage_metrics = usage.is_some_and(|u| {
+            u.plan_label.is_some()
+                || u.context_percent.is_some()
+                || u.context_tokens > 0
+                || !u.quota_windows.is_empty()
+                || u.cost_label.as_deref().is_some_and(|c| c != "$0.00")
+        });
+        let thinking_tooltip = match kind {
+            AgentKind::Pi | AgentKind::Omp => lang.pick(
+                "Click to cycle thinking level (Shift+Tab)",
+                "点击循环切换思考深度 (Shift+Tab)",
+            ),
+            AgentKind::Claude => lang.pick(
+                "Select effort level or cycle mode",
+                "选择思考强度或切换模式",
+            ),
+            _ => lang.pick(
+                "Switch model & thinking level (/model)",
+                "切换模型与思考深度 (/model)",
+            ),
         };
         let status_dot: Option<u32> = match self.status_state.as_deref() {
             Some("working") => Some(t.working),
@@ -4207,148 +4304,285 @@ impl AgentChatPaneView {
                         )
                     }),
             )
-            .when_some(usage, |row, usage| {
-                row.child(
-                    // Right: plan badge + short model + context progress bar + subscription quota mini-bars + cost
-                    div()
-                        .id(SharedString::from(format!("chat-usage-bar-{bid}")))
-                        .flex_shrink_0()
-                        .px(px(4.0))
-                        .py(px(1.5))
-                        .rounded(px(5.0))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                        .tooltip(hover_tooltip(
-                            if matches!(lang, Lang::Zh) {
-                                format!("点击执行 {usage_cmd} 刷新用量与配额")
-                            } else {
-                                format!("Click to run {usage_cmd} & refresh quota")
-                            },
-                            None,
-                            t,
-                        ))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.trigger_usage_slash_probe(true, cx);
-                        }))
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .when_some(usage.plan_label.clone(), |el, plan| {
-                            el.child(
+            .child(
+                // Right: interactive Mode + Model + Thinking pills, plus separate Usage/Quota pill
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .when_some(mode_label, |row, mode| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("chat-mode-btn-{bid}")))
+                                .px(px(5.5))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(rgba((t.blocked << 8) | if t.dark { 0x24 } else { 0x18 }))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .tooltip(hover_tooltip(
+                                    if kind == AgentKind::OpenCode {
+                                        lang.pick("Click to toggle Build/Plan (Tab)", "点击切换 Build/Plan 模式 (Tab)")
+                                    } else {
+                                        lang.pick("Click to cycle mode (Shift+Tab)", "点击切换模式 (Shift+Tab)")
+                                    },
+                                    None,
+                                    t,
+                                ))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.active_agent_kind() == AgentKind::OpenCode {
+                                        this.send_quick_input("\t", cx);
+                                        this.burst_until = Some(Instant::now() + Duration::from_secs(5));
+                                    } else {
+                                        this.send_shift_tab_and_refresh(cx);
+                                    }
+                                }))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.blocked))
+                                .child(mode),
+                        )
+                    })
+                    .child(
+                        // Model selector pill -> opens inline interactive `/model` picker
+                        div()
+                            .id(SharedString::from(format!("chat-model-btn-{bid}")))
+                            .px(px(5.5))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .tooltip(hover_tooltip(
+                                if matches!(lang, Lang::Zh) {
+                                    format!("切换模型 ({model_cmd})")
+                                } else {
+                                    format!("Switch model ({model_cmd})")
+                                },
+                                None,
+                                t,
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_interactive_slash_command(model_cmd.to_string(), window, cx);
+                            }))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .px(px(4.5))
-                                    .py(px(0.5))
-                                    .rounded(px(4.0))
-                                    .bg(rgba((t.accent << 8) | if t.dark { 0x2A } else { 0x1C }))
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t.accent))
-                                    .child(plan),
-                            )
-                        })
-                        .when_some(short_model, |el, m| {
-                            el.child(
-                                div()
+                                    .max_w(px(136.0))
+                                    .truncate()
                                     .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(t.text_dim))
-                                    .child(m),
-                            )
-                        })
-                        .when_some(usage.context_percent, |el, ctx_pct| {
-                            let ctx_text = if usage.context_tokens > 0 {
-                                format!(
-                                    "ctx {ctx_pct}% ({})",
-                                    format_compact_tokens(usage.context_tokens)
-                                )
-                            } else {
-                                format!("ctx {ctx_pct}%")
-                            };
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(meter_bar(ctx_pct, 34.0))
                                     .child(
-                                        div()
-                                            .font_family(self.font_family.clone())
-                                            .text_size(px(10.0))
-                                            .text_color(rgb(t.text_dim))
-                                            .child(ctx_text),
+                                        short_model
+                                            .unwrap_or_else(|| lang.pick("Model", "模型").to_string()),
                                     ),
                             )
-                        })
-                        .when(
-                            usage.context_percent.is_none() && usage.context_tokens > 0,
-                            |el| {
-                                el.child(
-                                    div()
-                                        .font_family(self.font_family.clone())
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(t.text_dim))
-                                        .child(format!(
-                                            "{} tok",
-                                            format_compact_tokens(usage.context_tokens)
-                                        )),
-                                )
-                            },
-                        )
-                        .children(usage.quota_windows.iter().take(2).map(|qw: &QuotaWindow| {
-                            let label_txt = if let Some(ref rh) = qw.reset_hint {
-                                format!("{} {}% ({rh})", qw.label, qw.used_percent)
+                            .child(icon_arrow_down(t.text_faint, 9.0)),
+                    )
+                    .child(
+                        // Thinking / Effort level pill
+                        div()
+                            .id(SharedString::from(format!("chat-thinking-btn-{bid}")))
+                            .px(px(5.5))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
+                            .bg(rgba(if thinking_label.is_some() {
+                                (t.accent << 8) | if t.dark { 0x1E } else { 0x12 }
+                            } else if t.dark {
+                                0xFFFFFF0A
                             } else {
-                                format!("{} {}%", qw.label, qw.used_percent)
-                            };
+                                0x00000007
+                            }))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .tooltip(hover_tooltip(thinking_tooltip, None, t))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                match this.active_agent_kind() {
+                                    AgentKind::Pi | AgentKind::Omp => {
+                                        this.send_shift_tab_and_refresh(cx);
+                                    }
+                                    AgentKind::Claude => {
+                                        this.session_menu_open = false;
+                                        this.thinking_menu_open = !this.thinking_menu_open;
+                                        cx.notify();
+                                    }
+                                    _ => {
+                                        this.open_interactive_slash_command(
+                                            model_cmd.to_string(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(if thinking_label.is_some() {
+                                        t.accent
+                                    } else {
+                                        t.text_faint
+                                    }))
+                                    .child(match thinking_label {
+                                        Some(lvl) => format!("✦ {lvl}"),
+                                        None => format!("✦ {}", lang.pick("Think", "思考")),
+                                    }),
+                            ),
+                    )
+                    .when_some(usage.filter(|_| has_usage_metrics), |row, usage| {
+                        row.child(
+                            // Separate Usage / Quota pill
                             div()
+                                .id(SharedString::from(format!("chat-usage-bar-{bid}")))
+                                .flex_shrink_0()
+                                .px(px(4.5))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .tooltip(hover_tooltip(
+                                    if matches!(lang, Lang::Zh) {
+                                        format!("点击执行 {usage_cmd} 刷新用量与配额")
+                                    } else {
+                                        format!("Click to run {usage_cmd} & refresh quota")
+                                    },
+                                    None,
+                                    t,
+                                ))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trigger_usage_slash_probe(true, cx);
+                                }))
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
-                                .child(meter_bar(qw.used_percent, 28.0))
-                                .child(
-                                    div()
-                                        .font_family(self.font_family.clone())
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(if qw.used_percent >= 85 {
-                                            t.blocked
+                                .gap(px(6.0))
+                                .when_some(usage.plan_label.clone(), |el, plan| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(4.5))
+                                            .py(px(0.5))
+                                            .rounded(px(4.0))
+                                            .bg(rgba(
+                                                (t.accent << 8)
+                                                    | if t.dark { 0x2A } else { 0x1C },
+                                            ))
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.accent))
+                                            .child(plan),
+                                    )
+                                })
+                                .when_some(usage.context_percent, |el, ctx_pct| {
+                                    let ctx_text = if usage.context_tokens > 0 {
+                                        format!(
+                                            "ctx {ctx_pct}% ({})",
+                                            format_compact_tokens(usage.context_tokens)
+                                        )
+                                    } else {
+                                        format!("ctx {ctx_pct}%")
+                                    };
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(meter_bar(ctx_pct, 34.0))
+                                            .child(
+                                                div()
+                                                    .font_family(self.font_family.clone())
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(ctx_text),
+                                            ),
+                                    )
+                                })
+                                .when(
+                                    usage.context_percent.is_none() && usage.context_tokens > 0,
+                                    |el| {
+                                        el.child(
+                                            div()
+                                                .font_family(self.font_family.clone())
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(t.text_dim))
+                                                .child(format!(
+                                                    "{} tok",
+                                                    format_compact_tokens(usage.context_tokens)
+                                                )),
+                                        )
+                                    },
+                                )
+                                .children(usage.quota_windows.iter().take(2).map(
+                                    |qw: &QuotaWindow| {
+                                        let label_txt = if let Some(ref rh) = qw.reset_hint {
+                                            format!("{} {}% ({rh})", qw.label, qw.used_percent)
                                         } else {
-                                            t.text_dim
-                                        }))
-                                        .child(label_txt),
-                                )
-                        }))
-                        .when(usage.quota_windows.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .px(px(4.5))
-                                    .py(px(0.5))
-                                    .rounded(px(4.0))
-                                    .bg(rgba(if t.dark { 0xFFFFFF0E } else { 0x0000000A }))
-                                    .font_family(self.font_family.clone())
-                                    .text_size(px(9.5))
-                                    .text_color(rgb(t.text_faint))
-                                    .child(usage_cmd),
-                            )
-                        })
-                        .when_some(
-                            usage
-                                .cost_label
-                                .as_ref()
-                                .filter(|c| c.as_str() != "$0.00")
-                                .cloned(),
-                            |el, cost| {
-                                el.child(
-                                    div()
-                                        .font_family(self.font_family.clone())
-                                        .text_size(px(10.0))
-                                        .text_color(rgb(t.text_faint))
-                                        .child(cost),
-                                )
-                            },
-                        ),
-                )
-            })
+                                            format!("{} {}%", qw.label, qw.used_percent)
+                                        };
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(meter_bar(qw.used_percent, 28.0))
+                                            .child(
+                                                div()
+                                                    .font_family(self.font_family.clone())
+                                                    .text_size(px(10.0))
+                                                    .text_color(rgb(if qw.used_percent >= 85 {
+                                                        t.blocked
+                                                    } else {
+                                                        t.text_dim
+                                                    }))
+                                                    .child(label_txt),
+                                            )
+                                    },
+                                ))
+                                .when(usage.quota_windows.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(4.5))
+                                            .py(px(0.5))
+                                            .rounded(px(4.0))
+                                            .bg(rgba(if t.dark {
+                                                0xFFFFFF0E
+                                            } else {
+                                                0x0000000A
+                                            }))
+                                            .font_family(self.font_family.clone())
+                                            .text_size(px(9.5))
+                                            .text_color(rgb(t.text_faint))
+                                            .child(usage_cmd),
+                                    )
+                                })
+                                .when_some(
+                                    usage
+                                        .cost_label
+                                        .as_ref()
+                                        .filter(|c| c.as_str() != "$0.00")
+                                        .cloned(),
+                                    |el, cost| {
+                                        el.child(
+                                            div()
+                                                .font_family(self.font_family.clone())
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(t.text_faint))
+                                                .child(cost),
+                                        )
+                                    },
+                                ),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 
@@ -4601,6 +4835,152 @@ impl AgentChatPaneView {
                                         ),
                                 )
                         })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_thinking_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.thinking_menu_open {
+            return None;
+        }
+        let t = self.theme;
+        let lang = self.lang;
+        let active_level = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.usage.as_ref())
+            .and_then(|u| u.thinking_level.as_deref())
+            .unwrap_or("");
+        let levels: &[(&str, &str, &str)] = &[
+            ("low", "Low", "低"),
+            ("medium", "Medium", "中"),
+            ("high", "High", "高"),
+            ("max", "Max", "最高"),
+        ];
+
+        Some(
+            div()
+                .id(SharedString::from(format!(
+                    "think-dd-backdrop-{}",
+                    self.block_id
+                )))
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.thinking_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("think-dd-panel-{}", self.block_id)))
+                        .absolute()
+                        .bottom(px(46.0))
+                        .right(px(12.0))
+                        .w(px(190.0))
+                        .rounded(px(10.0))
+                        .bg(rgb(t.sidebar_bg))
+                        .border_1()
+                        .border_color(rgb(t.border_subtle))
+                        .shadow_lg()
+                        .p(px(5.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text_faint))
+                                .child(lang.pick("Effort Level", "思考强度")),
+                        )
+                        .children(levels.iter().map(|&(arg, en, zh)| {
+                            let is_cur = active_level.eq_ignore_ascii_case(en);
+                            div()
+                                .id(SharedString::from(format!(
+                                    "think-opt-{arg}-{}",
+                                    self.block_id
+                                )))
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .when(is_cur, |el| {
+                                    el.bg(rgba(
+                                        (t.accent << 8) | if t.dark { 0x24 } else { 0x16 },
+                                    ))
+                                })
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.send_direct_effort_command(arg, cx);
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(if is_cur {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(if is_cur { t.accent } else { t.text }))
+                                        .child(lang.pick(en, zh)),
+                                )
+                                .when(is_cur, |el| el.child(icon_check(t.accent, 11.0)))
+                        }))
+                        .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(rgb(t.border_subtle)))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "think-cycle-mode-{}",
+                                    self.block_id
+                                )))
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.send_shift_tab_and_refresh(cx);
+                                }))
+                                .text_size(px(11.0))
+                                .text_color(rgb(t.text_dim))
+                                .child(lang.pick("Cycle Mode (⇧Tab)", "切换模式 (⇧Tab)")),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "think-open-picker-{}",
+                                    self.block_id
+                                )))
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_interactive_slash_command(
+                                        "/effort".to_string(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .text_size(px(11.0))
+                                .text_color(rgb(t.text_dim))
+                                .child(lang.pick("Open /effort picker…", "打开 /effort 选择器…")),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -5449,6 +5829,7 @@ impl Render for AgentChatPaneView {
             .when_some(self.render_slash_menu(cx), |el, menu| el.child(menu))
             .child(self.render_composer(cx))
             .when_some(self.render_session_dropdown(cx), |el, dd| el.child(dd))
+            .when_some(self.render_thinking_dropdown(cx), |el, dd| el.child(dd))
             .when_some(self.render_step_inspector(cx), |el, insp| el.child(insp))
             .when_some(
                 {
