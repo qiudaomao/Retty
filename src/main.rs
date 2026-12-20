@@ -54,6 +54,11 @@ fn main() {
 
             menu::init_app_menu_handlers(cx);
             menu::apply_menus(lang, cx);
+            cx.on_app_quit(|_cx| {
+                crate::ssh::cleanup_ssh_on_exit();
+                async {}
+            })
+            .detach();
 
             let (initial_bounds, initial_display) = window_state::initial_window_bounds(cx);
             let options = WindowOptions {

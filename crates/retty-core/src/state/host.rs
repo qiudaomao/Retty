@@ -148,16 +148,43 @@ impl BlockMeta {
         }
     }
 
-    pub fn task_title(&self) -> Option<&str> {
+    /// Returns `true` when the live foreground process is a plain interactive shell
+    /// (e.g. `zsh`, `bash`, `fish`, `pwsh`) rather than a running CLI tool or AI agent.
+    pub fn foreground_is_plain_shell(&self) -> bool {
+        if self.script.as_deref().and_then(extract_script_program).is_some() {
+            return false;
+        }
+        self.process
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .is_some_and(is_plain_shell_name)
+    }
+
+    /// Returns `true` when any OSC 7501 status record is actively `"working"` or `"blocked"`.
+    pub fn has_active_program_status(&self) -> bool {
         self.statuses
             .iter()
-            .find_map(|s| s.title.as_deref().filter(|t| !t.trim().is_empty()))
+            .any(|s| matches!(s.state.as_str(), "working" | "blocked"))
+    }
+
+    pub fn task_title(&self) -> Option<&str> {
+        let only_active = self.foreground_is_plain_shell();
+        self.statuses.iter().find_map(|s| {
+            if only_active && !matches!(s.state.as_str(), "working" | "blocked") {
+                return None;
+            }
+            s.title.as_deref().filter(|t| !t.trim().is_empty())
+        })
     }
 
     pub fn app(&self) -> Option<&str> {
-        self.statuses
-            .iter()
-            .find_map(|s| s.effective_app.as_deref().or(s.app.as_deref()))
+        let only_active = self.foreground_is_plain_shell();
+        self.statuses.iter().find_map(|s| {
+            if only_active && !matches!(s.state.as_str(), "working" | "blocked") {
+                return None;
+            }
+            s.effective_app.as_deref().or(s.app.as_deref())
+        })
     }
 }
 
@@ -671,6 +698,7 @@ pub struct Backend {
 impl Backend {
     pub fn start(mut initial_config: AppConfig, default_theme: TerminalThemeSpec) -> Arc<Self> {
         initial_config.deduplicate_hosts();
+        std::thread::spawn(crate::ssh::cleanup_orphaned_ssh_sockets);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(4)
@@ -2690,11 +2718,33 @@ impl Backend {
                             || meta.script != next_script
                             || meta.exited
                         {
+                            let prev_was_shell = meta.foreground_is_plain_shell();
+                            let prev_prog = program_name(Some(meta));
+                            let prev_disp = display_program(Some(meta));
                             meta.process = next_process;
                             meta.invoked_path = next_invoked;
                             meta.argv0 = next_argv0;
                             meta.script = next_script;
                             meta.exited = false;
+                            // When a foreground program (such as `agy`, `claude`, `codex`, `opencode`,
+                            // `hermes`, `pi`, `omp`, or `nvim`) exits back to an idle shell, clean up
+                            // stale non-active status records and leftover OSC titles that the exited
+                            // program didn't reset.
+                            if !prev_was_shell && meta.foreground_is_plain_shell() {
+                                meta.statuses.retain(|r| {
+                                    matches!(r.state.as_str(), "working" | "blocked")
+                                });
+                                if !meta.title.is_empty()
+                                    && (title_belongs_to_exited_agent(&meta.title)
+                                        || title_matches_exited_program(
+                                            &meta.title,
+                                            &prev_prog,
+                                            &prev_disp,
+                                        ))
+                                {
+                                    meta.title.clear();
+                                }
+                            }
                             meta.last_activity_ms = meta.last_activity_ms.max(now);
                             changed = true;
                         }
@@ -6558,6 +6608,113 @@ fn extract_script_program(script_path: &str) -> Option<String> {
     if !base.is_empty() { Some(base) } else { None }
 }
 
+fn is_plain_shell_name(raw: &str) -> bool {
+    matches!(
+        clean_program_token(raw).as_str(),
+        "zsh"
+            | "bash"
+            | "rbash"
+            | "git-bash"
+            | "fish"
+            | "sh"
+            | "ash"
+            | "dash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "nu"
+            | "nushell"
+            | "pwsh"
+            | "pwsh-preview"
+            | "powershell"
+            | "powershell_ise"
+            | "cmd"
+            | "elvish"
+            | "xonsh"
+            | "conhost"
+            | "openconsole"
+            | "mintty"
+            | "login"
+    )
+}
+
+/// Detect OSC 0/2 terminal titles left behind by AI coding agents after exiting back to a shell
+/// (e.g. `"Antigravity"`, `"Antigravity CLI · ..."`, `"OC | Greeting"`, `"π - retty"`, `"✳ Claude Code"`).
+fn title_belongs_to_exited_agent(raw_title: &str) -> bool {
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("OC |")
+        || trimmed.starts_with("OC|")
+        || trimmed.starts_with("π ")
+        || trimmed.starts_with("π-")
+        || trimmed.starts_with("π>")
+        || trimmed == "π"
+        || trimmed.starts_with("✳ ")
+        || trimmed.starts_with("⠂ ")
+        || trimmed.starts_with("⠐ ")
+        || trimmed.starts_with("⠋ ")
+        || trimmed.starts_with("⠙ ")
+        || trimmed.starts_with("⠹ ")
+        || trimmed.starts_with("⠸ ")
+        || trimmed.starts_with("⠼ ")
+        || trimmed.starts_with("⠴ ")
+        || trimmed.starts_with("⠦ ")
+        || trimmed.starts_with("⠧ ")
+        || trimmed.starts_with("⠇ ")
+        || trimmed.starts_with("⠏ ")
+    {
+        return true;
+    }
+    // Check leading token (before spaces, paths, `·`, `|`, `:`, `—`)
+    let head = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, '·' | '|' | ':' | '—'))
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        head.as_str(),
+        "antigravity"
+            | "agy"
+            | "claude"
+            | "claude-code"
+            | "codex"
+            | "openai-codex"
+            | "opencode"
+            | "open-code"
+            | "openclaw"
+            | "hermes"
+            | "hermes-agent"
+            | "omp"
+            | "oh-my-pi"
+            | "pi-coding-agent"
+            | "gemini"
+            | "gemini-cli"
+            | "amp"
+            | "ampcode"
+            | "cursor-agent"
+            | "copilot"
+            | "droid"
+            | "grok"
+            | "kiro"
+            | "devin"
+    )
+}
+
+fn title_matches_exited_program(raw_title: &str, prev_prog: &str, prev_disp: &str) -> bool {
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let head = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, '·' | '|' | ':' | '—'))
+        .next()
+        .unwrap_or("");
+    (!prev_prog.is_empty() && head.eq_ignore_ascii_case(prev_prog))
+        || (!prev_disp.is_empty() && head.eq_ignore_ascii_case(prev_disp))
+}
+
 fn is_interpreter_runtime(name: &str) -> bool {
     name == "python"
         || name.starts_with("python2")
@@ -6784,7 +6941,10 @@ pub fn split_block_title_parts(
         return (head, sub);
     }
     let raw_title = m.title.trim();
-    if !raw_title.is_empty() {
+    let stale_agent_title = m.foreground_is_plain_shell()
+        && !m.has_active_program_status()
+        && title_belongs_to_exited_agent(raw_title);
+    if !raw_title.is_empty() && !stale_agent_title {
         if looks_like_path(raw_title) {
             let clean_path = trim_trailing_slash(
                 pretty_path(Some(raw_title)).unwrap_or_else(|| raw_title.to_string()),
@@ -6880,7 +7040,10 @@ pub fn block_title(meta: Option<&BlockMeta>) -> String {
         return t.to_string();
     }
     let title = m.title.trim();
-    if !title.is_empty() {
+    let stale_agent_title = m.foreground_is_plain_shell()
+        && !m.has_active_program_status()
+        && title_belongs_to_exited_agent(title);
+    if !title.is_empty() && !stale_agent_title {
         return title.to_string();
     }
     let prog = display_program(Some(m));
@@ -7625,6 +7788,57 @@ mod tests {
         assert_eq!(
             split_block_title_parts(None, Some(&oc)),
             ("OC | SSH support for rex".into(), None)
+        );
+
+        // After exiting an agent (e.g. `agy`, `opencode`, `pi`) back to `zsh`, stale OSC titles
+        // and leftover `idle`/`done` OSC 7501 status records must NOT keep the old agent icon/title.
+        let exited_agy = BlockMeta {
+            process: Some("zsh".into()),
+            argv0: Some("-zsh".into()),
+            title: "Antigravity ~/proj/android_proj/retty/videos".into(),
+            pwd: Some("/Users/zfu/proj/android_proj/retty/videos".into()),
+            statuses: vec![ProgramStatus {
+                id: Some("agy".into()),
+                state: "idle".into(),
+                app: Some("antigravity".into()),
+                effective_app: Some("antigravity".into()),
+                title: Some("Antigravity CLI · videos".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(program_name(Some(&exited_agy)), "zsh");
+        assert_eq!(
+            split_block_title_parts(None, Some(&exited_agy)),
+            ("zsh".into(), Some("~/proj/android_proj/retty/videos".into()))
+        );
+        assert_eq!(
+            block_title(Some(&exited_agy)),
+            "zsh ~/proj/android_proj/retty/videos"
+        );
+
+        let exited_oc = BlockMeta {
+            process: Some("zsh".into()),
+            title: "OC | Greeting".into(),
+            pwd: Some("/Users/zfu/proj/retty".into()),
+            ..Default::default()
+        };
+        assert_eq!(program_name(Some(&exited_oc)), "zsh");
+        assert_eq!(
+            split_block_title_parts(None, Some(&exited_oc)),
+            ("zsh".into(), Some("~/proj/retty".into()))
+        );
+
+        // Legitimate custom/shell OSC title while in zsh must still be preserved.
+        let custom_shell = BlockMeta {
+            process: Some("zsh".into()),
+            title: "dev-server".into(),
+            pwd: Some("/Users/zfu/proj/retty".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            split_block_title_parts(None, Some(&custom_shell)),
+            ("dev-server".into(), Some("~/proj/retty".into()))
         );
     }
 

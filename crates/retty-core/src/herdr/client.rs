@@ -23,9 +23,22 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> HerdrIo for T {}
 type BoxedHerdrIo = Pin<Box<dyn HerdrIo>>;
 
 struct ChildStdioIo {
+    _tracked: crate::ssh::TrackedChildPid,
     _child: Child,
     stdout: ChildStdout,
     stdin: ChildStdin,
+}
+
+impl ChildStdioIo {
+    fn new(child: Child, stdout: ChildStdout, stdin: ChildStdin) -> Self {
+        let tracked = crate::ssh::TrackedChildPid::new(child.id());
+        Self {
+            _tracked: tracked,
+            _child: child,
+            stdout,
+            stdin,
+        }
+    }
 }
 
 impl AsyncRead for ChildStdioIo {
@@ -929,11 +942,7 @@ async fn open_local_herdr() -> Result<BoxedHerdrIo> {
         .with_context(|| format!("spawn {} connect", bin.display()))?;
     let stdin = child.stdin.take().ok_or_else(|| anyhow!("missing stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("missing stdout"))?;
-    Ok(Box::pin(ChildStdioIo {
-        _child: child,
-        stdout,
-        stdin,
-    }))
+    Ok(Box::pin(ChildStdioIo::new(child, stdout, stdin)))
 }
 
 const REMOTE_HERDR_CONNECT_CMD_UNIX: &str =
@@ -1075,20 +1084,14 @@ async fn open_ssh_herdr_with_cmd(
 
         #[cfg(unix)]
         {
-            use std::hash::{Hash, Hasher};
-            let ctl_dir = dirs::cache_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join("retty-ssh");
-            let _ = std::fs::create_dir_all(&ctl_dir);
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            ssh_target_raw.hash(&mut hasher);
-            let ctl_path = ctl_dir.join(format!("hc-{:016x}", hasher.finish()));
-            cmd.arg("-o")
-                .arg("ControlMaster=auto")
-                .arg("-o")
-                .arg("ControlPersist=120s")
-                .arg("-o")
-                .arg(format!("ControlPath={}", ctl_path.display()));
+            if let Some(ctl_path) = crate::ssh::ssh_control_path_for("hc", ssh_target_raw) {
+                cmd.arg("-o")
+                    .arg("ControlMaster=auto")
+                    .arg("-o")
+                    .arg("ControlPersist=120s")
+                    .arg("-o")
+                    .arg(format!("ControlPath={}", ctl_path.display()));
+            }
         }
 
         if let Some(p) = port {
@@ -1119,11 +1122,7 @@ async fn open_ssh_herdr_with_cmd(
             .ok_or_else(|| anyhow!("missing ssh stdout"))?;
         let stderr = child.stderr.take();
         Ok((
-            Box::pin(ChildStdioIo {
-                _child: child,
-                stdout,
-                stdin,
-            }),
+            Box::pin(ChildStdioIo::new(child, stdout, stdin)),
             stderr,
         ))
     }

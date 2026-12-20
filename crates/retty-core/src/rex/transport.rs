@@ -33,9 +33,22 @@ impl<T> RexWsTrait for T where
 /// AsyncRead + AsyncWrite wrapper over a spawned child process's stdin/stdout (used for SSH
 /// `rex __internal dial-stdio` and Windows local `rex __internal dial-stdio`).
 struct ChildStdioStream {
+    _tracked: crate::ssh::TrackedChildPid,
     _child: Child,
     stdout: ChildStdout,
     stdin: ChildStdin,
+}
+
+impl ChildStdioStream {
+    fn new(child: Child, stdout: ChildStdout, stdin: ChildStdin) -> Self {
+        let tracked = crate::ssh::TrackedChildPid::new(child.id());
+        Self {
+            _tracked: tracked,
+            _child: child,
+            stdout,
+            stdin,
+        }
+    }
 }
 
 impl AsyncRead for ChildStdioStream {
@@ -211,7 +224,7 @@ async fn connect_local_stdio_ws(path: &str, subprotocol: &str) -> Result<RexWebS
     let mut child = cmd.spawn().context("spawning local `rex __internal dial-stdio`")?;
     let stdin = child.stdin.take().ok_or_else(|| anyhow!("missing child stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("missing child stdout"))?;
-    let stream = ChildStdioStream { _child: child, stdout, stdin };
+    let stream = ChildStdioStream::new(child, stdout, stdin);
     let req = ws_request(&format!("ws://localhost{path}"), "localhost", subprotocol)?;
     let (ws, _) = tokio_tungstenite::client_async_with_config(req, stream, Some(unlimited_ws_config()))
         .await
@@ -481,7 +494,7 @@ async fn connect_ssh_ws_with_cmd(
             .take()
             .ok_or_else(|| (anyhow!("missing ssh stdout"), false))?;
         let mut stderr = child.stderr.take();
-        let stream = ChildStdioStream { _child: child, stdout, stdin };
+        let stream = ChildStdioStream::new(child, stdout, stdin);
         let req = ws_request(&format!("ws://127.0.0.1:7297{path}"), "127.0.0.1:7297", subprotocol)
             .map_err(|e| (e, false))?;
         match tokio_tungstenite::client_async_with_config(req, stream, Some(unlimited_ws_config())).await {
@@ -502,13 +515,7 @@ async fn connect_ssh_ws_with_cmd(
 
 #[cfg(unix)]
 pub(crate) fn ssh_control_path(authority: &str) -> Option<PathBuf> {
-    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("retty-ssh");
-    let _ = std::fs::create_dir_all(&dir);
-    // Keep socket path short (macOS sun_path max is 104 bytes) by hashing authority.
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    authority.hash(&mut hasher);
-    Some(dir.join(format!("c-{:016x}", hasher.finish())))
+    crate::ssh::ssh_control_path_for("c", authority)
 }
 
 #[cfg(unix)]

@@ -453,6 +453,200 @@ pub async fn read_ssh_stderr_log(stderr: Option<tokio::process::ChildStderr>) ->
         .join("\n")
 }
 
+#[cfg(unix)]
+fn tracked_child_pids() -> &'static Mutex<std::collections::HashSet<u32>> {
+    static PIDS: OnceLock<Mutex<std::collections::HashSet<u32>>> = OnceLock::new();
+    PIDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// RAII guard tracking a spawned long-lived child process (`ssh`, `hc connect`, `rex dial-stdio`)
+/// so `cleanup_ssh_on_exit` can terminate it cleanly inside macOS `applicationWillTerminate:`
+/// before `exit(0)` (when Rust destructors on `main()` locals do not run).
+pub(crate) struct TrackedChildPid {
+    #[cfg(unix)]
+    pid: Option<u32>,
+}
+
+impl TrackedChildPid {
+    pub(crate) fn new(pid: Option<u32>) -> Self {
+        #[cfg(unix)]
+        {
+            if let Some(p) = pid {
+                if let Ok(mut g) = tracked_child_pids().lock() {
+                    g.insert(p);
+                }
+            }
+            Self { pid }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            Self {}
+        }
+    }
+}
+
+impl Drop for TrackedChildPid {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(p) = self.pid {
+            if let Ok(mut g) = tracked_child_pids().lock() {
+                g.remove(&p);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ssh_control_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("retty-ssh")
+}
+
+/// Compute a process-namespaced OpenSSH `ControlPath` socket under `~/Library/Caches/retty-ssh/`
+/// (or `$XDG_CACHE_HOME/retty-ssh/`). Namespacing by PID keeps sockets short (well under macOS's
+/// 104-byte `sun_path` limit), prevents concurrent Retty instances from clobbering each other's
+/// mux masters, and allows `cleanup_ssh_on_exit` to close every mux master belonging to this
+/// process's macOS launchd coalition on quit.
+#[cfg(unix)]
+pub(crate) fn ssh_control_path_for(prefix: &str, key: &str) -> Option<PathBuf> {
+    let dir = ssh_control_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    let h = hasher.finish();
+    let pid = std::process::id();
+    // 12 hex chars (48 bits) keeps the full path compact even with long home directories.
+    Some(dir.join(format!("p{pid}-{prefix}-{:012x}", h & 0xFFFF_FFFF_FFFF)))
+}
+
+#[cfg(unix)]
+fn close_control_sockets_parallel(paths: Vec<PathBuf>, max_wait: std::time::Duration) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut children: Vec<std::process::Child> = Vec::with_capacity(paths.len());
+    for sock in &paths {
+        if let Ok(child) = std::process::Command::new("ssh")
+            .args([
+                "-O",
+                "exit",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=1",
+                "-o",
+                &format!("ControlPath={}", sock.display()),
+                "_",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            children.push(child);
+        }
+    }
+    let deadline = std::time::Instant::now() + max_wait;
+    while !children.is_empty() && std::time::Instant::now() < deadline {
+        children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        if !children.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    for mut c in children {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    for sock in paths {
+        let _ = std::fs::remove_file(sock);
+    }
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // ESRCH (3 on macOS & Linux) means process does not exist; EPERM means it exists.
+    std::io::Error::last_os_error().raw_os_error() != Some(3)
+}
+
+/// Synchronously terminate all direct child SSH/transport processes and OpenSSH `ControlMaster`
+/// `[mux]` daemons owned by this Retty process. Called from `cx.on_app_quit` so no lingering
+/// processes remain in `com.retty.app`'s macOS coalition after quit (which otherwise causes the
+/// Dock to show "Running in Background").
+#[cfg(unix)]
+pub fn cleanup_ssh_on_exit() {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+
+    // 1. Terminate tracked direct child processes (`ssh`, `hc connect`, `rex dial-stdio`).
+    if let Ok(mut g) = tracked_child_pids().lock() {
+        for pid in g.drain() {
+            if pid > 1 {
+                unsafe {
+                    kill(pid as i32, SIGTERM);
+                }
+            }
+        }
+    }
+
+    // 2. Gracefully exit all OpenSSH `ControlMaster` `[mux]` daemons owned by this PID.
+    let dir = ssh_control_dir();
+    let my_prefix = format!("p{}-", std::process::id());
+    let mut owned_sockets = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(&my_prefix) {
+                owned_sockets.push(entry.path());
+            }
+        }
+    }
+    close_control_sockets_parallel(owned_sockets, std::time::Duration::from_millis(450));
+}
+
+#[cfg(not(unix))]
+pub fn cleanup_ssh_on_exit() {}
+
+/// Best-effort startup sweep of orphaned `p<dead_pid>-*` OpenSSH control sockets left behind
+/// if a previous Retty instance crashed or was force-killed.
+#[cfg(unix)]
+pub fn cleanup_orphaned_ssh_sockets() {
+    let dir = ssh_control_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let my_pid = std::process::id();
+    let mut orphaned = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if let Some(rest) = s.strip_prefix('p') {
+            if let Some((pid_str, _)) = rest.split_once('-') {
+                if let Ok(pid) = pid_str.parse::<u32>() {
+                    if pid != my_pid && !is_pid_alive(pid) {
+                        orphaned.push(entry.path());
+                    }
+                }
+            }
+        }
+    }
+    close_control_sockets_parallel(orphaned, std::time::Duration::from_millis(600));
+}
+
+#[cfg(not(unix))]
+pub fn cleanup_orphaned_ssh_sockets() {}
+
 /// Remove any cached Unix OpenSSH `ControlMaster` sockets for an authority so updated credentials
 /// (e.g. a newly edited SSH password or jump hop password) take effect immediately on reconnect.
 #[cfg(unix)]
@@ -460,17 +654,22 @@ pub fn clear_ssh_control_sockets(ssh_authority_raw: &str) {
     let Some(key) = canonical_ssh_key(ssh_authority_raw) else {
         return;
     };
-    let dir = dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("retty-ssh");
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut hasher);
-    let h = hasher.finish();
-    for prefix in ["c-", "hc-"] {
-        let p = dir.join(format!("{prefix}{h:016x}"));
-        let _ = std::fs::remove_file(p);
+    let mut paths = Vec::new();
+    for prefix in ["c", "hc"] {
+        if let Some(p) = ssh_control_path_for(prefix, &key) {
+            if p.exists() {
+                paths.push(p);
+            }
+        }
+        if key != ssh_authority_raw {
+            if let Some(p) = ssh_control_path_for(prefix, ssh_authority_raw) {
+                if p.exists() && !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
     }
+    close_control_sockets_parallel(paths, std::time::Duration::from_millis(300));
 }
 
 #[cfg(not(unix))]
