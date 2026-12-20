@@ -1898,6 +1898,7 @@ impl Backend {
                     crate::agent_chat::AgentKind::Omp
                     | crate::agent_chat::AgentKind::Pi
                     | crate::agent_chat::AgentKind::OpenCode
+                    | crate::agent_chat::AgentKind::Hermes
                     | crate::agent_chat::AgentKind::Unknown => return Ok(None),
                 };
 

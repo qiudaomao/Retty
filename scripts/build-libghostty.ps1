@@ -1,10 +1,17 @@
-# Build libghostty-vt for Windows (x86_64 / aarch64) at the pinned native/GHOSTTY_COMMIT.
+# Build libghostty-vt for Windows (x86_64 / arm64) at the pinned native/GHOSTTY_COMMIT.
+param(
+    [ValidateSet("", "x86_64", "arm64")]
+    [string]$Arch = ""
+)
+
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
 $Commit = (Get-Content "$Root\native\GHOSTTY_COMMIT" -Raw).Trim()
 $Work = if ($env:WORK) { $env:WORK } else { Join-Path $env:TEMP "retty-libghostty-build" }
-$Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x86_64" }
+if (-not $Arch) {
+    $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x86_64" }
+}
 $Target = if ($Arch -eq "arm64") { "aarch64-windows-msvc" } else { "x86_64-windows-msvc" }
 $OutDir = "$Root\native\windows-$Arch"
 
@@ -30,7 +37,7 @@ git -C $GhosttyDir checkout -f -q $Commit
 
 Push-Location "$Work\ghostty"
 try {
-    zig build -Demit-lib-vt=true -Demit-xcframework=false -Doptimize=ReleaseFast "-Dtarget=$Target" --prefix "$Work\out"
+    zig build -Demit-lib-vt=true -Demit-xcframework=false -Doptimize=ReleaseFast -Dcpu=baseline "-Dtarget=$Target" --prefix "$Work\out"
 } finally {
     Pop-Location
 }

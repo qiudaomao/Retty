@@ -96,6 +96,7 @@ pub fn parse_transcript(
         AgentKind::Agy => parse_agy_events(raw_jsonl),
         AgentKind::Omp | AgentKind::Pi => parse_pi_family_events(raw_jsonl),
         AgentKind::OpenCode => parse_opencode_events(raw_jsonl),
+        AgentKind::Hermes => parse_hermes_events(raw_jsonl),
         AgentKind::Unknown => {
             // Auto-detect based on first valid JSON line
             let detected = detect_agent_from_jsonl(raw_jsonl);
@@ -105,6 +106,7 @@ pub fn parse_transcript(
                 AgentKind::Agy => parse_agy_events(raw_jsonl),
                 AgentKind::Omp | AgentKind::Pi => parse_pi_family_events(raw_jsonl),
                 AgentKind::OpenCode => parse_opencode_events(raw_jsonl),
+                AgentKind::Hermes => parse_hermes_events(raw_jsonl),
                 AgentKind::Unknown => Vec::new(),
             }
         }
@@ -148,6 +150,9 @@ pub fn detect_agent_from_jsonl(raw_jsonl: &str) -> AgentKind {
                 }
                 "opencode_session" | "opencode_message" => {
                     return AgentKind::OpenCode;
+                }
+                "hermes_session" | "hermes_message" => {
+                    return AgentKind::Hermes;
                 }
                 "session" | "model_change" | "thinking_level_change" | "compaction"
                 | "branch_summary" | "session_info" => {
@@ -1919,6 +1924,420 @@ fn push_opencode_message(
 }
 
 // ============================================================================
+// 6. Hermes Agent Synthetic JSONL Parser (SQLite `state.db`)
+// ============================================================================
+
+fn parse_hermes_json_field(val: Option<&Value>) -> Option<Value> {
+    match val? {
+        Value::Null => None,
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                serde_json::from_str::<Value>(t).ok()
+            }
+        }
+        other => Some(other.clone()),
+    }
+}
+
+fn format_hermes_tool_result(tool_name: &str, raw_content: &str) -> (String, bool, Option<String>, Option<Vec<AgentTaskItem>>) {
+    let trimmed = raw_content.trim();
+    if trimmed.is_empty() {
+        return (String::new(), false, None, None);
+    }
+
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        let exit_nonzero = map
+            .get("exit_code")
+            .or_else(|| map.get("returncode"))
+            .and_then(|v| v.as_i64())
+            .is_some_and(|c| c != 0);
+        let explicit_fail = map.get("success").and_then(|v| v.as_bool()) == Some(false);
+        let err_str = map
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let is_error = exit_nonzero || explicit_fail || err_str.is_some();
+
+        let diff_preview = map
+            .get("diff")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_preview(s, 3000));
+
+        let todos = if tool_name.eq_ignore_ascii_case("todo") {
+            map.get("todos").and_then(|v| v.as_array()).map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| {
+                        let title = item
+                            .get("content")
+                            .or_else(|| item.get("title"))
+                            .and_then(|x| x.as_str())?
+                            .trim()
+                            .to_string();
+                        if title.is_empty() {
+                            return None;
+                        }
+                        let id = item
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("hermes-todo-{}", i + 1));
+                        let status = item
+                            .get("status")
+                            .and_then(|x| x.as_str())
+                            .map(parse_task_status)
+                            .unwrap_or(AgentTaskStatus::Pending);
+                        Some(AgentTaskItem {
+                            id,
+                            title,
+                            active_form: None,
+                            status,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            None
+        };
+
+        let out_text = if let Some(err) = err_str {
+            err
+        } else if let Some(out) = map.get("output").and_then(|v| v.as_str()) {
+            out.trim().to_string()
+        } else if let Some(c) = map.get("content").and_then(|v| v.as_str()) {
+            c.trim().to_string()
+        } else if let Some(m) = map.get("matches_text").and_then(|v| v.as_str()) {
+            m.trim().to_string()
+        } else if let Some(resp) = map.get("user_response").and_then(|v| v.as_str()) {
+            let q = map.get("question").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if resp.trim().is_empty() {
+                q.to_string()
+            } else if q.is_empty() {
+                resp.trim().to_string()
+            } else {
+                format!("{q}\n→ {}", resp.trim())
+            }
+        } else if let Some(path) = map.get("resolved_path").and_then(|v| v.as_str()) {
+            let bytes = map.get("bytes_written").and_then(|v| v.as_u64());
+            match bytes {
+                Some(b) => format!("Wrote {b} bytes to {path}"),
+                None => path.to_string(),
+            }
+        } else if let Some(ref d) = diff_preview {
+            d.clone()
+        } else if let Some(files) = map.get("files").and_then(|v| v.as_array()) {
+            let list: Vec<&str> = files.iter().filter_map(|x| x.as_str()).take(30).collect();
+            list.join("\n")
+        } else if let Some(msg) = map.get("message").and_then(|v| v.as_str()) {
+            msg.trim().to_string()
+        } else {
+            trimmed.to_string()
+        };
+
+        return (truncate_preview(&out_text, 2000), is_error, diff_preview, todos);
+    }
+
+    (truncate_preview(trimmed, 2000), false, None, None)
+}
+
+fn parse_hermes_events(raw_jsonl: &str) -> Vec<RawEvent> {
+    let mut events = Vec::new();
+    let trimmed_all = raw_jsonl.trim();
+    if trimmed_all.is_empty() {
+        return events;
+    }
+
+    let mut rows: Vec<Value> = Vec::new();
+    for line in trimmed_all.lines() {
+        let line = line.trim();
+        if line.is_empty() || !line.starts_with('{') {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            rows.push(v);
+        }
+    }
+
+    // Pre-index unified diffs from `tool` results (e.g. Hermes `patch` tool returns `{"success":true,"diff":"..."}`)
+    // so the corresponding `ToolCall` immediately gets `diff_preview`.
+    let mut tool_result_diffs: HashMap<String, String> = HashMap::new();
+    for v in &rows {
+        if v.get("type").and_then(|x| x.as_str()) != Some("hermes_message") {
+            continue;
+        }
+        if v.get("role").and_then(|x| x.as_str()) != Some("tool") {
+            continue;
+        }
+        let Some(cid) = v.get("tool_call_id").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let raw_content = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_content.trim()) {
+            if let Some(diff) = map
+                .get("diff")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tool_result_diffs.insert(cid.to_string(), truncate_preview(diff, 3000));
+            }
+        }
+    }
+
+    for v in &rows {
+        match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+            "hermes_session" => {
+                let model_cfg = parse_hermes_json_field(v.get("model_config"));
+                if let Some(title) = v
+                    .get("title")
+                    .or_else(|| v.get("display_name"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    events.push(RawEvent::Title(title.to_string()));
+                }
+                let cwd = v
+                    .get("cwd")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        model_cfg
+                            .as_ref()
+                            .and_then(|mc| mc.get("cwd"))
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(c) = cwd {
+                    events.push(RawEvent::Cwd(c.to_string()));
+                }
+                let model = v
+                    .get("model")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        model_cfg
+                            .as_ref()
+                            .and_then(|mc| mc.get("model"))
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(m) = model {
+                    events.push(RawEvent::Model(m.to_string()));
+                }
+                if let Some(effort) = model_cfg
+                    .as_ref()
+                    .and_then(|mc| mc.pointer("/reasoning_config/effort"))
+                    .and_then(|x| x.as_str())
+                    .and_then(crate::agent_chat::normalize_thinking_level)
+                {
+                    events.push(RawEvent::ThinkingLevel(effort.to_string()));
+                }
+                let inp = v.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let out = v.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let cache_r = v.get("cache_read_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let cache_w = v.get("cache_write_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let total_in = inp.saturating_add(cache_r).saturating_add(cache_w);
+                if total_in > 0 || out > 0 {
+                    events.push(RawEvent::Usage {
+                        context_tokens: inp.saturating_add(cache_w),
+                        input_tokens: total_in,
+                        output_tokens: out,
+                        context_window: None,
+                        plan_label: None,
+                        quota_windows: Vec::new(),
+                        is_cumulative: true,
+                    });
+                }
+                let cost = v
+                    .get("actual_cost_usd")
+                    .and_then(|x| x.as_f64())
+                    .filter(|&c| c > 0.0001)
+                    .or_else(|| {
+                        v.get("estimated_cost_usd")
+                            .and_then(|x| x.as_f64())
+                            .filter(|&c| c > 0.0001)
+                    });
+                if let Some(c) = cost {
+                    events.push(RawEvent::CostLabel(format!("${c:.2}")));
+                }
+            }
+            "hermes_message" => {
+                let role = v.get("role").and_then(|x| x.as_str()).unwrap_or("");
+                let ts_ms = v
+                    .get("timestamp_ms")
+                    .and_then(|x| x.as_u64())
+                    .or_else(|| {
+                        v.get("timestamp")
+                            .and_then(|x| x.as_f64())
+                            .filter(|&t| t > 0.0)
+                            .map(|t| if t > 1e12 { t as u64 } else { (t * 1000.0) as u64 })
+                    });
+                let content_str = v.get("content").and_then(|x| x.as_str()).unwrap_or("");
+
+                match role {
+                    "user" => {
+                        let mut texts: Vec<String> = Vec::new();
+                        let mut images: Vec<AgentImageRef> = Vec::new();
+                        let trimmed = content_str.trim();
+                        if trimmed.starts_with('[') {
+                            if let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(trimmed) {
+                                for p in &parts {
+                                    match p.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                                        "text" => {
+                                            if let Some(t) = p
+                                                .get("text")
+                                                .and_then(|x| x.as_str())
+                                                .map(clean_user_prompt)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                texts.push(t);
+                                            }
+                                        }
+                                        "image_url" | "image" => {
+                                            if let Some(url) = p
+                                                .pointer("/image_url/url")
+                                                .or_else(|| p.get("path"))
+                                                .or_else(|| p.get("url"))
+                                                .and_then(|x| x.as_str())
+                                            {
+                                                if !url.starts_with("data:") {
+                                                    if let Some(img) = make_image_ref(url, None) {
+                                                        images.push(img);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        if texts.is_empty() && images.is_empty() {
+                            let cleaned = clean_user_prompt(content_str);
+                            if !cleaned.is_empty() {
+                                texts.push(cleaned);
+                            }
+                        }
+                        if !texts.is_empty() || !images.is_empty() {
+                            events.push(RawEvent::UserMessage {
+                                text: texts.join("\n"),
+                                images,
+                                ts_ms,
+                            });
+                        }
+                    }
+                    "assistant" => {
+                        let reasoning = v
+                            .get("reasoning")
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                v.get("reasoning_content")
+                                    .and_then(|x| x.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                            });
+                        if let Some(th) = reasoning {
+                            events.push(RawEvent::AssistantThinking {
+                                text: th.to_string(),
+                                ts_ms,
+                            });
+                        }
+
+                        if !content_str.trim().is_empty() {
+                            events.push(RawEvent::AssistantText {
+                                text: content_str.trim().to_string(),
+                                ts_ms,
+                            });
+                        }
+
+                        if let Some(Value::Array(tcs)) = parse_hermes_json_field(v.get("tool_calls"))
+                        {
+                            for (tc_idx, tc) in tcs.iter().enumerate() {
+                                let func = tc.get("function").unwrap_or(tc);
+                                let name = func
+                                    .get("name")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let call_id = tc
+                                    .get("id")
+                                    .or_else(|| tc.get("call_id"))
+                                    .and_then(|x| x.as_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| format!("hermes-tc-{tc_idx}"));
+                                let input = parse_hermes_json_field(func.get("arguments"))
+                                    .unwrap_or_else(|| Value::Object(Default::default()));
+
+                                if let Some(mutation) = extract_task_mutation(&name, &input) {
+                                    events.push(RawEvent::TaskUpdate(mutation));
+                                }
+
+                                let (category, title, input_preview, mut diff_preview, images) =
+                                    classify_tool_call(&name, &input);
+                                if diff_preview.is_none() {
+                                    if let Some(d) = tool_result_diffs.get(&call_id) {
+                                        diff_preview = Some(d.clone());
+                                    }
+                                }
+                                events.push(RawEvent::ToolCall {
+                                    id: call_id,
+                                    name,
+                                    category,
+                                    title,
+                                    input_preview,
+                                    diff_preview,
+                                    images,
+                                    ts_ms,
+                                });
+                            }
+                        }
+                    }
+                    "tool" => {
+                        let tool_name = v.get("tool_name").and_then(|x| x.as_str()).unwrap_or("");
+                        let call_id = v
+                            .get("tool_call_id")
+                            .and_then(|x| x.as_str())
+                            .map(String::from);
+                        let (out_text, is_error, _diff, maybe_todos) =
+                            format_hermes_tool_result(tool_name, content_str);
+                        if let Some(items) = maybe_todos {
+                            if !items.is_empty() {
+                                events.push(RawEvent::TaskUpdate(TaskMutation::Replace(items)));
+                            }
+                        }
+                        events.push(RawEvent::ToolResult {
+                            call_id,
+                            output_preview: out_text,
+                            is_error,
+                            images: Vec::new(),
+                            ts_ms,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    events
+}
+
+// ============================================================================
 // Tool Classification & Image Extraction
 // ============================================================================
 
@@ -2005,7 +2424,7 @@ fn extract_task_mutation(name: &str, input: &Value) -> Option<TaskMutation> {
                 .collect();
             Some(TaskMutation::Replace(items))
         }
-        "todowrite" | "todo_write" => {
+        "todowrite" | "todo_write" | "todo" => {
             let arr = parse_json_array_or_str(input.get("todos"))?;
             let items: Vec<AgentTaskItem> = arr
                 .iter()
@@ -2126,6 +2545,8 @@ fn classify_tool_call(
         .or_else(|| input.get("path"))
         .or_else(|| input.get("TargetFile"))
         .or_else(|| input.get("AbsolutePath"))
+        .or_else(|| input.get("image_path"))
+        .or_else(|| input.get("image_url"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -2134,6 +2555,7 @@ fn classify_tool_call(
         .get("command")
         .or_else(|| input.get("CommandLine"))
         .or_else(|| input.get("cmd"))
+        .or_else(|| input.get("code"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -2162,6 +2584,8 @@ fn classify_tool_call(
         || low == "run_command"
         || low == "terminal"
         || low == "local_shell"
+        || low == "execute_code"
+        || low == "process"
     {
         ToolCategory::Command
     } else if low == "read" || low == "read_file" || low == "view_file" || low == "cat" {
@@ -2176,6 +2600,7 @@ fn classify_tool_call(
         || low == "notebookedit"
         || low == "write_file"
         || low == "edit_file"
+        || low == "patch"
         || low == "apply_patch"
         || low == "write_to_file"
         || low == "replace_file_content"
@@ -2190,17 +2615,21 @@ fn classify_tool_call(
         || low == "grep_search"
         || low == "list_dir"
         || low == "search_files"
+        || low == "session_search"
+        || low == "tool_search"
     {
         ToolCategory::Search
     } else if low == "websearch"
         || low == "webfetch"
         || low == "search_web"
         || low == "read_url_content"
+        || low.starts_with("browser_")
+        || low.starts_with("web_")
     {
         ToolCategory::Web
-    } else if low == "agent" || low == "task" || low == "invoke_subagent" {
+    } else if low == "agent" || low == "task" || low == "invoke_subagent" || low == "delegate_task" {
         ToolCategory::Subagent
-    } else if low.contains("screenshot") || low.contains("image") {
+    } else if low == "vision_analyze" || low.contains("screenshot") || low.contains("image") {
         ToolCategory::ReadImage
     } else {
         ToolCategory::Other
@@ -3366,5 +3795,65 @@ mod tests {
         assert_eq!(usage.mode_label.as_deref(), Some("Build"));
         assert_eq!(usage.cost_label.as_deref(), Some("$0.42"));
         assert_eq!(usage.context_tokens, 212_500);
+    }
+
+    #[test]
+    fn parses_hermes_synthetic_jsonl_with_tools_diffs_todos_and_reasoning() {
+        let jsonl = r#"
+{"type":"hermes_session","id":"20261213_170856_a779c8","title":"Fix Sunshine probe","cwd":"/Users/zfu/proj/retty","model":"magpie-route/codex/gpt-6.2-sol","model_config":"{\"reasoning_config\":{\"enabled\":true,\"effort\":\"high\"}}","input_tokens":12000,"output_tokens":3400,"cache_read_tokens":40000,"cache_write_tokens":0,"actual_cost_usd":0.18}
+{"type":"hermes_message","id":1,"role":"user","content":"Check why sunshine crashes and patch the script","timestamp":1797177800.0}
+{"type":"hermes_message","id":2,"role":"assistant","content":"","reasoning":"Let me inspect the script and update todos.","tool_calls":"[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"terminal\",\"arguments\":\"{\\\"command\\\":\\\"ls -la\\\"}\"}},{\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"patch\",\"arguments\":\"{\\\"path\\\":\\\"/tmp/probe.js\\\",\\\"mode\\\":\\\"replace\\\"}\"}},{\"id\":\"call_3\",\"type\":\"function\",\"function\":{\"name\":\"todo\",\"arguments\":\"{\\\"merge\\\":false,\\\"todos\\\":[{\\\"id\\\":\\\"t1\\\",\\\"content\\\":\\\"Patch probe.js\\\",\\\"status\\\":\\\"in_progress\\\"}]}\"}}]","timestamp":1797177805.0}
+{"type":"hermes_message","id":3,"role":"tool","tool_call_id":"call_1","tool_name":"terminal","content":"{\"output\":\"total 8\\nprobe.js\",\"exit_code\":0}","timestamp":1797177806.0}
+{"type":"hermes_message","id":4,"role":"tool","tool_call_id":"call_2","tool_name":"patch","content":"{\"success\":true,\"diff\":\"--- a/probe.js\\n+++ b/probe.js\\n@@ -1 +1 @@\\n-old\\n+new\"}","timestamp":1797177807.0}
+{"type":"hermes_message","id":5,"role":"tool","tool_call_id":"call_3","tool_name":"todo","content":"{\"todos\":[{\"id\":\"t1\",\"content\":\"Patch probe.js\",\"status\":\"completed\"}]}","timestamp":1797177808.0}
+{"type":"hermes_message","id":6,"role":"assistant","content":"Patched `probe.js` and verified the fix.","timestamp":1797177812.0}
+"#;
+
+        assert_eq!(detect_agent_from_jsonl(jsonl), AgentKind::Hermes);
+        let snap = parse_transcript(
+            AgentKind::Hermes,
+            "20261213_170856_a779c8",
+            "hermes:///Users/zfu/.hermes/state.db#20261213_170856_a779c8",
+            "Hermes",
+            jsonl,
+            1024,
+            false,
+        );
+        assert_eq!(snap.title, "Fix Sunshine probe");
+        assert_eq!(snap.cwd.as_deref(), Some("/Users/zfu/proj/retty"));
+        assert_eq!(snap.model.as_deref(), Some("magpie-route/codex/gpt-6.2-sol"));
+        assert_eq!(snap.tasks.len(), 1);
+        assert_eq!(snap.tasks[0].title, "Patch probe.js");
+        assert_eq!(snap.tasks[0].status, AgentTaskStatus::Done);
+        assert_eq!(snap.turns.len(), 1);
+        let turn = &snap.turns[0];
+        assert_eq!(turn.user_text, "Check why sunshine crashes and patch the script");
+        assert_eq!(
+            turn.final_response.as_deref(),
+            Some("Patched `probe.js` and verified the fix.")
+        );
+        let ws = turn.work_summary.as_ref().unwrap();
+        assert_eq!(ws.step_count, 3);
+        assert_eq!(ws.commands_count, 1);
+        assert_eq!(ws.files_touched, 1);
+        // Verify patch diff was attached to the patch tool call
+        let patch_call = turn
+            .timeline
+            .iter()
+            .filter_map(|b| match b {
+                TimelineBlock::StepGroup { tool_calls, .. } => Some(tool_calls.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .find(|tc| tc.name == "patch")
+            .expect("patch tool call present");
+        assert!(patch_call
+            .diff_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("+new"));
+        let usage = snap.usage.as_ref().unwrap();
+        assert_eq!(usage.thinking_level.as_deref(), Some("High"));
+        assert_eq!(usage.cost_label.as_deref(), Some("$0.18"));
     }
 }

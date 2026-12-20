@@ -12,6 +12,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_ID="com.retty.app"
 RUNTIME_VER="${FLATPAK_RUNTIME_VERSION:-25.08}"
 ARCH="$(uname -m)"
+if [ "$ARCH" = "aarch64" ]; then
+  NORM_ARCH="arm64"
+else
+  NORM_ARCH="$ARCH"
+fi
 BINARY=""
 OUT_BUNDLE=""
 DO_INSTALL=0
@@ -52,7 +57,7 @@ if [ -z "$BINARY" ]; then
   BINARY="$ROOT/target/release/Retty"
   if [ ! -f "$BINARY" ]; then
     echo "=== Building Retty release binary ==="
-    if [ ! -f "$ROOT/native/linux-${ARCH}/libghostty-vt.a" ] && [ ! -f "$ROOT/native/linux-${ARCH}/libghostty_vt.a" ]; then
+    if [ ! -f "$ROOT/native/linux-${NORM_ARCH}/libghostty-vt.a" ] && [ ! -f "$ROOT/native/linux-${NORM_ARCH}/libghostty_vt.a" ]; then
       "$ROOT/scripts/build-libghostty-linux.sh"
     fi
     (cd "$ROOT" && cargo build --release)
@@ -65,7 +70,7 @@ if [ ! -f "$BINARY" ]; then
 fi
 
 if [ -z "$OUT_BUNDLE" ]; then
-  OUT_BUNDLE="$ROOT/dist/Retty-linux-${ARCH}.flatpak"
+  OUT_BUNDLE="$ROOT/dist/Retty-linux-${NORM_ARCH}.flatpak"
 fi
 mkdir -p "$(dirname "$OUT_BUNDLE")"
 

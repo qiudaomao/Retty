@@ -271,6 +271,14 @@ pub fn detect_agent_from_screen(plain_text: &str) -> AgentKind {
     if low.contains("opencode") || (low.contains("ctrl+x") && low.contains("commands")) {
         return AgentKind::OpenCode;
     }
+    if low.contains("hermes agent")
+        || low.contains("hermes-agent")
+        || low.contains("nous research")
+        || low.contains("/.hermes/")
+        || (low.contains("hermes") && (low.contains("/reasoning") || low.contains("/compress")))
+    {
+        return AgentKind::Hermes;
+    }
     AgentKind::Unknown
 }
 
@@ -505,6 +513,31 @@ pub fn slash_commands_for_agent(agent: AgentKind) -> Vec<SlashCommandSpec> {
         SlashCommandSpec { command: "/help", description: "Show OpenCode commands", kind: Interactive, args_hint: None },
         SlashCommandSpec { command: "/exit", description: "Exit OpenCode & return to terminal", kind: Exit, args_hint: None },
     ];
+    const HERMES: &[SlashCommandSpec] = &[
+        SlashCommandSpec { command: "/model", description: "Switch active model", kind: Interactive, args_hint: Some("[model]") },
+        SlashCommandSpec { command: "/reasoning", description: "Adjust reasoning effort or display", kind: Interactive, args_hint: Some("[level|show|hide]") },
+        SlashCommandSpec { command: "/sessions", description: "Browse & resume previous sessions", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/resume", description: "Resume a named session", kind: Interactive, args_hint: Some("[name]") },
+        SlashCommandSpec { command: "/new", description: "Start a fresh session", kind: SessionReset, args_hint: Some("[name]") },
+        SlashCommandSpec { command: "/clear", description: "Clear screen & start new session", kind: SessionReset, args_hint: None },
+        SlashCommandSpec { command: "/compress", description: "Compress conversation context", kind: Interactive, args_hint: Some("[here [N]]") },
+        SlashCommandSpec { command: "/undo", description: "Back up user turns & re-prompt", kind: Interactive, args_hint: Some("[N]") },
+        SlashCommandSpec { command: "/retry", description: "Retry the last message", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/branch", description: "Branch the current session", kind: Interactive, args_hint: Some("[name]") },
+        SlashCommandSpec { command: "/status", description: "Show session, model & token info", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/context", description: "Show context window breakdown", kind: Interactive, args_hint: Some("[all]") },
+        SlashCommandSpec { command: "/usage", description: "Show token usage & rate limits", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/diff", description: "Show git changes in workspace", kind: Interactive, args_hint: Some("[staged|all|session]") },
+        SlashCommandSpec { command: "/approvals", description: "Set command approval mode", kind: Interactive, args_hint: Some("[manual|smart|off]") },
+        SlashCommandSpec { command: "/yolo", description: "Toggle YOLO approval mode", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/fast", description: "Toggle fast processing mode", kind: Interactive, args_hint: Some("[on|off]") },
+        SlashCommandSpec { command: "/skills", description: "Browse & manage Hermes skills", kind: Interactive, args_hint: Some("[subcommand]") },
+        SlashCommandSpec { command: "/tools", description: "List or toggle enabled tools", kind: Interactive, args_hint: Some("[list|enable|disable]") },
+        SlashCommandSpec { command: "/memory", description: "Review pending memory writes", kind: Interactive, args_hint: Some("[pending|approve]") },
+        SlashCommandSpec { command: "/stop", description: "Stop running background processes", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/help", description: "Show Hermes commands", kind: Interactive, args_hint: None },
+        SlashCommandSpec { command: "/quit", description: "Exit Hermes & return to terminal", kind: Exit, args_hint: None },
+    ];
     match agent {
         AgentKind::Claude => CLAUDE.to_vec(),
         AgentKind::Codex => CODEX.to_vec(),
@@ -512,6 +545,7 @@ pub fn slash_commands_for_agent(agent: AgentKind) -> Vec<SlashCommandSpec> {
         AgentKind::Omp => OMP.to_vec(),
         AgentKind::Pi => PI.to_vec(),
         AgentKind::OpenCode => OPENCODE.to_vec(),
+        AgentKind::Hermes => HERMES.to_vec(),
         AgentKind::Unknown => CLAUDE.to_vec(),
     }
 }
@@ -544,7 +578,9 @@ pub fn classify_slash_command(text: &str) -> Option<SlashCommandKind> {
         | "/effort" | "/login" | "/logout" | "/doctor" | "/stats" | "/vim" | "/export"
         | "/bug" | "/feedback" | "/sandbox" | "/mention" | "/statusline" | "/tree" | "/fork"
         | "/session" | "/thinking" | "/reload" | "/hotkeys" | "/name" | "/copy" | "/share"
-        | "/sessions" | "/undo" | "/redo" | "/summarize" => {
+        | "/sessions" | "/undo" | "/redo" | "/summarize" | "/reasoning" | "/compress" | "/yolo"
+        | "/skills" | "/tools" | "/personality" | "/insights" | "/stop" | "/branch"
+        | "/rollback" | "/retry" | "/title" | "/cron" | "/plugins" | "/version" => {
             Some(SlashCommandKind::Interactive)
         }
         _ => Some(SlashCommandKind::Prompt),
@@ -598,7 +634,7 @@ pub fn default_context_window_for_model(model: Option<&str>, agent: AgentKind) -
         AgentKind::Claude => Some(200_000),
         AgentKind::Codex => Some(272_000),
         AgentKind::Agy => Some(1_000_000),
-        AgentKind::Omp | AgentKind::Pi | AgentKind::OpenCode => Some(200_000),
+        AgentKind::Omp | AgentKind::Pi | AgentKind::OpenCode | AgentKind::Hermes => Some(200_000),
         AgentKind::Unknown => None,
     }
 }
@@ -1148,7 +1184,7 @@ pub fn looks_like_usage_overlay(plain_text: &str, agent: AgentKind) -> bool {
             (low.contains("5h") && low.contains("weekly") && low.contains('%'))
                 || (low.contains("rate limit") && low.contains('%'))
         }
-        AgentKind::Omp | AgentKind::Pi | AgentKind::OpenCode | AgentKind::Unknown => false,
+        AgentKind::Omp | AgentKind::Pi | AgentKind::OpenCode | AgentKind::Hermes | AgentKind::Unknown => false,
     };
     if !has_usage_content {
         return false;
@@ -2230,6 +2266,14 @@ Would you like to run the following command?
         assert_eq!(AgentKind::parse_hint("pi-coding-agent"), AgentKind::Pi);
         assert_eq!(AgentKind::parse_hint("herdr:pi"), AgentKind::Pi);
         assert_eq!(AgentKind::parse_hint("π my-repo"), AgentKind::Pi);
+        assert_eq!(AgentKind::parse_hint("hermes"), AgentKind::Hermes);
+        assert_eq!(AgentKind::parse_hint("/Users/zfu/.local/bin/hermes"), AgentKind::Hermes);
+        assert_eq!(AgentKind::parse_hint("hermes-agent"), AgentKind::Hermes);
+        assert_eq!(AgentKind::parse_hint("herdr:hermes"), AgentKind::Hermes);
+        assert_eq!(
+            serde_json::to_string(&AgentKind::Hermes).unwrap(),
+            "\"hermes\""
+        );
         // Must NOT false-match common tools containing `pi` or `omp`
         assert_eq!(AgentKind::parse_hint("pip"), AgentKind::Unknown);
         assert_eq!(AgentKind::parse_hint("pip3 install"), AgentKind::Unknown);

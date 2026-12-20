@@ -64,6 +64,62 @@ jobs:
             dist/Retty-windows-x86_64.zip
             dist/Retty-windows-x86_64-setup.exe
 
+  build-windows-arm64:
+    if: github.ref == 'refs/heads/release'
+    name: Build Windows (ARM64)
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-03
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-arm64
+      - name: Install Zig (if ghostty-vt.dll missing)
+        if: ${{ !hashFiles('native/windows-arm64/ghostty-vt.dll') }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Build libghostty-vt (if missing)
+        if: ${{ !hashFiles('native/windows-arm64/ghostty-vt.dll') }}
+        shell: pwsh
+        run: .\scripts\build-libghostty.ps1 -Arch arm64
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --release
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") -and
+              -not (Test-Path "${env:ProgramFiles}\Inno Setup 6\ISCC.exe") -and
+              -not (Test-Path "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe")) {
+            if (Get-Command choco -ErrorAction SilentlyContinue) {
+              choco install innosetup -y
+            } else {
+              winget install --id JRSoftware.InnoSetup --accept-source-agreements --accept-package-agreements --silent
+            }
+          }
+      - name: Package Retty-windows-arm64.zip & Setup installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+          Copy-Item target/release/Retty.exe dist/stage/Retty.exe
+          if (Test-Path target/release/ghostty-vt.dll) {
+            Copy-Item target/release/ghostty-vt.dll dist/stage/ghostty-vt.dll
+          } elseif (Test-Path native/windows-arm64/ghostty-vt.dll) {
+            Copy-Item native/windows-arm64/ghostty-vt.dll dist/stage/ghostty-vt.dll
+          }
+          Compress-Archive -Path dist/stage/* -DestinationPath dist/Retty-windows-arm64.zip -Force
+          .\scripts\build-windows-installer.ps1 -SkipBuild -Arch arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Retty-windows-arm64
+          path: |
+            dist/Retty-windows-arm64.zip
+            dist/Retty-windows-arm64-setup.exe
+
   build-linux-x86_64:
     if: github.ref == 'refs/heads/release'
     name: Build Linux (x86_64)
@@ -184,10 +240,131 @@ jobs:
             dist/Retty-linux-x86_64.deb
             dist/Retty-linux-x86_64.flatpak
 
+  build-linux-arm64:
+    if: github.ref == 'refs/heads/release'
+    name: Build Linux (ARM64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux Wayland/X11/Vulkan build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang lld cmake \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-xkb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev libx11-xcb-dev libwayland-dev \
+            libfontconfig1-dev libfreetype6-dev \
+            libssl-dev libvulkan-dev libasound2-dev \
+            libsqlite3-dev libdbus-1-dev \
+            python3-pil \
+            flatpak flatpak-builder elfutils appstream
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-03
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-arm64
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Build libghostty-vt for Linux ARM64
+        run: ./scripts/build-libghostty-linux.sh
+      - name: Build release binary
+        run: cargo build --release
+      - name: Package Retty-linux-arm64.tar.gz & .deb
+        run: |
+          VER=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          mkdir -p dist/stage/assets
+          cp target/release/Retty dist/stage/Retty
+          chmod 755 dist/stage/Retty
+          if [ -f target/release/libghostty_vt.so ]; then
+            cp target/release/libghostty_vt.so dist/stage/libghostty_vt.so
+          fi
+          cp scripts/install-linux-desktop.sh dist/stage/install.sh
+          chmod 755 dist/stage/install.sh
+          cp assets/icon-512.png dist/stage/assets/icon-512.png
+          python3 -c '
+          from PIL import Image
+          im = Image.open("assets/icon.png")
+          for sz in (256, 128):
+              im.resize((sz, sz), Image.LANCZOS).save(f"dist/stage/assets/icon-{sz}.png")
+          '
+          tar -czf dist/Retty-linux-arm64.tar.gz -C dist/stage .
+
+          DEB_ROOT="dist/deb"
+          rm -rf "$DEB_ROOT"
+          mkdir -p \
+            "$DEB_ROOT/DEBIAN" \
+            "$DEB_ROOT/usr/bin" \
+            "$DEB_ROOT/usr/share/applications" \
+            "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps" \
+            "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" \
+            "$DEB_ROOT/usr/share/icons/hicolor/128x128/apps"
+
+          install -m 755 target/release/Retty "$DEB_ROOT/usr/bin/Retty"
+          if [ -f target/release/libghostty_vt.so ]; then
+            mkdir -p "$DEB_ROOT/usr/lib"
+            install -m 755 target/release/libghostty_vt.so "$DEB_ROOT/usr/lib/libghostty_vt.so"
+          fi
+          install -m 644 dist/stage/assets/icon-512.png "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/com.retty.app.png"
+          install -m 644 dist/stage/assets/icon-256.png "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/com.retty.app.png"
+          install -m 644 dist/stage/assets/icon-128.png "$DEB_ROOT/usr/share/icons/hicolor/128x128/apps/com.retty.app.png"
+
+          cat > "$DEB_ROOT/usr/share/applications/com.retty.app.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Retty
+          Comment=Cross-platform GPUI + libghostty-vt Rex & herdr-core terminal client
+          Exec=/usr/bin/Retty
+          Icon=com.retty.app
+          Terminal=false
+          Categories=System;TerminalEmulator;Development;
+          StartupWMClass=com.retty.app
+          DESKTOP
+          chmod 644 "$DEB_ROOT/usr/share/applications/com.retty.app.desktop"
+
+          cat > "$DEB_ROOT/DEBIAN/control" <<CONTROL
+          Package: retty
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: arm64
+          Maintainer: Retty <https://github.com/qiudaomao/Retty>
+          Description: Cross-platform GPUI + libghostty-vt Rex & herdr-core terminal client
+          CONTROL
+
+          cat > "$DEB_ROOT/DEBIAN/postinst" <<'POSTINST'
+          #!/bin/sh
+          set -e
+          for c in gtk-update-icon-cache gtk-update-icon-cache-3.0 gtk4-update-icon-cache; do
+            if command -v "$c" >/dev/null 2>&1; then
+              "$c" -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+              break
+            fi
+          done
+          update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+          POSTINST
+          chmod 755 "$DEB_ROOT/DEBIAN/postinst"
+          cp "$DEB_ROOT/DEBIAN/postinst" "$DEB_ROOT/DEBIAN/postrm"
+          chmod 755 "$DEB_ROOT/DEBIAN/postrm"
+
+          dpkg-deb --root-owner-group --build "$DEB_ROOT" dist/Retty-linux-arm64.deb
+      - name: Package Retty-linux-arm64.flatpak
+        run: ./scripts/build-flatpak.sh --binary target/release/Retty --out dist/Retty-linux-arm64.flatpak
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Retty-linux-arm64
+          path: |
+            dist/Retty-linux-arm64.tar.gz
+            dist/Retty-linux-arm64.deb
+            dist/Retty-linux-arm64.flatpak
+
   publish-release:
     if: github.ref == 'refs/heads/release'
     name: Publish GitHub Release
-    needs: [build-windows-x86_64, build-linux-x86_64]
+    needs: [build-windows-x86_64, build-windows-arm64, build-linux-x86_64, build-linux-arm64]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -220,7 +397,12 @@ jobs:
           files: |
             artifacts/Retty-windows-x86_64.zip
             artifacts/Retty-windows-x86_64-setup.exe
+            artifacts/Retty-windows-arm64.zip
+            artifacts/Retty-windows-arm64-setup.exe
             artifacts/Retty-linux-x86_64.tar.gz
             artifacts/Retty-linux-x86_64.deb
             artifacts/Retty-linux-x86_64.flatpak
+            artifacts/Retty-linux-arm64.tar.gz
+            artifacts/Retty-linux-arm64.deb
+            artifacts/Retty-linux-arm64.flatpak
             artifacts/SHA256SUMS.txt

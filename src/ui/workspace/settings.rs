@@ -213,8 +213,8 @@ impl WorkspaceView {
                                                     .text_size(px(11.0))
                                                     .text_color(rgb(t.text_dim))
                                                     .child(lang.pick(
-                                                        "Automatically open Chat UI when Claude Code, Codex, Antigravity, OpenCode, OMP, or Pi starts in a pane",
-                                                        "检测到窗格内新启动 Claude Code、Codex、Antigravity、OpenCode、OMP 或 Pi 时自动切换为对话视图",
+                                                        "Automatically open Chat UI when Claude Code, Codex, Antigravity, OpenCode, Hermes, OMP, or Pi starts in a pane",
+                                                        "检测到窗格内新启动 Claude Code、Codex、Antigravity、OpenCode、Hermes、OMP 或 Pi 时自动切换为对话视图",
                                                     )),
                                             ),
                                     )

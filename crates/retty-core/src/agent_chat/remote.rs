@@ -524,6 +524,16 @@ pub(crate) fn parse_opencode_virtual_path(path: &str) -> Option<(&str, &str)> {
     Some((db_path, session_id))
 }
 
+/// Parse virtual Hermes Agent SQLite session paths (`hermes://<db_path>#<session_id>`).
+pub(crate) fn parse_hermes_virtual_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("hermes://")?;
+    let (db_path, session_id) = rest.rsplit_once('#')?;
+    if db_path.trim().is_empty() || session_id.trim().is_empty() {
+        return None;
+    }
+    Some((db_path, session_id))
+}
+
 /// Incrementally tail `session_path` on `host_id` and parse into a normalized conversation snapshot.
 pub async fn fetch_transcript_snapshot(
     backend: &Arc<Backend>,
@@ -542,6 +552,20 @@ pub async fn fetch_transcript_snapshot(
         return Ok(parse_transcript(
             AgentKind::OpenCode,
             if session_id.is_empty() { oc_sid } else { session_id },
+            session_path,
+            fallback_title,
+            &jsonl,
+            file_bytes,
+            is_working,
+        ));
+    }
+
+    if let Some((db_path, hm_sid)) = parse_hermes_virtual_path(session_path) {
+        let jsonl = fetch_hermes_session_jsonl(backend, host_id, db_path, hm_sid).await?;
+        let file_bytes = jsonl.len() as u64;
+        return Ok(parse_transcript(
+            AgentKind::Hermes,
+            if session_id.is_empty() { hm_sid } else { session_id },
             session_path,
             fallback_title,
             &jsonl,
@@ -1304,6 +1328,73 @@ if not hint or hint == "opencode":
         except Exception:
             continue
 
+# 6. Hermes Agent SQLite (~/.hermes/state.db, $HERMES_HOME/state.db, ~/.hermes/profiles/*/state.db)
+if not hint or hint == "hermes":
+    hm_dbs = []
+    hm_home = os.environ.get("HERMES_HOME", "").strip()
+    if hm_home:
+        hm_dbs.append(os.path.join(os.path.expanduser(hm_home), "state.db"))
+    hm_dbs.append(os.path.join(home, ".hermes", "state.db"))
+    hm_dbs.extend(glob.glob(os.path.join(home, ".hermes", "profiles", "*", "state.db")))
+    for db in dict.fromkeys(hm_dbs):
+        if not os.path.isfile(db):
+            continue
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2.0)
+            cur = con.cursor()
+            tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "sessions" not in tables:
+                con.close()
+                continue
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(sessions)").fetchall()}
+            sel_title = "COALESCE(title, display_name, '')" if "display_name" in cols else "COALESCE(title, '')"
+            sel_cwd = "COALESCE(cwd, '')" if "cwd" in cols else "''"
+            sel_mc = "COALESCE(model_config, '')" if "model_config" in cols else "''"
+            sel_ts = (
+                "COALESCE(last_activity_at, ended_at, started_at, 0)"
+                if "last_activity_at" in cols
+                else "COALESCE(ended_at, started_at, 0)"
+            )
+            sel_src = "COALESCE(source, '')" if "source" in cols else "''"
+            sel_ended = "ended_at" if "ended_at" in cols else "NULL"
+            where_arch = "WHERE COALESCE(archived, 0) = 0" if "archived" in cols else ""
+            rows = cur.execute(
+                f"SELECT id, {sel_title}, {sel_cwd}, {sel_mc}, {sel_ts}, "
+                f"COALESCE(input_tokens,0)+COALESCE(output_tokens,0), {sel_src}, {sel_ended} "
+                f"FROM sessions {where_arch} ORDER BY {sel_ts} DESC LIMIT 30"
+            ).fetchall()
+            con.close()
+            for sid, stitle, scwd, smc, sts, toks, ssrc, sended in rows:
+                vpath = f"hermes://{db}#{sid}"
+                if vpath in seen_paths:
+                    continue
+                seen_paths.add(vpath)
+                cand_cwd = (scwd or "").strip()
+                if not cand_cwd and smc:
+                    try:
+                        mc_obj = json.loads(smc)
+                        if isinstance(mc_obj, dict) and isinstance(mc_obj.get("cwd"), str):
+                            cand_cwd = mc_obj["cwd"].strip()
+                    except Exception:
+                        pass
+                ts_val = float(sts or 0)
+                mod_ms = int(ts_val) if ts_val > 1e12 else int(ts_val * 1000)
+                rank = cwd_match_rank(cand_cwd)
+                results.append({
+                    "id": str(sid),
+                    "agent": "hermes",
+                    "path": vpath,
+                    "title": clean_title(stitle or "") or "Hermes",
+                    "cwd": (cand_cwd or None),
+                    "modified_ms": mod_ms,
+                    "file_bytes": max(int(toks or 0), 1),
+                    "cwd_match": rank > 0,
+                    "_cwd_rank": rank,
+                    "_tty_active": (ssrc == "cli" and sended is None),
+                })
+        except Exception:
+            continue
+
 # Pre-sort by (agent match, cwd_rank, mtime) so we inspect the most plausible 18 candidates
 # against the pane's live terminal screen fingerprints + title.
 results.sort(
@@ -1335,7 +1426,7 @@ for idx, r in enumerate(results):
             score += 220
 
     # Score live terminal screen fingerprint overlap on top 18 plausible candidates
-    if fingerprints and idx < 18 and not r["path"].startswith("opencode://"):
+    if fingerprints and idx < 18 and not r["path"].startswith(("opencode://", "hermes://")):
         tail_text = extract_tail_plain_text(r["path"])
         if tail_text:
             hits = 0
@@ -1704,6 +1795,8 @@ pub(crate) fn discover_local_sessions_in_home(
     let want_pi = matches!(agent_hint, AgentKind::Pi | AgentKind::Unknown);
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let want_opencode = matches!(agent_hint, AgentKind::OpenCode | AgentKind::Unknown);
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let want_hermes = matches!(agent_hint, AgentKind::Hermes | AgentKind::Unknown);
 
     // 1. Claude Code: <home>/.claude/projects/*/*.jsonl
     let claude_root = home.join(".claude").join("projects");
@@ -2166,6 +2259,18 @@ pub(crate) fn discover_local_sessions_in_home(
         }
     }
 
+    // 6. Hermes Agent SQLite (`~/.hermes/state.db`, `$HERMES_HOME/state.db`, profiles)
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if want_hermes {
+        for (cand, cwd_rank, bonus) in discover_local_hermes_sessions(home, target_cwd) {
+            found.push(Scored {
+                cand,
+                cwd_rank,
+                score: bonus,
+            });
+        }
+    }
+
     // Score & rank (agent hint + CWD + pane title + live VT screen fingerprints)
     for item in &mut found {
         let mut score = item.score;
@@ -2200,6 +2305,16 @@ pub(crate) fn discover_local_sessions_in_home(
                 #[cfg(any(target_os = "ios", target_os = "android"))]
                 {
                     let _ = (db_path, oc_sid);
+                    String::new()
+                }
+            } else if let Some((db_path, hm_sid)) = parse_hermes_virtual_path(&item.cand.path) {
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                {
+                    read_local_hermes_tail_text(db_path, hm_sid)
+                }
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                {
+                    let _ = (db_path, hm_sid);
                     String::new()
                 }
             } else {
@@ -2511,6 +2626,36 @@ if (-not $hint -or $hint -eq 'opencode') {{
   }}
 }}
 
+# 6. Hermes Agent SQLite (%USERPROFILE%\.hermes\state.db or %HERMES_HOME%\state.db)
+if (-not $hint -or $hint -eq 'hermes') {{
+  $hmDbs = @()
+  if ($env:HERMES_HOME) {{ $hmDbs += (Join-Path $env:HERMES_HOME 'state.db') }}
+  $hmDbs += (Join-Path $homeDir '.hermes\state.db')
+  $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+  if (-not $pyCmd) {{ $pyCmd = Get-Command py -ErrorAction SilentlyContinue }}
+  foreach ($db in ($hmDbs | Select-Object -Unique)) {{
+    if (-not (Test-Path $db)) {{ continue }}
+    if ($pyCmd) {{
+      $pyScript = "import json,sqlite3,sys; con=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=2.0); cur=con.cursor(); ts={{r[0] for r in cur.execute(""SELECT name FROM sqlite_master WHERE type='table'"").fetchall()}}; cols={{r[1] for r in cur.execute('PRAGMA table_info(sessions)').fetchall()}} if 'sessions' in ts else set(); st='COALESCE(last_activity_at,ended_at,started_at,0)' if 'last_activity_at' in cols else 'COALESCE(ended_at,started_at,0)'; wa='WHERE COALESCE(archived,0)=0' if 'archived' in cols else ''; rows=cur.execute(f'SELECT id,COALESCE(title,""""),COALESCE(cwd,""""),{{st}},COALESCE(input_tokens,0)+COALESCE(output_tokens,0) FROM sessions {{wa}} ORDER BY {{st}} DESC LIMIT 30').fetchall() if 'sessions' in ts else []; print(json.dumps([{{'id':r[0],'title':r[1] or '','cwd':r[2] or '','ts':int(r[3]) if (r[3] or 0)>1e12 else int((r[3] or 0)*1000),'toks':r[4] or 1}} for r in rows]))"
+      $rawHm = & $pyCmd.Source -c $pyScript $db 2>$null
+      if ($rawHm) {{
+        try {{
+          foreach ($r in @(ConvertFrom-Json $rawHm)) {{
+            $cr = CwdRank ([string]$r.cwd)
+            $tval = if ($r.title) {{ ([string]$r.title).Trim() }} else {{ 'Hermes' }}
+            if ($tval.Length -gt 64) {{ $tval = $tval.Substring(0,64) }}
+            $items.Add([pscustomobject]@{{
+              id = [string]$r.id; agent = 'hermes'; path = ('hermes://' + $db + '#' + [string]$r.id);
+              title = $tval; cwd = [string]$r.cwd; modified_ms = [int64]$r.ts;
+              file_bytes = [int64]([Math]::Max([int64]$r.toks, 1)); cwd_match = ($cr -gt 0); _cwd_rank = $cr
+            }})
+          }}
+        }} catch {{}}
+      }}
+    }}
+  }}
+}}
+
 $scored = foreach ($it in $items) {{
   $s = 0
   if ($hint -and $it.agent -eq $hint) {{ $s += 400 }}
@@ -2519,7 +2664,7 @@ $scored = foreach ($it in $items) {{
     $tl = $it.title.ToLowerInvariant()
     if ($tl.Length -ge 4 -and ($paneTitle.Contains($tl) -or $tl.Contains($paneTitle))) {{ $s += 180 }}
   }}
-  if ($fps.Count -gt 0 -and -not ([string]$it.path).StartsWith('opencode://')) {{
+  if ($fps.Count -gt 0 -and -not ([string]$it.path).StartsWith('opencode://') -and -not ([string]$it.path).StartsWith('hermes://')) {{
     $tail = (Get-Content -LiteralPath $it.path -Tail 80 -Encoding UTF8) -join "`n"
     if ($tail) {{
       $tl2 = $tail.ToLowerInvariant()
@@ -2710,6 +2855,7 @@ async fn discover_rex_ws_sessions(
     let want_omp = matches!(agent_hint, AgentKind::Omp | AgentKind::Unknown);
     let want_pi = matches!(agent_hint, AgentKind::Pi | AgentKind::Unknown);
     let want_opencode = matches!(agent_hint, AgentKind::OpenCode | AgentKind::Unknown);
+    let want_hermes = matches!(agent_hint, AgentKind::Hermes | AgentKind::Unknown);
 
     // 1. Claude Code: ~/.claude/projects/*/*.jsonl
     if want_claude {
@@ -3728,9 +3874,117 @@ async fn discover_rex_ws_sessions(
         }
     }
 
+    // 6. Hermes Agent SQLite (`~/.hermes/state.db` + live WAL mirror via Rex WS)
+    if want_hermes {
+        if let Ok(dir_res) = fs
+            .list_dir(host_id, base_url, session_id, block_id, "~/.hermes", true, None)
+            .await
+        {
+            if dir_res.status == "ok" && dir_res.entries.iter().any(|e| e.file && e.name == "state.db")
+            {
+                if remote_home.is_none() {
+                    if let Some(h) = dir_res
+                        .path
+                        .strip_suffix("/.hermes")
+                        .or_else(|| dir_res.path.strip_suffix("\\.hermes"))
+                    {
+                        if !h.is_empty() {
+                            remote_home = Some(h.to_string());
+                            target_cwd_owned =
+                                expand_tilde_with_home(&target_cwd_owned, remote_home.as_deref());
+                        }
+                    }
+                }
+                let dir_abs = if dir_res.path.is_empty() {
+                    "~/.hermes".to_string()
+                } else {
+                    dir_res.path.clone()
+                };
+                let remote_db_path = join_rex_path(&dir_abs, "state.db");
+                match sync_rex_ws_sqlite_db(
+                    fs,
+                    host_id,
+                    base_url,
+                    session_id,
+                    block_id,
+                    &dir_abs,
+                    &remote_db_path,
+                    "state.db",
+                    Some(&dir_res.entries),
+                    false,
+                )
+                .await
+                {
+                    Ok(local_db) => {
+                        let target_cwd_for_task = target_cwd_owned.clone();
+                        let remote_db_for_task = remote_db_path.clone();
+                        let fps_present = !fps_low.is_empty();
+                        let mut hm_rows = {
+                            let db_clone = local_db.clone();
+                            tokio::task::spawn_blocking(move || {
+                                discover_hermes_sessions_in_db(
+                                    &db_clone,
+                                    &remote_db_for_task,
+                                    &target_cwd_for_task,
+                                    true,
+                                    fps_present,
+                                )
+                            })
+                            .await
+                            .unwrap_or_default()
+                        };
+
+                        if hm_rows.is_empty() {
+                            if let Ok(fresh_db) = sync_rex_ws_sqlite_db(
+                                fs,
+                                host_id,
+                                base_url,
+                                session_id,
+                                block_id,
+                                &dir_abs,
+                                &remote_db_path,
+                                "state.db",
+                                Some(&dir_res.entries),
+                                true,
+                            )
+                            .await
+                            {
+                                let target_cwd_for_task = target_cwd_owned.clone();
+                                let remote_db_for_task = remote_db_path.clone();
+                                hm_rows = tokio::task::spawn_blocking(move || {
+                                    discover_hermes_sessions_in_db(
+                                        &fresh_db,
+                                        &remote_db_for_task,
+                                        &target_cwd_for_task,
+                                        true,
+                                        fps_present,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_default();
+                            }
+                        }
+
+                        for (cand, cwd_rank, bonus, tail_lower) in hm_rows {
+                            found.push(Scored {
+                                cand,
+                                cwd_rank,
+                                score: bonus,
+                                tail_lower,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        log::debug!("Hermes Rex WS sync failed for {remote_db_path}: {err:#}");
+                    }
+                }
+            }
+        }
+    }
+
     let target_cwd = target_cwd_owned.as_str();
     for item in &mut found {
-        let mut score = 0i64;
+        let mut score = item.score;
         if agent_hint != AgentKind::Unknown && item.cand.agent == agent_hint {
             score += 400;
         }
@@ -4242,6 +4496,34 @@ async fn sync_rex_ws_opencode_db(
     known_entries: Option<&[crate::rex::fs::RexFsEntry]>,
     force_full_db: bool,
 ) -> Result<std::path::PathBuf> {
+    sync_rex_ws_sqlite_db(
+        fs,
+        host_id,
+        base_url,
+        session_id,
+        block_id,
+        remote_dir,
+        remote_db_path,
+        "opencode.db",
+        known_entries,
+        force_full_db,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_rex_ws_sqlite_db(
+    fs: &crate::rex::fs::RexFsPool,
+    host_id: &str,
+    base_url: &str,
+    session_id: &str,
+    block_id: &str,
+    remote_dir: &str,
+    remote_db_path: &str,
+    db_filename: &str,
+    known_entries: Option<&[crate::rex::fs::RexFsEntry]>,
+    force_full_db: bool,
+) -> Result<std::path::PathBuf> {
     use crate::rex::fs::join_rex_path;
 
     let key = (host_id.to_string(), remote_db_path.to_string());
@@ -4268,10 +4550,10 @@ async fn sync_rex_ws_opencode_db(
         let dir_res = fs
             .list_dir(host_id, base_url, session_id, block_id, remote_dir, true, None)
             .await
-            .with_context(|| format!("list remote OpenCode dir {remote_dir}"))?;
+            .with_context(|| format!("list remote SQLite dir {remote_dir}"))?;
         if dir_res.status != "ok" {
             return Err(anyhow!(
-                "remote OpenCode dir {remote_dir} unavailable (status={})",
+                "remote SQLite dir {remote_dir} unavailable (status={})",
                 dir_res.status
             ));
         }
@@ -4279,29 +4561,31 @@ async fn sync_rex_ws_opencode_db(
         &owned_entries
     };
 
+    let wal_filename = format!("{db_filename}-wal");
+    let shm_filename = format!("{db_filename}-shm");
     let db_entry = entries
         .iter()
-        .find(|e| e.file && e.name == "opencode.db")
-        .ok_or_else(|| anyhow!("opencode.db not found in {remote_dir}"))?;
+        .find(|e| e.file && e.name == db_filename)
+        .ok_or_else(|| anyhow!("{db_filename} not found in {remote_dir}"))?;
     let db_size_opt = db_entry.size;
     if let Some(sz) = db_size_opt {
         if sz > MAX_OPENCODE_REX_DB_BYTES as u64 {
             return Err(anyhow!(
-                "remote opencode.db is too large ({} MB > {} MB)",
+                "remote {db_filename} is too large ({} MB > {} MB)",
                 sz / (1024 * 1024),
                 MAX_OPENCODE_REX_DB_BYTES / (1024 * 1024)
             ));
         }
     }
-    let wal_entry = entries.iter().find(|e| e.file && e.name == "opencode.db-wal");
+    let wal_entry = entries.iter().find(|e| e.file && e.name == wal_filename);
     let wal_size_opt = wal_entry.and_then(|e| e.size);
 
     let mirror_dir = opencode_mirror_dir(host_id, remote_db_path);
     std::fs::create_dir_all(&mirror_dir)
-        .with_context(|| format!("create OpenCode mirror dir {}", mirror_dir.display()))?;
-    let local_db = mirror_dir.join("opencode.db");
-    let local_wal = mirror_dir.join("opencode.db-wal");
-    let local_shm = mirror_dir.join("opencode.db-shm");
+        .with_context(|| format!("create SQLite mirror dir {}", mirror_dir.display()))?;
+    let local_db = mirror_dir.join(db_filename);
+    let local_wal = mirror_dir.join(&wal_filename);
+    let local_shm = mirror_dir.join(&shm_filename);
 
     let local_db_len = std::fs::metadata(&local_db).map(|m| m.len()).unwrap_or(0);
     let wal_known_shrank = wal_size_opt.is_some_and(|w| state.last_wal_size > 0 && w < state.last_wal_size);
@@ -4340,11 +4624,11 @@ async fn sync_rex_ws_opencode_db(
         if !bytes.is_empty() {
             if truncated {
                 return Err(anyhow!(
-                    "incomplete remote opencode.db download ({} bytes, truncated={truncated})",
+                    "incomplete remote {db_filename} download ({} bytes, truncated={truncated})",
                     bytes.len()
                 ));
             }
-            let tmp = mirror_dir.join("opencode.db.tmp");
+            let tmp = mirror_dir.join(format!("{db_filename}.tmp"));
             std::fs::write(&tmp, &bytes)?;
             std::fs::rename(&tmp, &local_db)?;
             let _ = std::fs::remove_file(&local_shm);
@@ -4354,7 +4638,7 @@ async fn sync_rex_ws_opencode_db(
             state.last_db_size = actual_size;
         } else {
             return Err(anyhow!(
-                "empty remote opencode.db download (reported={actual_size})"
+                "empty remote {db_filename} download (reported={actual_size})"
             ));
         }
     }
@@ -4370,7 +4654,7 @@ async fn sync_rex_ws_opencode_db(
             || state.last_synced.elapsed() >= Duration::from_secs(2));
 
     if need_wal {
-        let remote_wal_path = join_rex_path(remote_dir, "opencode.db-wal");
+        let remote_wal_path = join_rex_path(remote_dir, &wal_filename);
         match fs
             .download_file(
                 host_id,
@@ -4391,7 +4675,7 @@ async fn sync_rex_ws_opencode_db(
                     let _ = std::fs::remove_file(&local_wal);
                     let _ = std::fs::remove_file(&local_shm);
                 } else {
-                    let tmp = mirror_dir.join("opencode.db-wal.tmp");
+                    let tmp = mirror_dir.join(format!("{wal_filename}.tmp"));
                     std::fs::write(&tmp, &wal_bytes)?;
                     std::fs::rename(&tmp, &local_wal)?;
                     let _ = std::fs::remove_file(&local_shm);
@@ -4414,7 +4698,7 @@ async fn sync_rex_ws_opencode_db(
                         .await
                     {
                         if !db_trunc && !db_bytes.is_empty() {
-                            let tmp = mirror_dir.join("opencode.db.tmp");
+                            let tmp = mirror_dir.join(format!("{db_filename}.tmp"));
                             if std::fs::write(&tmp, &db_bytes).is_ok()
                                 && std::fs::rename(&tmp, &local_db).is_ok()
                             {
@@ -4431,7 +4715,7 @@ async fn sync_rex_ws_opencode_db(
                 state.last_wal_size = 0;
             }
             Err(err) => {
-                log::debug!("OpenCode WAL download skipped ({remote_wal_path}): {err:#}");
+                log::debug!("SQLite WAL download skipped ({remote_wal_path}): {err:#}");
             }
         }
     } else if !wal_present {
@@ -5175,6 +5459,644 @@ pub(crate) fn read_opencode_session_jsonl_in_db(
     Ok(lines.join("\n"))
 }
 
+// ============================================================================
+// Hermes Agent SQLite (`state.db`) Discovery & Session Reader
+// ============================================================================
+
+async fn fetch_hermes_session_jsonl(
+    backend: &Arc<Backend>,
+    host_id: &str,
+    db_path: &str,
+    session_id: &str,
+) -> Result<String> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if backend.is_local_host(host_id) {
+        let db = db_path.to_string();
+        let sid = session_id.to_string();
+        return tokio::task::spawn_blocking(move || read_local_hermes_session_jsonl(&db, &sid))
+            .await
+            .map_err(|e| anyhow!("Local Hermes SQLite read task failed: {e}"))?;
+    }
+
+    // Direct WebSocket / Tailscale Rex host (ws://, wss://, http://, https://) -> zero SSH!
+    if let Some((base_url, sid, bid, true)) = backend.rex_fs_anchor(host_id) {
+        return fetch_rex_ws_hermes_session(
+            &backend.rex_fs,
+            host_id,
+            &base_url,
+            &sid,
+            &bid,
+            db_path,
+            session_id,
+        )
+        .await;
+    }
+
+    if backend.host_remote_os(host_id) == crate::shells::RemoteOs::Windows
+        || looks_like_windows_path(db_path)
+    {
+        match fetch_remote_windows_hermes_session(backend, host_id, db_path, session_id).await {
+            Ok(v) => return Ok(v),
+            Err(err) => {
+                if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
+                    return fetch_rex_ws_hermes_session(
+                        &backend.rex_fs,
+                        host_id,
+                        &base_url,
+                        &sid,
+                        &bid,
+                        db_path,
+                        session_id,
+                    )
+                    .await;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let shell_res = backend
+        .exec_host_shell(
+            host_id,
+            FETCH_HERMES_SESSION_SH,
+            &[db_path, session_id],
+            14,
+            MAX_CHUNK_BYTES * 2,
+        )
+        .await;
+    let (code, stdout) = match shell_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
+                return fetch_rex_ws_hermes_session(
+                    &backend.rex_fs,
+                    host_id,
+                    &base_url,
+                    &sid,
+                    &bid,
+                    db_path,
+                    session_id,
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
+    if code != 0 && stdout.is_empty() {
+        return Err(anyhow!(
+            "Failed to read Hermes session {session_id} from {db_path} (exit {code})"
+        ));
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+async fn fetch_rex_ws_hermes_session(
+    fs: &crate::rex::fs::RexFsPool,
+    host_id: &str,
+    base_url: &str,
+    session_id: &str,
+    block_id: &str,
+    remote_db_path: &str,
+    hm_session_id: &str,
+) -> Result<String> {
+    let remote_dir = remote_parent_dir(remote_db_path);
+    let db_filename = remote_db_path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("state.db");
+    let local_db = sync_rex_ws_sqlite_db(
+        fs,
+        host_id,
+        base_url,
+        session_id,
+        block_id,
+        &remote_dir,
+        remote_db_path,
+        db_filename,
+        None,
+        false,
+    )
+    .await?;
+
+    let db_str = local_db.to_string_lossy().into_owned();
+    let sid_owned = hm_session_id.to_string();
+    let first_try = tokio::task::spawn_blocking(move || {
+        read_hermes_session_jsonl_in_db(&db_str, &sid_owned, true)
+    })
+    .await
+    .map_err(|e| anyhow!("Hermes Rex WS SQLite read task failed: {e}"))?;
+
+    if let Ok(ref jsonl) = first_try {
+        if !jsonl.trim().is_empty() {
+            return first_try;
+        }
+    }
+
+    let fresh_db = sync_rex_ws_sqlite_db(
+        fs,
+        host_id,
+        base_url,
+        session_id,
+        block_id,
+        &remote_dir,
+        remote_db_path,
+        db_filename,
+        None,
+        true,
+    )
+    .await?;
+    let db_str = fresh_db.to_string_lossy().into_owned();
+    let sid_owned = hm_session_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        read_hermes_session_jsonl_in_db(&db_str, &sid_owned, true)
+    })
+    .await
+    .map_err(|e| anyhow!("Hermes Rex WS SQLite retry read task failed: {e}"))?
+}
+
+const FETCH_HERMES_SESSION_SH: &str = r##"
+PY="$(command -v python3 || command -v python)"
+[ -n "$PY" ] || exit 127
+"$PY" - "$1" "$2" <<'PYEOF'
+import json, os, sqlite3, sys
+
+db_path = os.path.expanduser(sys.argv[1])
+sid = sys.argv[2]
+if not os.path.isfile(db_path):
+    sys.exit(0)
+
+con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+cur = con.cursor()
+tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+if "sessions" not in tables:
+    con.close()
+    sys.exit(0)
+
+scols = {r[1] for r in cur.execute("PRAGMA table_info(sessions)").fetchall()}
+def scol(name, default="NULL"):
+    return name if name in scols else default
+
+row = cur.execute(
+    f"SELECT id, {scol('title')}, {scol('display_name')}, {scol('cwd')}, {scol('model')}, "
+    f"{scol('model_config')}, COALESCE({scol('input_tokens','0')},0), COALESCE({scol('output_tokens','0')},0), "
+    f"COALESCE({scol('cache_read_tokens','0')},0), COALESCE({scol('cache_write_tokens','0')},0), "
+    f"COALESCE({scol('reasoning_tokens','0')},0), {scol('actual_cost_usd')}, {scol('estimated_cost_usd')} "
+    f"FROM sessions WHERE id=?",
+    (sid,),
+).fetchone()
+if row:
+    print(json.dumps({
+        "type": "hermes_session",
+        "id": row[0],
+        "title": row[1] or "",
+        "display_name": row[2] or "",
+        "cwd": row[3] or "",
+        "model": row[4] or "",
+        "model_config": row[5] or "",
+        "input_tokens": int(row[6] or 0),
+        "output_tokens": int(row[7] or 0),
+        "cache_read_tokens": int(row[8] or 0),
+        "cache_write_tokens": int(row[9] or 0),
+        "reasoning_tokens": int(row[10] or 0),
+        "actual_cost_usd": row[11],
+        "estimated_cost_usd": row[12],
+    }, ensure_ascii=False))
+
+if "messages" in tables:
+    mcols = {r[1] for r in cur.execute("PRAGMA table_info(messages)").fetchall()}
+    def mcol(name, default="NULL"):
+        return name if name in mcols else default
+    where_active = "AND active = 1" if "active" in mcols else ""
+    msgs = cur.execute(
+        f"SELECT id, role, COALESCE(content,''), {mcol('tool_calls')}, {mcol('tool_call_id')}, "
+        f"{mcol('tool_name')}, COALESCE(timestamp,0), {mcol('reasoning')}, {mcol('reasoning_content')} "
+        f"FROM messages WHERE session_id=? {where_active} ORDER BY id ASC",
+        (sid,),
+    ).fetchall()
+    for mid, role, content, tcs, tcid, tname, ts, reas, reas_c in msgs[-600:]:
+        if role not in ("user", "assistant", "tool"):
+            continue
+        print(json.dumps({
+            "type": "hermes_message",
+            "id": mid,
+            "role": role,
+            "content": content,
+            "tool_calls": tcs,
+            "tool_call_id": tcid,
+            "tool_name": tname,
+            "timestamp": ts,
+            "reasoning": reas,
+            "reasoning_content": reas_c,
+        }, ensure_ascii=False))
+
+con.close()
+PYEOF
+"##;
+
+async fn fetch_remote_windows_hermes_session(
+    backend: &Arc<Backend>,
+    host_id: &str,
+    db_path: &str,
+    session_id: &str,
+) -> Result<String> {
+    let db_q = ps_single_quote(db_path);
+    let sid_q = ps_single_quote(session_id);
+    let script = format!(
+        r#"$ErrorActionPreference='SilentlyContinue'
+$db = {db_q}
+$sid = {sid_q}
+$py = Get-Command python -ErrorAction SilentlyContinue
+if (-not $py) {{ $py = Get-Command py -ErrorAction SilentlyContinue }}
+if (-not $py) {{ exit 127 }}
+$code = @'
+import json, os, sqlite3, sys
+db_path = os.path.expanduser(sys.argv[1])
+sid = sys.argv[2]
+if not os.path.isfile(db_path): sys.exit(0)
+con = sqlite3.connect(f"file:{{db_path}}?mode=ro", uri=True, timeout=2.0)
+cur = con.cursor()
+ts = {{r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}}
+if "sessions" not in ts: con.close(); sys.exit(0)
+sc = {{r[1] for r in cur.execute("PRAGMA table_info(sessions)").fetchall()}}
+scol = lambda n, d="NULL": n if n in sc else d
+r = cur.execute(f"SELECT id,{{scol('title')}},{{scol('display_name')}},{{scol('cwd')}},{{scol('model')}},{{scol('model_config')}},COALESCE({{scol('input_tokens','0')}},0),COALESCE({{scol('output_tokens','0')}},0),COALESCE({{scol('cache_read_tokens','0')}},0),COALESCE({{scol('cache_write_tokens','0')}},0),COALESCE({{scol('reasoning_tokens','0')}},0),{{scol('actual_cost_usd')}},{{scol('estimated_cost_usd')}} FROM sessions WHERE id=?", (sid,)).fetchone()
+if r:
+    print(json.dumps({{"type":"hermes_session","id":r[0],"title":r[1] or "","display_name":r[2] or "","cwd":r[3] or "","model":r[4] or "","model_config":r[5] or "","input_tokens":int(r[6] or 0),"output_tokens":int(r[7] or 0),"cache_read_tokens":int(r[8] or 0),"cache_write_tokens":int(r[9] or 0),"reasoning_tokens":int(r[10] or 0),"actual_cost_usd":r[11],"estimated_cost_usd":r[12]}}, ensure_ascii=False))
+if "messages" in ts:
+    mc = {{r[1] for r in cur.execute("PRAGMA table_info(messages)").fetchall()}}
+    mcol = lambda n, d="NULL": n if n in mc else d
+    wa = "AND active = 1" if "active" in mc else ""
+    ms = cur.execute(f"SELECT id,role,COALESCE(content,''),{{mcol('tool_calls')}},{{mcol('tool_call_id')}},{{mcol('tool_name')}},COALESCE(timestamp,0),{{mcol('reasoning')}},{{mcol('reasoning_content')}} FROM messages WHERE session_id=? {{wa}} ORDER BY id ASC", (sid,)).fetchall()
+    for mid,role,content,tcs,tcid,tname,t,reas,rc in ms[-600:]:
+        if role in ("user","assistant","tool"):
+            print(json.dumps({{"type":"hermes_message","id":mid,"role":role,"content":content,"tool_calls":tcs,"tool_call_id":tcid,"tool_name":tname,"timestamp":t,"reasoning":reas,"reasoning_content":rc}}, ensure_ascii=False))
+con.close()
+'@
+& $py.Source -c $code $db $sid
+"#
+    );
+    let (code, stdout) = backend
+        .exec_host_powershell(host_id, &script, 14, MAX_CHUNK_BYTES * 2)
+        .await?;
+    if code != 0 && stdout.is_empty() {
+        return Err(anyhow!(
+            "Failed to read remote Windows Hermes session {session_id} (exit {code})"
+        ));
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn local_hermes_db_paths(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(hm_home) = std::env::var("HERMES_HOME") {
+        let t = hm_home.trim();
+        if !t.is_empty() {
+            out.push(std::path::PathBuf::from(t).join("state.db"));
+        }
+    }
+    let default_dir = home.join(".hermes");
+    out.push(default_dir.join("state.db"));
+    let profiles_dir = default_dir.join("profiles");
+    if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("state.db");
+            if candidate.is_file() {
+                out.push(candidate);
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    out.into_iter()
+        .filter(|p| p.is_file() && seen.insert(p.clone()))
+        .collect()
+}
+
+fn sqlite_table_columns(conn: &rusqlite::Connection, table: &str) -> HashSet<String> {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return HashSet::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return HashSet::new();
+    };
+    rows.flatten().collect()
+}
+
+fn hermes_ts_to_ms(raw: f64) -> u64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        0
+    } else if raw > 1e12 {
+        raw as u64
+    } else {
+        (raw * 1000.0) as u64
+    }
+}
+
+fn discover_hermes_sessions_in_db(
+    local_db_path: &std::path::Path,
+    virtual_db_key: &str,
+    target_cwd: &str,
+    read_write_for_wal: bool,
+    include_tail_text: bool,
+) -> Vec<(AgentSessionCandidate, i32, i64, String)> {
+    let Ok(conn) = open_opencode_sqlite_conn(local_db_path, read_write_for_wal) else {
+        return Vec::new();
+    };
+    if !sqlite_table_exists(&conn, "sessions") {
+        return Vec::new();
+    }
+    let cols = sqlite_table_columns(&conn, "sessions");
+    let sel_title = if cols.contains("display_name") {
+        "COALESCE(title, display_name, '')"
+    } else {
+        "COALESCE(title, '')"
+    };
+    let sel_cwd = if cols.contains("cwd") {
+        "COALESCE(cwd, '')"
+    } else {
+        "''"
+    };
+    let sel_mc = if cols.contains("model_config") {
+        "COALESCE(model_config, '')"
+    } else {
+        "''"
+    };
+    let sel_ts = if cols.contains("last_activity_at") {
+        "COALESCE(last_activity_at, ended_at, started_at, 0.0)"
+    } else {
+        "COALESCE(ended_at, started_at, 0.0)"
+    };
+    let sel_src = if cols.contains("source") {
+        "COALESCE(source, '')"
+    } else {
+        "''"
+    };
+    let sel_active = if cols.contains("ended_at") {
+        "CASE WHEN ended_at IS NULL THEN 1 ELSE 0 END"
+    } else {
+        "0"
+    };
+    let where_arch = if cols.contains("archived") {
+        "WHERE COALESCE(archived, 0) = 0"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT id, {sel_title}, {sel_cwd}, {sel_mc}, {sel_ts}, \
+         COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0), {sel_src}, {sel_active} \
+         FROM sessions {where_arch} ORDER BY {sel_ts} DESC LIMIT 30"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, f64>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, i64>(7)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for row in rows.flatten() {
+        let (sid, raw_title, raw_cwd, raw_mc, ts_raw, toks, source, is_open) = row;
+        if sid.is_empty() || !seen_ids.insert(sid.clone()) {
+            continue;
+        }
+        let title = first_line_clean(&raw_title, 64);
+        let cand_cwd = if !raw_cwd.trim().is_empty() {
+            Some(raw_cwd.trim().to_string())
+        } else if !raw_mc.trim().is_empty() {
+            serde_json::from_str::<serde_json::Value>(&raw_mc)
+                .ok()
+                .and_then(|v| v.get("cwd").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+        } else {
+            None
+        };
+        let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+        let bonus = if source == "cli" && is_open != 0 {
+            160
+        } else if source == "cli" {
+            60
+        } else {
+            0
+        };
+        let tail_lower = if include_tail_text {
+            read_hermes_tail_text_on_conn(&conn, &sid)
+        } else {
+            String::new()
+        };
+        out.push((
+            AgentSessionCandidate {
+                id: sid.clone(),
+                agent: AgentKind::Hermes,
+                path: format!("hermes://{virtual_db_key}#{sid}"),
+                title: if title.is_empty() {
+                    "Hermes".into()
+                } else {
+                    title
+                },
+                cwd: cand_cwd,
+                modified_ms: hermes_ts_to_ms(ts_raw),
+                file_bytes: toks.max(1) as u64,
+                cwd_match: cwd_rank > 0,
+            },
+            cwd_rank,
+            bonus,
+            tail_lower,
+        ));
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn discover_local_hermes_sessions(
+    home: &std::path::Path,
+    target_cwd: &str,
+) -> Vec<(AgentSessionCandidate, i32, i64)> {
+    let mut out = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for db_path in local_hermes_db_paths(home) {
+        let db_str = db_path.to_string_lossy().into_owned();
+        for (cand, cwd_rank, bonus, _) in
+            discover_hermes_sessions_in_db(&db_path, &db_str, target_cwd, false, false)
+        {
+            if seen_ids.insert(cand.id.clone()) {
+                out.push((cand, cwd_rank, bonus));
+            }
+        }
+    }
+    out
+}
+
+fn read_hermes_tail_text_on_conn(conn: &rusqlite::Connection, session_id: &str) -> String {
+    if !sqlite_table_exists(conn, "messages") {
+        return String::new();
+    }
+    let mcols = sqlite_table_columns(conn, "messages");
+    let where_active = if mcols.contains("active") {
+        "AND active = 1"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT COALESCE(content, '') FROM messages \
+         WHERE session_id=?1 AND role IN ('user', 'assistant') {where_active} \
+         ORDER BY id DESC LIMIT 24"
+    );
+    let mut chunks = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map([session_id], |r| r.get::<_, String>(0)) {
+            for raw in rows.flatten() {
+                if !raw.trim().is_empty() {
+                    chunks.push(raw);
+                }
+            }
+        }
+    }
+    chunks.join("\n").to_ascii_lowercase()
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn read_local_hermes_tail_text(db_path: &str, session_id: &str) -> String {
+    let Ok(conn) = open_opencode_sqlite_conn(std::path::Path::new(db_path), false) else {
+        return String::new();
+    };
+    read_hermes_tail_text_on_conn(&conn, session_id)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) fn read_local_hermes_session_jsonl(db_path: &str, session_id: &str) -> Result<String> {
+    read_hermes_session_jsonl_in_db(db_path, session_id, false)
+}
+
+pub(crate) fn read_hermes_session_jsonl_in_db(
+    db_path: &str,
+    session_id: &str,
+    read_write_for_wal: bool,
+) -> Result<String> {
+    let conn = open_opencode_sqlite_conn(std::path::Path::new(db_path), read_write_for_wal)?;
+    if !sqlite_table_exists(&conn, "sessions") {
+        return Ok(String::new());
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let scols = sqlite_table_columns(&conn, "sessions");
+    let scol = |name: &str, fallback: &str| -> String {
+        if scols.contains(name) {
+            name.to_string()
+        } else {
+            fallback.to_string()
+        }
+    };
+    let s_sql = format!(
+        "SELECT id, COALESCE({}, ''), COALESCE({}, ''), COALESCE({}, ''), COALESCE({}, ''), \
+         COALESCE({}, ''), COALESCE({}, 0), COALESCE({}, 0), COALESCE({}, 0), \
+         COALESCE({}, 0), COALESCE({}, 0), {}, {} \
+         FROM sessions WHERE id=?1",
+        scol("title", "''"),
+        scol("display_name", "''"),
+        scol("cwd", "''"),
+        scol("model", "''"),
+        scol("model_config", "''"),
+        scol("input_tokens", "0"),
+        scol("output_tokens", "0"),
+        scol("cache_read_tokens", "0"),
+        scol("cache_write_tokens", "0"),
+        scol("reasoning_tokens", "0"),
+        scol("actual_cost_usd", "NULL"),
+        scol("estimated_cost_usd", "NULL"),
+    );
+
+    if let Ok(meta) = conn.query_row(&s_sql, [session_id], |r| {
+        Ok(serde_json::json!({
+            "type": "hermes_session",
+            "id": r.get::<_, String>(0)?,
+            "title": r.get::<_, String>(1)?,
+            "display_name": r.get::<_, String>(2)?,
+            "cwd": r.get::<_, String>(3)?,
+            "model": r.get::<_, String>(4)?,
+            "model_config": r.get::<_, String>(5)?,
+            "input_tokens": r.get::<_, i64>(6)?.max(0) as u64,
+            "output_tokens": r.get::<_, i64>(7)?.max(0) as u64,
+            "cache_read_tokens": r.get::<_, i64>(8)?.max(0) as u64,
+            "cache_write_tokens": r.get::<_, i64>(9)?.max(0) as u64,
+            "reasoning_tokens": r.get::<_, i64>(10)?.max(0) as u64,
+            "actual_cost_usd": r.get::<_, Option<f64>>(11)?,
+            "estimated_cost_usd": r.get::<_, Option<f64>>(12)?,
+        }))
+    }) {
+        lines.push(meta.to_string());
+    }
+
+    if sqlite_table_exists(&conn, "messages") {
+        let mcols = sqlite_table_columns(&conn, "messages");
+        let mcol = |name: &str, fallback: &str| -> String {
+            if mcols.contains(name) {
+                name.to_string()
+            } else {
+                fallback.to_string()
+            }
+        };
+        let where_active = if mcols.contains("active") {
+            "AND active = 1"
+        } else {
+            ""
+        };
+        let m_sql = format!(
+            "SELECT id, role, COALESCE(content, ''), {}, {}, {}, COALESCE(timestamp, 0.0), {}, {} \
+             FROM messages WHERE session_id=?1 {where_active} ORDER BY id ASC",
+            mcol("tool_calls", "NULL"),
+            mcol("tool_call_id", "NULL"),
+            mcol("tool_name", "NULL"),
+            mcol("reasoning", "NULL"),
+            mcol("reasoning_content", "NULL"),
+        );
+        if let Ok(mut stmt) = conn.prepare(&m_sql) {
+            let all_msgs: Vec<serde_json::Value> = stmt
+                .query_map([session_id], |r| {
+                    let role = r.get::<_, String>(1)?;
+                    Ok(serde_json::json!({
+                        "type": "hermes_message",
+                        "id": r.get::<_, i64>(0)?,
+                        "role": role,
+                        "content": r.get::<_, String>(2)?,
+                        "tool_calls": r.get::<_, Option<String>>(3)?,
+                        "tool_call_id": r.get::<_, Option<String>>(4)?,
+                        "tool_name": r.get::<_, Option<String>>(5)?,
+                        "timestamp": r.get::<_, f64>(6)?,
+                        "reasoning": r.get::<_, Option<String>>(7)?,
+                        "reasoning_content": r.get::<_, Option<String>>(8)?,
+                    }))
+                })?
+                .flatten()
+                .filter(|v| {
+                    matches!(
+                        v.get("role").and_then(|x| x.as_str()),
+                        Some("user" | "assistant" | "tool")
+                    )
+                })
+                .collect();
+            let start = all_msgs.len().saturating_sub(600);
+            for msg in &all_msgs[start..] {
+                lines.push(msg.to_string());
+            }
+        }
+    }
+
+    Ok(lines.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5795,6 +6717,148 @@ mod tests {
         assert_eq!(
             before_bytes, after_bytes,
             "mirror read must NOT checkpoint or mutate cached base opencode.db"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discovers_and_reads_local_and_wal_mirror_hermes_sqlite_sessions() {
+        let base = std::env::temp_dir().join(format!(
+            "retty-hermes-wal-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join(".hermes");
+        let mirror_dir = base.join("mirror");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&mirror_dir).unwrap();
+
+        let src_db = src_dir.join("state.db");
+        let conn = rusqlite::Connection::open(&src_db).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE sessions (
+               id TEXT PRIMARY KEY,
+               source TEXT NOT NULL,
+               model TEXT,
+               model_config TEXT,
+               started_at REAL NOT NULL,
+               ended_at REAL,
+               cwd TEXT,
+               title TEXT,
+               display_name TEXT,
+               input_tokens INTEGER DEFAULT 0,
+               output_tokens INTEGER DEFAULT 0,
+               cache_read_tokens INTEGER DEFAULT 0,
+               cache_write_tokens INTEGER DEFAULT 0,
+               reasoning_tokens INTEGER DEFAULT 0,
+               estimated_cost_usd REAL,
+               actual_cost_usd REAL,
+               archived INTEGER NOT NULL DEFAULT 0,
+               last_activity_at REAL
+             );
+             CREATE TABLE messages (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               session_id TEXT NOT NULL,
+               role TEXT NOT NULL,
+               content TEXT,
+               tool_call_id TEXT,
+               tool_calls TEXT,
+               tool_name TEXT,
+               timestamp REAL NOT NULL,
+               reasoning TEXT,
+               reasoning_content TEXT,
+               active INTEGER NOT NULL DEFAULT 1
+             );
+             INSERT INTO sessions (id, source, model, model_config, started_at, ended_at, cwd, title, input_tokens, output_tokens, actual_cost_usd)
+             VALUES ('20261220_100000_aaa111', 'cli', 'gpt-5.6-sol', '{\"reasoning_config\":{\"effort\":\"high\"}}', 1797750000.0, 1797750100.0, '/repo/retty', 'Old Hermes Session', 1000, 200, 0.05);
+             INSERT INTO messages (session_id, role, content, timestamp)
+             VALUES ('20261220_100000_aaa111', 'user', 'Hello Hermes', 1797750001.0),
+                    ('20261220_100000_aaa111', 'assistant', 'Hi from Hermes!', 1797750005.0);",
+        )
+        .unwrap();
+        let _: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+
+        // Write a brand-new active CLI session purely into WAL (uncheckpointed)
+        conn.execute(
+            "INSERT INTO sessions (id, source, model, model_config, started_at, ended_at, cwd, title, input_tokens, output_tokens, actual_cost_usd)
+             VALUES ('20261220_175000_bbb222', 'cli', 'gpt-6.2-sol', '{\"reasoning_config\":{\"effort\":\"medium\"}}', 1797760000.0, NULL, '/repo/retty', 'Live WAL Hermes', 5000, 800, 0.12)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp)
+             VALUES ('20261220_175000_bbb222', 'user', 'Inspect WAL live', 1797760001.0)",
+            [],
+        )
+        .unwrap();
+
+        // 1. Local discovery sees both sessions, ranking active CLI session first
+        let local_cands = discover_local_sessions_in_home(
+            &base,
+            Some("/repo/retty"),
+            AgentKind::Hermes,
+            None,
+            &[],
+        );
+        assert!(
+            local_cands.iter().any(|c| c.id == "20261220_175000_bbb222" && c.agent == AgentKind::Hermes),
+            "expected Hermes local session: {local_cands:?}"
+        );
+        assert_eq!(local_cands[0].id, "20261220_175000_bbb222");
+
+        // 2. Copy ONLY state.db + state.db-wal (no -shm), simulating Rex WS mirror
+        let m_db = mirror_dir.join("state.db");
+        let m_wal = mirror_dir.join("state.db-wal");
+        std::fs::copy(&src_db, &m_db).unwrap();
+        std::fs::copy(src_dir.join("state.db-wal"), &m_wal).unwrap();
+        let before_bytes = std::fs::read(&m_db).unwrap();
+
+        let rows = discover_hermes_sessions_in_db(
+            &m_db,
+            "/remote/.hermes/state.db",
+            "/repo/retty",
+            true,
+            false,
+        );
+        assert!(
+            rows.iter().any(|(c, _, _, _)| c.id == "20261220_175000_bbb222" && c.title == "Live WAL Hermes"),
+            "expected live WAL Hermes session in mirror: {rows:?}"
+        );
+
+        let jsonl = read_hermes_session_jsonl_in_db(
+            m_db.to_str().unwrap(),
+            "20261220_175000_bbb222",
+            true,
+        )
+        .unwrap();
+        let snap = crate::agent_chat::parse_transcript(
+            AgentKind::Hermes,
+            "20261220_175000_bbb222",
+            "hermes:///remote/.hermes/state.db#20261220_175000_bbb222",
+            "Hermes",
+            &jsonl,
+            jsonl.len() as u64,
+            false,
+        );
+        assert_eq!(snap.title, "Live WAL Hermes");
+        assert_eq!(snap.turns.len(), 1);
+        assert_eq!(snap.turns[0].user_text, "Inspect WAL live");
+        assert_eq!(
+            snap.usage.as_ref().and_then(|u| u.thinking_level.as_deref()),
+            Some("Medium")
+        );
+
+        let after_bytes = std::fs::read(&m_db).unwrap();
+        assert_eq!(
+            before_bytes, after_bytes,
+            "mirror read must NOT checkpoint or mutate cached base state.db"
         );
 
         drop(conn);

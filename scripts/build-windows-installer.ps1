@@ -1,26 +1,38 @@
-# Build a Windows Inno Setup installer (`dist\Retty-windows-x86_64-setup.exe`) for Retty.
+# Build a Windows Inno Setup installer (`dist\Retty-windows-<arch>-setup.exe`) for Retty.
 # Assumes `cargo build --release` has already produced `target\release\Retty.exe` and `ghostty-vt.dll`.
 param(
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [ValidateSet("", "x86_64", "arm64")]
+    [string]$Arch = "",
+    [string]$SourceDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
+if (-not $Arch) {
+    $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x86_64" }
+}
+$InnoArch = if ($Arch -eq "arm64") { "arm64" } else { "x64compatible" }
+$OutputBase = "Retty-windows-$Arch-setup"
+if (-not $SourceDir) {
+    $SourceDir = Join-Path $Root "target\release"
+}
+
 if (-not $SkipBuild) {
     cargo build --release
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-$ExePath = Join-Path $Root "target\release\Retty.exe"
+$ExePath = Join-Path $SourceDir "Retty.exe"
 if (-not (Test-Path $ExePath)) {
     throw "Missing $ExePath - run 'cargo build --release' first."
 }
 
 # Ensure ghostty-vt.dll is staged beside Retty.exe
-$DllDst = Join-Path $Root "target\release\ghostty-vt.dll"
-$DllSrc = Join-Path $Root "native\windows-x86_64\ghostty-vt.dll"
+$DllDst = Join-Path $SourceDir "ghostty-vt.dll"
+$DllSrc = Join-Path $Root "native\windows-$Arch\ghostty-vt.dll"
 if (-not (Test-Path $DllDst) -and (Test-Path $DllSrc)) {
     Copy-Item -LiteralPath $DllSrc -Destination $DllDst -Force
 }
@@ -59,16 +71,18 @@ $DistDir = Join-Path $Root "dist"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 $IssFile = Join-Path $Root "scripts\windows-installer.iss"
-Write-Host "Building Retty v$Version Windows installer with $Iscc ..."
+Write-Host "Building Retty v$Version Windows ($Arch) installer with $Iscc ..."
 & $Iscc `
     "/DMyAppVersion=$Version" `
-    "/DMyOutputBase=Retty-windows-x86_64-setup" `
-    "/DMySourceDir=$(Join-Path $Root 'target\release')" `
+    "/DMyAppArch=$Arch" `
+    "/DMyInnoArch=$InnoArch" `
+    "/DMyOutputBase=$OutputBase" `
+    "/DMySourceDir=$SourceDir" `
     "/DMyAssetsDir=$(Join-Path $Root 'assets')" `
     "/DMyOutputDir=$DistDir" `
     $IssFile
 
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$InstallerPath = Join-Path $DistDir "Retty-windows-x86_64-setup.exe"
+$InstallerPath = Join-Path $DistDir "$OutputBase.exe"
 Write-Host "Built installer: $InstallerPath"

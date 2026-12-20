@@ -74,29 +74,111 @@ struct QueuedUserMessage {
     attachments: Vec<PendingChatAttachment>,
 }
 
+#[derive(Clone)]
+struct LiveSelectableBlock {
+    key: String,
+    plain: String,
+    layout: gpui::TextLayout,
+}
+
 #[derive(Clone, Debug)]
 struct ChatTextSelection {
-    block_key: String,
-    plain_text: String,
-    anchor: usize,
-    cursor: usize,
+    anchor_key: String,
+    anchor_offset: usize,
+    cursor_key: String,
+    cursor_offset: usize,
     dragging: bool,
 }
 
 impl ChatTextSelection {
-    fn range(&self) -> Range<usize> {
-        let len = self.plain_text.len();
-        let a = snap_char_boundary(&self.plain_text, self.anchor.min(len));
-        let c = snap_char_boundary(&self.plain_text, self.cursor.min(len));
-        a.min(c)..a.max(c)
+    fn single_block(key: String, anchor: usize, cursor: usize, dragging: bool) -> Self {
+        Self {
+            anchor_key: key.clone(),
+            anchor_offset: anchor,
+            cursor_key: key,
+            cursor_offset: cursor,
+            dragging,
+        }
     }
 
-    fn selected_text(&self) -> Option<&str> {
-        let r = self.range();
-        if r.is_empty() {
+    fn ordered_endpoints(&self, blocks: &[LiveSelectableBlock]) -> Option<(usize, usize, usize, usize)> {
+        let a_idx = blocks.iter().position(|b| b.key == self.anchor_key)?;
+        let c_idx = blocks.iter().position(|b| b.key == self.cursor_key)?;
+        let a_off = snap_char_boundary(
+            &blocks[a_idx].plain,
+            self.anchor_offset.min(blocks[a_idx].plain.len()),
+        );
+        let c_off = snap_char_boundary(
+            &blocks[c_idx].plain,
+            self.cursor_offset.min(blocks[c_idx].plain.len()),
+        );
+        if a_idx < c_idx || (a_idx == c_idx && a_off <= c_off) {
+            Some((a_idx, a_off, c_idx, c_off))
+        } else {
+            Some((c_idx, c_off, a_idx, a_off))
+        }
+    }
+
+    fn range_for_block(
+        &self,
+        block_key: &str,
+        plain: &str,
+        blocks: &[LiveSelectableBlock],
+    ) -> Option<Range<usize>> {
+        if self.anchor_key == self.cursor_key {
+            if self.anchor_key != block_key {
+                return None;
+            }
+            let len = plain.len();
+            let a = snap_char_boundary(plain, self.anchor_offset.min(len));
+            let c = snap_char_boundary(plain, self.cursor_offset.min(len));
+            let r = a.min(c)..a.max(c);
+            return if r.is_empty() { None } else { Some(r) };
+        }
+        let (start_idx, start_off, end_idx, end_off) = self.ordered_endpoints(blocks)?;
+        let my_idx = blocks.iter().position(|b| b.key == block_key)?;
+        if my_idx < start_idx || my_idx > end_idx {
+            return None;
+        }
+        let len = plain.len();
+        let r = if my_idx == start_idx && my_idx == end_idx {
+            start_off.min(len)..end_off.min(len)
+        } else if my_idx == start_idx {
+            start_off.min(len)..len
+        } else if my_idx == end_idx {
+            0..end_off.min(len)
+        } else {
+            0..len
+        };
+        if r.is_empty() { None } else { Some(r) }
+    }
+
+    fn selected_text(&self, blocks: &[LiveSelectableBlock]) -> Option<String> {
+        let (start_idx, start_off, end_idx, end_off) = self.ordered_endpoints(blocks)?;
+        if start_idx == end_idx {
+            let slice = blocks[start_idx].plain.get(start_off..end_off)?;
+            return if slice.is_empty() {
+                None
+            } else {
+                Some(slice.to_string())
+            };
+        }
+        let mut parts = Vec::with_capacity(end_idx - start_idx + 1);
+        for (i, b) in blocks.iter().enumerate().take(end_idx + 1).skip(start_idx) {
+            let slice = if i == start_idx {
+                b.plain.get(start_off..).unwrap_or("")
+            } else if i == end_idx {
+                b.plain.get(..end_off).unwrap_or("")
+            } else {
+                b.plain.as_str()
+            };
+            parts.push(slice);
+        }
+        let joined = parts.join("\n");
+        if joined.is_empty() {
             None
         } else {
-            self.plain_text.get(r)
+            Some(joined)
         }
     }
 }
@@ -137,7 +219,11 @@ pub(super) struct AgentChatPaneView {
     selection: Option<ChatTextSelection>,
     #[cfg(not(target_os = "macos"))]
     chat_text_menu: Option<(Point<Pixels>, String, String)>,
-    live_layouts: Rc<RefCell<HashMap<String, gpui::TextLayout>>>,
+    /// Ordered selectable text blocks from the most recent completed render pass
+    /// (enables drag-selection, Shift+Click, and Copy across headings, bullets, paragraphs, and turns).
+    live_blocks: Rc<RefCell<Vec<LiveSelectableBlock>>>,
+    /// Scratch list populated during the current `render()` and swapped into `live_blocks` at the end.
+    building_blocks: Rc<RefCell<Vec<LiveSelectableBlock>>>,
     session_menu_open: bool,
     thinking_menu_open: bool,
     tasks_expanded: Option<bool>,
@@ -396,7 +482,8 @@ impl AgentChatPaneView {
             selection: None,
             #[cfg(not(target_os = "macos"))]
             chat_text_menu: None,
-            live_layouts: Rc::new(RefCell::new(HashMap::new())),
+            live_blocks: Rc::new(RefCell::new(Vec::new())),
+            building_blocks: Rc::new(RefCell::new(Vec::new())),
             session_menu_open: false,
             thinking_menu_open: false,
             tasks_expanded: None,
@@ -826,12 +913,13 @@ impl AgentChatPaneView {
             composer.update(cx, |inp, cx| inp.copy_selected_to_clipboard(cx));
             return true;
         }
-        if let Some(selected) = self
-            .selection
-            .as_ref()
-            .and_then(|s| s.selected_text())
-            .map(String::from)
-        {
+        let selected = {
+            let blocks = self.live_blocks.borrow();
+            self.selection
+                .as_ref()
+                .and_then(|s| s.selected_text(&blocks))
+        };
+        if let Some(selected) = selected {
             self.copy_with_feedback("__selection__".to_string(), selected, cx);
             return true;
         }
@@ -1432,12 +1520,12 @@ impl AgentChatPaneView {
     ) -> AnyElement {
         let t = self.theme;
         let sel_bg: Hsla = rgba((t.accent << 8) | if t.dark { 0x5A } else { 0x3D }).into();
-        let active_range = self
-            .selection
-            .as_ref()
-            .filter(|s| s.block_key == block_key)
-            .map(|s| s.range())
-            .filter(|r| !r.is_empty());
+        let active_range = {
+            let blocks = self.live_blocks.borrow();
+            self.selection
+                .as_ref()
+                .and_then(|s| s.range_for_block(&block_key, &plain, &blocks))
+        };
 
         let highlights = if let Some(sel_range) = active_range {
             merge_selection_highlight(base_highlights, sel_range, sel_bg)
@@ -1451,9 +1539,13 @@ impl AgentChatPaneView {
             StyledText::new(plain.clone()).with_highlights(highlights)
         };
         let layout = styled.layout().clone();
-        self.live_layouts
+        self.building_blocks
             .borrow_mut()
-            .insert(block_key.clone(), layout.clone());
+            .push(LiveSelectableBlock {
+                key: block_key.clone(),
+                plain: plain.clone(),
+                layout: layout.clone(),
+            });
 
         let key_down = block_key.clone();
         let plain_down = plain.clone();
@@ -1467,7 +1559,6 @@ impl AgentChatPaneView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    let _ = ev;
                     cx.stop_propagation();
                     #[cfg(not(target_os = "macos"))]
                     {
@@ -1480,53 +1571,40 @@ impl AgentChatPaneView {
                     });
                     let idx = closest_char_index(&layout_down, &plain_down, ev.position);
                     if ev.click_count >= 3 {
-                        this.selection = Some(ChatTextSelection {
-                            block_key: key_down.clone(),
-                            plain_text: plain_down.clone(),
-                            anchor: 0,
-                            cursor: plain_down.len(),
-                            dragging: false,
-                        });
+                        this.selection = Some(ChatTextSelection::single_block(
+                            key_down.clone(),
+                            0,
+                            plain_down.len(),
+                            false,
+                        ));
                     } else if ev.click_count == 2 {
                         let (ws, we) = super::text_input::input_word_bounds_at(&plain_down, idx);
-                        this.selection = Some(ChatTextSelection {
-                            block_key: key_down.clone(),
-                            plain_text: plain_down.clone(),
-                            anchor: ws,
-                            cursor: we,
-                            dragging: false,
-                        });
+                        this.selection = Some(ChatTextSelection::single_block(
+                            key_down.clone(),
+                            ws,
+                            we,
+                            false,
+                        ));
                     } else if ev.modifiers.shift {
                         if let Some(ref mut sel) = this.selection {
-                            if sel.block_key == key_down {
-                                sel.cursor = idx;
-                                sel.dragging = true;
-                            } else {
-                                *sel = ChatTextSelection {
-                                    block_key: key_down.clone(),
-                                    plain_text: plain_down.clone(),
-                                    anchor: idx,
-                                    cursor: idx,
-                                    dragging: true,
-                                };
-                            }
+                            sel.cursor_key = key_down.clone();
+                            sel.cursor_offset = idx;
+                            sel.dragging = true;
                         } else {
-                            this.selection = Some(ChatTextSelection {
-                                block_key: key_down.clone(),
-                                plain_text: plain_down.clone(),
-                                anchor: idx,
-                                cursor: idx,
-                                dragging: true,
-                            });
+                            this.selection = Some(ChatTextSelection::single_block(
+                                key_down.clone(),
+                                idx,
+                                idx,
+                                true,
+                            ));
                         }
                     } else {
-                        this.selection = Some(ChatTextSelection {
-                            block_key: key_down.clone(),
-                            plain_text: plain_down.clone(),
-                            anchor: idx,
-                            cursor: idx,
-                            dragging: true,
-                        });
+                        this.selection = Some(ChatTextSelection::single_block(
+                            key_down.clone(),
+                            idx,
+                            idx,
+                            true,
+                        ));
                     }
                     cx.notify();
                 }),
@@ -1541,11 +1619,12 @@ impl AgentChatPaneView {
                         host_id: this.host_id.clone(),
                         block_id: this.block_id.clone(),
                     });
-                    let selected_text = this
-                        .selection
-                        .as_ref()
-                        .and_then(|s| s.selected_text())
-                        .map(String::from);
+                    let selected_text = {
+                        let blocks = this.live_blocks.borrow();
+                        this.selection
+                            .as_ref()
+                            .and_then(|s| s.selected_text(&blocks))
+                    };
                     let has_sel = selected_text.is_some();
                     let block_key_menu = key_right.clone();
                     let block_plain_menu = plain_right.clone();
@@ -1578,14 +1657,23 @@ impl AgentChatPaneView {
                                             }
                                         }
                                         super::text_input::NativeTextMenuAction::SelectAll => {
-                                            if !block_plain_menu.is_empty() {
+                                            let blocks = view.live_blocks.borrow();
+                                            if let (Some(first), Some(last)) = (blocks.first(), blocks.last()) {
                                                 view.selection = Some(ChatTextSelection {
-                                                    block_key: block_key_menu.clone(),
-                                                    plain_text: block_plain_menu.clone(),
-                                                    anchor: 0,
-                                                    cursor: block_plain_menu.len(),
+                                                    anchor_key: first.key.clone(),
+                                                    anchor_offset: 0,
+                                                    cursor_key: last.key.clone(),
+                                                    cursor_offset: last.plain.len(),
                                                     dragging: false,
                                                 });
+                                                cx.notify();
+                                            } else if !block_plain_menu.is_empty() {
+                                                view.selection = Some(ChatTextSelection::single_block(
+                                                    block_key_menu.clone(),
+                                                    0,
+                                                    block_plain_menu.len(),
+                                                    false,
+                                                ));
                                                 cx.notify();
                                             }
                                         }
@@ -1614,11 +1702,12 @@ impl AgentChatPaneView {
         let (pos, block_key, block_plain) = self.chat_text_menu.clone()?;
         let t = self.theme;
         let lang = self.lang;
-        let selected_text = self
-            .selection
-            .as_ref()
-            .and_then(|s| s.selected_text())
-            .map(String::from);
+        let selected_text = {
+            let blocks = self.live_blocks.borrow();
+            self.selection
+                .as_ref()
+                .and_then(|s| s.selected_text(&blocks))
+        };
         let has_sel = selected_text.is_some();
         let has_text = !block_plain.is_empty();
         let bid = self.block_id.clone();
@@ -1713,13 +1802,23 @@ impl AgentChatPaneView {
                                             .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.chat_text_menu = None;
-                                                this.selection = Some(ChatTextSelection {
-                                                    block_key: key_for_all.clone(),
-                                                    plain_text: plain_for_all.clone(),
-                                                    anchor: 0,
-                                                    cursor: plain_for_all.len(),
-                                                    dragging: false,
-                                                });
+                                                let blocks = this.live_blocks.borrow();
+                                                if let (Some(first), Some(last)) = (blocks.first(), blocks.last()) {
+                                                    this.selection = Some(ChatTextSelection {
+                                                        anchor_key: first.key.clone(),
+                                                        anchor_offset: 0,
+                                                        cursor_key: last.key.clone(),
+                                                        cursor_offset: last.plain.len(),
+                                                        dragging: false,
+                                                    });
+                                                } else {
+                                                    this.selection = Some(ChatTextSelection::single_block(
+                                                        key_for_all.clone(),
+                                                        0,
+                                                        plain_for_all.len(),
+                                                        false,
+                                                    ));
+                                                }
                                                 cx.notify();
                                             }))
                                     })
@@ -3810,7 +3909,10 @@ impl AgentChatPaneView {
 
     fn send_direct_effort_command(&mut self, level: &str, cx: &mut Context<Self>) {
         self.thinking_menu_open = false;
-        let cmd = format!("/effort {level}");
+        let cmd = match self.active_agent_kind() {
+            AgentKind::Hermes => format!("/reasoning {level}"),
+            _ => format!("/effort {level}"),
+        };
         self.burst_until = Some(Instant::now() + Duration::from_secs(5));
         self.backend.agent_chat_send_prompt(
             self.host_id.clone(),
@@ -4154,6 +4256,10 @@ impl AgentChatPaneView {
                 "Select effort level or cycle mode",
                 "选择思考强度或切换模式",
             ),
+            AgentKind::Hermes => lang.pick(
+                "Select reasoning effort (/reasoning)",
+                "选择推理强度 (/reasoning)",
+            ),
             _ => lang.pick(
                 "Switch model & thinking level (/model)",
                 "切换模型与思考深度 (/model)",
@@ -4407,7 +4513,7 @@ impl AgentChatPaneView {
                                     AgentKind::Pi | AgentKind::Omp => {
                                         this.send_shift_tab_and_refresh(cx);
                                     }
-                                    AgentKind::Claude => {
+                                    AgentKind::Claude | AgentKind::Hermes => {
                                         this.session_menu_open = false;
                                         this.thinking_menu_open = !this.thinking_menu_open;
                                         cx.notify();
@@ -4846,18 +4952,31 @@ impl AgentChatPaneView {
         }
         let t = self.theme;
         let lang = self.lang;
+        let kind = self.active_agent_kind();
+        let is_hermes = kind == AgentKind::Hermes;
         let active_level = self
             .snapshot
             .as_ref()
             .and_then(|s| s.usage.as_ref())
             .and_then(|u| u.thinking_level.as_deref())
             .unwrap_or("");
-        let levels: &[(&str, &str, &str)] = &[
-            ("low", "Low", "低"),
-            ("medium", "Medium", "中"),
-            ("high", "High", "高"),
-            ("max", "Max", "最高"),
-        ];
+        let levels: &[(&str, &str, &str)] = if is_hermes {
+            &[
+                ("none", "Off", "关闭"),
+                ("low", "Low", "低"),
+                ("medium", "Medium", "中"),
+                ("high", "High", "高"),
+                ("xhigh", "XHigh", "极高"),
+                ("max", "Max", "最高"),
+            ]
+        } else {
+            &[
+                ("low", "Low", "低"),
+                ("medium", "Medium", "中"),
+                ("high", "High", "高"),
+                ("max", "Max", "最高"),
+            ]
+        };
 
         Some(
             div()
@@ -4939,25 +5058,27 @@ impl AgentChatPaneView {
                                 .when(is_cur, |el| el.child(icon_check(t.accent, 11.0)))
                         }))
                         .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(rgb(t.border_subtle)))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!(
-                                    "think-cycle-mode-{}",
-                                    self.block_id
-                                )))
-                                .w_full()
-                                .px(px(8.0))
-                                .py(px(5.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.send_shift_tab_and_refresh(cx);
-                                }))
-                                .text_size(px(11.0))
-                                .text_color(rgb(t.text_dim))
-                                .child(lang.pick("Cycle Mode (⇧Tab)", "切换模式 (⇧Tab)")),
-                        )
+                        .when(!is_hermes, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "think-cycle-mode-{}",
+                                        self.block_id
+                                    )))
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.send_shift_tab_and_refresh(cx);
+                                    }))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(t.text_dim))
+                                    .child(lang.pick("Cycle Mode (⇧Tab)", "切换模式 (⇧Tab)")),
+                            )
+                        })
                         .child(
                             div()
                                 .id(SharedString::from(format!(
@@ -4970,16 +5091,21 @@ impl AgentChatPaneView {
                                 .rounded(px(6.0))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let cmd = if is_hermes { "/reasoning" } else { "/effort" };
                                     this.open_interactive_slash_command(
-                                        "/effort".to_string(),
+                                        cmd.to_string(),
                                         window,
                                         cx,
                                     );
                                 }))
                                 .text_size(px(11.0))
                                 .text_color(rgb(t.text_dim))
-                                .child(lang.pick("Open /effort picker…", "打开 /effort 选择器…")),
+                                .child(if is_hermes {
+                                    lang.pick("Open /reasoning…", "打开 /reasoning…")
+                                } else {
+                                    lang.pick("Open /effort picker…", "打开 /effort 选择器…")
+                                }),
                         ),
                 )
                 .into_any_element(),
@@ -5405,7 +5531,7 @@ impl AgentChatPaneView {
 
 impl Render for AgentChatPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.live_layouts.borrow_mut().clear();
+        self.building_blocks.borrow_mut().clear();
         if self.needs_scroll_bottom {
             self.needs_scroll_bottom = false;
             self.scroll_handle.scroll_to_bottom();
@@ -5662,7 +5788,7 @@ impl Render for AgentChatPaneView {
             content = content.child(live_card);
         }
 
-        div()
+        let root = div()
             .id(SharedString::from(format!(
                 "agent-chat-pane-{}-{}",
                 self.host_id, self.block_id
@@ -5686,9 +5812,15 @@ impl Render for AgentChatPaneView {
                     }
                     "a" if primary_mod => {
                         if !this.composer.read(cx).focus_handle.is_focused(window) {
-                            if let Some(ref mut sel) = this.selection {
-                                sel.anchor = 0;
-                                sel.cursor = sel.plain_text.len();
+                            let blocks = this.live_blocks.borrow();
+                            if let (Some(first), Some(last)) = (blocks.first(), blocks.last()) {
+                                this.selection = Some(ChatTextSelection {
+                                    anchor_key: first.key.clone(),
+                                    anchor_offset: 0,
+                                    cursor_key: last.key.clone(),
+                                    cursor_offset: last.plain.len(),
+                                    dragging: false,
+                                });
                                 cx.stop_propagation();
                                 cx.notify();
                             }
@@ -5726,11 +5858,43 @@ impl Render for AgentChatPaneView {
                     cx.notify();
                     return;
                 }
-                let maybe_layout = this.live_layouts.borrow().get(&sel.block_key).cloned();
-                if let Some(layout) = maybe_layout {
-                    let next = closest_char_index(&layout, &sel.plain_text, ev.position);
-                    if next != sel.cursor {
-                        sel.cursor = next;
+                let viewport = this.scroll_handle.bounds();
+                let mut hit_pos = ev.position;
+                if f32::from(viewport.size.height) > 4.0 {
+                    let mut scrolled = false;
+                    if hit_pos.y < viewport.top() {
+                        let dy = (f32::from(viewport.top() - hit_pos.y) * 0.5).clamp(4.0, 28.0);
+                        let mut off = this.scroll_handle.offset();
+                        let next_y = (f32::from(off.y) + dy).min(0.0);
+                        if (next_y - f32::from(off.y)).abs() > 0.1 {
+                            off.y = px(next_y);
+                            this.scroll_handle.set_offset(off);
+                            scrolled = true;
+                        }
+                        hit_pos.y = viewport.top() + px(2.0);
+                    } else if hit_pos.y > viewport.bottom() {
+                        let dy = (f32::from(hit_pos.y - viewport.bottom()) * 0.5).clamp(4.0, 28.0);
+                        let max_y = f32::from(this.scroll_handle.max_offset().y).max(0.0);
+                        let mut off = this.scroll_handle.offset();
+                        let next_y = (f32::from(off.y) - dy).max(-max_y);
+                        if (next_y - f32::from(off.y)).abs() > 0.1 {
+                            off.y = px(next_y);
+                            this.scroll_handle.set_offset(off);
+                            scrolled = true;
+                        }
+                        hit_pos.y = viewport.bottom() - px(2.0);
+                    }
+                    if scrolled {
+                        cx.notify();
+                    }
+                }
+                let blocks = this.live_blocks.borrow();
+                if let Some((next_key, next_off)) =
+                    hit_test_live_blocks(&blocks, &sel.anchor_key, hit_pos)
+                {
+                    if next_key != sel.cursor_key || next_off != sel.cursor_offset {
+                        sel.cursor_key = next_key;
+                        sel.cursor_offset = next_off;
                         cx.notify();
                     }
                 }
@@ -5738,29 +5902,41 @@ impl Render for AgentChatPaneView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if let Some(ref mut sel) = this.selection {
+                    let clear = if let Some(ref mut sel) = this.selection {
                         if sel.dragging {
                             sel.dragging = false;
-                            if sel.selected_text().is_none() {
-                                this.selection = None;
-                            }
-                            cx.notify();
+                            let blocks = this.live_blocks.borrow();
+                            sel.selected_text(&blocks).is_none()
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if clear {
+                        this.selection = None;
                     }
+                    cx.notify();
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if let Some(ref mut sel) = this.selection {
+                    let clear = if let Some(ref mut sel) = this.selection {
                         if sel.dragging {
                             sel.dragging = false;
-                            if sel.selected_text().is_none() {
-                                this.selection = None;
-                            }
-                            cx.notify();
+                            let blocks = this.live_blocks.borrow();
+                            sel.selected_text(&blocks).is_none()
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if clear {
+                        this.selection = None;
                     }
+                    cx.notify();
                 }),
             )
             .relative()
@@ -5789,6 +5965,49 @@ impl Render for AgentChatPaneView {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll_handle)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                    #[cfg(not(target_os = "macos"))]
+                                    {
+                                        this.chat_text_menu = None;
+                                    }
+                                    window.focus(&this.chat_focus_handle, cx);
+                                    cx.emit(AgentChatPaneEvent::FocusPane {
+                                        host_id: this.host_id.clone(),
+                                        block_id: this.block_id.clone(),
+                                    });
+                                    let anchor_hint = this
+                                        .selection
+                                        .as_ref()
+                                        .map(|s| s.anchor_key.clone())
+                                        .unwrap_or_default();
+                                    let hit = {
+                                        let blocks = this.live_blocks.borrow();
+                                        hit_test_live_blocks(&blocks, &anchor_hint, ev.position)
+                                    };
+                                    if let Some((key, off)) = hit {
+                                        if ev.modifiers.shift {
+                                            if let Some(ref mut sel) = this.selection {
+                                                sel.cursor_key = key;
+                                                sel.cursor_offset = off;
+                                                sel.dragging = true;
+                                            } else {
+                                                this.selection = Some(ChatTextSelection::single_block(
+                                                    key, off, off, true,
+                                                ));
+                                            }
+                                        } else {
+                                            this.selection = Some(ChatTextSelection::single_block(
+                                                key, off, off, true,
+                                            ));
+                                        }
+                                    } else {
+                                        this.selection = None;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
                             .child(content),
                     )
                     .when(show_scroll_down, |el| {
@@ -5843,7 +6062,12 @@ impl Render for AgentChatPaneView {
                     }
                 },
                 |el, menu| el.child(menu),
-            )
+            );
+        std::mem::swap(
+            &mut *self.live_blocks.borrow_mut(),
+            &mut *self.building_blocks.borrow_mut(),
+        );
+        root
     }
 }
 
@@ -6317,9 +6541,111 @@ fn snap_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+fn safe_layout_bounds(layout: &gpui::TextLayout) -> Option<Bounds<Pixels>> {
+    let b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| layout.bounds())).ok()?;
+    if f32::from(b.size.width) <= 0.0 && f32::from(b.size.height) <= 0.0 {
+        return None;
+    }
+    Some(b)
+}
+
+fn hit_test_live_blocks(
+    blocks: &[LiveSelectableBlock],
+    anchor_key: &str,
+    pos: Point<Pixels>,
+) -> Option<(String, usize)> {
+    let painted: Vec<(usize, &LiveSelectableBlock, Bounds<Pixels>)> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, b)| safe_layout_bounds(&b.layout).map(|bounds| (idx, b, bounds)))
+        .collect();
+    if painted.is_empty() {
+        return None;
+    }
+
+    // 1. Direct hit inside a block's painted bounds
+    for &(_, block, bounds) in &painted {
+        if bounds.contains(&pos) {
+            return Some((
+                block.key.clone(),
+                closest_char_index(&block.layout, &block.plain, pos),
+            ));
+        }
+    }
+
+    // 2. Pointer is vertically aligned with one or more blocks (e.g. left/right margin or table row)
+    let mut best_band: Option<(&LiveSelectableBlock, Bounds<Pixels>, f32)> = None;
+    for &(_, block, bounds) in &painted {
+        if pos.y >= bounds.top() && pos.y <= bounds.bottom() {
+            let dx = if pos.x < bounds.left() {
+                f32::from(bounds.left() - pos.x)
+            } else if pos.x > bounds.right() {
+                f32::from(pos.x - bounds.right())
+            } else {
+                0.0
+            };
+            if best_band.is_none_or(|(_, _, best_dx)| dx < best_dx) {
+                best_band = Some((block, bounds, dx));
+            }
+        }
+    }
+    if let Some((block, bounds, _)) = best_band {
+        let clamped_x = if pos.x < bounds.left() {
+            bounds.left()
+        } else if pos.x > bounds.right() {
+            bounds.right()
+        } else {
+            pos.x
+        };
+        let idx = closest_char_index(&block.layout, &block.plain, point(clamped_x, pos.y));
+        return Some((block.key.clone(), idx));
+    }
+
+    // 3. Pointer is in vertical whitespace above, below, or between blocks
+    let first = painted.first()?;
+    if pos.y < first.2.top() {
+        return Some((first.1.key.clone(), 0));
+    }
+    let last = painted.last()?;
+    if pos.y > last.2.bottom() {
+        return Some((last.1.key.clone(), last.1.plain.len()));
+    }
+
+    let anchor_idx = blocks.iter().position(|b| b.key == anchor_key);
+    let above = painted.iter().rev().find(|(_, _, b)| b.bottom() < pos.y);
+    let below = painted.iter().find(|(_, _, b)| b.top() > pos.y);
+    match (above, below) {
+        (Some(&(_a_idx, a_blk, _)), Some(&(b_idx, b_blk, _))) => {
+            if anchor_idx.is_some_and(|ai| ai >= b_idx) {
+                Some((b_blk.key.clone(), 0))
+            } else {
+                Some((a_blk.key.clone(), a_blk.plain.len()))
+            }
+        }
+        (Some(&(_, a_blk, _)), None) => Some((a_blk.key.clone(), a_blk.plain.len())),
+        (None, Some(&(_, b_blk, _))) => Some((b_blk.key.clone(), 0)),
+        (None, None) => None,
+    }
+}
+
 fn closest_char_index(layout: &gpui::TextLayout, plain: &str, pos: Point<Pixels>) -> usize {
+    let mut query = pos;
+    if let Some(bounds) = safe_layout_bounds(layout) {
+        if pos.y < bounds.top() {
+            return 0;
+        }
+        if pos.y >= bounds.bottom() {
+            return plain.len();
+        }
+        // Guard against GPUI WrappedLine::_index_for_position returning Err(0)
+        // when query.y falls on or within floating-point rounding of bounds.bottom().
+        let max_y = (bounds.bottom() - px(0.5)).max(bounds.top());
+        if query.y > max_y {
+            query.y = max_y;
+        }
+    }
     let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match layout.index_for_position(pos) {
+        match layout.index_for_position(query) {
             Ok(ix) | Err(ix) => ix,
         }
     }))
@@ -6532,4 +6858,100 @@ fn parse_inline_markdown(input: &str, t: Theme) -> (String, Vec<(Range<usize>, H
     }
 
     (plain, highlights)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_block(key: &str, plain: &str) -> LiveSelectableBlock {
+        LiveSelectableBlock {
+            key: key.to_string(),
+            plain: plain.to_string(),
+            layout: gpui::TextLayout::default(),
+        }
+    }
+
+    #[test]
+    fn chat_selection_spans_multiple_blocks_forward_and_backward() {
+        let blocks = vec![
+            mk_block("h0", "English — What's New"),
+            mk_block("h1", "1. Expanded Native Agent Chat"),
+            mk_block("b0", "Three new AI coding agents"),
+            mk_block("b1", "Interactive Mode & Thinking"),
+        ];
+
+        // Forward drag across heading -> subheading -> bullet
+        let fwd = ChatTextSelection {
+            anchor_key: "h0".to_string(),
+            anchor_offset: "English — ".len(),
+            cursor_key: "b0".to_string(),
+            cursor_offset: "Three new".len(),
+            dragging: false,
+        };
+        assert_eq!(
+            fwd.range_for_block("h0", &blocks[0].plain, &blocks),
+            Some("English — ".len()..blocks[0].plain.len())
+        );
+        assert_eq!(
+            fwd.range_for_block("h1", &blocks[1].plain, &blocks),
+            Some(0..blocks[1].plain.len())
+        );
+        assert_eq!(
+            fwd.range_for_block("b0", &blocks[2].plain, &blocks),
+            Some(0.."Three new".len())
+        );
+        assert_eq!(fwd.range_for_block("b1", &blocks[3].plain, &blocks), None);
+        assert_eq!(
+            fwd.selected_text(&blocks).as_deref(),
+            Some("What's New\n1. Expanded Native Agent Chat\nThree new")
+        );
+
+        // Backward drag (bottom-to-top) produces the exact same ordered ranges & text
+        let bwd = ChatTextSelection {
+            anchor_key: "b0".to_string(),
+            anchor_offset: "Three new".len(),
+            cursor_key: "h0".to_string(),
+            cursor_offset: "English — ".len(),
+            dragging: false,
+        };
+        assert_eq!(
+            bwd.selected_text(&blocks),
+            fwd.selected_text(&blocks)
+        );
+        assert_eq!(
+            bwd.range_for_block("h1", &blocks[1].plain, &blocks),
+            Some(0..blocks[1].plain.len())
+        );
+    }
+
+    #[test]
+    fn chat_selection_handles_utf8_boundaries_and_missing_keys() {
+        let blocks = vec![
+            mk_block("zh0", "中文标题测试"),
+            mk_block("zh1", "第二行内容"),
+        ];
+        // Deliberately pass a mid-character byte offset to ensure safe snapping
+        let sel = ChatTextSelection {
+            anchor_key: "zh0".to_string(),
+            anchor_offset: 4, // snaps to 3 ("中")
+            cursor_key: "zh1".to_string(),
+            cursor_offset: 7, // snaps to 6 ("第二")
+            dragging: false,
+        };
+        assert_eq!(
+            sel.selected_text(&blocks).as_deref(),
+            Some("文标题测试\n第二")
+        );
+
+        let stale = ChatTextSelection {
+            anchor_key: "gone".to_string(),
+            anchor_offset: 0,
+            cursor_key: "zh1".to_string(),
+            cursor_offset: 3,
+            dragging: false,
+        };
+        assert_eq!(stale.selected_text(&blocks), None);
+        assert_eq!(stale.range_for_block("zh1", &blocks[1].plain, &blocks), None);
+    }
 }

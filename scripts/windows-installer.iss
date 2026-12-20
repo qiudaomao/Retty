@@ -7,6 +7,13 @@
 #ifndef MyAppArch
   #define MyAppArch "x86_64"
 #endif
+#ifndef MyInnoArch
+  #if MyAppArch == "arm64"
+    #define MyInnoArch "arm64"
+  #else
+    #define MyInnoArch "x64compatible"
+  #endif
+#endif
 #ifndef MyOutputBase
   #define MyOutputBase "Retty-windows-x86_64-setup"
 #endif
@@ -34,8 +41,8 @@ DisableProgramGroupPage=yes
 ; Per-user install under %LOCALAPPDATA%\Programs\Retty by default (no UAC needed, enables seamless in-app OTA!)
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#MyInnoArch}
+ArchitecturesInstallIn64BitMode={#MyInnoArch}
 OutputDir={#MyOutputDir}
 OutputBaseFilename={#MyOutputBase}
 SetupIconFile={#MyAssetsDir}\Retty.ico

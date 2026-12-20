@@ -275,7 +275,7 @@ pub fn asset_candidates_for(os: &str, arch: &str) -> &'static [&'static str] {
         ("windows", "x86_64") => &["Retty-windows-x86_64.zip", "Retty-win64.zip"],
         ("windows", "aarch64") => &["Retty-windows-arm64.zip", "Retty-windows-aarch64.zip"],
         ("linux", "x86_64") => &["Retty-linux-x86_64.tar.gz", "Retty-linux-amd64.tar.gz"],
-        ("linux", "aarch64") => &["Retty-linux-aarch64.tar.gz", "Retty-linux-arm64.tar.gz"],
+        ("linux", "aarch64") => &["Retty-linux-arm64.tar.gz", "Retty-linux-aarch64.tar.gz"],
         _ => &[],
     }
 }
@@ -1233,6 +1233,18 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Retty-linux-x8
                     "size": 18000000
                 },
                 {
+                    "name": "Retty-windows-arm64.zip",
+                    "url": "https://api.github.com/repos/qiudaomao/Retty/releases/assets/5",
+                    "browser_download_url": "https://github.com/qiudaomao/Retty/releases/download/v0.2.0/Retty-windows-arm64.zip",
+                    "size": 22000000
+                },
+                {
+                    "name": "Retty-linux-arm64.tar.gz",
+                    "url": "https://api.github.com/repos/qiudaomao/Retty/releases/assets/6",
+                    "browser_download_url": "https://github.com/qiudaomao/Retty/releases/download/v0.2.0/Retty-linux-arm64.tar.gz",
+                    "size": 17500000
+                },
+                {
                     "name": "SHA256SUMS.txt",
                     "url": "https://api.github.com/repos/qiudaomao/Retty/releases/assets/4",
                     "browser_download_url": "https://github.com/qiudaomao/Retty/releases/download/v0.2.0/SHA256SUMS.txt",
@@ -1244,7 +1256,9 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Retty-linux-x8
         for (os, arch, expected_asset) in [
             ("macos", "aarch64", "Retty-macos-arm64.tar.gz"),
             ("windows", "x86_64", "Retty-windows-x86_64.zip"),
+            ("windows", "aarch64", "Retty-windows-arm64.zip"),
             ("linux", "x86_64", "Retty-linux-x86_64.tar.gz"),
+            ("linux", "aarch64", "Retty-linux-arm64.tar.gz"),
         ] {
             let res = parse_release_json(sample_release, "0.1.0", os, arch).unwrap();
             match res {

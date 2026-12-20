@@ -16,6 +16,8 @@ pub enum AgentKind {
     Pi,
     #[serde(rename = "opencode", alias = "open_code")]
     OpenCode,
+    #[serde(rename = "hermes", alias = "hermes_agent")]
+    Hermes,
     Unknown,
 }
 
@@ -28,6 +30,7 @@ impl AgentKind {
             AgentKind::Omp => "omp",
             AgentKind::Pi => "pi",
             AgentKind::OpenCode => "opencode",
+            AgentKind::Hermes => "hermes",
             AgentKind::Unknown => "unknown",
         }
     }
@@ -40,6 +43,7 @@ impl AgentKind {
             AgentKind::Omp => "Oh My Pi",
             AgentKind::Pi => "Pi",
             AgentKind::OpenCode => "OpenCode",
+            AgentKind::Hermes => "Hermes",
             AgentKind::Unknown => "Agent",
         }
     }
@@ -51,6 +55,7 @@ impl AgentKind {
             AgentKind::Agy => "antigravity",
             AgentKind::Omp | AgentKind::Pi => "pi",
             AgentKind::OpenCode => "opencode",
+            AgentKind::Hermes => "hermes",
             AgentKind::Unknown => "terminal",
         }
     }
@@ -85,6 +90,21 @@ impl AgentKind {
             || low.contains("opencode")
         {
             AgentKind::OpenCode
+        } else if base == "hermes"
+            || base == "hermes-agent"
+            || base == "hermes_agent"
+            || base == "hermes-cli"
+            || base == "hermes_cli"
+            || low.ends_with("/hermes")
+            || low.ends_with("\\hermes")
+            || low.starts_with("hermes ")
+            || low.contains("hermes-agent")
+            || low.contains("hermes_cli")
+            || low.contains("/.hermes/")
+            || low.contains("\\.hermes\\")
+            || low == "herdr:hermes"
+        {
+            AgentKind::Hermes
         } else if base == "omp"
             || low.contains("oh-my-pi")
             || low.contains("oh my pi")
