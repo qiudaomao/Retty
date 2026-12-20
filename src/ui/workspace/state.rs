@@ -1140,7 +1140,7 @@ impl WorkspaceView {
             }
         }
         if let Some(ref form) = self.host_form {
-            for inp in [&form.label, &form.address, &form.password] {
+            for inp in [&form.label, &form.address, &form.backup_address, &form.password] {
                 inp.update(cx, |v, cx| {
                     v.theme = resolved;
                     cx.notify();
@@ -2348,6 +2348,7 @@ impl WorkspaceView {
         &mut self,
         label: String,
         address: String,
+        backup_address: String,
         password: String,
         hops: Vec<JumpHopConfig>,
         backend: HostBackend,
@@ -2359,6 +2360,17 @@ impl WorkspaceView {
         } else {
             lang.pick("ssh://user@host, Tailscale, HTTP, or local://", "ssh://user@host、Tailscale、HTTP 或 local://")
         };
+        let backup_ph = if backend == HostBackend::HerdrCore {
+            lang.pick(
+                "Backup connection (optional, e.g. ssh://user@tailscale-host)",
+                "备用连接（可选，如 ssh://user@tailscale-host）",
+            )
+        } else {
+            lang.pick(
+                "Backup connection (optional, e.g. Tailscale https:// or ssh://)",
+                "备用连接（可选，如 Tailscale https:// 或 ssh://）",
+            )
+        };
         let label_inp = self.make_host_form_input(
             "host-form-label",
             label,
@@ -2367,6 +2379,8 @@ impl WorkspaceView {
             cx,
         );
         let addr_inp = self.make_host_form_input("host-form-addr", address, addr_ph, false, cx);
+        let backup_inp =
+            self.make_host_form_input("host-form-backup", backup_address, backup_ph, false, cx);
         let pw_inp = self.make_host_form_input(
             "host-form-pw",
             password,
@@ -2389,6 +2403,7 @@ impl WorkspaceView {
         self.host_form = Some(HostFormState {
             label: label_inp,
             address: addr_inp,
+            backup_address: backup_inp,
             password: pw_inp,
             hops: hop_rows,
             next_hop_id,
@@ -2432,9 +2447,10 @@ impl WorkspaceView {
         let Some(ref form) = self.host_form else {
             return;
         };
-        let mut handles: Vec<FocusHandle> = Vec::with_capacity(3 + form.hops.len() * 2);
+        let mut handles: Vec<FocusHandle> = Vec::with_capacity(4 + form.hops.len() * 2);
         handles.push(form.label.read(cx).focus_handle.clone());
         handles.push(form.address.read(cx).focus_handle.clone());
+        handles.push(form.backup_address.read(cx).focus_handle.clone());
         handles.push(form.password.read(cx).focus_handle.clone());
         for hop in &form.hops {
             handles.push(hop.host.read(cx).focus_handle.clone());
@@ -2454,7 +2470,7 @@ impl WorkspaceView {
 
     pub(super) fn focused_host_form_input(&self, window: &Window, cx: &gpui::App) -> Option<Entity<TextInputView>> {
         let form = self.host_form.as_ref()?;
-        for inp in [&form.label, &form.address, &form.password] {
+        for inp in [&form.label, &form.address, &form.backup_address, &form.password] {
             if inp.read(cx).focus_handle.is_focused(window) {
                 return Some(inp.clone());
             }
@@ -2485,6 +2501,7 @@ impl WorkspaceView {
                 String::new(),
                 String::new(),
                 String::new(),
+                String::new(),
                 Vec::new(),
                 self.add_host_backend,
                 cx,
@@ -2509,6 +2526,7 @@ impl WorkspaceView {
         self.init_host_form(
             cfg.label.clone(),
             cfg.url.clone(),
+            cfg.backup_url.clone().unwrap_or_default(),
             cfg.ssh_password.clone().unwrap_or_default(),
             cfg.effective_jump_hops(),
             cfg.backend,
@@ -3967,6 +3985,7 @@ impl WorkspaceView {
         let backend = self.add_host_backend;
         let raw_label = form.label.read(cx).text.clone();
         let raw_addr = form.address.read(cx).text.clone();
+        let raw_backup = form.backup_address.read(cx).text.clone();
         let raw_pw = form.password.read(cx).text.clone();
         let raw_hops: Vec<(String, String)> = form
             .hops
@@ -4003,10 +4022,43 @@ impl WorkspaceView {
             )
         };
 
+        let backup_url: Option<String> = if raw_backup.trim().is_empty() {
+            None
+        } else {
+            let (backup_base, backup_jump) = split_inline_jump(&raw_backup);
+            match normalize_host_url_for_backend(&backup_base, backend) {
+                Ok(b_norm) => {
+                    let b_jump = match backup_jump {
+                        Some(j) => match crate::config::normalize_jump_host(&j) {
+                            Ok(norm_j) => norm_j,
+                            Err(err) => {
+                                self.add_host_error = Some(err);
+                                cx.notify();
+                                return;
+                            }
+                        },
+                        None => None,
+                    };
+                    Some(crate::config::ssh_url_with_jump(&b_norm, b_jump.as_deref()))
+                }
+                Err(err) => {
+                    self.add_host_error = Some(format!(
+                        "{}: {err}",
+                        self.lang().pick("Backup connection", "备用连接")
+                    ));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
         match normalize_host_url_for_backend(&base_addr, backend) {
             Ok(url) => {
                 let is_ssh = url.starts_with("ssh://");
-                let ssh_password = if !raw_pw.is_empty() && is_ssh {
+                let backup_is_ssh = backup_url
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("ssh://"));
+                let ssh_password = if !raw_pw.is_empty() && (is_ssh || backup_is_ssh) {
                     Some(raw_pw)
                 } else {
                     None
@@ -4023,12 +4075,14 @@ impl WorkspaceView {
                         HostConfig::new_full(raw_label, url, backend, final_jump_host);
                     cfg.id = edit_id;
                     cfg.icon = existing_icon;
+                    cfg.backup_url = backup_url;
                     cfg.jump_hops = final_hops;
                     cfg.ssh_password = ssh_password;
                     self.backend.send(HostCommand::UpdateHost { config: cfg });
                 } else {
                     let mut cfg =
                         HostConfig::new_full(raw_label, url, backend, final_jump_host);
+                    cfg.backup_url = backup_url;
                     cfg.jump_hops = final_hops;
                     cfg.ssh_password = ssh_password;
                     self.backend.send(HostCommand::AddHost { config: cfg });

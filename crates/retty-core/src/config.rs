@@ -41,6 +41,10 @@ pub struct HostConfig {
     pub label: String,
     /// `local://`, `unix:///...`, `https://...`, `http://...`, or `ssh://[user@]host[:port]`
     pub url: String,
+    /// Optional backup/fallback connection URL for the same server (e.g. Tailscale `https://...ts.net`
+    /// or `ssh://tailscale-host` when the primary LAN SSH/WS address is unreachable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_url: Option<String>,
     #[serde(default)]
     pub backend: HostBackend,
     /// Optional OpenSSH ProxyJump (`-J`) spec, e.g. `user@bastion` or `hop1,hop2`.
@@ -116,6 +120,7 @@ impl HostConfig {
             id: Uuid::new_v4().to_string(),
             label,
             url: normalized,
+            backup_url: None,
             backend,
             jump_host: resolved_jump,
             jump_hops,
@@ -136,6 +141,7 @@ impl HostConfig {
                 "Local".to_string()
             },
             url: "local://".to_string(),
+            backup_url: None,
             backend: HostBackend::Rex,
             jump_host: None,
             jump_hops: Vec::new(),
@@ -156,6 +162,7 @@ impl HostConfig {
                 "Local".to_string()
             },
             url: "local://".to_string(),
+            backup_url: None,
             backend: HostBackend::HerdrCore,
             jump_host: None,
             jump_hops: Vec::new(),
@@ -226,6 +233,44 @@ impl HostConfig {
     pub fn transport_url(&self) -> String {
         let j = self.effective_jump_host_string();
         ssh_url_with_jump(&self.url, j.as_deref())
+    }
+
+    /// Returns the normalized optional backup transport URL if configured and distinct from primary.
+    pub fn backup_transport_url(&self) -> Option<String> {
+        let raw = self.backup_url.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let (base, inline_jump) = split_inline_jump(raw);
+        let normalized =
+            normalize_host_url_for_backend(&base, self.backend).unwrap_or(base);
+        let resolved_jump = inline_jump.and_then(|j| normalize_jump_host(&j).ok().flatten());
+        let full = ssh_url_with_jump(&normalized, resolved_jump.as_deref());
+        let primary = self.transport_url();
+        if full.eq_ignore_ascii_case(&primary) {
+            None
+        } else {
+            Some(full)
+        }
+    }
+
+    /// Ordered `(transport_url, is_backup)` candidates to try when connecting to this server:
+    /// primary URL variants first, followed by backup URL variants (deduplicated).
+    pub fn all_transport_urls(&self) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = Vec::new();
+        for u in urls_to_try(&self.transport_url()) {
+            if !out.iter().any(|(existing, _)| existing == &u) {
+                out.push((u, false));
+            }
+        }
+        if let Some(backup) = self.backup_transport_url() {
+            for u in urls_to_try(&backup) {
+                if !out.iter().any(|(existing, _)| existing == &u) {
+                    out.push((u, true));
+                }
+            }
+        }
+        out
     }
 
     /// Canonical `(backend, normalized_url, normalized_jump)` identity key used to prevent
@@ -1881,5 +1926,37 @@ mod tests {
         let labels: Vec<&str> = cfg.hosts.iter().map(|h| h.label.as_str()).collect();
         assert_eq!(labels, vec!["mbp-1", "box-a", "box-b", "int-a", "int-b", "hc"]);
         assert!(!cfg.deduplicate_hosts());
+    }
+
+    #[test]
+    fn backup_connection_normalizes_dedupes_and_orders_candidates() {
+        let mut h = HostConfig::new("MBP", "ssh://zfu@192.168.1.50");
+        h.backup_url = Some("https://mbp.tail2d7bb.ts.net/".into());
+        assert_eq!(
+            h.backup_transport_url().as_deref(),
+            Some("https://mbp.tail2d7bb.ts.net")
+        );
+        assert_eq!(
+            h.all_transport_urls(),
+            vec![
+                ("ssh://zfu@192.168.1.50".to_string(), false),
+                ("https://mbp.tail2d7bb.ts.net".to_string(), true),
+                ("https://mbp.tail2d7bb.ts.net:7297".to_string(), true),
+            ]
+        );
+
+        // Backup identical to primary is ignored
+        let mut same = HostConfig::new("Same", "ssh://zfu@mini");
+        same.backup_url = Some("ssh://zfu@mini".into());
+        assert_eq!(same.backup_transport_url(), None);
+        assert_eq!(
+            same.all_transport_urls(),
+            vec![("ssh://zfu@mini".to_string(), false)]
+        );
+
+        // JSON round-trip preserves backup_url and handles legacy configs without it
+        let json = serde_json::to_string(&h).unwrap();
+        let reloaded: HostConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded.backup_url, h.backup_url);
     }
 }

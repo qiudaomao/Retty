@@ -270,6 +270,7 @@ pub(super) struct JumpHopRowState {
 pub(super) struct HostFormState {
     pub(super) label: Entity<TextInputView>,
     pub(super) address: Entity<TextInputView>,
+    pub(super) backup_address: Entity<TextInputView>,
     pub(super) password: Entity<TextInputView>,
     pub(super) hops: Vec<JumpHopRowState>,
     pub(super) next_hop_id: u64,

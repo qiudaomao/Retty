@@ -50,16 +50,16 @@ pub enum HostGitTarget {
 
 impl HostGitTarget {
     pub fn from_host(cfg: &HostConfig) -> Self {
-        let url = cfg.transport_url();
-        let trimmed = url.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("local://")
-            || trimmed.starts_with("herdr-local://")
-            || cfg.is_local_rex()
-            || cfg.is_local_herdr_core()
-        {
-            return Self::Local;
-        }
+        Self::from_host_url(cfg, &cfg.transport_url())
+    }
+
+    pub fn from_host_url(cfg: &HostConfig, active_url: &str) -> Self {
+        let fallback = cfg.transport_url();
+        let trimmed = if !active_url.trim().is_empty() {
+            active_url.trim()
+        } else {
+            fallback.trim()
+        };
         if let Some(rest) = trimmed
             .strip_prefix("ssh://")
             .or_else(|| trimmed.strip_prefix("herdr-ssh://"))
@@ -70,17 +70,33 @@ impl HostGitTarget {
                 };
             }
         }
+        if trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("ws://")
+            || trimmed.starts_with("wss://")
+        {
+            return Self::Unsupported;
+        }
+        if trimmed.is_empty()
+            || trimmed.starts_with("local://")
+            || trimmed.starts_with("herdr-local://")
+            || cfg.is_local_rex()
+            || cfg.is_local_herdr_core()
+        {
+            return Self::Local;
+        }
         Self::Unsupported
     }
 
     /// Resolve a Git target for a host, falling back to Rex's built-in terminal filesystem RPC
-    /// (`list_dir` + `download_begin`) for `http(s)://` / `ws(s)://` Rex hosts where SSH isn't configured.
+    /// (`list_dir` + `download_begin`) for `http(s)://` / `ws(s)://` Rex hosts where SSH isn't configured
+    /// (including when a host has failed over to an HTTP/Tailscale backup URL).
     pub fn from_host_with_rex_anchor(
         cfg: &HostConfig,
         active_url: &str,
         rex_anchor: Option<(String, String)>,
     ) -> Self {
-        let base = Self::from_host(cfg);
+        let base = Self::from_host_url(cfg, active_url);
         if !matches!(base, Self::Unsupported) {
             return base;
         }

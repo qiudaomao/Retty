@@ -2325,6 +2325,20 @@ impl WorkspaceView {
                                                                         .child(format!("via {j}")),
                                                                 )
                                                             })
+                                                            .when(h.using_backup && h.status == ConnStatus::Online, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .px(px(5.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded(px(4.0))
+                                                                        .bg(rgba((t.working << 8) | if t.dark { 0x26 } else { 0x1A }))
+                                                                        .text_size(px(9.5))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(rgb(t.working))
+                                                                        .child(lang.pick("Backup", "备用")),
+                                                                )
+                                                            })
                                                             .when(has_any_pw, |el| {
                                                                 el.child(
                                                                     div()
@@ -2346,7 +2360,24 @@ impl WorkspaceView {
                                                             .text_color(rgb(t.text_dim))
                                                             .truncate()
                                                             .child(h.config.url.clone()),
-                                                    ),
+                                                    )
+                                                    .when_some(h.config.backup_url.clone().filter(|s| !s.trim().is_empty()), |el, b_url| {
+                                                        el.child(
+                                                            div()
+                                                                .w_full()
+                                                                .text_size(px(10.5))
+                                                                .text_color(rgb(if h.using_backup && h.status == ConnStatus::Online {
+                                                                    t.working
+                                                                } else {
+                                                                    t.text_faint
+                                                                }))
+                                                                .truncate()
+                                                                .child(format!(
+                                                                    "{}: {b_url}",
+                                                                    lang.pick("Backup", "备用")
+                                                                )),
+                                                        )
+                                                    }),
                                             )
                                             // Reorder up/down + Edit + Discover + Reconnect + Delete (uniform SVG icons + tooltips)
                                             .child(
@@ -2815,6 +2846,7 @@ impl WorkspaceView {
         };
         let label_inp = form.label.clone();
         let addr_inp = form.address.clone();
+        let backup_inp = form.backup_address.clone();
         let pw_inp = form.password.clone();
         let hops: Vec<(usize, u64, Entity<TextInputView>, Entity<TextInputView>)> = form
             .hops
@@ -2882,8 +2914,23 @@ impl WorkspaceView {
                                                 } else {
                                                     lang.pick("ssh://user@host, Tailscale, HTTP, or local://", "ssh://user@host、Tailscale、HTTP 或 local://").into()
                                                 };
+                                                let b_ph: SharedString = if bk == HostBackend::HerdrCore {
+                                                    lang.pick(
+                                                        "Backup connection (optional, e.g. ssh://user@tailscale-host)",
+                                                        "备用连接（可选，如 ssh://user@tailscale-host）",
+                                                    ).into()
+                                                } else {
+                                                    lang.pick(
+                                                        "Backup connection (optional, e.g. Tailscale https:// or ssh://)",
+                                                        "备用连接（可选，如 Tailscale https:// 或 ssh://）",
+                                                    ).into()
+                                                };
                                                 f.address.update(cx, |inp, cx| {
                                                     inp.placeholder = ph;
+                                                    cx.notify();
+                                                });
+                                                f.backup_address.update(cx, |inp, cx| {
+                                                    inp.placeholder = b_ph;
                                                     cx.notify();
                                                 });
                                             }
@@ -2898,6 +2945,25 @@ impl WorkspaceView {
             .child(label_inp)
             // Address / URL input
             .child(addr_inp)
+            // Optional Backup / Failover URL input
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(backup_inp)
+                    .child(
+                        div()
+                            .px(px(2.0))
+                            .text_size(px(10.0))
+                            .text_color(rgb(t.text_faint))
+                            .child(lang.pick(
+                                "Auto-failover when primary is unreachable (e.g. Tailscale backup for LAN SSH)",
+                                "主连接不可达时自动切换（例如为局域网 SSH 配置 Tailscale 备用地址）",
+                            )),
+                    ),
+            )
             // Target SSH Password input
             .child(pw_inp)
             // Line-by-line Multi-hop SSH Jump section (with optional per-hop password)

@@ -1706,6 +1706,20 @@ impl WorkspaceView {
                                                     .child("hc"),
                                             )
                                         })
+                                        .when(host.using_backup && host.status == ConnStatus::Online, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.0))
+                                                    .py(px(0.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba((t.working << 8) | if t.dark { 0x26 } else { 0x1A }))
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.working))
+                                                    .child(lang.pick("Backup", "备用")),
+                                            )
+                                        })
                                         .when((is_collapsed || is_collapsing) && collapsed_session_count > 0, |el| {
                                             el.child(
                                                 div()

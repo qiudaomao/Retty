@@ -83,7 +83,26 @@ pub fn set_host_auth(cfg: &HostConfig) {
         jump_hops: cfg.effective_jump_hops(),
         target_password: cfg.ssh_password.clone().filter(|p| !p.is_empty()),
     };
-    set_host_auth_raw(&transport_url, if auth.has_any_password() { Some(auth) } else { None });
+    let opt = if auth.has_any_password() {
+        Some(auth.clone())
+    } else {
+        None
+    };
+    set_host_auth_raw(&transport_url, opt);
+    if let Some(backup_url) = cfg.backup_transport_url() {
+        let backup_auth = HostSshAuth {
+            jump_hops: Vec::new(),
+            target_password: cfg.ssh_password.clone().filter(|p| !p.is_empty()),
+        };
+        set_host_auth_raw(
+            &backup_url,
+            if backup_auth.has_any_password() {
+                Some(backup_auth)
+            } else {
+                None
+            },
+        );
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

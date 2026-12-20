@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use crate::config::{chain_jump_hosts, urls_to_try, AppConfig, HostBackend, HostConfig};
+use crate::config::{chain_jump_hosts, AppConfig, HostBackend, HostConfig};
 use crate::discovery::{
     discover_local_ssh_config, discovered_from_remote_ssh_config, DiscoveredRemote,
 };
@@ -259,6 +259,8 @@ pub struct HostSnapshot {
     pub status: ConnStatus,
     pub error: Option<String>,
     pub active_url: String,
+    /// True when the currently active (or connecting) route is the host's configured `backup_url`.
+    pub using_backup: bool,
     pub sessions: Vec<SessionSummary>,
     pub views: HashMap<String, SessionView>,
     pub blocks: HashMap<String, BlockMeta>,
@@ -282,6 +284,7 @@ impl HostSnapshot {
             status: ConnStatus::Connecting,
             error: None,
             active_url,
+            using_backup: false,
             sessions: Vec::new(),
             views: HashMap::new(),
             blocks: HashMap::new(),
@@ -290,6 +293,15 @@ impl HostSnapshot {
             git_repos: HashMap::new(),
             cwd_to_repo: HashMap::new(),
             shell_catalog: HostShellCatalog::default(),
+        }
+    }
+
+    /// Returns the currently active transport URL (primary or active backup failover route).
+    pub fn active_transport_url(&self) -> String {
+        if !self.active_url.trim().is_empty() {
+            self.active_url.clone()
+        } else {
+            self.config.transport_url()
         }
     }
 
@@ -813,14 +825,17 @@ impl Backend {
     /// `HostCommand::RemoveHost` tears down its background connection tasks.
     /// Prevents immediate UI/iCloud refreshes from observing a stale removed host.
     pub fn remove_host_snapshot_now(&self, host_id: &str) {
-        let mut removed_transport_url: Option<String> = None;
+        let mut removed_urls: Vec<String> = Vec::new();
         if let Ok(mut snaps) = self.snapshots.write() {
             if let Some(h) = snaps.iter().find(|h| h.config.id == host_id) {
-                removed_transport_url = Some(h.config.transport_url());
+                removed_urls.push(h.config.transport_url());
+                if let Some(bu) = h.config.backup_transport_url() {
+                    removed_urls.push(bu);
+                }
             }
             snaps.retain(|h| h.config.id != host_id);
         }
-        if let Some(url) = removed_transport_url {
+        for url in removed_urls {
             crate::ssh::clear_host_auth(&url);
             crate::ssh::clear_ssh_control_sockets(&url);
         }
@@ -1210,7 +1225,7 @@ impl Backend {
                                 .await?;
                             data
                         } else if let Some(ssh_target) =
-                            snap.config.transport_url().strip_prefix("ssh://")
+                            snap.active_transport_url().strip_prefix("ssh://")
                         {
                             crate::image_preview::fetch_remote_image_via_ssh(ssh_target, &resolved)
                                 .await?
@@ -1414,7 +1429,7 @@ impl Backend {
             return Ok((code, stdout));
         }
 
-        if let Some(ssh_target_raw) = snap.config.transport_url().strip_prefix("ssh://") {
+        if let Some(ssh_target_raw) = snap.active_transport_url().strip_prefix("ssh://") {
             let remote_cmd = format!(
                 "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}"
             );
@@ -1568,7 +1583,7 @@ impl Backend {
             return Ok((code, stdout));
         }
 
-        if let Some(ssh_target_raw) = snap.config.transport_url().strip_prefix("ssh://") {
+        if let Some(ssh_target_raw) = snap.active_transport_url().strip_prefix("ssh://") {
             let posix_quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
             let mut remote_cmd = format!("sh -c {} _", posix_quote(unix_script));
             for a in args {
@@ -2374,25 +2389,40 @@ impl Backend {
                 },
             );
 
-            let candidates = urls_to_try(&config.transport_url());
+            let candidates = config.all_transport_urls();
             let mut url_idx = 0usize;
-            let mut answered = false;
             let mut reconnect_token: Option<String> = None;
             let mut attempts = 0u32;
+            let mut pass_failures = 0usize;
 
             loop {
                 if *cancel_rx.borrow() {
                     break;
                 }
-                let url = candidates[url_idx % candidates.len()].clone();
+                let (url, is_backup) = candidates[url_idx % candidates.len()].clone();
                 b.update_host(&host_id, |h| {
                     h.status = ConnStatus::Connecting;
                     h.active_url = url.clone();
+                    h.using_backup = is_backup;
                 });
 
-                match ControlClient::connect(&url, reconnect_token.as_deref()).await {
+                let connect_res = if candidates.len() > 1 {
+                    match tokio::time::timeout(
+                        Duration::from_secs(12),
+                        ControlClient::connect(&url, reconnect_token.as_deref()),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err(anyhow::anyhow!("connection timed out ({url})")),
+                    }
+                } else {
+                    ControlClient::connect(&url, reconnect_token.as_deref()).await
+                };
+
+                match connect_res {
                     Ok((client, mut ev_rx, mut closed_rx)) => {
-                        answered = true;
+                        pass_failures = 0;
                         if let Some(tok) = client.welcome.reconnect_token.clone() {
                             reconnect_token = Some(tok);
                         }
@@ -2417,7 +2447,6 @@ impl Backend {
 
                         match boot_res {
                             Ok(boot) => {
-                                attempts = 0;
                                 let sessions: Vec<SessionSummary> =
                                     boot.attached_sessions.iter().map(|a| a.session.clone()).collect();
                                 let views: HashMap<String, SessionView> = boot
@@ -2479,13 +2508,24 @@ impl Backend {
                         };
 
                         *client_slot.lock().await = None;
+                        let is_manual_reconnect = close_reason == "reconnecting";
                         b.update_host(&host_id, |h| {
                             h.status = ConnStatus::Offline;
                             h.error = Some(close_reason);
                         });
+                        // After a live connection drops (e.g. Wi-Fi <-> 5G switch) or on manual
+                        // reconnect, reset to primary first so we prefer LAN when back home and
+                        // quickly fail over to backup if primary is unreachable.
+                        url_idx = 0;
+                        pass_failures = 0;
+                        attempts = 0;
+                        if is_manual_reconnect {
+                            continue;
+                        }
                     }
                     Err(e) => {
-                        if !answered && candidates.len() > 1 {
+                        pass_failures = pass_failures.saturating_add(1);
+                        if candidates.len() > 1 {
                             url_idx = (url_idx + 1) % candidates.len();
                         }
                         b.update_host(&host_id, |h| {
@@ -2495,11 +2535,25 @@ impl Backend {
                     }
                 }
 
-                let wait = Duration::from_millis((500u64 << attempts.min(5)).min(15_000));
-                attempts += 1;
+                // Fast-failover across primary -> backup within a single pass (300 ms);
+                // only apply exponential backoff after every configured route has been tried.
+                let wait = if candidates.len() > 1 && pass_failures > 0 && pass_failures < candidates.len() {
+                    Duration::from_millis(300)
+                } else {
+                    if pass_failures >= candidates.len() {
+                        pass_failures = 0;
+                    }
+                    let d = Duration::from_millis((500u64 << attempts.min(5)).min(15_000));
+                    attempts = attempts.saturating_add(1);
+                    d
+                };
                 tokio::select! {
                     _ = sleep(wait) => {}
-                    _ = reconnect_rx.recv() => { attempts = 0; }
+                    _ = reconnect_rx.recv() => {
+                        url_idx = 0;
+                        pass_failures = 0;
+                        attempts = 0;
+                    }
                     _ = cancel_rx.changed() => break,
                 }
             }
@@ -2823,8 +2877,8 @@ impl Backend {
                 .into_iter()
                 .find(|h| h.config.id == host_id);
             let Some(snap) = snap else { return };
-            let url = snap.config.url.clone();
-            let transport_url = snap.config.transport_url();
+            let url = snap.active_transport_url();
+            let transport_url = snap.active_transport_url();
             let backend = snap.config.backend;
             let sample_block = snap
                 .views
@@ -2993,7 +3047,7 @@ impl Backend {
     fn spawn_herdr_host_loop(self: &Arc<Self>, config: HostConfig) {
         let b = self.clone();
         let host_id = config.id.clone();
-        let url = config.transport_url();
+        let candidates = config.all_transport_urls();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (reconnect_tx, mut reconnect_rx) = mpsc::unbounded_channel();
 
@@ -3027,22 +3081,34 @@ impl Backend {
                 },
             );
 
+            let mut url_idx = 0usize;
             let mut attempts = 0u32;
+            let mut pass_failures = 0usize;
             loop {
                 if *cancel_rx.borrow() {
                     break;
                 }
+                let (url, is_backup) = candidates[url_idx % candidates.len()].clone();
                 b.update_host(&host_id, |h| {
                     h.status = ConnStatus::Connecting;
                     h.active_url = url.clone();
+                    h.using_backup = is_backup;
                 });
 
-                match HerdrClient::connect(&url).await {
+                let connect_res = if candidates.len() > 1 {
+                    match tokio::time::timeout(Duration::from_secs(12), HerdrClient::connect(&url)).await {
+                        Ok(r) => r,
+                        Err(_) => Err(anyhow::anyhow!("connection timed out ({url})")),
+                    }
+                } else {
+                    HerdrClient::connect(&url).await
+                };
+
+                match connect_res {
                     Ok(client) => {
                         *runtime.client.lock().await = Some(client.clone());
                         match client.subscribe().await {
                             Ok((sub, mut ev_rx)) => {
-                                attempts = 0;
                                 {
                                     let mut map = runtime.terminals.lock().await;
                                     map.clear();
@@ -3099,8 +3165,15 @@ impl Backend {
                         }
                         *runtime.client.lock().await = None;
                         runtime.attached_channels.lock().await.clear();
+                        url_idx = 0;
+                        pass_failures = 0;
+                        attempts = 0;
                     }
                     Err(e) => {
+                        pass_failures = pass_failures.saturating_add(1);
+                        if candidates.len() > 1 {
+                            url_idx = (url_idx + 1) % candidates.len();
+                        }
                         b.update_host(&host_id, |h| {
                             h.status = ConnStatus::Offline;
                             h.error = Some(e.to_string());
@@ -3108,11 +3181,23 @@ impl Backend {
                     }
                 }
 
-                let wait = Duration::from_millis((500u64 << attempts.min(5)).min(15_000));
-                attempts = attempts.saturating_add(1);
+                let wait = if candidates.len() > 1 && pass_failures > 0 && pass_failures < candidates.len() {
+                    Duration::from_millis(300)
+                } else {
+                    if pass_failures >= candidates.len() {
+                        pass_failures = 0;
+                    }
+                    let d = Duration::from_millis((500u64 << attempts.min(5)).min(15_000));
+                    attempts = attempts.saturating_add(1);
+                    d
+                };
                 tokio::select! {
                     _ = sleep(wait) => {}
-                    Some(()) = reconnect_rx.recv() => { attempts = 0; }
+                    Some(()) = reconnect_rx.recv() => {
+                        url_idx = 0;
+                        pass_failures = 0;
+                        attempts = 0;
+                    }
                     _ = cancel_rx.changed() => break,
                 }
             }
@@ -4143,17 +4228,21 @@ impl Backend {
             HostCommand::UpdateHost { config } => {
                 let mut needs_reconnect = false;
                 let mut found = false;
-                let mut prev_transport_url: Option<String> = None;
+                let mut prev_urls: Vec<String> = Vec::new();
                 if let Ok(mut snaps) = self.snapshots.write() {
                     if let Some(h) = snaps.iter_mut().find(|h| h.config.id == config.id) {
                         found = true;
                         let conn_changed = h.config.url != config.url
+                            || h.config.backup_url != config.backup_url
                             || h.config.backend != config.backend
                             || h.config.jump_host != config.jump_host
                             || h.config.jump_hops != config.jump_hops
                             || h.config.ssh_password != config.ssh_password;
                         if conn_changed {
-                            prev_transport_url = Some(h.config.transport_url());
+                            prev_urls.push(h.config.transport_url());
+                            if let Some(bu) = h.config.backup_transport_url() {
+                                prev_urls.push(bu);
+                            }
                             needs_reconnect = true;
                             *h = HostSnapshot::new(config.clone());
                         } else {
@@ -4162,7 +4251,7 @@ impl Backend {
                     }
                 }
                 if found {
-                    if let Some(old_url) = prev_transport_url {
+                    for old_url in prev_urls {
                         crate::ssh::clear_host_auth(&old_url);
                         crate::ssh::clear_ssh_control_sockets(&old_url);
                         #[cfg(feature = "mobile-ssh")]
@@ -4170,9 +4259,15 @@ impl Backend {
                     }
                     crate::ssh::set_host_auth(&config);
                     if needs_reconnect {
-                        crate::ssh::clear_ssh_control_sockets(&config.transport_url());
-                        #[cfg(feature = "mobile-ssh")]
-                        crate::ssh_russh::clear_pooled_session(&config.transport_url()).await;
+                        let mut new_urls = vec![config.transport_url()];
+                        if let Some(bu) = config.backup_transport_url() {
+                            new_urls.push(bu);
+                        }
+                        for u in new_urls {
+                            crate::ssh::clear_ssh_control_sockets(&u);
+                            #[cfg(feature = "mobile-ssh")]
+                            crate::ssh_russh::clear_pooled_session(&u).await;
+                        }
                         if let Some(rh) = self.running_hosts.lock().await.remove(&config.id) {
                             let _ = rh.cancel.send(true);
                         }
@@ -4216,15 +4311,18 @@ impl Backend {
                     let _ = rh.cancel.send(true);
                 }
                 let mut removed_local_hc = false;
-                let mut removed_transport_url: Option<String> = None;
+                let mut removed_urls: Vec<String> = Vec::new();
                 if let Ok(mut snaps) = self.snapshots.write() {
                     if let Some(h) = snaps.iter().find(|h| h.config.id == host_id) {
                         removed_local_hc = h.config.is_local_herdr_core();
-                        removed_transport_url = Some(h.config.transport_url());
+                        removed_urls.push(h.config.transport_url());
+                        if let Some(bu) = h.config.backup_transport_url() {
+                            removed_urls.push(bu);
+                        }
                     }
                     snaps.retain(|h| h.config.id != host_id);
                 }
-                if let Some(url) = removed_transport_url {
+                for url in removed_urls {
                     crate::ssh::clear_host_auth(&url);
                     crate::ssh::clear_ssh_control_sockets(&url);
                 }
@@ -4453,6 +4551,7 @@ impl Backend {
                                     id: uuid::Uuid::new_v4().to_string(),
                                     label: remote.label,
                                     url,
+                                    backup_url: None,
                                     backend: HostBackend::Rex,
                                     jump_hops: jump_host
                                         .as_deref()
@@ -4696,7 +4795,7 @@ impl Backend {
                     .snapshots()
                     .into_iter()
                     .find(|h| h.config.id == host_id)
-                    .map(|h| HostGitTarget::from_host(&h.config))
+                    .map(|h| HostGitTarget::from_host_url(&h.config, &h.active_transport_url()))
                     .unwrap_or(HostGitTarget::Unsupported);
                 match create_worktree(&target, &repo_root, &branch, &target_path).await {
                     Ok(()) => {
@@ -4738,7 +4837,7 @@ impl Backend {
                     .snapshots()
                     .into_iter()
                     .find(|h| h.config.id == host_id)
-                    .map(|h| HostGitTarget::from_host(&h.config))
+                    .map(|h| HostGitTarget::from_host_url(&h.config, &h.active_transport_url()))
                     .unwrap_or(HostGitTarget::Unsupported);
                 match remove_worktree(&target, &repo_root, &worktree_path, force).await {
                     Ok(()) => {
@@ -7373,6 +7472,7 @@ mod tests {
                 id: host_id.clone(),
                 label: "Local HC Test".into(),
                 url: "local://".into(),
+                backup_url: None,
                 backend: HostBackend::HerdrCore,
                 jump_host: None,
                 jump_hops: Vec::new(),
@@ -7575,6 +7675,7 @@ mod tests {
             id: rex_id.clone(),
             label: "Local Rex Test".into(),
             url: "local://".into(),
+            backup_url: None,
             backend: HostBackend::Rex,
             jump_host: None,
             jump_hops: Vec::new(),
@@ -7587,6 +7688,7 @@ mod tests {
                 id: hc_id.clone(),
                 label: "Local HC Disc".into(),
                 url: "local://".into(),
+                backup_url: None,
                 backend: HostBackend::HerdrCore,
                 jump_host: None,
                 jump_hops: Vec::new(),
