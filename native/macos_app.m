@@ -258,3 +258,90 @@ void retty_macos_free_bytes(uint8_t *ptr) {
         free(ptr);
     }
 }
+
+typedef void (*RettyTextMenuCallback)(int32_t action_id, void *user_data);
+
+@interface RettyTextMenuTarget : NSObject
+@property (nonatomic, assign) int32_t chosenAction;
+- (void)handleMenuItem:(NSMenuItem *)sender;
+@end
+
+@implementation RettyTextMenuTarget
+- (void)handleMenuItem:(NSMenuItem *)sender {
+    self.chosenAction = (int32_t)sender.tag;
+}
+@end
+
+/// Pop up a genuine native macOS `NSMenu` for editable text inputs or read-only Chat text
+/// on the next main-queue turn (avoiding any GPUI RefCell re-entrancy during mouse events).
+///
+/// Flags:
+/// - bit 0 (1):  editable (shows Cut / Copy / Paste / Select All; otherwise Copy / Copy Paragraph / Select All)
+/// - bit 1 (2):  has_selection
+/// - bit 2 (4):  can_paste
+/// - bit 3 (8):  has_text
+/// - bit 4 (16): is_zh (Simplified Chinese labels)
+///
+/// Callback action IDs:
+/// - 0: cancelled
+/// - 1: Cut
+/// - 2: Copy
+/// - 3: Paste
+/// - 4: Select All
+/// - 5: Copy Paragraph / Block
+void retty_macos_popup_text_menu(
+    uint32_t flags,
+    RettyTextMenuCallback callback,
+    void *user_data
+) {
+    if (!callback) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            BOOL editable = (flags & 1u) != 0;
+            BOOL hasSelection = (flags & 2u) != 0;
+            BOOL canPaste = (flags & 4u) != 0;
+            BOOL hasText = (flags & 8u) != 0;
+            BOOL isZh = (flags & 16u) != 0;
+
+            RettyTextMenuTarget *target = [[RettyTextMenuTarget alloc] init];
+            target.chosenAction = 0;
+
+            NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+            [menu setAutoenablesItems:NO];
+
+            NSMenuItem * (^makeItem)(NSString *, NSString *, NSInteger, BOOL) =
+                ^NSMenuItem *(NSString *title, NSString *keyEq, NSInteger tag, BOOL enabled) {
+                    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title
+                                                                  action:@selector(handleMenuItem:)
+                                                           keyEquivalent:keyEq];
+                    [item setTarget:target];
+                    [item setTag:tag];
+                    [item setEnabled:enabled];
+                    if ([keyEq length] > 0) {
+                        [item setKeyEquivalentModifierMask:NSEventModifierFlagCommand];
+                    }
+                    return item;
+                };
+
+            if (editable) {
+                [menu addItem:makeItem(isZh ? @"剪切" : @"Cut", @"x", 1, hasSelection)];
+                [menu addItem:makeItem(isZh ? @"拷贝" : @"Copy", @"c", 2, hasSelection)];
+                [menu addItem:makeItem(isZh ? @"粘贴" : @"Paste", @"v", 3, canPaste)];
+                [menu addItem:[NSMenuItem separatorItem]];
+                [menu addItem:makeItem(isZh ? @"全选" : @"Select All", @"a", 4, hasText)];
+            } else {
+                [menu addItem:makeItem(isZh ? @"拷贝" : @"Copy", @"c", 2, hasSelection)];
+                [menu addItem:makeItem(isZh ? @"复制整段" : @"Copy Block", @"", 5, hasText)];
+                [menu addItem:[NSMenuItem separatorItem]];
+                [menu addItem:makeItem(isZh ? @"全选" : @"Select All", @"a", 4, hasText)];
+            }
+
+            NSPoint loc = [NSEvent mouseLocation];
+            [menu popUpMenuPositioningItem:nil atLocation:loc inView:nil];
+
+            callback(target.chosenAction, user_data);
+        }
+    });
+}

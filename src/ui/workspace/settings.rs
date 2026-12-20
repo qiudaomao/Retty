@@ -458,7 +458,12 @@ impl WorkspaceView {
                                 };
                                 let release_notes = available_update
                                     .as_ref()
-                                    .map(|u| u.notes.clone())
+                                    .map(|u| {
+                                        crate::updater::select_localized_release_notes(
+                                            &u.notes,
+                                            matches!(lang, Lang::Zh),
+                                        )
+                                    })
                                     .filter(|n| !n.is_empty());
 
                                 div()
@@ -525,6 +530,24 @@ impl WorkspaceView {
                                                     })
                                                     .child(
                                                         div()
+                                                            .id("btn-recent-updates")
+                                                            .px(px(10.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(rgb(t.sidebar_bg))
+                                                            .border_1()
+                                                            .border_color(rgb(t.border))
+                                                            .text_size(px(11.5))
+                                                            .text_color(rgb(t.text))
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.open_recent_updates(cx);
+                                                            }))
+                                                            .child(lang.pick("Recent Updates", "更新日志")),
+                                                    )
+                                                    .child(
+                                                        div()
                                                             .id("btn-check-updates")
                                                             .px(px(10.0))
                                                             .py(px(5.0))
@@ -550,16 +573,18 @@ impl WorkspaceView {
                                             ),
                                     )
                                     .when_some(release_notes, |el, notes| {
-                                        let preview: String = notes.lines().take(5).collect::<Vec<_>>().join("\n");
                                         el.child(
                                             div()
+                                                .id("settings-update-notes")
                                                 .px(px(14.0))
                                                 .py(px(8.0))
+                                                .max_h(px(190.0))
+                                                .overflow_y_scroll()
                                                 .border_t_1()
                                                 .border_color(rgb(t.border_subtle))
                                                 .text_size(px(11.0))
                                                 .text_color(rgb(t.text_dim))
-                                                .child(preview),
+                                                .child(notes),
                                         )
                                     })
                                     .child(

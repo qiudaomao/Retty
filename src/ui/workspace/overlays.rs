@@ -712,6 +712,24 @@ impl WorkspaceView {
                             )
                             .child(
                                 div()
+                                    .id("about-recent-updates")
+                                    .px(px(12.0))
+                                    .py(px(6.5))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(t.sidebar_hover))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(t.text))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_recent_updates(cx);
+                                    }))
+                                    .child(lang.pick("Recent Updates", "更新日志")),
+                            )
+                            .child(
+                                div()
                                     .id("about-close-btn")
                                     .px(px(12.0))
                                     .py(px(6.5))
@@ -729,6 +747,276 @@ impl WorkspaceView {
                                     }))
                                     .child(lang.pick("Close", "关闭")),
                             ),
+                    ),
+            )
+    }
+
+    pub(super) fn render_recent_updates_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let is_zh = matches!(lang, Lang::Zh);
+        let loading = self.recent_updates_loading;
+        let error_msg = self.recent_updates_error.clone();
+        let entries = self.recent_updates.clone();
+
+        div()
+            .id("recent-updates-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000066))
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.recent_updates_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("recent-updates-modal")
+                    .w(px(560.0))
+                    .max_h(px(580.0))
+                    .rounded(px(14.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(18.0))
+                            .py(px(13.0))
+                            .border_b_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.text))
+                                            .child(lang.pick("Recent Updates", "最近更新")),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(99.0))
+                                            .bg(rgb(t.sidebar_hover))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(format!("v{CURRENT_VERSION}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("recent-updates-refresh")
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(t.pane_bg))
+                                            .border_1()
+                                            .border_color(rgb(t.border_subtle))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(if loading { t.text_faint } else { t.text_dim }))
+                                            .when(!loading, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)).text_color(rgb(t.text)))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_recent_updates(cx);
+                                                    }))
+                                            })
+                                            .child(if loading {
+                                                lang.pick("Loading…", "加载中…")
+                                            } else {
+                                                lang.pick("Refresh", "刷新")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("recent-updates-close")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.recent_updates_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child(icon_close(t.text_dim, 12.0)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("recent-updates-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .p(px(14.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .when(loading && entries.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .py(px(28.0))
+                                        .flex()
+                                        .justify_center()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(t.text_dim))
+                                        .child(lang.pick(
+                                            "Loading recent releases from GitHub…",
+                                            "正在从 GitHub 加载更新日志…",
+                                        )),
+                                )
+                            })
+                            .when_some(error_msg, |el, err| {
+                                el.child(
+                                    div()
+                                        .p(px(12.0))
+                                        .rounded(px(9.0))
+                                        .bg(rgba((t.error << 8) | 0x1A))
+                                        .border_1()
+                                        .border_color(rgba((t.error << 8) | 0x55))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(t.error))
+                                        .child(err),
+                                )
+                            })
+                            .children(entries.into_iter().enumerate().map(|(idx, entry)| {
+                                let is_current = entry.version == CURRENT_VERSION;
+                                let is_newer = crate::updater::is_newer_version(
+                                    CURRENT_VERSION,
+                                    &entry.version,
+                                );
+                                let localized = crate::updater::select_localized_release_notes(
+                                    &entry.notes,
+                                    is_zh,
+                                );
+                                let open_url = entry.html_url.clone();
+                                let tag = entry.tag_name.clone();
+                                let date = entry.published_at.clone();
+
+                                div()
+                                    .w_full()
+                                    .rounded(px(10.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(if is_current {
+                                        t.accent
+                                    } else {
+                                        t.border_subtle
+                                    }))
+                                    .p(px(12.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(t.text))
+                                                            .child(tag),
+                                                    )
+                                                    .when(is_current, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .px(px(6.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(99.0))
+                                                                .bg(rgba((t.accent << 8) | 0x26))
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(t.accent))
+                                                                .child(lang.pick("Current", "当前")),
+                                                        )
+                                                    })
+                                                    .when(!is_current && idx == 0 && is_newer, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .px(px(6.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(99.0))
+                                                                .bg(rgba((t.online << 8) | 0x26))
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(t.online))
+                                                                .child(lang.pick("Latest", "最新")),
+                                                        )
+                                                    })
+                                                    .when(!date.is_empty(), |row| {
+                                                        row.child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(rgb(t.text_faint))
+                                                                .child(date),
+                                                        )
+                                                    }),
+                                            )
+                                            .when(!open_url.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "recent-update-link-{idx}"
+                                                        )))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                        .text_size(px(10.5))
+                                                        .text_color(rgb(t.accent))
+                                                        .on_click(move |_, _, cx| {
+                                                            cx.open_url(&open_url);
+                                                        })
+                                                        .child("GitHub ↗"),
+                                                )
+                                            }),
+                                    )
+                                    .when(!localized.is_empty(), |card| {
+                                        card.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .line_height(px(17.5))
+                                                .text_color(rgb(t.text_dim))
+                                                .child(localized),
+                                        )
+                                    })
+                            })),
                     ),
             )
     }

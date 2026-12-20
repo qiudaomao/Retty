@@ -45,6 +45,16 @@ pub enum UpdateStatus {
     Error(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseHistoryEntry {
+    pub version: String,
+    pub tag_name: String,
+    pub release_name: String,
+    pub notes: String,
+    pub published_at: String,
+    pub html_url: String,
+}
+
 #[derive(Deserialize)]
 struct GhRelease {
     tag_name: String,
@@ -54,6 +64,10 @@ struct GhRelease {
     body: Option<String>,
     #[serde(default)]
     html_url: String,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    draft: bool,
     #[serde(default)]
     assets: Vec<GhAsset>,
 }
@@ -121,6 +135,129 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
         (Some(cur), Some(cand)) => cand > cur,
         _ => candidate.trim_start_matches(['v', 'V']) != current.trim_start_matches(['v', 'V']),
     }
+}
+
+/// Extract the matching language section (`en-US` first half, `zh-CN` second half) from
+/// bilingual GitHub release notes.
+///
+/// Supported splitters:
+/// 1. Explicit HTML comment marker `<!-- lang:zh-CN -->` (or `<!-- lang:zh -->` / `<!-- zh-CN -->`),
+///    optionally followed by `<!-- lang:end -->` to strip shared footer metadata (like `Full Changelog`).
+/// 2. Fallback Markdown horizontal rule (`---`, `***`, `___`) when the first half is English
+///    and the second half contains Chinese text.
+/// 3. Falls back to the original trimmed notes when no bilingual split is present.
+pub fn select_localized_release_notes(raw: &str, is_zh: bool) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let body = strip_after_end_marker(&normalized);
+
+    // 1. Explicit language marker
+    if let Some((en_raw, zh_raw)) = split_by_zh_marker(body) {
+        let en = clean_release_section(en_raw);
+        let zh = clean_release_section(zh_raw);
+        if !en.is_empty() && !zh.is_empty() {
+            return if is_zh { zh } else { en };
+        }
+    }
+
+    // 2. Fallback: split by Markdown horizontal rule (`---`) when second half is Chinese
+    if let Some((en_raw, zh_raw)) = split_by_hr_heuristic(body) {
+        let en = clean_release_section(en_raw);
+        let zh = clean_release_section(zh_raw);
+        if !en.is_empty() && !zh.is_empty() {
+            return if is_zh { zh } else { en };
+        }
+    }
+
+    clean_release_section(body)
+}
+
+fn strip_after_end_marker(s: &str) -> &str {
+    for (idx, line) in line_byte_offsets(s) {
+        let t = line.trim().to_ascii_lowercase();
+        if t == "<!-- lang:end -->" || t == "<!-- lang:common -->" {
+            return &s[..idx];
+        }
+    }
+    s
+}
+
+fn split_by_zh_marker(s: &str) -> Option<(&str, &str)> {
+    for (idx, line) in line_byte_offsets(s) {
+        let t = line.trim().to_ascii_lowercase();
+        if t == "<!-- lang:zh-cn -->"
+            || t == "<!-- lang:zh -->"
+            || t == "<!-- zh-cn -->"
+            || t == "<!-- lang:zh-hans -->"
+        {
+            let after = idx + line.len();
+            return Some((&s[..idx], &s[after..]));
+        }
+    }
+    None
+}
+
+fn is_hr_line(line: &str) -> bool {
+    let t = line.trim();
+    t.len() >= 3
+        && (t.chars().all(|c| c == '-')
+            || t.chars().all(|c| c == '*')
+            || t.chars().all(|c| c == '_'))
+}
+
+fn count_cjk(s: &str) -> usize {
+    s.chars()
+        .filter(|&c| matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF))
+        .count()
+}
+
+fn split_by_hr_heuristic(s: &str) -> Option<(&str, &str)> {
+    for (idx, line) in line_byte_offsets(s) {
+        if is_hr_line(line) {
+            let before = &s[..idx];
+            let after = &s[idx + line.len()..];
+            if count_cjk(before) < 4 && count_cjk(after) >= 6 {
+                return Some((before, after));
+            }
+        }
+    }
+    None
+}
+
+fn clean_release_section(s: &str) -> String {
+    let mut lines: Vec<&str> = s.lines().collect();
+    while let Some(&first) = lines.first() {
+        let t = first.trim();
+        let low = t.to_ascii_lowercase();
+        if t.is_empty()
+            || is_hr_line(t)
+            || low == "<!-- lang:en-us -->"
+            || low == "<!-- lang:en -->"
+            || low == "<!-- en-us -->"
+        {
+            lines.remove(0);
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = lines.last() {
+        let t = last.trim();
+        if t.is_empty() || is_hr_line(t) {
+            lines.pop();
+        } else {
+            break;
+        }
+    }
+    lines.join("\n")
+}
+
+fn line_byte_offsets(s: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for part in s.split_inclusive('\n') {
+        out.push((pos, part));
+        pos += part.len();
+    }
+    out
 }
 
 /// Preferred release asset filenames for a given `(os, arch)`.
@@ -416,6 +553,73 @@ pub fn check_latest_release(
                 Err(anyhow!("No published GitHub release found yet for {repo}"))
             }
         }
+        401 | 403 => Err(anyhow!(
+            "GitHub API rejected credentials ({status}); check your token or rate limit"
+        )),
+        other => Err(anyhow!("GitHub API returned HTTP {other}")),
+    }
+}
+
+pub fn parse_recent_releases_json(json_body: &str) -> Result<Vec<ReleaseHistoryEntry>> {
+    let releases: Vec<GhRelease> =
+        serde_json::from_str(json_body).context("failed to parse GitHub releases list JSON")?;
+    let mut out = Vec::new();
+    for rel in releases {
+        if rel.draft || rel.tag_name.trim().is_empty() {
+            continue;
+        }
+        let version = rel
+            .tag_name
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_string();
+        let published_at = rel
+            .published_at
+            .as_deref()
+            .and_then(|s| s.split('T').next())
+            .unwrap_or("")
+            .to_string();
+        let release_name = rel
+            .name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| rel.tag_name.clone());
+        out.push(ReleaseHistoryEntry {
+            version,
+            tag_name: rel.tag_name,
+            release_name,
+            notes: rel.body.unwrap_or_default().trim().to_string(),
+            published_at,
+            html_url: rel.html_url,
+        });
+    }
+    Ok(out)
+}
+
+/// Fetch recent published GitHub releases for `repo` (e.g. `"qiudaomao/Retty"`).
+pub fn fetch_recent_releases(
+    repo: &str,
+    config_token: Option<&str>,
+    ignore_tls_errors: bool,
+    proxy: Option<&str>,
+    limit: usize,
+) -> Result<Vec<ReleaseHistoryEntry>> {
+    let repo = repo.trim().trim_matches('/');
+    if !repo.contains('/') {
+        return Err(anyhow!("Invalid GitHub repository: {repo} (expected owner/repo)"));
+    }
+    let per_page = limit.clamp(1, 30);
+    let token = resolve_github_token(config_token);
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page={per_page}");
+    let (status, body) = curl_get_text(
+        &url,
+        "application/vnd.github+json",
+        token.as_deref(),
+        ignore_tls_errors,
+        proxy,
+    )?;
+    match status {
+        200 => parse_recent_releases_json(&body),
+        404 => Err(anyhow!("No published GitHub releases found for {repo}")),
         401 | 403 => Err(anyhow!(
             "GitHub API rejected credentials ({status}); check your token or rate limit"
         )),
@@ -1079,5 +1283,60 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Retty-linux-x8
             normalize_proxy_url("socks5://127.0.0.1:1080"),
             Some("socks5://127.0.0.1:1080".into())
         );
+    }
+
+    #[test]
+    fn splits_bilingual_release_notes_by_language() {
+        let explicit = "\
+## What's Changed
+- Push-driven chat updates
+- Rich approval cards
+
+---
+<!-- lang:zh-CN -->
+
+## 更新内容
+- 推送式对话更新
+- 更丰富的审批与 Diff 卡片
+
+<!-- lang:end -->
+
+**Full Changelog**: https://github.com/qiudaomao/Retty/compare/v0.1.17...v0.1.18";
+
+        let en = select_localized_release_notes(explicit, false);
+        assert!(en.contains("Push-driven chat updates"), "en={en}");
+        assert!(!en.contains("推送式"), "en={en}");
+        assert!(!en.contains("Full Changelog"), "en={en}");
+
+        let zh = select_localized_release_notes(explicit, true);
+        assert!(zh.contains("推送式对话更新"), "zh={zh}");
+        assert!(!zh.contains("Push-driven"), "zh={zh}");
+        assert!(!zh.contains("Full Changelog"), "zh={zh}");
+
+        let hr_only = "## What's Changed\n- Fast reconnect\n\n---\n\n## 更新内容\n- 快速断网重连";
+        assert_eq!(
+            select_localized_release_notes(hr_only, false),
+            "## What's Changed\n- Fast reconnect"
+        );
+        assert_eq!(
+            select_localized_release_notes(hr_only, true),
+            "## 更新内容\n- 快速断网重连"
+        );
+
+        let english_only = "## What's Changed\n- Bug fix";
+        assert_eq!(select_localized_release_notes(english_only, true), english_only);
+    }
+
+    #[test]
+    fn parses_recent_releases_list() {
+        let json = r###"[
+            {"tag_name":"v0.1.18","name":"Retty v0.1.18","body":"## What's Changed\n- A\n---\n<!-- lang:zh-CN -->\n## 更新内容\n- 甲","published_at":"2026-12-19T16:32:53Z","draft":false,"html_url":"https://github.com/qiudaomao/Retty/releases/tag/v0.1.18"},
+            {"tag_name":"v0.1.19-draft","name":"Draft","body":"","published_at":"2026-12-20T00:00:00Z","draft":true,"html_url":""}
+        ]"###;
+        let list = parse_recent_releases_json(json).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].version, "0.1.18");
+        assert_eq!(list[0].published_at, "2026-12-19");
+        assert_eq!(select_localized_release_notes(&list[0].notes, true), "## 更新内容\n- 甲");
     }
 }

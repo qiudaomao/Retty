@@ -40,8 +40,8 @@ use crate::ui::theme::{
     pane_corner_badge, program_badge, stacked_program_badges, vertical_session_badges, Theme,
 };
 use crate::updater::{
-    check_latest_release, download_and_install, ReleaseUpdate, UpdateCheckOutcome,
-    UpdateInstallStage, UpdateStatus, CURRENT_VERSION,
+    check_latest_release, download_and_install, fetch_recent_releases, ReleaseHistoryEntry,
+    ReleaseUpdate, UpdateCheckOutcome, UpdateInstallStage, UpdateStatus, CURRENT_VERSION,
 };
 use gpui::{
     canvas, div, ease_out_quint, point, prelude::*, px, relative, rgb, rgba, Animation,
@@ -189,6 +189,10 @@ pub struct WorkspaceView {
     // Settings & About modal state (General / Appearance / Shortcuts / Hosts)
     system_dark: bool,
     about_open: bool,
+    recent_updates_open: bool,
+    recent_updates_loading: bool,
+    recent_updates_error: Option<String>,
+    recent_updates: Vec<ReleaseHistoryEntry>,
     settings_open: Option<SettingsTab>,
     language_dropdown_open: bool,
     shell_picker_open: bool,
@@ -570,6 +574,10 @@ impl WorkspaceView {
             workspace_body_bounds: Rc::new(Cell::new(Bounds::default())),
             system_dark,
             about_open: false,
+            recent_updates_open: false,
+            recent_updates_loading: false,
+            recent_updates_error: None,
+            recent_updates: Vec::new(),
             settings_open: None,
             language_dropdown_open: false,
             shell_picker_open: false,
@@ -681,6 +689,7 @@ impl WorkspaceView {
     pub(super) fn has_modal_covering_workspace(&self) -> bool {
         self.settings_open.is_some()
             || self.about_open
+            || self.recent_updates_open
             || self.worktree_modal.is_some()
             || self.image_preview.is_some()
     }
@@ -801,6 +810,7 @@ impl WorkspaceView {
     fn has_blocking_overlay(&self) -> bool {
         self.settings_open.is_some()
             || self.about_open
+            || self.recent_updates_open
             || self.add_host_popup.is_some()
             || self.action_menu_open
             || self.waiting_open
@@ -1536,6 +1546,7 @@ impl Render for WorkspaceView {
             .when(self.action_menu_open, |el| el.child(self.render_action_menu(cx)))
             .when_some(self.settings_open, |el, tab| el.child(self.render_settings_modal(tab, cx)))
             .when(self.about_open, |el| el.child(self.render_about_modal(cx)))
+            .when(self.recent_updates_open, |el| el.child(self.render_recent_updates_modal(cx)))
             .when_some(self.context_menu.clone(), |el, menu| el.child(self.render_context_menu(menu, window, cx)))
             .when(self.rename_dialog.is_some(), |el| el.child(self.render_rename_dialog(cx)))
             .when(self.worktree_modal.is_some(), |el| el.child(self.render_worktree_modal(cx)))

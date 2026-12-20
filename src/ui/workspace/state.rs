@@ -1322,7 +1322,60 @@ impl WorkspaceView {
         self.add_host_popup = None;
         self.rename_dialog = None;
         self.about_open = true;
+        self.recent_updates_open = false;
         cx.notify();
+    }
+
+    pub(super) fn open_recent_updates(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.waiting_open = false;
+        self.git_popover_open = false;
+        self.session_switcher_open = false;
+        self.action_menu_open = false;
+        self.add_host_popup = None;
+        self.rename_dialog = None;
+        self.about_open = false;
+        self.recent_updates_open = true;
+        if self.recent_updates.is_empty() && !self.recent_updates_loading {
+            self.refresh_recent_updates(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn refresh_recent_updates(&mut self, cx: &mut Context<Self>) {
+        if self.recent_updates_loading {
+            return;
+        }
+        self.recent_updates_loading = true;
+        self.recent_updates_error = None;
+        cx.notify();
+        let repo = self.config.update_repo.clone();
+        let token = self.config.github_token.clone();
+        let ignore_tls = self.config.update_ignore_tls_errors;
+        let proxy = self.config.update_proxy.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    fetch_recent_releases(&repo, token.as_deref(), ignore_tls, proxy.as_deref(), 12)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.recent_updates_loading = false;
+                match result {
+                    Ok(list) => {
+                        view.recent_updates = list;
+                        view.recent_updates_error = None;
+                    }
+                    Err(err) => {
+                        view.recent_updates_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1415,6 +1468,7 @@ impl WorkspaceView {
             || self.rename_dialog.is_some()
             || self.settings_open.is_some()
             || self.about_open
+            || self.recent_updates_open
             || self.action_menu_open
             || self.waiting_open
             || self.git_popover_open
@@ -3426,6 +3480,14 @@ impl WorkspaceView {
                 if let Some(ref mut st) = self.image_preview {
                     st.zoom = None;
                 }
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.recent_updates_open {
+            if ks.key.eq_ignore_ascii_case("escape") {
+                self.recent_updates_open = false;
                 cx.notify();
                 cx.stop_propagation();
             }

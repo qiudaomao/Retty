@@ -135,6 +135,8 @@ pub(super) struct AgentChatPaneView {
     pub(super) font_family: SharedString,
     scroll_handle: ScrollHandle,
     selection: Option<ChatTextSelection>,
+    #[cfg(not(target_os = "macos"))]
+    chat_text_menu: Option<(Point<Pixels>, String, String)>,
     live_layouts: Rc<RefCell<HashMap<String, gpui::TextLayout>>>,
     session_menu_open: bool,
     tasks_expanded: Option<bool>,
@@ -200,6 +202,9 @@ impl AgentChatPaneView {
             let mut input =
                 TextInputView::new_input(composer_id, String::new(), placeholder, theme, false, icx);
             input.borderless = true;
+            input.multiline = true;
+            input.max_lines = 6;
+            input.lang = lang;
             input.height = 30.0;
             input.font_size = 13.0;
             let weak_submit = weak_self.clone();
@@ -384,6 +389,8 @@ impl AgentChatPaneView {
             font_family: default_mono_font_family().into(),
             scroll_handle: ScrollHandle::new(),
             selection: None,
+            #[cfg(not(target_os = "macos"))]
+            chat_text_menu: None,
             live_layouts: Rc::new(RefCell::new(HashMap::new())),
             session_menu_open: false,
             tasks_expanded: None,
@@ -432,9 +439,9 @@ impl AgentChatPaneView {
             other => other.display_name(),
         };
         if matches!(lang, Lang::Zh) {
-            format!("发消息给 {name}… (Enter 发送)").into()
+            format!("发消息给 {name}… (⏎ 发送 · ⇧⏎ 换行)").into()
         } else {
-            format!("Message {name}… (Enter to send)").into()
+            format!("Message {name}… (⏎ send · ⇧⏎ newline)").into()
         }
     }
 
@@ -488,6 +495,7 @@ impl AgentChatPaneView {
             let placeholder = Self::composer_placeholder(active_kind, lang);
             self.composer.update(cx, |input, cx| {
                 input.theme = theme;
+                input.lang = lang;
                 input.placeholder = placeholder;
                 cx.notify();
             });
@@ -1452,6 +1460,7 @@ impl AgentChatPaneView {
         let plain_down = plain.clone();
         let layout_down = layout;
         let key_right = block_key;
+        let plain_right = plain;
 
         div()
             .w_full()
@@ -1459,7 +1468,12 @@ impl AgentChatPaneView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    let _ = ev;
                     cx.stop_propagation();
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        this.chat_text_menu = None;
+                    }
                     window.focus(&this.chat_focus_handle, cx);
                     cx.emit(AgentChatPaneEvent::FocusPane {
                         host_id: this.host_id.clone(),
@@ -1474,11 +1488,8 @@ impl AgentChatPaneView {
                             cursor: plain_down.len(),
                             dragging: false,
                         });
-                        if this.copy_on_select && !plain_down.is_empty() {
-                            this.copy_with_feedback("__selection__".to_string(), plain_down.clone(), cx);
-                        }
                     } else if ev.click_count == 2 {
-                        let (ws, we) = word_bounds_at(&plain_down, idx);
+                        let (ws, we) = super::text_input::input_word_bounds_at(&plain_down, idx);
                         this.selection = Some(ChatTextSelection {
                             block_key: key_down.clone(),
                             plain_text: plain_down.clone(),
@@ -1486,13 +1497,6 @@ impl AgentChatPaneView {
                             cursor: we,
                             dragging: false,
                         });
-                        if this.copy_on_select && we > ws {
-                            this.copy_with_feedback(
-                                "__selection__".to_string(),
-                                plain_down[ws..we].to_string(),
-                                cx,
-                            );
-                        }
                     } else if ev.modifiers.shift {
                         if let Some(ref mut sel) = this.selection {
                             if sel.block_key == key_down {
@@ -1530,21 +1534,204 @@ impl AgentChatPaneView {
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
-                    if let Some(text) = this
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    let _ = ev;
+                    cx.stop_propagation();
+                    window.focus(&this.chat_focus_handle, cx);
+                    cx.emit(AgentChatPaneEvent::FocusPane {
+                        host_id: this.host_id.clone(),
+                        block_id: this.block_id.clone(),
+                    });
+                    let selected_text = this
                         .selection
                         .as_ref()
-                        .filter(|s| s.block_key == key_right)
                         .and_then(|s| s.selected_text())
-                        .map(String::from)
+                        .map(String::from);
+                    let has_sel = selected_text.is_some();
+                    let block_key_menu = key_right.clone();
+                    let block_plain_menu = plain_right.clone();
+
+                    #[cfg(target_os = "macos")]
                     {
-                        cx.stop_propagation();
-                        this.copy_with_feedback("__selection__".to_string(), text, cx);
+                        let rx = super::text_input::popup_native_macos_text_menu(
+                            false,
+                            has_sel,
+                            false,
+                            !block_plain_menu.is_empty(),
+                            matches!(this.lang, Lang::Zh),
+                        );
+                        cx.spawn_in(window, async move |this, cx| {
+                            if let Ok(Some(action)) = rx.recv().await {
+                                let _ = this.update_in(cx, |view, _window, cx| {
+                                    match action {
+                                        super::text_input::NativeTextMenuAction::Copy => {
+                                            if let Some(txt) = selected_text.clone() {
+                                                view.copy_with_feedback("__selection__".to_string(), txt, cx);
+                                            }
+                                        }
+                                        super::text_input::NativeTextMenuAction::CopyBlock => {
+                                            if !block_plain_menu.is_empty() {
+                                                view.copy_with_feedback(
+                                                    "__selection__".to_string(),
+                                                    block_plain_menu.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                        super::text_input::NativeTextMenuAction::SelectAll => {
+                                            if !block_plain_menu.is_empty() {
+                                                view.selection = Some(ChatTextSelection {
+                                                    block_key: block_key_menu.clone(),
+                                                    plain_text: block_plain_menu.clone(),
+                                                    anchor: 0,
+                                                    cursor: block_plain_menu.len(),
+                                                    dragging: false,
+                                                });
+                                                cx.notify();
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = has_sel;
+                        let _ = selected_text;
+                        this.chat_text_menu = Some((ev.position, block_key_menu, block_plain_menu));
+                        cx.notify();
                     }
                 }),
             )
             .child(styled)
             .into_any_element()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn render_chat_text_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (pos, block_key, block_plain) = self.chat_text_menu.clone()?;
+        let t = self.theme;
+        let lang = self.lang;
+        let selected_text = self
+            .selection
+            .as_ref()
+            .and_then(|s| s.selected_text())
+            .map(String::from);
+        let has_sel = selected_text.is_some();
+        let has_text = !block_plain.is_empty();
+        let bid = self.block_id.clone();
+
+        let sel_for_copy = selected_text.clone();
+        let plain_for_block = block_plain.clone();
+        let key_for_all = block_key.clone();
+        let plain_for_all = block_plain;
+
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(pos)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-text-ctx-{bid}")))
+                            .w(px(172.0))
+                            .p(px(5.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(t.sidebar_bg))
+                            .border_1()
+                            .border_color(rgb(t.border))
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("chat-text-ctx-copy-{bid}")))
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(5.5))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(if has_sel { t.text } else { t.text_faint }))
+                                    .when(has_sel, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.chat_text_menu = None;
+                                                if let Some(ref txt) = sel_for_copy {
+                                                    this.copy_with_feedback("__selection__".to_string(), txt.clone(), cx);
+                                                }
+                                            }))
+                                    })
+                                    .child(lang.pick("Copy", "复制"))
+                                    .child(div().text_size(px(10.5)).text_color(rgb(t.text_faint)).child("Ctrl+C")),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("chat-text-ctx-block-{bid}")))
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(5.5))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(if has_text { t.text } else { t.text_faint }))
+                                    .when(has_text, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.chat_text_menu = None;
+                                                this.copy_with_feedback("__selection__".to_string(), plain_for_block.clone(), cx);
+                                            }))
+                                    })
+                                    .child(lang.pick("Copy Block", "复制整段")),
+                            )
+                            .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(rgb(t.border_subtle)))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("chat-text-ctx-all-{bid}")))
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(5.5))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(if has_text { t.text } else { t.text_faint }))
+                                    .when(has_text, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.chat_text_menu = None;
+                                                this.selection = Some(ChatTextSelection {
+                                                    block_key: key_for_all.clone(),
+                                                    plain_text: plain_for_all.clone(),
+                                                    anchor: 0,
+                                                    cursor: plain_for_all.len(),
+                                                    dragging: false,
+                                                });
+                                                cx.notify();
+                                            }))
+                                    })
+                                    .child(lang.pick("Select All", "全选"))
+                                    .child(div().text_size(px(10.5)).text_color(rgb(t.text_faint)).child("Ctrl+A")),
+                            ),
+                    ),
+            )
+            .with_priority(90)
+            .into_any_element(),
+        )
     }
 
     fn render_selectable_plain(
@@ -3192,7 +3379,7 @@ impl AgentChatPaneView {
                         div()
                             .w_full()
                             .flex()
-                            .items_center()
+                            .items_end()
                             .gap(px(7.0))
                             .child(
                                 div()
@@ -5128,7 +5315,12 @@ impl Render for AgentChatPaneView {
                         }
                     }
                     "escape" => {
-                        if this.inspected_group.is_some()
+                        #[cfg(not(target_os = "macos"))]
+                        let had_menu = this.chat_text_menu.take().is_some();
+                        #[cfg(target_os = "macos")]
+                        let had_menu = false;
+                        if had_menu
+                            || this.inspected_group.is_some()
                             || this.session_menu_open
                             || this.selection.is_some()
                         {
@@ -5166,44 +5358,28 @@ impl Render for AgentChatPaneView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    let mut copied: Option<String> = None;
                     if let Some(ref mut sel) = this.selection {
                         if sel.dragging {
                             sel.dragging = false;
-                            if let Some(text) = sel.selected_text() {
-                                if this.copy_on_select {
-                                    copied = Some(text.to_string());
-                                }
-                            } else {
+                            if sel.selected_text().is_none() {
                                 this.selection = None;
                             }
                             cx.notify();
                         }
-                    }
-                    if let Some(text) = copied {
-                        this.copy_with_feedback("__selection__".to_string(), text, cx);
                     }
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    let mut copied: Option<String> = None;
                     if let Some(ref mut sel) = this.selection {
                         if sel.dragging {
                             sel.dragging = false;
-                            if let Some(text) = sel.selected_text() {
-                                if this.copy_on_select {
-                                    copied = Some(text.to_string());
-                                }
-                            } else {
+                            if sel.selected_text().is_none() {
                                 this.selection = None;
                             }
                             cx.notify();
                         }
-                    }
-                    if let Some(text) = copied {
-                        this.copy_with_feedback("__selection__".to_string(), text, cx);
                     }
                 }),
             )
@@ -5274,6 +5450,19 @@ impl Render for AgentChatPaneView {
             .child(self.render_composer(cx))
             .when_some(self.render_session_dropdown(cx), |el, dd| el.child(dd))
             .when_some(self.render_step_inspector(cx), |el, insp| el.child(insp))
+            .when_some(
+                {
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        self.render_chat_text_context_menu(cx)
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        None::<AnyElement>
+                    }
+                },
+                |el, menu| el.child(menu),
+            )
     }
 }
 
@@ -5755,28 +5944,6 @@ fn closest_char_index(layout: &gpui::TextLayout, plain: &str, pos: Point<Pixels>
     }))
     .unwrap_or(0);
     snap_char_boundary(plain, raw)
-}
-
-fn word_bounds_at(s: &str, idx: usize) -> (usize, usize) {
-    let i = snap_char_boundary(s, idx);
-    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '/';
-    let start = s[..i]
-        .char_indices()
-        .rev()
-        .take_while(|&(_, c)| is_word(c))
-        .last()
-        .map(|(p, _)| p)
-        .unwrap_or(i);
-    let end = s[i..]
-        .char_indices()
-        .find(|&(_, c)| !is_word(c))
-        .map(|(p, _)| i + p)
-        .unwrap_or(s.len());
-    if end > start {
-        (start, end)
-    } else {
-        (0, s.len())
-    }
 }
 
 fn merge_selection_highlight(
