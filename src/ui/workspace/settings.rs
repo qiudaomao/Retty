@@ -127,6 +127,8 @@ impl WorkspaceView {
                                     .gap(px(12.0))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
                                             .flex()
                                             .flex_col()
                                             .child(
@@ -149,6 +151,7 @@ impl WorkspaceView {
                                     .child(
                                         div()
                                             .id("toggle-copy-on-select")
+                                            .flex_shrink_0()
                                             .w(px(40.0))
                                             .h(px(22.0))
                                             .p(px(2.0))
@@ -190,13 +193,15 @@ impl WorkspaceView {
                                     .gap(px(12.0))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
                                             .flex()
                                             .flex_col()
                                             .gap(px(2.0))
                                             .child(
                                                 div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(t.text))
                                                     .child(lang.pick(
                                                         "Auto-switch to Chat Mode",
@@ -216,6 +221,7 @@ impl WorkspaceView {
                                     .child(
                                         div()
                                             .id("toggle-auto-switch-agent-chat")
+                                            .flex_shrink_0()
                                             .w(px(40.0))
                                             .h(px(22.0))
                                             .p(px(2.0))
@@ -265,6 +271,8 @@ impl WorkspaceView {
                                             .gap(px(12.0))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
                                                     .flex()
                                                     .flex_col()
                                                     .child(
@@ -290,6 +298,7 @@ impl WorkspaceView {
                                             .child(
                                                 div()
                                                     .id("toggle-notify-blocked")
+                                                    .flex_shrink_0()
                                                     .w(px(40.0))
                                                     .h(px(22.0))
                                                     .p(px(2.0))
@@ -326,6 +335,8 @@ impl WorkspaceView {
                                             .gap(px(12.0))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
                                                     .flex()
                                                     .flex_col()
                                                     .child(
@@ -351,6 +362,7 @@ impl WorkspaceView {
                                             .child(
                                                 div()
                                                     .id("toggle-notify-done")
+                                                    .flex_shrink_0()
                                                     .w(px(40.0))
                                                     .h(px(22.0))
                                                     .p(px(2.0))
@@ -609,6 +621,7 @@ impl WorkspaceView {
                                             .child(
                                                 div()
                                                     .id("toggle-auto-update")
+                                                    .flex_shrink_0()
                                                     .w(px(36.0))
                                                     .h(px(20.0))
                                                     .p(px(2.0))
@@ -1323,6 +1336,7 @@ impl WorkspaceView {
                             .child(
                                 div()
                                     .id("toggle-pane-cutout")
+                                    .flex_shrink_0()
                                     .w(px(38.0))
                                     .h(px(22.0))
                                     .p(px(2.0))

@@ -32,8 +32,13 @@
 - **Native GPUI + `libghostty-vt`** — Rex client UI rewritten natively in Rust/GPUI on top of Ghostty's VT core for fast GPU rendering, Kitty keyboard/graphics, and CJK IME on **macOS, Windows, and Linux**.
 - **Herdr-Style 3-Level Layout** — Clean hierarchy (`Hosts → Sessions` sidebar, capsule `Tabs`, and tiled/floating `Split Panes`) built for managing many local, remote, and AI-agent terminals at once.
 - **Dual Backend (`Rex` + `herdr-core`)** — Connect to both `rex` and `herdr-core` servers side by side in the same window with unified tabs, splits, theme sync, and live agent status badges.
+- **Native Agent Chat Mode** — Switch any live **Claude Code**, **Codex**, or **Antigravity CLI (`agy`)** pane between raw terminal and a native structured Chat UI with collapsible step timelines, live activity streaming, structured approval & diff cards, slash commands / `@file` mentions, image attachments, and context + `5h`/`7d` quota gauges.
 
 ## Screenshots
+
+<p align="center">
+  <img src="docs/screen-shots/chatMode.png" alt="Retty Native Agent Chat Mode on macOS" width="900" />
+</p>
 
 | Windows | Linux (Wayland) |
 | :---: | :---: |
