@@ -511,29 +511,51 @@ fn encode_powershell_utf16le_base64(script: &str) -> String {
 /// Probe installed shells on a remote SSH Rex host (reusing SSH ControlMaster mux & auth).
 pub async fn probe_remote_shells_via_ssh(ssh_target_raw: &str) -> HostShellCatalog {
     let (ssh_target, jump_host) = crate::config::split_ssh_authority_and_jump(ssh_target_raw);
-    let mut cmd = Command::new("ssh");
-    cmd.arg("-T")
-        .arg("-o")
-        .arg("ConnectTimeout=5")
-        .arg("-o")
-        .arg("ClearAllForwardings=yes");
-    crate::ssh::configure_ssh_auth(&mut cmd, ssh_target_raw);
-    if let Some(jump) = jump_host {
-        if let Ok(Some(j)) = crate::config::normalize_jump_host(jump) {
-            cmd.arg("-J").arg(j);
+    let ssh_url = if ssh_target.to_ascii_lowercase().starts_with("ssh://") {
+        ssh_target.to_string()
+    } else {
+        format!("ssh://{ssh_target}")
+    };
+    let build_ssh = || {
+        let mut cmd = Command::new("ssh");
+        cmd.arg("-T")
+            .arg("-o")
+            .arg("ConnectTimeout=5")
+            .arg("-o")
+            .arg("ClearAllForwardings=yes");
+        crate::ssh::configure_ssh_auth(&mut cmd, ssh_target_raw);
+        if let Some(jump) = jump_host {
+            if let Ok(Some(j)) = crate::config::normalize_jump_host(jump) {
+                cmd.arg("-J").arg(j);
+            }
         }
-    }
+        #[cfg(unix)]
+        if let Some(ctl) = crate::rex::transport::ssh_control_path(ssh_target_raw) {
+            cmd.args([
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                &format!("ControlPath={}", ctl.display()),
+                "-o",
+                "ControlPersist=60",
+            ]);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    };
+
     // Try Unix probe first; if remote is Windows OpenSSH, fall back to PowerShell probe
-    cmd.arg(ssh_target)
+    let mut cmd = build_ssh();
+    cmd.arg("--")
+        .arg(&ssh_url)
         .arg(UNIX_PROBE_SCRIPT)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     if let Ok(Ok(out)) = timeout(Duration::from_secs(6), cmd.output()).await {
         if out.status.success() {
             let parsed = parse_remote_probe_output(&String::from_utf8_lossy(&out.stdout));
@@ -545,30 +567,15 @@ pub async fn probe_remote_shells_via_ssh(ssh_target_raw: &str) -> HostShellCatal
 
     // Fallback for Windows OpenSSH targets (-EncodedCommand avoids cmd.exe / PowerShell quoting issues)
     let encoded_ps = encode_powershell_utf16le_base64(WIN_PS_PROBE_SCRIPT);
-    let mut wcmd = Command::new("ssh");
-    wcmd.arg("-T")
-        .arg("-o")
-        .arg("ConnectTimeout=5")
-        .arg("-o")
-        .arg("ClearAllForwardings=yes");
-    crate::ssh::configure_ssh_auth(&mut wcmd, ssh_target_raw);
-    if let Some(jump) = jump_host {
-        if let Ok(Some(j)) = crate::config::normalize_jump_host(jump) {
-            wcmd.arg("-J").arg(j);
-        }
-    }
-    wcmd.arg(ssh_target)
+    let mut wcmd = build_ssh();
+    wcmd.arg("--")
+        .arg(&ssh_url)
         .arg(format!(
             "powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded_ps}"
         ))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        wcmd.creation_flags(CREATE_NO_WINDOW);
-    }
     if let Ok(Ok(out)) = timeout(Duration::from_secs(6), wcmd.output()).await {
         if out.status.success() {
             let parsed = parse_remote_probe_output(&String::from_utf8_lossy(&out.stdout));

@@ -435,12 +435,16 @@ pub async fn fetch_remote_image_via_ssh(
         };
     }
 
-    let quoted = single_quote_posix(resolved_path);
-    let unix_cmd = format!(
-        "p={quoted}; case \"$p\" in \"~/\"*) p=\"$HOME/${{p#\\~/}}\" ;; esac; \
+    let posix_script = format!(
+        "p=\"$1\"; case \"$p\" in \"~/\"*) p=\"$HOME/${{p#\\~/}}\" ;; esac; \
          [ -f \"$p\" ] || exit 2; \
          sz=$(wc -c < \"$p\" | tr -d ' '); [ \"$sz\" -le {MAX_PREVIEW_BYTES} ] || exit 3; \
          cat -- \"$p\""
+    );
+    let unix_cmd = format!(
+        "sh -c {} _ {}",
+        single_quote_posix(&posix_script),
+        single_quote_posix(resolved_path)
     );
     let (code, stdout, stderr) = timeout(
         Duration::from_secs(20),
@@ -483,45 +487,63 @@ pub async fn fetch_remote_image_via_ssh(
     }
 }
 
+#[cfg(not(feature = "mobile-ssh"))]
+fn build_ssh_image_command(ssh_target_raw: &str, remote_cmd: &str) -> Command {
+    let (ssh_target, jump_host) = crate::config::split_ssh_authority_and_jump(ssh_target_raw);
+    let ssh_url = if ssh_target.to_ascii_lowercase().starts_with("ssh://") {
+        ssh_target.to_string()
+    } else {
+        format!("ssh://{ssh_target}")
+    };
+
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-T")
+        .arg("-o")
+        .arg("ConnectTimeout=6")
+        .arg("-o")
+        .arg("ClearAllForwardings=yes");
+    crate::ssh::configure_ssh_auth(&mut cmd, ssh_target_raw);
+    if let Some(jump) = jump_host {
+        if let Ok(Some(j)) = crate::config::normalize_jump_host(jump) {
+            cmd.arg("-J").arg(j);
+        }
+    }
+    #[cfg(unix)]
+    if let Some(ctl) = crate::rex::transport::ssh_control_path(ssh_target_raw) {
+        cmd.args([
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            &format!("ControlPath={}", ctl.display()),
+            "-o",
+            "ControlPersist=60",
+        ]);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.arg("--")
+        .arg(&ssh_url)
+        .arg(remote_cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
 /// Read an image file from a remote SSH Rex host (reusing SSH mux & askpass/jump config).
 #[cfg(not(feature = "mobile-ssh"))]
 pub async fn fetch_remote_image_via_ssh(
     ssh_target_raw: &str,
     resolved_path: &str,
 ) -> Result<Vec<u8>> {
-    let (ssh_target, jump_host) = crate::config::split_ssh_authority_and_jump(ssh_target_raw);
-
-    let build_ssh = || {
-        let mut cmd = Command::new("ssh");
-        cmd.arg("-T")
-            .arg("-o")
-            .arg("ConnectTimeout=6")
-            .arg("-o")
-            .arg("ClearAllForwardings=yes");
-        crate::ssh::configure_ssh_auth(&mut cmd, ssh_target_raw);
-        if let Some(jump) = jump_host {
-            if let Ok(Some(j)) = crate::config::normalize_jump_host(jump) {
-                cmd.arg("-J").arg(j);
-            }
-        }
-        #[cfg(target_os = "windows")]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        cmd
-    };
-
     if looks_like_windows_path(resolved_path) {
         let encoded = encode_ps_utf16le_base64(&windows_read_b64_ps_script(resolved_path));
-        let mut cmd = build_ssh();
-        cmd.arg(ssh_target)
-            .arg(format!(
-                "powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}"
-            ))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let remote_cmd =
+            format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}");
+        let mut cmd = build_ssh_image_command(ssh_target_raw, &remote_cmd);
         let out = timeout(Duration::from_secs(18), cmd.output())
             .await
             .map_err(|_| anyhow!("Timed out reading remote image over SSH"))??;
@@ -529,23 +551,32 @@ pub async fn fetch_remote_image_via_ssh(
             Some(0) => decode_base64_output(&out.stdout),
             Some(2) => Err(anyhow!("Remote file not found: {resolved_path}")),
             Some(3) => Err(anyhow!("Remote image exceeds 25 MB preview limit")),
-            code => Err(anyhow!("SSH image read failed (exit {:?})", code)),
+            code => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                Err(anyhow!(
+                    "{}",
+                    if stderr.is_empty() {
+                        format!("SSH image read failed (exit {code:?})")
+                    } else {
+                        stderr
+                    }
+                ))
+            }
         };
     }
 
-    let quoted = single_quote_posix(resolved_path);
-    let unix_cmd = format!(
-        "p={quoted}; case \"$p\" in \"~/\"*) p=\"$HOME/${{p#\\~/}}\" ;; esac; \
+    let posix_script = format!(
+        "p=\"$1\"; case \"$p\" in \"~/\"*) p=\"$HOME/${{p#\\~/}}\" ;; esac; \
          [ -f \"$p\" ] || exit 2; \
          sz=$(wc -c < \"$p\" | tr -d ' '); [ \"$sz\" -le {MAX_PREVIEW_BYTES} ] || exit 3; \
          cat -- \"$p\""
     );
-    let mut cmd = build_ssh();
-    cmd.arg(ssh_target)
-        .arg(&unix_cmd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let unix_cmd = format!(
+        "sh -c {} _ {}",
+        single_quote_posix(&posix_script),
+        single_quote_posix(resolved_path)
+    );
+    let mut cmd = build_ssh_image_command(ssh_target_raw, &unix_cmd);
     let out = timeout(Duration::from_secs(18), cmd.output())
         .await
         .map_err(|_| anyhow!("Timed out reading remote image over SSH"))??;
@@ -561,14 +592,9 @@ pub async fn fetch_remote_image_via_ssh(
         code => {
             // Fallback for Windows OpenSSH target with a relative path
             let encoded = encode_ps_utf16le_base64(&windows_read_b64_ps_script(resolved_path));
-            let mut wcmd = build_ssh();
-            wcmd.arg(ssh_target)
-                .arg(format!(
-                    "powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}"
-                ))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            let wremote_cmd =
+                format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}");
+            let mut wcmd = build_ssh_image_command(ssh_target_raw, &wremote_cmd);
             if let Ok(Ok(wout)) = timeout(Duration::from_secs(18), wcmd.output()).await {
                 if wout.status.success() {
                     return decode_base64_output(&wout.stdout);
@@ -628,6 +654,32 @@ mod tests {
             resolve_path_against_cwd("file:///C:/Users/zfu/cap.png", None),
             "C:/Users/zfu/cap.png"
         );
+    }
+
+    #[cfg(not(feature = "mobile-ssh"))]
+    #[test]
+    fn ssh_image_command_uses_ssh_uri_scheme_and_jump() {
+        let cmd = build_ssh_image_command(
+            "zfu@192.168.1.5:2222?jump=bastion:2200",
+            "cat /tmp/a.png",
+        );
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let jump_pos = args.iter().position(|a| a == "-J").expect("-J arg present");
+        assert_eq!(args.get(jump_pos + 1).map(String::as_str), Some("bastion:2200"));
+        let sep_pos = args.iter().position(|a| a == "--").expect("-- separator present");
+        assert_eq!(
+            args.get(sep_pos + 1).map(String::as_str),
+            Some("ssh://zfu@192.168.1.5:2222")
+        );
+        assert_eq!(
+            args.get(sep_pos + 2).map(String::as_str),
+            Some("cat /tmp/a.png")
+        );
+        assert!(!args.iter().any(|a| a == "zfu@192.168.1.5:2222"));
     }
 
     #[cfg(feature = "gpui")]

@@ -95,6 +95,7 @@ pub(crate) struct IncrementalTranscriptParser {
     requested_agent: AgentKind,
     inner: IncrementalParserInner,
     events: Vec<RawEvent>,
+    prepend_epoch: usize,
 }
 
 impl IncrementalTranscriptParser {
@@ -125,6 +126,7 @@ impl IncrementalTranscriptParser {
             requested_agent,
             inner,
             events,
+            prepend_epoch: 0,
         })
     }
 
@@ -140,6 +142,35 @@ impl IncrementalTranscriptParser {
             IncrementalParserInner::Agy(st) => st.feed(chunk, &mut self.events),
             IncrementalParserInner::Claude(st) => st.feed(chunk, &mut self.events),
             IncrementalParserInner::Codex(st) => st.feed(chunk, &mut self.events),
+        }
+    }
+
+    pub(crate) fn prepend_chunk(&mut self, earlier_chunk: &str) {
+        if earlier_chunk.is_empty() {
+            return;
+        }
+        self.prepend_epoch = self.prepend_epoch.wrapping_add(1);
+        let mut earlier_events = Vec::new();
+        match &self.inner {
+            IncrementalParserInner::Agy(_) => {
+                let mut st = AgyParserState {
+                    id_prefix: format!("p{}-", self.prepend_epoch),
+                    ..Default::default()
+                };
+                st.feed(earlier_chunk, &mut earlier_events);
+            }
+            IncrementalParserInner::Claude(_) => {
+                let mut st = ClaudeParserState::default();
+                st.feed(earlier_chunk, &mut earlier_events);
+            }
+            IncrementalParserInner::Codex(_) => {
+                let mut st = CodexParserState::default();
+                st.feed(earlier_chunk, &mut earlier_events);
+            }
+        }
+        if !earlier_events.is_empty() {
+            earlier_events.append(&mut self.events);
+            self.events = earlier_events;
         }
     }
 
@@ -931,6 +962,7 @@ fn extract_codex_content_text(content: Option<&Value>) -> String {
 struct AgyParserState {
     pending_call_ids: Vec<String>,
     synthetic_id: usize,
+    id_prefix: String,
 }
 
 fn parse_agy_events(raw_jsonl: &str) -> Vec<RawEvent> {
@@ -1024,7 +1056,7 @@ impl AgyParserState {
                             .get("id")
                             .and_then(|x| x.as_str())
                             .map(String::from)
-                            .unwrap_or_else(|| format!("agy-tc-{}", self.synthetic_id));
+                            .unwrap_or_else(|| format!("agy-{}tc-{}", self.id_prefix, self.synthetic_id));
                         let name = call
                             .get("name")
                             .and_then(|x| x.as_str())
@@ -3179,6 +3211,8 @@ fn build_snapshot(
         }
     }
 
+    assign_stable_turn_ids(&mut drafts);
+
     let total_turns = drafts.len();
     let mut total_steps = 0usize;
     let mut turns = Vec::with_capacity(total_turns);
@@ -3238,6 +3272,61 @@ fn build_snapshot(
         pending_approval: None,
         has_earlier_history: false,
         earlier_bytes: 0,
+    }
+}
+
+fn fnv1a64_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Assign deterministic, prepend-invariant IDs to turns so loading earlier history at the
+/// top of a conversation never mutates the IDs of already-rendered turns below.
+fn assign_stable_turn_ids(drafts: &mut [DraftTurn]) {
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(drafts.len());
+    for draft in drafts.iter_mut().rev() {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let user_trimmed = draft.user_text.trim();
+        let user_bytes = user_trimmed.as_bytes();
+        let user_cap = user_bytes.len().min(512);
+        h = fnv1a64_update(h, &user_bytes[..user_cap]);
+        h = fnv1a64_update(h, &[0xff]);
+        if let Some(ts) = draft.started_at_ms {
+            h = fnv1a64_update(h, &ts.to_le_bytes());
+        }
+        if user_trimmed.is_empty() {
+            if let Some(first) = draft.items.first() {
+                match first {
+                    DraftItem::Text { text } | DraftItem::Thinking { text } => {
+                        let b = text.trim().as_bytes();
+                        h = fnv1a64_update(h, &b[..b.len().min(128)]);
+                    }
+                    DraftItem::Tool { call, .. } => {
+                        let key = if !call.id.is_empty() {
+                            call.id.as_bytes()
+                        } else {
+                            call.name.as_bytes()
+                        };
+                        h = fnv1a64_update(h, &key[..key.len().min(128)]);
+                    }
+                }
+            }
+        }
+        let base = if let Some(ts) = draft.started_at_ms {
+            format!("t-{ts}-{:08x}", (h & 0xffff_ffff) as u32)
+        } else {
+            format!("t-{h:016x}")
+        };
+        let count = seen.entry(base.clone()).or_insert(0);
+        draft.id = if *count == 0 {
+            base
+        } else {
+            format!("{base}-{}", *count)
+        };
+        *count += 1;
     }
 }
 
@@ -4091,5 +4180,40 @@ mod tests {
         assert_eq!(truncate_preview("  你好世界abc  ", 4), "你好世界…");
         assert_eq!(truncate_preview("abcd", 4), "abcd");
         assert_eq!(first_line_truncated("hello world", 5), "hell…");
+    }
+
+    #[test]
+    fn stable_turn_ids_and_incremental_prepend_match_full_parse() {
+        let earlier = concat!(
+            "{\"type\":\"USER_INPUT\",\"content\":\"ok\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"first reply\"}\n",
+            "{\"type\":\"USER_INPUT\",\"content\":\"Check files\",\"created_at\":\"2026-12-20T10:00:00Z\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Checked.\",\"created_at\":\"2026-12-20T10:00:02Z\"}\n"
+        );
+        let tail = concat!(
+            "{\"type\":\"USER_INPUT\",\"content\":\"Fix bug\",\"created_at\":\"2026-12-20T10:01:00Z\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Fixed.\",\"created_at\":\"2026-12-20T10:01:05Z\"}\n",
+            "{\"type\":\"USER_INPUT\",\"content\":\"ok\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"latest reply\"}\n"
+        );
+        let full = format!("{earlier}{tail}");
+
+        let mut inc = IncrementalTranscriptParser::new(AgentKind::Agy, tail).expect("agy inc");
+        let snap_tail = inc.build_snapshot("s1", "/tmp/t.jsonl", "Agy", tail.len() as u64, false);
+        assert_eq!(snap_tail.turns.len(), 2);
+        let tail_fix_id = snap_tail.turns[0].id.clone();
+        let tail_ok_id = snap_tail.turns[1].id.clone();
+
+        inc.prepend_chunk(earlier);
+        let snap_prepended =
+            inc.build_snapshot("s1", "/tmp/t.jsonl", "Agy", full.len() as u64, false);
+        let snap_full =
+            parse_transcript(AgentKind::Agy, "s1", "/tmp/t.jsonl", "Agy", &full, full.len() as u64, false);
+
+        assert_eq!(snap_prepended.turns.len(), 4);
+        assert_eq!(snap_prepended.turns[2].id, tail_fix_id);
+        assert_eq!(snap_prepended.turns[3].id, tail_ok_id);
+        assert_ne!(snap_prepended.turns[0].id, snap_prepended.turns[3].id);
+        assert_eq!(snap_prepended, snap_full);
     }
 }

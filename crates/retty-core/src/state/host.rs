@@ -1269,8 +1269,41 @@ impl Backend {
                         } else if let Some(ssh_target) =
                             snap.active_transport_url().strip_prefix("ssh://")
                         {
-                            crate::image_preview::fetch_remote_image_via_ssh(ssh_target, &resolved)
-                                .await?
+                            match crate::image_preview::fetch_remote_image_via_ssh(
+                                ssh_target, &resolved,
+                            )
+                            .await
+                            {
+                                Ok(data) => data,
+                                Err(ssh_err) => {
+                                    let msg = ssh_err.to_string();
+                                    let terminal_err = msg.contains("Remote file not found")
+                                        || msg.contains("exceeds 25 MB");
+                                    if !terminal_err {
+                                        if let Some((base_url, sid, bid, _)) =
+                                            b.rex_fs_anchor(&host_id)
+                                        {
+                                            if let Ok((_, _, data)) = b
+                                                .rex_fs
+                                                .download_file(
+                                                    &host_id,
+                                                    &base_url,
+                                                    &sid,
+                                                    &bid,
+                                                    &resolved,
+                                                    25 * 1024 * 1024,
+                                                    false,
+                                                    None,
+                                                )
+                                                .await
+                                            {
+                                                return Ok((data, resolved));
+                                            }
+                                        }
+                                    }
+                                    return Err(ssh_err);
+                                }
+                            }
                         } else if let Some((base_url, sid, bid, _)) = b.rex_fs_anchor(&host_id) {
                             let (_, _, data) = b
                                 .rex_fs
@@ -1974,7 +2007,16 @@ impl Backend {
                         status_msg.as_deref(),
                     );
                 }
-                cache.merge_and_cache_quota(&host_id, snap.agent, &mut snap.usage);
+                let quota_model = snap
+                    .model
+                    .clone()
+                    .or_else(|| snap.usage.as_ref().and_then(|u| u.model.clone()));
+                cache.merge_and_cache_quota(
+                    &host_id,
+                    snap.agent,
+                    quota_model.as_deref(),
+                    &mut snap.usage,
+                );
                 Ok(snap)
             }
             .await;
@@ -2031,7 +2073,13 @@ impl Backend {
                     return Ok(None);
                 }
 
-                if !cache.try_begin_slash_usage_probe(&host_id, &block_id, agent, manual) {
+                if !cache.try_begin_slash_usage_probe(
+                    &host_id,
+                    &block_id,
+                    agent,
+                    active_model.as_deref(),
+                    manual,
+                ) {
                     return Ok(None);
                 }
 
@@ -2062,7 +2110,7 @@ impl Backend {
                 let mut before_plain = read_plain(&term_state);
                 if before_plain.trim().is_empty() {
                     let attach_start = std::time::Instant::now();
-                    while attach_start.elapsed() < Duration::from_millis(1_200) {
+                    while attach_start.elapsed() < Duration::from_millis(3_000) {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         before_plain = read_plain(&term_state);
                         if !before_plain.trim().is_empty() {
@@ -2074,40 +2122,61 @@ impl Backend {
                     return Ok(None);
                 }
 
-                // If the `/usage` / `/status` overlay is already open, scrape it and dismiss cleanly.
+                let before_plan = crate::agent_chat::extract_vt_usage_and_limits_for_model(
+                    &before_plain,
+                    agent,
+                    active_model.as_deref(),
+                )
+                .plan_label
+                .filter(|p| p != "Sub");
+
+                let before_low = before_plain.to_ascii_lowercase();
+                let mut last_esc_sent: Option<std::time::Instant> = None;
+
+                // If the `/usage` / `/status` overlay is already genuinely open (contains real
+                // quota rows or active loading indicator), scrape it and dismiss with a single Esc.
                 if crate::agent_chat::looks_like_usage_overlay(&before_plain, agent) {
-                    let parsed = crate::agent_chat::extract_vt_usage_and_limits_for_model(
+                    let mut parsed = crate::agent_chat::extract_vt_usage_and_limits_for_model(
                         &before_plain,
                         agent,
                         active_model.as_deref(),
                     );
-                    if !parsed.quota_windows.is_empty() {
-                        cache.store_quota(
-                            &host_id,
-                            agent,
-                            parsed.plan_label.clone(),
-                            parsed.quota_windows.clone(),
-                            parsed.cost_label.clone(),
-                        );
-                    }
-                    // Dismiss if still open and idle so a stale overlay never lingers in terminal
-                    for _ in 0..3 {
-                        if pane_is_busy(&b, &host_id, &block_id) {
-                            break;
+                    let is_loading_overlay = before_low.contains("loading quota")
+                        || before_low.contains("fetching usage");
+                    if !parsed.quota_windows.is_empty() || is_loading_overlay {
+                        if parsed.plan_label.as_deref().is_none_or(|p| p == "Sub") {
+                            if let Some(ref bp) = before_plan {
+                                parsed.plan_label = Some(bp.clone());
+                            }
                         }
+                        if !parsed.quota_windows.is_empty() {
+                            cache.store_quota(
+                                &host_id,
+                                agent,
+                                active_model.as_deref(),
+                                parsed.plan_label.clone(),
+                                parsed.quota_windows.clone(),
+                                parsed.cost_label.clone(),
+                            );
+                        }
+                        // Send a SINGLE Esc and wait up to 1.4s for the modal to close; never send
+                        // rapid consecutive Esc presses (which trigger Rewind Conversation in agy/Claude).
                         b.send(HostCommand::WriteBlock {
                             host_id: host_id.clone(),
                             session_id: session_id.clone(),
                             block_id: block_id.clone(),
                             text: "\x1b".to_string(),
                         });
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        let cur = read_plain(&term_state);
-                        if !crate::agent_chat::looks_like_usage_overlay(&cur, agent) {
-                            break;
+                        let dismiss_start = std::time::Instant::now();
+                        while dismiss_start.elapsed() < Duration::from_millis(1_400) {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            let cur_after = read_plain(&term_state);
+                            if !crate::agent_chat::looks_like_usage_overlay(&cur_after, agent) {
+                                break;
+                            }
                         }
+                        return Ok((!parsed.quota_windows.is_empty()).then_some(parsed));
                     }
-                    return Ok((!parsed.quota_windows.is_empty()).then_some(parsed));
                 }
 
                 // Pre-flight safety: NEVER inject `/usage` if the user already has draft text
@@ -2123,24 +2192,39 @@ impl Backend {
                     block_id: block_id.clone(),
                     text: cmd.to_string(),
                 });
-                tokio::time::sleep(Duration::from_millis(160)).await;
 
-                // Pre-submit verification: if another client raced or the composer holds
-                // duplicated/unrelated text (e.g. `/usage/usage`), abort and clear instead of
-                // pressing Enter. Note: allow slash-command autocomplete dropdown rows such as
-                // `> /usage   Show account quota usage` where `first_tok == cmd`.
-                let after_type = read_plain(&term_state);
-                let draft_after_type = crate::agent_chat::prompt_input_draft_text(&after_type);
-                let bad_draft = draft_after_type.as_deref().is_some_and(|d| {
-                    let dl = d.trim().to_ascii_lowercase();
-                    let first_tok = dl.split_whitespace().next().unwrap_or("");
-                    let has_dup_cmd = dl.matches(cmd).count() >= 2
-                        || (first_tok.len() > cmd.len() && first_tok.starts_with(cmd));
-                    let unrelated = !first_tok.is_empty()
-                        && first_tok != cmd
-                        && !cmd.starts_with(first_tok);
-                    has_dup_cmd || unrelated
-                });
+                // Poll briefly until the TUI echoes `cmd` into the composer (handles SSH/Tailscale
+                // latency cleanly), while guarding against concurrent `/usage/usage` or unrelated input.
+                let is_bad_draft = |draft: Option<&str>| -> bool {
+                    draft.is_some_and(|d| {
+                        let dl = d.trim().to_ascii_lowercase();
+                        let first_tok = dl.split_whitespace().next().unwrap_or("");
+                        let has_dup_cmd = dl.matches(cmd).count() >= 2
+                            || (first_tok.len() > cmd.len() && first_tok.starts_with(cmd));
+                        let unrelated = !first_tok.is_empty()
+                            && first_tok != cmd
+                            && !cmd.starts_with(first_tok);
+                        has_dup_cmd || unrelated
+                    })
+                };
+                let type_started = std::time::Instant::now();
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let bad_draft = loop {
+                    let after_type = read_plain(&term_state);
+                    let draft_after_type = crate::agent_chat::prompt_input_draft_text(&after_type);
+                    let is_bad = is_bad_draft(draft_after_type.as_deref());
+                    let exact_ready = draft_after_type
+                        .as_deref()
+                        .is_some_and(|d| d.trim().eq_ignore_ascii_case(cmd));
+                    if is_bad
+                        || exact_ready
+                        || crate::agent_chat::looks_like_usage_overlay(&after_type, agent)
+                        || type_started.elapsed() >= Duration::from_millis(550)
+                    {
+                        break is_bad;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                };
                 if pane_is_busy(&b, &host_id, &block_id) || bad_draft {
                     // Close autocomplete popup + clear the composer line without submitting
                     b.send(HostCommand::WriteBlock {
@@ -2171,12 +2255,22 @@ impl Backend {
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 let mut scraped: Option<crate::agent_chat::AgentUsageSummary> = None;
                 let mut sent_retry_enter = false;
+                let mut sent_page_down = false;
+                let wants_agy_3p = agent == crate::agent_chat::AgentKind::Agy
+                    && crate::agent_chat::is_agy_third_party_model(active_model.as_deref());
                 let max_wait = Duration::from_millis(if manual { 10_000 } else { 8_000 });
                 while started.elapsed() < max_wait {
-                    if pane_is_busy(&b, &host_id, &block_id) {
+                    let now_plain = read_plain(&term_state);
+                    let now_low = now_plain.to_ascii_lowercase();
+                    let overlay_visible =
+                        crate::agent_chat::looks_like_usage_overlay(&now_plain, agent)
+                            || now_low.contains("loading quota")
+                            || now_low.contains("fetching usage");
+                    // Only abort on busy status when the `/usage` overlay itself is NOT on screen,
+                    // because the overlay's own loading spinner can transiently look `working`.
+                    if !overlay_visible && pane_is_busy(&b, &host_id, &block_id) {
                         break;
                     }
-                    let now_plain = read_plain(&term_state);
                     if now_plain != before_plain {
                         let parsed = crate::agent_chat::extract_vt_usage_and_limits_for_model(
                             &now_plain,
@@ -2185,16 +2279,39 @@ impl Backend {
                         );
                         if !parsed.quota_windows.is_empty() {
                             let have_both = parsed.quota_windows.len() >= 2;
-                            scraped = Some(parsed);
-                            if have_both || started.elapsed() >= Duration::from_millis(1_200) {
+                            if let Some(ref mut prev) = scraped {
+                                for qw in parsed.quota_windows {
+                                    if let Some(ex) = prev.quota_windows.iter_mut().find(|w| w.label == qw.label) {
+                                        ex.used_percent = qw.used_percent;
+                                        if qw.reset_hint.is_some() {
+                                            ex.reset_hint = qw.reset_hint;
+                                        }
+                                    } else {
+                                        prev.quota_windows.push(qw);
+                                    }
+                                }
+                                if prev.plan_label.as_deref().is_none_or(|p| p == "Sub")
+                                    && parsed.plan_label.is_some()
+                                {
+                                    prev.plan_label = parsed.plan_label;
+                                }
+                            } else {
+                                scraped = Some(parsed);
+                            }
+                            let now_have_both = scraped
+                                .as_ref()
+                                .is_some_and(|s| s.quota_windows.len() >= 2);
+                            if have_both
+                                || now_have_both
+                                || (!wants_agy_3p && started.elapsed() >= Duration::from_millis(1_200))
+                                || (wants_agy_3p && sent_page_down && started.elapsed() >= Duration::from_millis(2_200))
+                            {
                                 break;
                             }
                         } else if !sent_retry_enter && started.elapsed() >= Duration::from_millis(550) {
-                            let now_low = now_plain.to_ascii_lowercase();
-                            let loading_or_overlay =
-                                crate::agent_chat::looks_like_usage_overlay(&now_plain, agent)
-                                    || now_low.contains("fetching")
-                                    || now_low.contains("loading");
+                            let loading_or_overlay = overlay_visible
+                                || now_low.contains("fetching")
+                                || now_low.contains("loading");
                             let still_exact_cmd =
                                 crate::agent_chat::prompt_input_draft_text(&now_plain)
                                     .as_deref()
@@ -2209,47 +2326,110 @@ impl Backend {
                                 });
                             }
                         }
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-
-                // Guaranteed multi-pass cleanup: dismiss any open `/usage` / `/status` overlay
-                // AND clear any unsubmitted `/usage` text left sitting in the terminal prompt.
-                for pass in 0..5 {
-                    if pane_is_busy(&b, &host_id, &block_id) {
-                        break;
-                    }
-                    let cur_before = read_plain(&term_state);
-                    let overlay_open =
-                        crate::agent_chat::looks_like_usage_overlay(&cur_before, agent);
-                    let leftover_cmd = crate::agent_chat::prompt_input_draft_text(&cur_before)
-                        .is_some_and(|d| d.to_ascii_lowercase().contains(cmd));
-                    if !overlay_open && !leftover_cmd {
-                        // On pass 0 only, send one Esc if we scraped quota whose modal header
-                        // scrolled out of view; on later passes the overlay is already gone.
-                        if pass == 0 && scraped.is_some() {
+                        // On shorter terminals, `CLAUDE AND GPT MODELS` sits near the bottom of
+                        // `agy`'s 33-line scrollable `/usage` view; PageDown once to reveal it.
+                        if wants_agy_3p
+                            && !sent_page_down
+                            && overlay_visible
+                            && !now_low.contains("loading quota")
+                            && started.elapsed() >= Duration::from_millis(800)
+                            && scraped.as_ref().is_none_or(|s| s.quota_windows.len() < 2)
+                        {
+                            sent_page_down = true;
                             b.send(HostCommand::WriteBlock {
                                 host_id: host_id.clone(),
                                 session_id: session_id.clone(),
                                 block_id: block_id.clone(),
-                                text: "\x1b".to_string(),
+                                text: "\x1b[6~".to_string(),
                             });
-                            tokio::time::sleep(Duration::from_millis(180)).await;
                         }
-                        break;
                     }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+
+                // Double-Esc-safe cleanup: dismiss any open `/usage` / `/status` overlay AND clear
+                // any unsubmitted `/usage` text, enforcing >= 1.4s between any two Esc presses so
+                // `agy` / Claude Code's double-Esc `Rewind Conversation` modal can never be triggered.
+                let cur_before = read_plain(&term_state);
+                let cur_low = cur_before.to_ascii_lowercase();
+                if cur_low.contains("rewind conversation") {
                     b.send(HostCommand::WriteBlock {
                         host_id: host_id.clone(),
                         session_id: session_id.clone(),
                         block_id: block_id.clone(),
                         text: "\x1b".to_string(),
                     });
-                    tokio::time::sleep(Duration::from_millis(220)).await;
-                    if leftover_cmd && !pane_is_busy(&b, &host_id, &block_id) {
-                        let cur_after = read_plain(&term_state);
-                        if crate::agent_chat::prompt_input_draft_text(&cur_after)
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                } else {
+                    let overlay_open =
+                        crate::agent_chat::looks_like_usage_overlay(&cur_before, agent);
+                    let leftover_cmd = crate::agent_chat::prompt_input_draft_text(&cur_before)
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(cmd));
+                    if (overlay_open || (scraped.is_some() && !leftover_cmd))
+                        && (overlay_open || !pane_is_busy(&b, &host_id, &block_id))
+                    {
+                        b.send(HostCommand::WriteBlock {
+                            host_id: host_id.clone(),
+                            session_id: session_id.clone(),
+                            block_id: block_id.clone(),
+                            text: "\x1b".to_string(),
+                        });
+                        last_esc_sent = Some(std::time::Instant::now());
+                        let wait_start = std::time::Instant::now();
+                        while wait_start.elapsed() < Duration::from_millis(1_400) {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            let cur_after = read_plain(&term_state);
+                            if !crate::agent_chat::looks_like_usage_overlay(&cur_after, agent) {
+                                break;
+                            }
+                        }
+                        // Only send a single retry Esc if the usage overlay is STILL genuinely open
+                        // after >= 1.4s (safely outside double-Esc Rewind timing).
+                        let cur_retry = read_plain(&term_state);
+                        if crate::agent_chat::looks_like_usage_overlay(&cur_retry, agent) {
+                            b.send(HostCommand::WriteBlock {
+                                host_id: host_id.clone(),
+                                session_id: session_id.clone(),
+                                block_id: block_id.clone(),
+                                text: "\x1b".to_string(),
+                            });
+                            last_esc_sent = Some(std::time::Instant::now());
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
+                    }
+
+                    // Clear any leftover unsubmitted `/usage` draft using Ctrl+U first (never triggers Rewind).
+                    let cur_draft = read_plain(&term_state);
+                    if !pane_is_busy(&b, &host_id, &block_id)
+                        && crate::agent_chat::prompt_input_draft_text(&cur_draft)
                             .is_some_and(|d| d.to_ascii_lowercase().contains(cmd))
+                    {
+                        b.send(HostCommand::WriteBlock {
+                            host_id: host_id.clone(),
+                            session_id: session_id.clone(),
+                            block_id: block_id.clone(),
+                            text: "\x15".to_string(),
+                        });
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        let cur_after_u = read_plain(&term_state);
+                        if !pane_is_busy(&b, &host_id, &block_id)
+                            && crate::agent_chat::prompt_input_draft_text(&cur_after_u)
+                                .is_some_and(|d| d.to_ascii_lowercase().contains(cmd))
                         {
+                            if let Some(prev_esc) = last_esc_sent {
+                                let elapsed = prev_esc.elapsed();
+                                if elapsed < Duration::from_millis(1_400) {
+                                    tokio::time::sleep(Duration::from_millis(1_400) - elapsed)
+                                        .await;
+                                }
+                            }
+                            b.send(HostCommand::WriteBlock {
+                                host_id: host_id.clone(),
+                                session_id: session_id.clone(),
+                                block_id: block_id.clone(),
+                                text: "\x1b".to_string(),
+                            });
+                            tokio::time::sleep(Duration::from_millis(150)).await;
                             b.send(HostCommand::WriteBlock {
                                 host_id: host_id.clone(),
                                 session_id: session_id.clone(),
@@ -2261,10 +2441,16 @@ impl Backend {
                     }
                 }
 
-                if let Some(ref u) = scraped {
+                if let Some(ref mut u) = scraped {
+                    if u.plan_label.as_deref().is_none_or(|p| p == "Sub") {
+                        if let Some(ref bp) = before_plan {
+                            u.plan_label = Some(bp.clone());
+                        }
+                    }
                     cache.store_quota(
                         &host_id,
                         agent,
+                        active_model.as_deref(),
                         u.plan_label.clone(),
                         u.quota_windows.clone(),
                         u.cost_label.clone(),

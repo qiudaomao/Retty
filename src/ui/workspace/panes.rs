@@ -1214,22 +1214,31 @@ impl WorkspaceView {
                             format!("Click to run {usage_cmd} & refresh quota")
                         };
 
-                        let mut meter_rows: Vec<(String, u8)> = Vec::new();
+                        let mut meter_rows: Vec<(String, u8, Option<String>)> = Vec::new();
                         if let Some(ctx_pct) = usage.context_percent {
-                            meter_rows.push(("ctx".to_string(), ctx_pct));
+                            let tok_hint = (usage.context_tokens > 0).then(|| {
+                                retty_core::agent_chat::format_compact_tokens(usage.context_tokens)
+                            });
+                            meter_rows.push(("ctx".to_string(), ctx_pct, tok_hint));
                         }
                         for qw in usage.quota_windows.iter().take(2) {
-                            meter_rows.push((qw.label.clone(), qw.used_percent));
+                            let rh = qw
+                                .reset_hint
+                                .as_deref()
+                                .map(retty_core::agent_chat::format_compact_reset_hint)
+                                .filter(|s| !s.is_empty());
+                            meter_rows.push((qw.label.clone(), qw.used_percent, rh));
                         }
 
+                        let has_any_hint = meter_rows.iter().any(|(_, _, h)| h.is_some());
                         let row_count = meter_rows.len();
                         let (row_h, bar_w, bar_h, font_sz, row_gap) = match row_count {
-                            3 => (7.5_f32, 28.0_f32, 3.0_f32, 7.5_f32, 0.5_f32),
-                            2 => (9.5_f32, 30.0_f32, 3.5_f32, 8.5_f32, 1.5_f32),
+                            3 => (8.5_f32, 26.0_f32, 3.0_f32, 8.0_f32, 0.5_f32),
+                            2 => (10.0_f32, 28.0_f32, 3.5_f32, 8.5_f32, 1.5_f32),
                             _ => (18.0_f32, 28.0_f32, 4.0_f32, 9.5_f32, 0.0_f32),
                         };
 
-                        let render_meter_row = |label: String, pct: u8| {
+                        let render_meter_row = |label: String, pct: u8, hint: Option<String>| {
                             let clamped = pct.min(100) as f32;
                             let fill_w = (bar_w * (clamped / 100.0))
                                 .max(if pct > 0 { 2.0 } else { 0.0 });
@@ -1281,13 +1290,26 @@ impl WorkspaceView {
                                         .text_color(rgb(pct_col))
                                         .child(format!("{pct}%")),
                                 )
+                                .when(has_any_hint, |row| {
+                                    row.child(
+                                        div()
+                                            .min_w(px(if row_count >= 2 { 30.0 } else { 36.0 }))
+                                            .flex()
+                                            .justify_end()
+                                            .font_family(mono_font.clone())
+                                            .text_size(px((font_sz - 0.5).max(7.0)))
+                                            .line_height(px(row_h))
+                                            .text_color(rgb(t.text_faint))
+                                            .child(hint.unwrap_or_default()),
+                                    )
+                                })
                         };
 
                         el.child(
                             div()
                                 .id(SharedString::from(format!("pane-term-usage-{bid}")))
                                 .flex_shrink_0()
-                                .px(px(5.5))
+                                .px(px(6.0))
                                 .py(px(if row_count >= 3 { 1.0 } else { 2.0 }))
                                 .rounded(px(5.5))
                                 .bg(pill_bg)
@@ -1313,7 +1335,9 @@ impl WorkspaceView {
                                     pill.children(
                                         meter_rows
                                             .into_iter()
-                                            .map(|(lbl, pct)| render_meter_row(lbl, pct)),
+                                            .map(|(lbl, pct, hint)| {
+                                                render_meter_row(lbl, pct, hint)
+                                            }),
                                     )
                                 })
                                 .when(row_count == 0, |pill| {

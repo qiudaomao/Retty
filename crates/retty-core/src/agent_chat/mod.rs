@@ -252,18 +252,23 @@ pub fn detect_pane_agent(meta: Option<&BlockMeta>) -> AgentKind {
     AgentKind::parse_hint(&m.title)
 }
 
-/// Fallback agent detector inspecting the pane's live terminal screen text when `BlockMeta`
-/// reports a generic wrapper process (e.g. `node`, `zsh`, or a versioned binary).
-pub fn detect_agent_from_screen(plain_text: &str) -> AgentKind {
-    let low = plain_text.to_ascii_lowercase();
+fn detect_agent_in_slice(low: &str) -> AgentKind {
+    if low.contains("antigravity")
+        || low.contains("gemini 4")
+        || low.contains("gemini neon")
+        || low.contains("gemini carbon")
+        || low.contains("gemini helium")
+        || low.contains("gemini hydrogen")
+        || (low.contains("orchestrator") && low.contains("esc to cancel"))
+        || low.contains("agy ")
+    {
+        return AgentKind::Agy;
+    }
     if low.contains("claude code") || low.contains("claude-sonnet") || low.contains("claude-opus") {
         return AgentKind::Claude;
     }
     if low.contains("openai codex") || low.contains("codex cli") || low.contains("gpt-5-codex") {
         return AgentKind::Codex;
-    }
-    if low.contains("antigravity") || low.contains("gemini 4") || low.contains("agy ") {
-        return AgentKind::Agy;
     }
     if low.contains("oh-my-pi") || low.contains("oh my pi") || low.contains("omp/") {
         return AgentKind::Omp;
@@ -277,12 +282,34 @@ pub fn detect_agent_from_screen(plain_text: &str) -> AgentKind {
     if low.contains("hermes agent")
         || low.contains("hermes-agent")
         || low.contains("nous research")
-        || low.contains("/.hermes/")
         || (low.contains("hermes") && (low.contains("/reasoning") || low.contains("/compress")))
     {
         return AgentKind::Hermes;
     }
     AgentKind::Unknown
+}
+
+/// Fallback agent detector inspecting the pane's live terminal screen text when `BlockMeta`
+/// reports a generic wrapper process (e.g. `node`, `zsh`, or a versioned binary).
+/// Inspects the bottom TUI status/footer lines FIRST so code/logs printed inside the conversation
+/// cannot hijack detection of the active foreground agent.
+pub fn detect_agent_from_screen(plain_text: &str) -> AgentKind {
+    let footer_lines: Vec<&str> = plain_text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(8)
+        .collect();
+    if !footer_lines.is_empty() {
+        let footer_low = footer_lines.join("\n").to_ascii_lowercase();
+        let footer_kind = detect_agent_in_slice(&footer_low);
+        if footer_kind != AgentKind::Unknown {
+            return footer_kind;
+        }
+    }
+    let low = plain_text.to_ascii_lowercase();
+    detect_agent_in_slice(&low)
 }
 
 /// Extract distinctive text fingerprints from a live terminal screen (`RenderedFrame::plain_text`)
@@ -655,12 +682,83 @@ pub fn format_compact_tokens(tokens: u64) -> String {
     }
 }
 
+/// Format a quota reset hint compactly for tight status bars & header pills:
+/// - `"5d 19h 46m"` -> `"5d19h"` (top 2 non-zero duration units, no spaces)
+/// - `"2h 24m"` -> `"2h24m"`
+/// - `"0d 45m"` -> `"45m"`
+/// - `"8:59pm"` / `"Dec 24"` -> kept as-is.
+pub fn format_compact_reset_hint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let toks: Vec<&str> = trimmed.split_whitespace().collect();
+    if !toks.is_empty()
+        && toks.iter().all(|tok| {
+            let b = tok.as_bytes();
+            b.len() >= 2
+                && matches!(b[b.len() - 1].to_ascii_lowercase(), b'd' | b'h' | b'm')
+                && b[..b.len() - 1].iter().all(|c| c.is_ascii_digit())
+        })
+    {
+        let mut out = String::new();
+        let mut kept = 0usize;
+        for tok in &toks {
+            let num: u64 = tok[..tok.len() - 1].parse().unwrap_or(0);
+            if num == 0 {
+                continue;
+            }
+            let unit = tok.as_bytes()[tok.len() - 1].to_ascii_lowercase() as char;
+            out.push_str(&format!("{num}{unit}"));
+            kept += 1;
+            if kept >= 2 {
+                break;
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    trimmed.to_string()
+}
+
 /// Scrape context percentage, cost, subscription plan badge, and rate-limit / quota windows
 /// (both single-line status bars like `5h 38% · 7d 62%` and multi-line `/usage` / `/status`
 /// TUI dialogs like Claude Code's `Current session` / `Current week` or Antigravity's `/usage`
 /// overlay) from a live `libghostty-vt` screen.
 pub fn extract_vt_usage_and_limits(plain_text: &str, agent: AgentKind) -> AgentUsageSummary {
     extract_vt_usage_and_limits_for_model(plain_text, agent, None)
+}
+
+/// Return true when an Antigravity (`agy`) active model belongs to the third-party
+/// Claude / GPT / OpenAI quota pool rather than the Gemini / Orchestrator pool.
+pub fn is_agy_third_party_model(model: Option<&str>) -> bool {
+    model.is_some_and(|m| {
+        let low = m.to_ascii_lowercase();
+        low.contains("claude")
+            || low.contains("opus")
+            || low.contains("sonnet")
+            || low.contains("haiku")
+            || low.contains("gpt")
+            || low.contains("codex")
+            || low.contains("openai")
+            || low.contains("o3")
+            || low.contains("o4")
+    })
+}
+
+/// Bucket key separating Antigravity's Gemini vs third-party (Claude/GPT/OpenAI) quota pools
+/// in `TranscriptTailCache` so panes running different model groups never overwrite each other.
+pub fn agy_quota_bucket(agent: AgentKind, model: Option<&str>) -> &'static str {
+    if agent == AgentKind::Agy {
+        if is_agy_third_party_model(model) {
+            "3p"
+        } else {
+            "gemini"
+        }
+    } else {
+        ""
+    }
 }
 
 /// Model-aware variant of [`extract_vt_usage_and_limits`] that selects the matching Antigravity
@@ -677,25 +775,53 @@ pub fn extract_vt_usage_and_limits_for_model(
         .filter(|l| !l.is_empty())
         .collect();
     let start = non_empty.len().saturating_sub(48);
-    let screen = &non_empty[start..];
+    let full_screen = &non_empty[start..];
 
-    let wants_third_party = active_model.is_some_and(|m| {
-        let low = m.to_ascii_lowercase();
-        low.contains("claude")
-            || low.contains("opus")
-            || low.contains("sonnet")
-            || low.contains("haiku")
-            || low.contains("gpt")
-            || low.contains("codex")
-    });
+    // When Antigravity's `/usage` overlay (`└ Models & Quota` or `╭─ Usage`) is open, restrict
+    // quota-window parsing strictly to the overlay region so chat prose above it mentioning
+    // quotas/percentages can never pollute the scraped numbers. Still inspect the banner above
+    // it for `plan_label` (e.g. `(Google AI Ultra)`).
+    let agy_overlay_start = if agent == AgentKind::Agy {
+        full_screen.iter().rposition(|l| {
+            let low = l.to_ascii_lowercase();
+            (l.starts_with('└') && low.contains("models & quota"))
+                || ((l.starts_with('╭') || l.starts_with('┌')) && low.contains("usage"))
+        })
+    } else {
+        None
+    };
+    if let Some(ov_idx) = agy_overlay_start {
+        for raw_line in &full_screen[..ov_idx] {
+            let low = raw_line.to_ascii_lowercase();
+            if out.plan_label.is_none()
+                && (low.contains("google ai") || low.contains("antigravity") || low.contains("plan"))
+            {
+                for (needle, label) in [
+                    ("google ai ultra", "Ultra"),
+                    ("ai ultra", "Ultra"),
+                    ("ai pro", "Pro"),
+                    ("team", "Team"),
+                ] {
+                    if low.contains(needle) {
+                        out.plan_label = Some(label.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let screen = match agy_overlay_start {
+        Some(ov_idx) => &full_screen[ov_idx..],
+        None => full_screen,
+    };
+
+    let wants_third_party = is_agy_third_party_model(active_model);
 
     // (label, header_implied_remaining)
     let mut pending_section: Option<(&'static str, bool)> = None;
     let mut last_recorded: Option<&'static str> = None;
-    // Track current Antigravity model-group section (`"gemini"` vs `"3p"`) across multi-line tables.
+    // Track current Antigravity model-group section (`"gemini"`, `"3p"`, or `"other"` footer).
     let mut agy_group: Option<&'static str> = None;
-    let mut agy_captured_preferred_5h = false;
-    let mut agy_captured_preferred_7d = false;
 
     let upsert_quota = |windows: &mut Vec<QuotaWindow>,
                         lbl: &'static str,
@@ -725,14 +851,36 @@ pub fn extract_vt_usage_and_limits_for_model(
         let low = line.to_ascii_lowercase();
 
         if agent == AgentKind::Agy {
-            if low.contains("claude and gpt")
+            let next_group = if low.contains("claude and gpt")
                 || low.contains("claude & gpt")
+                || low.contains("claude models")
+                || low.contains("openai models")
+                || low.contains("gpt models")
                 || low.contains("third-party")
                 || low.contains("3rd party")
             {
-                agy_group = Some("3p");
-            } else if low.contains("gemini models") || low.starts_with("gemini ") || low == "gemini" {
-                agy_group = Some("gemini");
+                Some("3p")
+            } else if low.contains("gemini models")
+                || low.starts_with("gemini ")
+                || low == "gemini"
+            {
+                Some("gemini")
+            } else if low.starts_with("plan ")
+                || low == "plan"
+                || low.contains("model credits")
+                || low.contains("extra usage")
+                || low.contains("within each group")
+            {
+                Some("other")
+            } else {
+                None
+            };
+            if let Some(grp) = next_group {
+                if agy_group != Some(grp) {
+                    agy_group = Some(grp);
+                    pending_section = None;
+                    last_recorded = None;
+                }
             }
         }
 
@@ -749,6 +897,7 @@ pub fn extract_vt_usage_and_limits_for_model(
                 || low.contains("codex")
                 || low.contains("antigravity")
                 || low.contains("gemini")
+                || low.contains("google ai")
                 || low.contains("limit")
                 || low.contains("quota")
                 || low.contains("plan")
@@ -785,9 +934,15 @@ pub fn extract_vt_usage_and_limits_for_model(
             || match agy_group {
                 Some("3p") => wants_third_party,
                 Some("gemini") => !wants_third_party,
-                _ => true,
+                Some(_) => false,
+                None => true,
             };
-        let is_agy_secondary_row = agent == AgentKind::Agy && !is_agy_preferred_group;
+        // Strict isolation: inside Antigravity `/usage`, never parse quota rows, headers,
+        // or reset lines from another model group (e.g. Claude/GPT when on Gemini, or vice versa)
+        // or from footer prose/plan sections.
+        if agent == AgentKind::Agy && !is_agy_preferred_group {
+            continue;
+        }
 
         // 3. Detect multi-line `/usage` / `/status` section headers (e.g. Claude Code's
         //    `Current session` / `Current week (all models)` or Antigravity's
@@ -809,9 +964,7 @@ pub fn extract_vt_usage_and_limits_for_model(
             || (low.contains("7d") && !low.contains('%')))
             && !low.contains('%')
             && !(out.quota_windows.iter().any(|w| w.label == "7d")
-                && (low.contains("sonnet only")
-                    || low.contains("opus only")
-                    || is_agy_secondary_row))
+                && (low.contains("sonnet only") || low.contains("opus only")))
         {
             pending_section = Some(("7d", header_remaining));
         } else if low.contains("sonnet only") || low.contains("opus only") || low.contains("extra usage") {
@@ -889,25 +1042,7 @@ pub fn extract_vt_usage_and_limits_for_model(
             };
 
             if let Some(lbl) = qlabel {
-                let already_preferred = match lbl {
-                    "5h" => agy_captured_preferred_5h,
-                    "7d" => agy_captured_preferred_7d,
-                    _ => false,
-                };
-                if is_agy_secondary_row
-                    && (already_preferred || out.quota_windows.iter().any(|w| w.label == lbl))
-                {
-                    matched_on_line = true;
-                    continue;
-                }
                 upsert_quota(&mut out.quota_windows, lbl, used, reset_hint);
-                if agent == AgentKind::Agy && is_agy_preferred_group {
-                    if lbl == "5h" {
-                        agy_captured_preferred_5h = true;
-                    } else if lbl == "7d" {
-                        agy_captured_preferred_7d = true;
-                    }
-                }
                 last_recorded = Some(lbl);
                 pending_section = None;
                 matched_on_line = true;
@@ -928,24 +1063,8 @@ pub fn extract_vt_usage_and_limits_for_model(
                     };
                     let reset_hint = extract_inline_reset_hint(line)
                         .or_else(|| extract_paren_hint(line));
-                    let already_preferred = match lbl {
-                        "5h" => agy_captured_preferred_5h,
-                        "7d" => agy_captured_preferred_7d,
-                        _ => false,
-                    };
-                    if !(is_agy_secondary_row
-                        && (already_preferred || out.quota_windows.iter().any(|w| w.label == lbl)))
-                    {
-                        upsert_quota(&mut out.quota_windows, lbl, used, reset_hint);
-                        if agent == AgentKind::Agy && is_agy_preferred_group {
-                            if lbl == "5h" {
-                                agy_captured_preferred_5h = true;
-                            } else if lbl == "7d" {
-                                agy_captured_preferred_7d = true;
-                            }
-                        }
-                        last_recorded = Some(lbl);
-                    }
+                    upsert_quota(&mut out.quota_windows, lbl, used, reset_hint);
+                    last_recorded = Some(lbl);
                     pending_section = None;
                 }
             }
@@ -1172,43 +1291,101 @@ fn extract_vt_footer_model(line: &str) -> Option<String> {
 
 /// Detect whether the live VT screen currently shows an open `/usage` or `/status` TUI modal/overlay.
 pub fn looks_like_usage_overlay(plain_text: &str, agent: AgentKind) -> bool {
-    let low = plain_text.to_ascii_lowercase();
-    let has_usage_content = match agent {
+    let non_empty: Vec<&str> = plain_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail_start = non_empty.len().saturating_sub(48);
+    let tail = &non_empty[tail_start..];
+    let joined = tail.join("\n");
+    let low = joined.to_ascii_lowercase();
+
+    // Never confuse Rewind Conversation (triggered by double-Esc) with a usage modal.
+    if low.contains("rewind conversation") {
+        return false;
+    }
+
+    match agent {
         AgentKind::Agy => {
-            low.contains("five hour limit")
+            // 1. Modern `agy 1.6.1+` bottom overlay: anchored by literal `└ Models & Quota`.
+            if let Some(ov_idx) = tail.iter().rposition(|l| {
+                l.starts_with('└') && l.to_ascii_lowercase().contains("models & quota")
+            }) {
+                let ov_low = tail[ov_idx..].join("\n").to_ascii_lowercase();
+                if ov_low.contains("loading quota")
+                    || ov_low.contains("quota summary")
+                    || ov_low.contains("account:")
+                    || ov_low.contains("gemini models")
+                    || ov_low.contains("five hour limit")
+                    || ov_low.contains("weekly limit")
+                    || ov_low.contains("esc close")
+                    || ov_low.contains("↑/↓ scroll")
+                    || ov_low.contains('%')
+                {
+                    return true;
+                }
+            }
+
+            // If the bottom status footer shows idle `? for shortcuts`, no modal overlay is open
+            // (prevents false positives when chat scrollback prose mentions quota terms).
+            let bottom_start = tail.len().saturating_sub(2);
+            if tail[bottom_start..]
+                .iter()
+                .any(|l| l.to_ascii_lowercase().contains("? for shortcuts"))
+            {
+                return false;
+            }
+
+            // 2. Box-drawn `/usage` modal (`╭─ Usage ... ╰──╯` with `│` borders & `esc` dismiss cue).
+            let has_box_chrome = tail
+                .iter()
+                .any(|l| l.starts_with('╭') || l.starts_with('┌') || l.starts_with('│'));
+            let has_dismiss_cue = low.contains("esc to dismiss")
+                || low.contains("esc to close")
+                || low.contains("esc close")
+                || low.contains("press esc");
+            let has_quota_fields = low.contains("five hour limit")
                 || low.contains("weekly limit")
                 || low.contains("5-hour limit")
                 || low.contains("model credits")
-                || low.contains("refreshes in")
+                || low.contains("loading quota")
                 || low.contains("fetching usage")
-                || low.contains("quota info")
-                || low.contains("quota exhausted")
-                || low.contains("quota available")
-                || low.contains("account quota")
-                || (low.contains("gemini models") && low.contains('%'))
-                || (low.contains("quota") && (low.contains("remaining") || low.contains("used")) && low.contains('%'))
+                || (low.contains("gemini models") && low.contains('%'));
+            has_box_chrome && has_dismiss_cue && has_quota_fields
         }
         AgentKind::Claude => {
-            (low.contains("current session") && low.contains("current week"))
-                || (low.contains("usage") && low.contains("esc to") && low.contains('%'))
+            let bottom_start = tail.len().saturating_sub(2);
+            let is_idle_footer = tail[bottom_start..]
+                .iter()
+                .any(|l| l.to_ascii_lowercase().contains("? for shortcuts"));
+            let has_usage_content = (low.contains("current session") && low.contains("current week"))
+                || (low.contains("usage") && low.contains("esc to") && low.contains('%'));
+            let has_modal_cue = low.contains("esc")
+                || low.contains("escape")
+                || low.contains("close")
+                || low.contains("dismiss")
+                || low.contains('┌')
+                || low.contains('╭')
+                || low.contains('│');
+            !is_idle_footer && has_usage_content && has_modal_cue
         }
         AgentKind::Codex => {
-            (low.contains("5h") && low.contains("weekly") && low.contains('%'))
-                || (low.contains("rate limit") && low.contains('%'))
+            let has_usage_content = (low.contains("5h") && low.contains("weekly") && low.contains('%'))
+                || (low.contains("rate limit") && low.contains('%'));
+            let has_modal_cue = low.contains("esc")
+                || low.contains("escape")
+                || low.contains("close")
+                || low.contains("dismiss")
+                || low.contains('┌')
+                || low.contains('╭')
+                || low.contains('│');
+            has_usage_content && has_modal_cue
         }
-        AgentKind::Omp | AgentKind::Pi | AgentKind::OpenCode | AgentKind::Hermes | AgentKind::Unknown => false,
-    };
-    if !has_usage_content {
-        return false;
+        AgentKind::Omp | AgentKind::Pi | AgentKind::OpenCode | AgentKind::Hermes | AgentKind::Unknown => {
+            false
+        }
     }
-    let has_modal_cue = low.contains("esc")
-        || low.contains("escape")
-        || low.contains("close")
-        || low.contains("dismiss")
-        || low.contains("┌")
-        || low.contains("╭")
-        || low.contains("│");
-    has_modal_cue || agent == AgentKind::Agy
 }
 
 fn is_composer_divider(line: &str) -> bool {
@@ -1216,6 +1393,57 @@ fn is_composer_divider(line: &str) -> bool {
     t.chars().count() >= 8
         && t.chars()
             .all(|c| matches!(c, '─' | '═' | '━' | '╌' | '╍' | '┄' | '┅' | '-'))
+}
+
+fn strip_prompt_prefix(raw_line: &str) -> Option<&str> {
+    let stripped = raw_line
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '│' | '┃' | '║' | '┌' | '┐' | '└' | '┘' | '╭' | '╮' | '╰' | '╯' | '─' | '═'
+            )
+        })
+        .trim();
+    if let Some(rest) = stripped.strip_prefix('❯') {
+        Some(rest)
+    } else if let Some(rest) = stripped.strip_prefix('›') {
+        Some(rest)
+    } else if stripped == ">" {
+        Some("")
+    } else if let Some(rest) = stripped.strip_prefix("> ") {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn is_prompt_placeholder(draft: &str) -> bool {
+    let low = draft.trim().to_ascii_lowercase();
+    low.is_empty()
+        || low.starts_with("type a message")
+        || low.starts_with("type your message")
+        || low.starts_with("send a message")
+        || low.starts_with("message ")
+        || low.starts_with("ask anything")
+        || low.starts_with("ask ")
+        || low.starts_with("try \"")
+        || low.starts_with("enter a prompt")
+        || low.starts_with("what can i help")
+        || low.starts_with("press enter")
+        || low == "ready"
+        || low.contains("for commands")
+        || low.contains("for shortcuts")
+        || low.contains("shift+tab to cycle")
+        || low.contains("shift+tab to switch")
+        || low.starts_with("auto mode:")
+        || low.starts_with("accept-edits mode:")
+        || low.starts_with("accept edits mode:")
+        || low.starts_with("plan mode:")
+        || low.starts_with("ask mode:")
+        || low.starts_with("review mode:")
+        || low.starts_with("default mode:")
+        || low.starts_with("yolo mode:")
+        || low.starts_with("bypass permissions")
 }
 
 /// Inspect the bottom prompt line of a live `libghostty-vt` screen and return any user-typed
@@ -1227,54 +1455,64 @@ pub fn prompt_input_draft_text(plain_text: &str) -> Option<String> {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let start = non_empty.len().saturating_sub(10);
+    let start = non_empty.len().saturating_sub(18);
+    let tail = &non_empty[start..];
+
+    // Prefer the bounded composer box (bottom-most pair of horizontal dividers that encloses a
+    // prompt-prefixed line). This ignores both slash-autocomplete menu items below the bottom
+    // divider (e.g. `> /add-dir  Add a directory...`) and historical turns above the top divider,
+    // and cleanly joins wrapped prompt placeholders on narrow screens (e.g. iPhone).
+    let div_indices: Vec<usize> = tail
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| is_composer_divider(l).then_some(i))
+        .collect();
+    if div_indices.len() >= 2 {
+        for pair in div_indices.windows(2).rev() {
+            let (top, bot) = (pair[0], pair[1]);
+            let inner = &tail[top + 1..bot];
+            if let Some((pidx, first_rest)) = inner
+                .iter()
+                .enumerate()
+                .find_map(|(i, l)| strip_prompt_prefix(l).map(|r| (i, r)))
+            {
+                let mut joined = first_rest.trim().to_string();
+                for cont in &inner[pidx + 1..] {
+                    let c = cont
+                        .trim_matches(|ch: char| matches!(ch, '│' | '┃' | '║'))
+                        .trim();
+                    if !c.is_empty() {
+                        if !joined.is_empty() {
+                            joined.push(' ');
+                        }
+                        joined.push_str(c);
+                    }
+                }
+                let draft = joined.trim();
+                if draft.is_empty() || is_prompt_placeholder(draft) {
+                    return None;
+                }
+                return Some(draft.to_string());
+            }
+        }
+    }
+
+    // Fallback for TUIs / single-line inputs without a two-divider composer box (e.g. Codex).
+    let fallback_start = tail.len().saturating_sub(10);
     let mut divider_count = 0usize;
-    for raw_line in non_empty[start..].iter().rev() {
+    for raw_line in tail[fallback_start..].iter().rev() {
         if is_composer_divider(raw_line) {
             divider_count += 1;
             if divider_count >= 2 {
-                // Crossed the top horizontal border of the composer box — stop scanning so we
-                // never match historical `> previous message` lines in scrollback.
                 break;
             }
             continue;
         }
-        let stripped = raw_line
-            .trim_matches(|c: char| matches!(c, '│' | '┃' | '║' | '┌' | '┐' | '└' | '┘' | '╭' | '╮' | '╰' | '╯' | '─' | '═'))
-            .trim();
-        let after_prompt = if let Some(rest) = stripped.strip_prefix('❯') {
-            Some(rest)
-        } else if let Some(rest) = stripped.strip_prefix('›') {
-            Some(rest)
-        } else if stripped == ">" {
-            Some("")
-        } else if let Some(rest) = stripped.strip_prefix("> ") {
-            Some(rest)
-        } else {
-            None
-        };
-        let Some(rest) = after_prompt else {
+        let Some(rest) = strip_prompt_prefix(raw_line) else {
             continue;
         };
         let draft = rest.trim();
-        if draft.is_empty() {
-            return None;
-        }
-        let low = draft.to_ascii_lowercase();
-        let is_placeholder = low.starts_with("type a message")
-            || low.starts_with("type your message")
-            || low.starts_with("send a message")
-            || low.starts_with("message ")
-            || low.starts_with("ask anything")
-            || low.starts_with("ask ")
-            || low.starts_with("try \"")
-            || low.starts_with("enter a prompt")
-            || low.starts_with("what can i help")
-            || low.starts_with("press enter")
-            || low == "ready"
-            || low.contains("for commands")
-            || low.contains("for shortcuts");
-        if is_placeholder {
+        if draft.is_empty() || is_prompt_placeholder(draft) {
             return None;
         }
         return Some(draft.to_string());
@@ -1298,15 +1536,7 @@ pub fn parse_agy_usage_json(json_str: &str, active_model: Option<&str>) -> Optio
         return None;
     }
 
-    let wants_third_party = active_model.is_some_and(|m| {
-        let low = m.to_ascii_lowercase();
-        low.contains("claude")
-            || low.contains("opus")
-            || low.contains("sonnet")
-            || low.contains("haiku")
-            || low.contains("gpt")
-            || low.contains("codex")
-    });
+    let wants_third_party = is_agy_third_party_model(active_model);
 
     let chosen = groups
         .iter()
@@ -2385,6 +2615,237 @@ Would you like to run the following command?
             prompt_input_draft_text(agy_typed_screen),
             Some("check the logs".to_string())
         );
+
+        // agy 1.6.1 idle mode placeholders (Auto / Accept-edits / Plan + wrapped 46-col narrow screen)
+        for placeholder_line in [
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+            "> Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+            "> Plan mode: research & plan only (shift+tab to cycle)",
+        ] {
+            let scr = format!(
+                "────────────────────────────────────────────────────\n{placeholder_line}\n────────────────────────────────────────────────────\n? for shortcuts   auto · Orchestrator · Gemini Carbon"
+            );
+            assert_eq!(prompt_input_draft_text(&scr), None);
+        }
+        let wrapped_narrow = "\
+──────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approv
+ed (shift+tab to cycle)
+──────────────────────────────────────────────
+? for shortcuts";
+        assert_eq!(prompt_input_draft_text(wrapped_narrow), None);
+
+        // agy 1.6.1 typing `/usage` while unfiltered `/` dropdown sits below bottom divider
+        let agy_slash_dropdown = "\
+────────────────────────────────────────────────────────────────────────────────
+> /usage
+────────────────────────────────────────────────────────────────────────────────
+> /add-dir   Add a directory to the workspace
+  /agents    Inspect subagents and list custom agents
+  /artifact  View and review artifacts
+  /btw       Ask a side question without interrupting the current task
+  /changelog Show release notes and changes
+  ↑/↓ Navigate · enter Select · tab Complete
+esc to cancel                                Orchestrator · Gemini Carbon · high";
+        assert_eq!(
+            prompt_input_draft_text(agy_slash_dropdown),
+            Some("/usage".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_agy_1_6_models_and_quota_loading_and_loaded_screens() {
+        let loading = "\
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+└ Models & Quota
+  Account: fuzhuo233@gmail.com
+  ⣷  Loading quota summary...
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close";
+        assert!(looks_like_usage_overlay(loading, AgentKind::Agy));
+        assert_eq!(prompt_input_draft_text(loading), None);
+
+        let loaded = "\
+      ▄▀▀▄        Antigravity CLI 1.6.1
+     ▀▀▀▀▀▀       fuzhuo233@gmail.com (Google AI Ultra)
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+└ Models & Quota
+────────────────────────────────────────────────────────────────────────────────
+  Account: fuzhuo233@gmail.com
+GEMINI MODELS
+  Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator
+  Weekly Limit Remaining
+    [████████████████████████████████████████░░░░░░░░░░] 79.64%
+    Refreshes in 5d 19h 57m
+  Five Hour Limit Remaining
+    [█████████████████████████████████████████░░░░░░░░░] 81.88%
+    Refreshes in 2h 35m
+CLAUDE AND GPT MODELS
+  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5
+  Weekly Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+  (1–19 of 33 lines)
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close
+                                                 Orchestrator · Gemini Carbon · high";
+        assert!(looks_like_usage_overlay(loaded, AgentKind::Agy));
+        assert_eq!(prompt_input_draft_text(loaded), None);
+
+        let gemini = extract_vt_usage_and_limits_for_model(
+            loaded,
+            AgentKind::Agy,
+            Some("Orchestrator (Neon)"),
+        );
+        assert_eq!(gemini.plan_label.as_deref(), Some("Ultra"));
+        assert_eq!(gemini.quota_windows.len(), 2);
+        assert_eq!(gemini.quota_windows[0].label, "5h");
+        assert_eq!(gemini.quota_windows[0].used_percent, 18);
+        assert_eq!(gemini.quota_windows[0].reset_hint.as_deref(), Some("2h 35m"));
+        assert_eq!(gemini.quota_windows[1].label, "7d");
+        assert_eq!(gemini.quota_windows[1].used_percent, 20);
+        assert_eq!(
+            gemini.quota_windows[1].reset_hint.as_deref(),
+            Some("5d 19h 57m")
+        );
+
+        let claude = extract_vt_usage_and_limits_for_model(
+            loaded,
+            AgentKind::Agy,
+            Some("Claude Opus 5.5"),
+        );
+        // Truncated 32-row screen only shows Claude's Weekly Limit; must NOT mix in Gemini's 5h!
+        assert_eq!(claude.quota_windows.len(), 1);
+        assert_eq!(claude.quota_windows[0].label, "7d");
+        assert_eq!(claude.quota_windows[0].used_percent, 0);
+
+        // Full 50-row agy 1.6.1 screen with PLAN + footer prose mentioning "5-hour limit"
+        let full_50 = "\
+└ Models & Quota
+  Account: fuzhuo233@gmail.com
+GEMINI MODELS
+  Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon)
+  Weekly Limit Remaining
+    [████████████████████████████████████████░░░░░░░░░░] 79.50%
+    Refreshes in 5d 19h 46m
+  Five Hour Limit Remaining
+    [█████████████████████████████████████████░░░░░░░░░] 81.32%
+    Refreshes in 2h 24m
+CLAUDE AND GPT MODELS
+  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5
+  Weekly Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+  Five Hour Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+PLAN  Google AI Ultra
+  │Within each group, models share a weekly limit and a 5-hour limit. Quota is
+  │The 5-hour limit smooths out aggregate demand.
+  ↑/↓ Scroll · esc Close";
+        let g50 = extract_vt_usage_and_limits_for_model(
+            full_50,
+            AgentKind::Agy,
+            Some("Orchestrator (Neon)"),
+        );
+        assert_eq!(g50.plan_label.as_deref(), Some("Ultra"));
+        assert_eq!(g50.quota_windows.len(), 2);
+        assert_eq!(g50.quota_windows[0].label, "5h");
+        assert_eq!(g50.quota_windows[0].used_percent, 19);
+        assert_eq!(g50.quota_windows[0].reset_hint.as_deref(), Some("2h 24m"));
+        assert_eq!(g50.quota_windows[1].label, "7d");
+        assert_eq!(g50.quota_windows[1].used_percent, 20);
+        assert_eq!(g50.quota_windows[1].reset_hint.as_deref(), Some("5d 19h 46m"));
+
+        let c50 = extract_vt_usage_and_limits_for_model(
+            full_50,
+            AgentKind::Agy,
+            Some("gpt-5.2"),
+        );
+        assert_eq!(c50.plan_label.as_deref(), Some("Ultra"));
+        assert_eq!(c50.quota_windows.len(), 2);
+        assert_eq!(c50.quota_windows[0].used_percent, 0);
+        assert_eq!(c50.quota_windows[1].used_percent, 0);
+
+        // If scrolled so only CLAUDE AND GPT MODELS is visible, Gemini must NOT adopt Claude's 0%
+        let claude_only_scroll = "\
+CLAUDE AND GPT MODELS
+  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5
+  Weekly Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+  Five Hour Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available";
+        let g_scrolled = extract_vt_usage_and_limits_for_model(
+            claude_only_scroll,
+            AgentKind::Agy,
+            Some("Gemini Neon (High)"),
+        );
+        assert!(g_scrolled.quota_windows.is_empty());
+
+        // Idle chat screen whose conversation prose mentions quota terms must NOT be treated as an open overlay
+        let idle_chat_prose = "\
+  实抓了 agy 1.6.1 完整 50 行 /usage 面板（含 GEMINI MODELS、CLAUDE AND GPT MODELS、PLAN Google AI Ultra）
+  - Five Hour Limit Remaining / Weekly Limit Remaining / Refreshes in 2h 24m
+  - Models & Quota 加载态提示 Loading quota summary...
+────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                  auto · Orchestrator · Gemini Carbon · high";
+        assert!(!looks_like_usage_overlay(idle_chat_prose, AgentKind::Agy));
+        assert_eq!(prompt_input_draft_text(idle_chat_prose), None);
+
+        // Rewind Conversation screen (double-Esc) must never be treated as a usage overlay
+        let rewind_screen = "\
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+Rewind Conversation (chat only)
+Workspace and artifact files are left untouched.
+  另外目前的 /usage 显示status 至少对于 agy还是不work的
+> (current)
+  [153–162 of 162 items]
+Keyboard: ↑/↓ Navigate  enter Select  esc Cancel";
+        assert!(!looks_like_usage_overlay(rewind_screen, AgentKind::Agy));
+
+        // Chat prose above `└ Models & Quota` mentioning fake percentages must NOT pollute overlay values
+        let prose_plus_overlay = "\
+  Previous reply: Gemini Models Five Hour Limit Remaining 1% and Weekly Limit Remaining 2%
+  fuzhuo233@gmail.com (Google AI Ultra)
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+└ Models & Quota
+  Account: fuzhuo233@gmail.com
+GEMINI MODELS
+  Weekly Limit Remaining
+    [████████████████████████████████████████░░░░░░░░░░] 79.50%
+    Refreshes in 5d 19h 46m
+  Five Hour Limit Remaining
+    [█████████████████████████████████████████░░░░░░░░░] 81.32%
+    Refreshes in 2h 24m
+  ↑/↓ Scroll · esc Close";
+        assert!(looks_like_usage_overlay(prose_plus_overlay, AgentKind::Agy));
+        let clean = extract_vt_usage_and_limits_for_model(
+            prose_plus_overlay,
+            AgentKind::Agy,
+            Some("Orchestrator (Neon)"),
+        );
+        assert_eq!(clean.plan_label.as_deref(), Some("Ultra"));
+        assert_eq!(clean.quota_windows.len(), 2);
+        assert_eq!(clean.quota_windows[0].label, "5h");
+        assert_eq!(clean.quota_windows[0].used_percent, 19);
+        assert_eq!(clean.quota_windows[1].label, "7d");
+        assert_eq!(clean.quota_windows[1].used_percent, 20);
+
+        assert_eq!(format_compact_reset_hint("5d 19h 46m"), "5d19h");
+        assert_eq!(format_compact_reset_hint("2h 24m"), "2h24m");
+        assert_eq!(format_compact_reset_hint("0d 45m"), "45m");
+        assert_eq!(format_compact_reset_hint("8:59pm"), "8:59pm");
+        assert_eq!(format_compact_reset_hint("Dec 24"), "Dec 24");
     }
 
     #[test]
@@ -2490,5 +2951,22 @@ Would you like to run the following command?
             ..Default::default()
         };
         assert_eq!(detect_pane_agent(Some(&agy_running_child)), AgentKind::Agy);
+    }
+
+    #[test]
+    fn detect_agent_from_screen_prefers_agy_footer_over_hermes_paths_in_body() {
+        let agy_screen = "\
+● Ran (python3 -c 'p = os.path.expanduser(\"~/.hermes/state.db\")')\n\
+HERMES ROW: ('20261213_170856_a779c8', 'Capture Retty Windows on PS5')\n\
+────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────\n\
+esc to cancel                           auto · Orchestrator · Gemini Neon · xhigh\n";
+        assert_eq!(detect_agent_from_screen(agy_screen), AgentKind::Agy);
+
+        let hermes_screen = "\
+Nous Research · Hermes Agent\n\
+> /reasoning high\n";
+        assert_eq!(detect_agent_from_screen(hermes_screen), AgentKind::Hermes);
     }
 }

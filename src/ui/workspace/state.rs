@@ -3099,6 +3099,7 @@ impl WorkspaceView {
                     if view.config_follow_latest != chat_follow_latest {
                         view.config_follow_latest = chat_follow_latest;
                         view.follow_latest = chat_follow_latest;
+                        view.user_disabled_follow = !chat_follow_latest;
                         if chat_follow_latest {
                             view.needs_scroll_bottom = true;
                         }
@@ -3369,8 +3370,10 @@ impl WorkspaceView {
                 view.terminal_usage_probing.remove(&key);
                 if let Some(u) = fresh {
                     let entry = view.terminal_agent_usage.entry(key.clone()).or_default();
-                    if u.plan_label.is_some() {
-                        entry.plan_label = u.plan_label;
+                    if let Some(plan) = u.plan_label {
+                        if entry.plan_label.is_none() || plan != "Sub" {
+                            entry.plan_label = Some(plan);
+                        }
                     }
                     if !u.quota_windows.is_empty() {
                         entry.quota_windows = u.quota_windows;

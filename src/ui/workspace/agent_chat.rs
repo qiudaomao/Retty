@@ -1,6 +1,7 @@
 use super::*;
 use gpui::{
-    ClipboardEntry, FontStyle, HighlightStyle, RenderImage, StyledText, UnderlineStyle,
+    ClipboardEntry, FontStyle, HighlightStyle, RenderImage, ScrollDelta, ScrollEvent, StyledText,
+    UnderlineStyle,
 };
 use retty_core::agent_chat::{
     active_at_mention, classify_slash_command, extract_vt_screen_lines, filter_file_mentions,
@@ -18,8 +19,8 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Instant;
 
-const DEFAULT_VISIBLE_TURNS: usize = 24;
-const LOAD_MORE_TURNS_STEP: usize = 24;
+const DEFAULT_VISIBLE_TURNS: usize = 20;
+const LOAD_MORE_TURNS_STEP: usize = 16;
 const MAX_MD_CACHE_ENTRIES: usize = 128;
 
 fn hash_md_str(s: &str) -> u64 {
@@ -331,6 +332,7 @@ pub(super) struct AgentChatPaneView {
     selected_session_id: Option<String>,
     selected_session_path: Option<String>,
     selected_agent_kind: Option<AgentKind>,
+    user_selected_session: bool,
     is_loading: bool,
     is_refreshing: bool,
     error_message: Option<String>,
@@ -383,7 +385,14 @@ pub(super) struct AgentChatPaneView {
     pub(super) needs_scroll_bottom: bool,
     pub(super) follow_latest: bool,
     pub(super) config_follow_latest: bool,
+    pub(super) user_disabled_follow: bool,
     is_loading_earlier: bool,
+    load_earlier_error: Option<String>,
+    has_completed_initial_scroll: bool,
+    last_auto_load_at: Option<Instant>,
+    /// `(old_max_y, old_offset_y, next_frame_scheduled)` captured right before prepending
+    /// earlier turns so the viewport stays anchored on the exact same pixel after layout.
+    pending_prepend_anchor: Option<(f32, f32, bool)>,
     last_live_scroll_sig: String,
     last_turn_count: usize,
     visible_turn_limit: usize,
@@ -604,6 +613,7 @@ impl AgentChatPaneView {
             selected_session_id: None,
             selected_session_path: None,
             selected_agent_kind: None,
+            user_selected_session: false,
             is_loading: true,
             is_refreshing: false,
             error_message: None,
@@ -651,7 +661,12 @@ impl AgentChatPaneView {
             needs_scroll_bottom: true,
             follow_latest: true,
             config_follow_latest: true,
+            user_disabled_follow: false,
             is_loading_earlier: false,
+            load_earlier_error: None,
+            has_completed_initial_scroll: false,
+            last_auto_load_at: None,
+            pending_prepend_anchor: None,
             last_live_scroll_sig: String::new(),
             last_turn_count: 0,
             visible_turn_limit: DEFAULT_VISIBLE_TURNS,
@@ -716,6 +731,28 @@ impl AgentChatPaneView {
         if self.is_agent_busy() {
             // Cancel any pending post-turn `/usage` probe once a new turn starts.
             self.post_turn_usage_gen = self.post_turn_usage_gen.wrapping_add(1);
+        }
+
+        // If the live pane's detected agent disagrees with an auto-discovered session
+        // (e.g., initial poll ran before BlockMeta settled), drop the mismatched binding and re-discover.
+        if !self.user_selected_session
+            && agent_kind_hint != AgentKind::Unknown
+            && self
+                .selected_agent_kind
+                .is_some_and(|k| k != AgentKind::Unknown && k != agent_kind_hint)
+        {
+            self.selected_session_id = None;
+            self.selected_session_path = None;
+            self.selected_agent_kind = None;
+            self.snapshot = None;
+            self.last_turn_count = 0;
+            self.visible_turn_limit = DEFAULT_VISIBLE_TURNS;
+            self.has_completed_initial_scroll = false;
+            self.pending_prepend_anchor = None;
+            self.load_earlier_error = None;
+            self.md_cache.clear();
+            self.needs_scroll_bottom = true;
+            self.trigger_refresh(true, true, cx);
         }
 
         if theme_changed || lang_changed || kind_changed {
@@ -819,8 +856,10 @@ impl AgentChatPaneView {
                     if let Some(ref mut snap_arc) = view.snapshot {
                         let snap = Arc::make_mut(snap_arc);
                         let target = snap.usage.get_or_insert_with(Default::default);
-                        if u.plan_label.is_some() {
-                            target.plan_label = u.plan_label;
+                        if let Some(plan) = u.plan_label {
+                            if target.plan_label.is_none() || plan != "Sub" {
+                                target.plan_label = Some(plan);
+                            }
                         }
                         if !u.quota_windows.is_empty() {
                             target.quota_windows = u.quota_windows;
@@ -926,7 +965,11 @@ impl AgentChatPaneView {
                         if had_error {
                             should_notify = true;
                         }
-                        if view.selected_session_path.is_none() && !snap.session_path.is_empty() {
+                        if view.selected_session_path.is_none()
+                            && !snap.session_path.is_empty()
+                            && (view.agent_kind_hint == AgentKind::Unknown
+                                || snap.agent == view.agent_kind_hint)
+                        {
                             view.selected_session_path = Some(snap.session_path.clone());
                             view.selected_session_id = Some(snap.session_id.clone());
                             view.selected_agent_kind = Some(snap.agent);
@@ -1003,11 +1046,15 @@ impl AgentChatPaneView {
                             }
                         }
 
+                        let _ = was_near_bottom;
                         let live_sig = Self::live_scroll_signature(&snap);
                         let sig_changed = live_sig != view.last_live_scroll_sig;
                         view.last_live_scroll_sig = live_sig;
                         if prev_turns == 0
-                            || (sig_changed && (view.follow_latest || was_near_bottom))
+                            || (sig_changed
+                                && view.follow_latest
+                                && !view.is_loading_earlier
+                                && view.pending_prepend_anchor.is_none())
                         {
                             view.needs_scroll_bottom = true;
                         }
@@ -1051,13 +1098,20 @@ impl AgentChatPaneView {
 
     fn live_scroll_signature(snap: &AgentConversationSnapshot) -> String {
         let last = snap.turns.last();
+        let last_id = last.map(|t| t.id.as_str()).unwrap_or("");
         let tl = last.map(|t| t.timeline.len()).unwrap_or(0);
         let resp_len = last
             .and_then(|t| t.final_response.as_ref())
             .map(|r| r.len())
             .unwrap_or(0);
         let tail = snap.live_tail_lines.last().map(|s| s.as_str()).unwrap_or("");
-        format!("{}:{}:{}:{}", snap.turns.len(), tl, resp_len, tail)
+        format!("{last_id}:{tl}:{resp_len}:{tail}")
+    }
+
+    fn capture_prepend_anchor(&mut self) {
+        let old_max_y = f32::from(self.scroll_handle.max_offset().y).max(0.0);
+        let old_off_y = f32::from(self.scroll_handle.offset().y);
+        self.pending_prepend_anchor = Some((old_max_y, old_off_y, false));
     }
 
     fn trigger_load_earlier(&mut self, cx: &mut Context<Self>) {
@@ -1065,6 +1119,7 @@ impl AgentChatPaneView {
             return;
         }
         self.is_loading_earlier = true;
+        self.load_earlier_error = None;
         cx.notify();
 
         let rx = self.backend.agent_chat_fetch_snapshot_with_options(
@@ -1085,23 +1140,106 @@ impl AgentChatPaneView {
         );
 
         cx.spawn(async move |this, cx| {
-            let result = rx.recv().await.ok().and_then(|r| r.ok());
+            let result = match rx.recv().await {
+                Ok(res) => res,
+                Err(_) => Err(anyhow::anyhow!("Load earlier cancelled")),
+            };
             let _ = this.update(cx, |view, cx| {
                 view.is_loading_earlier = false;
-                if let Some(snap) = result {
-                    let prev_turns = view.last_turn_count;
-                    let added = snap.turns.len().saturating_sub(prev_turns);
-                    view.visible_turn_limit = view
-                        .visible_turn_limit
-                        .saturating_add(added.max(LOAD_MORE_TURNS_STEP));
-                    view.last_turn_count = snap.turns.len();
-                    view.last_live_scroll_sig = Self::live_scroll_signature(&snap);
-                    view.snapshot = Some(Arc::new(snap));
+                match result {
+                    Ok(snap) => {
+                        view.load_earlier_error = None;
+                        let prev_turns = view.last_turn_count;
+                        let added = snap.turns.len().saturating_sub(prev_turns);
+                        if added > 0 {
+                            view.capture_prepend_anchor();
+                            view.visible_turn_limit = view
+                                .visible_turn_limit
+                                .saturating_add(added.min(LOAD_MORE_TURNS_STEP).max(1));
+                        }
+                        view.last_turn_count = snap.turns.len();
+                        view.last_live_scroll_sig = Self::live_scroll_signature(&snap);
+                        view.snapshot = Some(Arc::new(snap));
+                    }
+                    Err(err) => {
+                        view.load_earlier_error = Some(err.to_string());
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn handle_scroll_event(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        // In GPUI (`div.rs`: `scroll_offset.y += delta_y`), positive delta_y scrolls UP
+        // toward earlier history and negative delta_y scrolls DOWN toward the latest reply.
+        let delta_y = match ev.delta {
+            ScrollDelta::Lines(pt) => pt.y,
+            ScrollDelta::Pixels(pt) => f32::from(pt.y),
+        };
+        if delta_y == 0.0 {
+            return;
+        }
+        let max_y = f32::from(self.scroll_handle.max_offset().y);
+
+        // Immediately pause auto-follow whenever the user actively scrolls upward so
+        // streaming updates never yank the viewport back down to the bottom.
+        if delta_y > 0.0 {
+            if max_y > 10.0 && (self.follow_latest || self.needs_scroll_bottom) {
+                self.follow_latest = false;
+                self.needs_scroll_bottom = false;
+                cx.notify();
+            }
+        } else if delta_y < 0.0
+            && max_y > 10.0
+            && self.config_follow_latest
+            && !self.user_disabled_follow
+            && !self.follow_latest
+        {
+            let cur_y = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
+            if (max_y - cur_y) < 32.0 {
+                self.follow_latest = true;
+                cx.notify();
+            }
+        }
+
+        if delta_y <= 0.0
+            || !self.has_completed_initial_scroll
+            || self.needs_scroll_bottom
+            || self.is_loading
+            || self.is_loading_earlier
+            || self.pending_prepend_anchor.is_some()
+        {
+            return;
+        }
+        if max_y <= 40.0 {
+            return;
+        }
+        let dist_from_top = -f32::from(self.scroll_handle.offset().y);
+        if dist_from_top >= 260.0 {
+            return;
+        }
+        if self
+            .last_auto_load_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(350))
+        {
+            return;
+        }
+        let Some(ref snap) = self.snapshot else {
+            return;
+        };
+        let total_turns = snap.turns.len();
+        let start_idx = total_turns.saturating_sub(self.visible_turn_limit);
+        if start_idx > 0 {
+            self.last_auto_load_at = Some(Instant::now());
+            self.capture_prepend_anchor();
+            self.visible_turn_limit = self.visible_turn_limit.saturating_add(LOAD_MORE_TURNS_STEP);
+            cx.notify();
+        } else if snap.has_earlier_history {
+            self.last_auto_load_at = Some(Instant::now());
+            self.trigger_load_earlier(cx);
+        }
     }
 
     fn load_session_list(&mut self, cx: &mut Context<Self>) {
@@ -1573,8 +1711,14 @@ impl AgentChatPaneView {
             }
             self.selected_session_id = None;
             self.selected_session_path = None;
+            self.selected_agent_kind = None;
+            self.user_selected_session = false;
             self.snapshot = None;
             self.visible_turn_limit = DEFAULT_VISIBLE_TURNS;
+            self.has_completed_initial_scroll = false;
+            self.pending_prepend_anchor = None;
+            self.load_earlier_error = None;
+            self.last_auto_load_at = None;
             self.md_cache.clear();
             self.pending_prompts.clear();
             self.burst_until = Some(Instant::now() + Duration::from_secs(10));
@@ -1652,6 +1796,9 @@ impl AgentChatPaneView {
             sent_at: Instant::now(),
         });
         self.burst_until = Some(Instant::now() + Duration::from_secs(12));
+        if self.config_follow_latest && !self.user_disabled_follow {
+            self.follow_latest = true;
+        }
         self.needs_scroll_bottom = true;
         // For `agy` while working, its default Queue mode queues normal `Enter` (`\r`) presses
         // into `agy`'s own internal queue; sending `Alt+M` (`\x1bm`) steers/sends immediately.
@@ -3467,6 +3614,41 @@ impl AgentChatPaneView {
             .filter(|a| a.is_image)
             .count();
 
+        let kind = self.active_agent_kind();
+        let usage = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.usage.as_ref())
+            .filter(|u| !u.is_empty());
+        let short_model = usage
+            .and_then(|u| u.model.as_deref())
+            .or_else(|| self.snapshot.as_ref().and_then(|s| s.model.as_deref()))
+            .map(format_short_model_name);
+        let thinking_label = usage.and_then(|u| u.thinking_level.clone());
+        let mode_label = usage.and_then(|u| u.mode_label.clone());
+        let model_cmd = match kind {
+            AgentKind::OpenCode => "/models",
+            _ => "/model",
+        };
+        let thinking_tooltip = match kind {
+            AgentKind::Pi | AgentKind::Omp => lang.pick(
+                "Click to cycle thinking level (Shift+Tab)",
+                "点击循环切换思考深度 (Shift+Tab)",
+            ),
+            AgentKind::Claude => lang.pick(
+                "Select effort level or cycle mode",
+                "选择思考强度或切换模式",
+            ),
+            AgentKind::Hermes => lang.pick(
+                "Select reasoning effort (/reasoning)",
+                "选择推理强度 (/reasoning)",
+            ),
+            _ => lang.pick(
+                "Switch model & thinking level (/model)",
+                "切换模型与思考深度 (/model)",
+            ),
+        };
+
         div()
             .w_full()
             .flex_shrink_0()
@@ -3475,7 +3657,14 @@ impl AgentChatPaneView {
             .pb(px(8.0))
             .flex()
             .flex_col()
-            .gap(px(5.0))
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(760.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
             .when_some(upload_status, |el, msg| {
                 let is_err = msg.to_ascii_lowercase().contains("fail")
                     || msg.to_ascii_lowercase().contains("error");
@@ -3525,15 +3714,15 @@ impl AgentChatPaneView {
             .child(
                 div()
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(12.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(16.0))
                     .bg(rgb(t.sidebar_bg))
                     .border_1()
                     .border_color(rgb(t.border))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .when(!self.pending_attachments.is_empty(), |card| {
                         let summary_lbl = if matches!(lang, Lang::Zh) {
                             if img_count == att_count {
@@ -3769,141 +3958,360 @@ impl AgentChatPaneView {
                         )
                     })
                     .child(
+                        // Top row inside composer card: full-width multiline input
+                        div()
+                            .w_full()
+                            .min_h(px(36.0))
+                            .px(px(2.0))
+                            .child(self.composer.clone()),
+                    )
+                    .child(
+                        // Bottom toolbar row inside composer card:
+                        // Left: Attach + Inline VT + Mode pill; Right: Model + Thinking + Send/Stop
                         div()
                             .w_full()
                             .flex()
-                            .items_end()
-                            .gap(px(7.0))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("chat-attach-{bid}")))
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                    .tooltip(hover_tooltip(
-                                        lang.pick(
-                                            "Attach file or image (or paste image)",
-                                            "添加文件或图片（也可直接粘贴截图）",
-                                        ),
-                                        None,
-                                        t,
-                                    ))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(AgentChatPaneEvent::AttachFiles {
-                                            host_id: hid.clone(),
-                                            block_id: bid.clone(),
-                                        });
-                                    }))
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .child(icon_paperclip(t.text_dim, 14.5)),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("chat-inline-vt-toggle-{}", self.block_id)))
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(8.0))
-                                    .when(self.inline_vt_open, |el| {
-                                        el.bg(rgba((t.accent << 8) | if t.dark { 0x30 } else { 0x22 }))
-                                    })
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                    .tooltip(hover_tooltip(
-                                        lang.pick(
-                                            "Toggle inline interactive VT (/model, /status, /cost)",
-                                            "展开/收起内嵌终端（交互 /命令）",
-                                        ),
-                                        None,
-                                        t,
-                                    ))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.inline_vt_open = !this.inline_vt_open;
-                                        if this.inline_vt_open {
-                                            window.focus(&this.inline_vt_focus_handle, cx);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon_terminal(
-                                        if self.inline_vt_open { t.accent } else { t.text_dim },
-                                        13.5,
-                                    )),
-                            )
-                            .child(div().flex_1().min_w(px(0.0)).child(self.composer.clone()))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("chat-send-{}", self.block_id)))
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(8.0))
-                                    .bg(if show_stop {
-                                        rgb(t.error)
-                                    } else if has_payload {
-                                        rgb(t.accent)
-                                    } else {
-                                        rgba(if t.dark { 0xFFFFFF12 } else { 0x0000000D }).into()
-                                    })
-                                    .when(show_stop || has_payload, |el| el.cursor_pointer())
-                                    .tooltip(hover_tooltip(
-                                        if show_stop {
-                                            lang.pick("Stop agent (Ctrl+C)", "停止 Agent (Ctrl+C)")
-                                        } else if self.is_agent_busy() || !self.queued_messages.is_empty() {
-                                            lang.pick(
-                                                "Queue follow-up message",
-                                                "加入待发送队列（空闲时自动发送）",
-                                            )
-                                        } else {
-                                            lang.pick("Send prompt", "发送消息")
-                                        },
-                                        if show_stop {
-                                            None
-                                        } else {
-                                            Some("⏎".to_string())
-                                        },
-                                        t,
-                                    ))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if show_stop {
-                                            this.send_quick_input("\x03", cx);
-                                        } else {
-                                            let txt = this.composer.read(cx).text.clone();
-                                            this.submit_prompt(txt, window, cx);
-                                        }
-                                    }))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(if show_stop {
-                                        icon_stop(0xFFFFFF, 13.0).into_any_element()
-                                    } else {
-                                        icon_send_up(
-                                            if has_payload { 0xFFFFFF } else { t.text_faint },
-                                            14.0,
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("chat-attach-{bid}")))
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .tooltip(hover_tooltip(
+                                                lang.pick(
+                                                    "Attach file or image (or paste image)",
+                                                    "添加文件或图片（也可直接粘贴截图）",
+                                                ),
+                                                None,
+                                                t,
+                                            ))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(AgentChatPaneEvent::AttachFiles {
+                                                    host_id: hid.clone(),
+                                                    block_id: bid.clone(),
+                                                });
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon_paperclip(t.text_dim, 14.5)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "chat-inline-vt-toggle-{}",
+                                                self.block_id
+                                            )))
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(8.0))
+                                            .when(self.inline_vt_open, |el| {
+                                                el.bg(rgba(
+                                                    (t.accent << 8)
+                                                        | if t.dark { 0x30 } else { 0x22 },
+                                                ))
+                                            })
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .tooltip(hover_tooltip(
+                                                lang.pick(
+                                                    "Toggle inline interactive VT (/model, /status, /cost)",
+                                                    "展开/收起内嵌终端（交互 /命令）",
+                                                ),
+                                                None,
+                                                t,
+                                            ))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.inline_vt_open = !this.inline_vt_open;
+                                                if this.inline_vt_open {
+                                                    window.focus(&this.inline_vt_focus_handle, cx);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon_terminal(
+                                                if self.inline_vt_open {
+                                                    t.accent
+                                                } else {
+                                                    t.text_dim
+                                                },
+                                                13.5,
+                                            )),
+                                    )
+                                    .when_some(mode_label, |row, mode| {
+                                        row.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "chat-mode-btn-{}",
+                                                    self.block_id
+                                                )))
+                                                .px(px(6.5))
+                                                .py(px(2.5))
+                                                .rounded(px(6.0))
+                                                .bg(rgba(
+                                                    (t.blocked << 8)
+                                                        | if t.dark { 0x24 } else { 0x18 },
+                                                ))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                .tooltip(hover_tooltip(
+                                                    if kind == AgentKind::OpenCode {
+                                                        lang.pick(
+                                                            "Click to toggle Build/Plan (Tab)",
+                                                            "点击切换 Build/Plan 模式 (Tab)",
+                                                        )
+                                                    } else {
+                                                        lang.pick(
+                                                            "Click to cycle mode (Shift+Tab)",
+                                                            "点击切换模式 (Shift+Tab)",
+                                                        )
+                                                    },
+                                                    None,
+                                                    t,
+                                                ))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if this.active_agent_kind()
+                                                        == AgentKind::OpenCode
+                                                    {
+                                                        this.send_quick_input("\t", cx);
+                                                        this.burst_until = Some(
+                                                            Instant::now()
+                                                                + Duration::from_secs(5),
+                                                        );
+                                                    } else {
+                                                        this.send_shift_tab_and_refresh(cx);
+                                                    }
+                                                }))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(t.blocked))
+                                                .child(mode),
                                         )
-                                        .into_any_element()
                                     }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .min_w(px(0.0))
+                                    .child(
+                                        // Model selector pill -> opens inline interactive `/model` picker
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "chat-model-btn-{}",
+                                                self.block_id
+                                            )))
+                                            .px(px(6.5))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .tooltip(hover_tooltip(
+                                                if matches!(lang, Lang::Zh) {
+                                                    format!("切换模型 ({model_cmd})")
+                                                } else {
+                                                    format!("Switch model ({model_cmd})")
+                                                },
+                                                None,
+                                                t,
+                                            ))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_interactive_slash_command(
+                                                    model_cmd.to_string(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.5))
+                                            .child(
+                                                div()
+                                                    .max_w(px(160.0))
+                                                    .truncate()
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(short_model.unwrap_or_else(|| {
+                                                        lang.pick("Model", "模型").to_string()
+                                                    })),
+                                            )
+                                            .child(icon_arrow_down(t.text_faint, 9.5)),
+                                    )
+                                    .child(
+                                        // Thinking / Effort level pill
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "chat-thinking-btn-{}",
+                                                self.block_id
+                                            )))
+                                            .px(px(6.5))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgba(if thinking_label.is_some() {
+                                                (t.accent << 8)
+                                                    | if t.dark { 0x1E } else { 0x12 }
+                                            } else if t.dark {
+                                                0xFFFFFF0A
+                                            } else {
+                                                0x00000007
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                            .tooltip(hover_tooltip(thinking_tooltip, None, t))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                match this.active_agent_kind() {
+                                                    AgentKind::Pi | AgentKind::Omp => {
+                                                        this.send_shift_tab_and_refresh(cx);
+                                                    }
+                                                    AgentKind::Claude | AgentKind::Hermes => {
+                                                        this.session_menu_open = false;
+                                                        this.thinking_menu_open =
+                                                            !this.thinking_menu_open;
+                                                        cx.notify();
+                                                    }
+                                                    _ => {
+                                                        this.open_interactive_slash_command(
+                                                            model_cmd.to_string(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(if thinking_label.is_some() {
+                                                        t.accent
+                                                    } else {
+                                                        t.text_faint
+                                                    }))
+                                                    .child(match thinking_label {
+                                                        Some(lvl) => format!("✦ {lvl}"),
+                                                        None => format!(
+                                                            "✦ {}",
+                                                            lang.pick("Think", "思考")
+                                                        ),
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "chat-send-{}",
+                                                self.block_id
+                                            )))
+                                            .w(px(28.0))
+                                            .h(px(28.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(if show_stop {
+                                                rgb(t.error)
+                                            } else if has_payload {
+                                                rgb(t.accent)
+                                            } else {
+                                                rgba(if t.dark {
+                                                    0xFFFFFF12
+                                                } else {
+                                                    0x0000000D
+                                                })
+                                                .into()
+                                            })
+                                            .when(show_stop || has_payload, |el| {
+                                                el.cursor_pointer()
+                                            })
+                                            .tooltip(hover_tooltip(
+                                                if show_stop {
+                                                    lang.pick(
+                                                        "Stop agent (Ctrl+C)",
+                                                        "停止 Agent (Ctrl+C)",
+                                                    )
+                                                } else if self.is_agent_busy()
+                                                    || !self.queued_messages.is_empty()
+                                                {
+                                                    lang.pick(
+                                                        "Queue follow-up message",
+                                                        "加入待发送队列（空闲时自动发送）",
+                                                    )
+                                                } else {
+                                                    lang.pick("Send prompt", "发送消息")
+                                                },
+                                                if show_stop {
+                                                    None
+                                                } else {
+                                                    Some("⏎".to_string())
+                                                },
+                                                t,
+                                            ))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if show_stop {
+                                                    this.send_quick_input("\x03", cx);
+                                                } else {
+                                                    let txt =
+                                                        this.composer.read(cx).text.clone();
+                                                    this.submit_prompt(txt, window, cx);
+                                                }
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(if show_stop {
+                                                icon_stop(0xFFFFFF, 13.0).into_any_element()
+                                            } else {
+                                                icon_send_up(
+                                                    if has_payload {
+                                                        0xFFFFFF
+                                                    } else {
+                                                        t.text_faint
+                                                    },
+                                                    14.0,
+                                                )
+                                                .into_any_element()
+                                            }),
+                                    ),
                             ),
                     ),
             )
-            .child(self.render_footer_strip(cx))
+            .child(self.render_footer_strip(cx)),
+            )
     }
 
     fn render_at_mention_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -4519,21 +4927,11 @@ impl AgentChatPaneView {
         let kind = self.active_agent_kind();
         let bid = self.block_id.clone();
 
-        let short_model = usage
-            .and_then(|u| u.model.as_deref())
-            .or_else(|| self.snapshot.as_ref().and_then(|s| s.model.as_deref()))
-            .map(format_short_model_name);
-        let thinking_label = usage.and_then(|u| u.thinking_level.clone());
-        let mode_label = usage.and_then(|u| u.mode_label.clone());
         let usage_cmd = match kind {
             AgentKind::Codex => "/status",
             AgentKind::Omp | AgentKind::Pi => "/session",
             AgentKind::OpenCode => "/sessions",
             _ => "/usage",
-        };
-        let model_cmd = match kind {
-            AgentKind::OpenCode => "/models",
-            _ => "/model",
         };
         let has_usage_metrics = usage.is_some_and(|u| {
             u.plan_label.is_some()
@@ -4542,24 +4940,6 @@ impl AgentChatPaneView {
                 || !u.quota_windows.is_empty()
                 || u.cost_label.as_deref().is_some_and(|c| c != "$0.00")
         });
-        let thinking_tooltip = match kind {
-            AgentKind::Pi | AgentKind::Omp => lang.pick(
-                "Click to cycle thinking level (Shift+Tab)",
-                "点击循环切换思考深度 (Shift+Tab)",
-            ),
-            AgentKind::Claude => lang.pick(
-                "Select effort level or cycle mode",
-                "选择思考强度或切换模式",
-            ),
-            AgentKind::Hermes => lang.pick(
-                "Select reasoning effort (/reasoning)",
-                "选择推理强度 (/reasoning)",
-            ),
-            _ => lang.pick(
-                "Switch model & thinking level (/model)",
-                "切换模型与思考深度 (/model)",
-            ),
-        };
         let status_dot: Option<u32> = match self.status_state.as_deref() {
             Some("working") => Some(t.working),
             Some("blocked") => Some(t.blocked),
@@ -4593,6 +4973,44 @@ impl AgentChatPaneView {
                 .child(div().h_full().w(px(fill_w)).rounded_full().bg(rgb(fill_col)))
         };
 
+        let usage_tooltip_title = {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(u) = usage {
+                if let Some(ref p) = u.plan_label {
+                    parts.push(p.clone());
+                }
+                if let Some(ctx_pct) = u.context_percent {
+                    if u.context_tokens > 0 {
+                        parts.push(format!(
+                            "ctx {ctx_pct}% ({})",
+                            format_compact_tokens(u.context_tokens)
+                        ));
+                    } else {
+                        parts.push(format!("ctx {ctx_pct}%"));
+                    }
+                } else if u.context_tokens > 0 {
+                    parts.push(format!("{} tok", format_compact_tokens(u.context_tokens)));
+                }
+                for qw in u.quota_windows.iter().take(2) {
+                    if let Some(ref rh) = qw.reset_hint {
+                        parts.push(format!("{} {}% ({rh})", qw.label, qw.used_percent));
+                    } else {
+                        parts.push(format!("{} {}%", qw.label, qw.used_percent));
+                    }
+                }
+            }
+            if parts.is_empty() {
+                lang.pick("Agent Usage", "Agent 用量").to_string()
+            } else {
+                parts.join(" · ")
+            }
+        };
+        let usage_tooltip_sub = if matches!(lang, Lang::Zh) {
+            format!("点击执行 {usage_cmd} 刷新用量与配额")
+        } else {
+            format!("Click to run {usage_cmd} & refresh quota")
+        };
+
         div()
             .w_full()
             .pt(px(2.0))
@@ -4600,7 +5018,8 @@ impl AgentChatPaneView {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .flex_wrap()
+            .gap(px(6.0))
             .child(
                 // Left: compact session switcher + refresh + optional copied badge
                 div()
@@ -4716,7 +5135,9 @@ impl AgentChatPaneView {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.follow_latest = !this.follow_latest;
+                                this.user_disabled_follow = !this.follow_latest;
                                 if this.follow_latest {
+                                    this.needs_scroll_bottom = true;
                                     this.scroll_handle.scroll_to_bottom();
                                 }
                                 cx.notify();
@@ -4768,140 +5189,12 @@ impl AgentChatPaneView {
                     }),
             )
             .child(
-                // Right: interactive Mode + Model + Thinking pills, plus separate Usage/Quota pill
+                // Right: dedicated Usage / Quota status bar (Mode + Model + Thinking now live inside the composer)
                 div()
-                    .flex_shrink_0()
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .gap(px(4.0))
-                    .when_some(mode_label, |row, mode| {
-                        row.child(
-                            div()
-                                .id(SharedString::from(format!("chat-mode-btn-{bid}")))
-                                .px(px(5.5))
-                                .py(px(1.5))
-                                .rounded(px(5.0))
-                                .bg(rgba((t.blocked << 8) | if t.dark { 0x24 } else { 0x18 }))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                                .tooltip(hover_tooltip(
-                                    if kind == AgentKind::OpenCode {
-                                        lang.pick("Click to toggle Build/Plan (Tab)", "点击切换 Build/Plan 模式 (Tab)")
-                                    } else {
-                                        lang.pick("Click to cycle mode (Shift+Tab)", "点击切换模式 (Shift+Tab)")
-                                    },
-                                    None,
-                                    t,
-                                ))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if this.active_agent_kind() == AgentKind::OpenCode {
-                                        this.send_quick_input("\t", cx);
-                                        this.burst_until = Some(Instant::now() + Duration::from_secs(5));
-                                    } else {
-                                        this.send_shift_tab_and_refresh(cx);
-                                    }
-                                }))
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(t.blocked))
-                                .child(mode),
-                        )
-                    })
-                    .child(
-                        // Model selector pill -> opens inline interactive `/model` picker
-                        div()
-                            .id(SharedString::from(format!("chat-model-btn-{bid}")))
-                            .px(px(5.5))
-                            .py(px(1.5))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                            .tooltip(hover_tooltip(
-                                if matches!(lang, Lang::Zh) {
-                                    format!("切换模型 ({model_cmd})")
-                                } else {
-                                    format!("Switch model ({model_cmd})")
-                                },
-                                None,
-                                t,
-                            ))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_interactive_slash_command(model_cmd.to_string(), window, cx);
-                            }))
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .max_w(px(136.0))
-                                    .truncate()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(t.text_dim))
-                                    .child(
-                                        short_model
-                                            .unwrap_or_else(|| lang.pick("Model", "模型").to_string()),
-                                    ),
-                            )
-                            .child(icon_arrow_down(t.text_faint, 9.0)),
-                    )
-                    .child(
-                        // Thinking / Effort level pill
-                        div()
-                            .id(SharedString::from(format!("chat-thinking-btn-{bid}")))
-                            .px(px(5.5))
-                            .py(px(1.5))
-                            .rounded(px(5.0))
-                            .bg(rgba(if thinking_label.is_some() {
-                                (t.accent << 8) | if t.dark { 0x1E } else { 0x12 }
-                            } else if t.dark {
-                                0xFFFFFF0A
-                            } else {
-                                0x00000007
-                            }))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
-                            .tooltip(hover_tooltip(thinking_tooltip, None, t))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                match this.active_agent_kind() {
-                                    AgentKind::Pi | AgentKind::Omp => {
-                                        this.send_shift_tab_and_refresh(cx);
-                                    }
-                                    AgentKind::Claude | AgentKind::Hermes => {
-                                        this.session_menu_open = false;
-                                        this.thinking_menu_open = !this.thinking_menu_open;
-                                        cx.notify();
-                                    }
-                                    _ => {
-                                        this.open_interactive_slash_command(
-                                            model_cmd.to_string(),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }
-                            }))
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if thinking_label.is_some() {
-                                        t.accent
-                                    } else {
-                                        t.text_faint
-                                    }))
-                                    .child(match thinking_label {
-                                        Some(lvl) => format!("✦ {lvl}"),
-                                        None => format!("✦ {}", lang.pick("Think", "思考")),
-                                    }),
-                            ),
-                    )
                     .when(
                         self.agent_kind_hint != AgentKind::Unknown
                             && (has_usage_metrics
@@ -4913,11 +5206,10 @@ impl AgentChatPaneView {
                             let usage_opt = usage;
                             let is_probing = self.usage_probe_in_flight;
                             row.child(
-                                // Separate Usage / Quota pill (only shown when a foreground agent is running)
+                                // Dedicated Usage / Quota pill (only shown when a foreground agent is running)
                                 div()
                                     .id(SharedString::from(format!("chat-usage-bar-{bid}")))
-                                    .flex_shrink_0()
-                                    .px(px(4.5))
+                                    .px(px(5.0))
                                     .py(px(1.5))
                                     .rounded(px(5.0))
                                     .when(is_probing, |el| {
@@ -4928,12 +5220,8 @@ impl AgentChatPaneView {
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                                     .tooltip(hover_tooltip(
-                                        if matches!(lang, Lang::Zh) {
-                                            format!("点击执行 {usage_cmd} 刷新用量与配额")
-                                        } else {
-                                            format!("Click to run {usage_cmd} & refresh quota")
-                                        },
-                                        None,
+                                        usage_tooltip_title.clone(),
+                                        Some(usage_tooltip_sub.clone()),
                                         t,
                                     ))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -4942,7 +5230,8 @@ impl AgentChatPaneView {
                                     }))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .flex_wrap()
+                                    .gap(px(7.0))
                                     .when_some(
                                         usage_opt.and_then(|u| u.plan_label.clone()),
                                         |el, plan| {
@@ -4981,7 +5270,7 @@ impl AgentChatPaneView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(4.0))
-                                                    .child(meter_bar(ctx_pct, 34.0))
+                                                    .child(meter_bar(ctx_pct, 30.0))
                                                     .child(
                                                         div()
                                                             .font_family(self.font_family.clone())
@@ -5014,20 +5303,16 @@ impl AgentChatPaneView {
                                             .into_iter()
                                             .flat_map(|u| u.quota_windows.iter().take(2))
                                             .map(|qw: &QuotaWindow| {
-                                                let label_txt = if let Some(ref rh) = qw.reset_hint
-                                                {
-                                                    format!(
-                                                        "{} {}% ({rh})",
-                                                        qw.label, qw.used_percent
-                                                    )
-                                                } else {
-                                                    format!("{} {}%", qw.label, qw.used_percent)
-                                                };
+                                                let compact_rh = qw
+                                                    .reset_hint
+                                                    .as_deref()
+                                                    .map(retty_core::agent_chat::format_compact_reset_hint)
+                                                    .filter(|s| !s.is_empty());
                                                 div()
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(4.0))
-                                                    .child(meter_bar(qw.used_percent, 28.0))
+                                                    .child(meter_bar(qw.used_percent, 26.0))
                                                     .child(
                                                         div()
                                                             .font_family(self.font_family.clone())
@@ -5039,8 +5324,22 @@ impl AgentChatPaneView {
                                                                     t.text_dim
                                                                 },
                                                             ))
-                                                            .child(label_txt),
+                                                            .child(format!(
+                                                                "{} {}%",
+                                                                qw.label, qw.used_percent
+                                                            )),
                                                     )
+                                                    .when_some(compact_rh, |el, rh| {
+                                                        el.child(
+                                                            div()
+                                                                .font_family(
+                                                                    self.font_family.clone(),
+                                                                )
+                                                                .text_size(px(9.5))
+                                                                .text_color(rgb(t.text_faint))
+                                                                .child(rh),
+                                                        )
+                                                    })
                                             }),
                                     )
                                     .when(
@@ -5611,10 +5910,15 @@ impl AgentChatPaneView {
                                     this.selected_session_id = Some(sid.clone());
                                     this.selected_session_path = Some(spath.clone());
                                     this.selected_agent_kind = Some(skind);
+                                    this.user_selected_session = true;
                                     this.session_menu_open = false;
                                     this.expanded_turns.clear();
                                     this.did_auto_expand_turn = None;
                                     this.visible_turn_limit = DEFAULT_VISIBLE_TURNS;
+                                    this.has_completed_initial_scroll = false;
+                                    this.pending_prepend_anchor = None;
+                                    this.load_earlier_error = None;
+                                    this.last_auto_load_at = None;
                                     this.md_cache.clear();
                                     this.needs_scroll_bottom = true;
                                     this.trigger_refresh(true, true, cx);
@@ -5943,12 +6247,35 @@ impl Render for AgentChatPaneView {
         self.building_blocks.borrow_mut().clear();
         if self.needs_scroll_bottom {
             self.needs_scroll_bottom = false;
+            self.pending_prepend_anchor = None;
             self.scroll_handle.scroll_to_bottom();
+            let has_turns = self.snapshot.as_ref().is_some_and(|s| !s.turns.is_empty());
             let weak = cx.entity().downgrade();
             window.defer(cx, move |_window, cx| {
                 let _ = weak.update(cx, |this, cx| {
                     this.scroll_handle.scroll_to_bottom();
+                    if has_turns {
+                        this.has_completed_initial_scroll = true;
+                    }
                     cx.notify();
+                });
+            });
+        } else if let Some((old_max_y, old_off_y, false)) = self.pending_prepend_anchor {
+            self.pending_prepend_anchor = Some((old_max_y, old_off_y, true));
+            let weak = cx.entity().downgrade();
+            window.on_next_frame(move |_window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some((old_max_y, old_off_y, _)) = this.pending_prepend_anchor.take() {
+                        let new_max_y = f32::from(this.scroll_handle.max_offset().y).max(0.0);
+                        let delta = new_max_y - old_max_y;
+                        if delta > 1.0 {
+                            let mut off = this.scroll_handle.offset();
+                            let target_y = (old_off_y - delta).clamp(-new_max_y, 0.0);
+                            off.y = px(target_y);
+                            this.scroll_handle.set_offset(off);
+                            cx.notify();
+                        }
+                    }
                 });
             });
         }
@@ -6037,6 +6364,7 @@ impl Render for AgentChatPaneView {
                                         cx.stop_propagation();
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.capture_prepend_anchor();
                                         this.visible_turn_limit = this
                                             .visible_turn_limit
                                             .saturating_add(LOAD_MORE_TURNS_STEP);
@@ -6058,6 +6386,7 @@ impl Render for AgentChatPaneView {
                                         cx.stop_propagation();
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.capture_prepend_anchor();
                                         this.visible_turn_limit = total_turns;
                                         cx.notify();
                                     }))
@@ -6065,13 +6394,20 @@ impl Render for AgentChatPaneView {
                             );
                     } else if snap.has_earlier_history {
                         let sz = format_byte_size(snap.earlier_bytes as usize);
+                        let has_err = self.load_earlier_error.is_some();
                         let earlier_label = if self.is_loading_earlier {
                             lang.pick("Loading earlier history…", "正在加载更早对话历史…")
                                 .to_string()
+                        } else if has_err {
+                            lang.pick(
+                                "Failed to load earlier — click to retry",
+                                "加载更早历史失败，点击重试",
+                            )
+                            .to_string()
                         } else if matches!(lang, Lang::Zh) {
-                            format!("加载更早对话历史（约 {sz}）")
+                            format!("上滑或点击加载更早历史（约 {sz}）")
                         } else {
-                            format!("Load earlier history (~{sz})")
+                            format!("Scroll up or click to load earlier (~{sz})")
                         };
                         bar = bar.child(
                             div()
@@ -6083,6 +6419,8 @@ impl Render for AgentChatPaneView {
                                 .border_1()
                                 .border_color(rgb(if self.is_loading_earlier {
                                     t.accent
+                                } else if has_err {
+                                    t.error
                                 } else {
                                     t.border
                                 }))
@@ -6091,6 +6429,8 @@ impl Render for AgentChatPaneView {
                                 .text_size(px(11.5))
                                 .text_color(rgb(if self.is_loading_earlier {
                                     t.accent
+                                } else if has_err {
+                                    t.error
                                 } else {
                                     t.text_dim
                                 }))
@@ -6479,6 +6819,9 @@ impl Render for AgentChatPaneView {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll_handle)
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
+                                this.handle_scroll_event(ev, cx);
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -6545,6 +6888,9 @@ impl Render for AgentChatPaneView {
                                 .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.config_follow_latest && !this.user_disabled_follow {
+                                        this.follow_latest = true;
+                                    }
                                     this.scroll_handle.scroll_to_bottom();
                                     cx.notify();
                                 }))
