@@ -154,6 +154,236 @@ fn build_cached_markdown_blocks(markdown: &str, theme: Theme) -> Vec<CachedMdBlo
     out
 }
 
+pub(super) fn render_compact_markdown(
+    markdown: &str,
+    t: Theme,
+    font_family: SharedString,
+) -> AnyElement {
+    let styled_text = |input: &str| -> StyledText {
+        let (plain, highlights) = parse_inline_markdown(input, t);
+        if highlights.is_empty() {
+            StyledText::new(plain)
+        } else {
+            StyledText::new(plain).with_highlights(highlights)
+        }
+    };
+    let blocks = parse_markdown_blocks(markdown);
+    let mut root = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(5.0));
+
+    for (idx, block) in blocks.into_iter().enumerate() {
+        match block {
+            MdBlock::Heading { level, text } => {
+                let size = match level {
+                    1 => 13.5,
+                    2 => 12.5,
+                    3 => 12.0,
+                    _ => 11.5,
+                };
+                root = root.child(
+                    div()
+                        .w_full()
+                        .pt(px(if idx == 0 { 0.0 } else { 3.0 }))
+                        .text_size(px(size))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(px(size + 5.0))
+                        .text_color(rgb(t.text))
+                        .child(styled_text(&text)),
+                );
+            }
+            MdBlock::Paragraph(text) => {
+                root = root.child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.5))
+                        .line_height(px(17.5))
+                        .text_color(rgb(t.text_dim))
+                        .child(styled_text(&text)),
+                );
+            }
+            MdBlock::BulletList(items) => {
+                let mut list = div().w_full().flex().flex_col().gap(px(3.0));
+                for item in items {
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.0))
+                            .pl(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.5))
+                                    .text_color(rgb(t.text_faint))
+                                    .child("•"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.5))
+                                    .text_color(rgb(t.text_dim))
+                                    .child(styled_text(&item)),
+                            ),
+                    );
+                }
+                root = root.child(list);
+            }
+            MdBlock::OrderedList(items) => {
+                let mut list = div().w_full().flex().flex_col().gap(px(3.0));
+                for (num, item) in items {
+                    list = list.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.0))
+                            .pl(px(2.0))
+                            .child(
+                                div()
+                                    .min_w(px(15.0))
+                                    .text_size(px(11.0))
+                                    .line_height(px(17.5))
+                                    .text_color(rgb(t.text_faint))
+                                    .child(format!("{num}.")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.5))
+                                    .text_color(rgb(t.text_dim))
+                                    .child(styled_text(&item)),
+                            ),
+                    );
+                }
+                root = root.child(list);
+            }
+            MdBlock::Quote(text) => {
+                root = root.child(
+                    div()
+                        .w_full()
+                        .pl(px(8.0))
+                        .py(px(2.0))
+                        .border_l_2()
+                        .border_color(rgb(t.accent))
+                        .text_size(px(11.5))
+                        .line_height(px(17.0))
+                        .text_color(rgb(t.text_dim))
+                        .child(styled_text(&text)),
+                );
+            }
+            MdBlock::Rule => {
+                root = root.child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(2.0))
+                        .bg(rgb(t.border_subtle)),
+                );
+            }
+            MdBlock::Code { language, code } => {
+                let mut code_box = div()
+                    .w_full()
+                    .rounded(px(7.0))
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col();
+                if !language.is_empty() {
+                    code_box = code_box.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .border_b_1()
+                            .border_color(rgb(t.border_subtle))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.text_faint))
+                            .child(language),
+                    );
+                }
+                code_box = code_box.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .font_family(font_family.clone())
+                        .text_size(px(10.5))
+                        .line_height(px(15.5))
+                        .text_color(rgb(t.text))
+                        .child(code),
+                );
+                root = root.child(code_box);
+            }
+            MdBlock::Table { headers, rows } => {
+                let col_count = headers
+                    .len()
+                    .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+                if col_count == 0 {
+                    continue;
+                }
+                let mut tbl = div()
+                    .w_full()
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col();
+                if !headers.is_empty() {
+                    let mut hrow = div()
+                        .w_full()
+                        .flex()
+                        .bg(rgb(t.sidebar_bg))
+                        .border_b_1()
+                        .border_color(rgb(t.border_subtle));
+                    for ci in 0..col_count {
+                        let cell = headers.get(ci).map(|s| s.as_str()).unwrap_or("");
+                        hrow = hrow.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .px(px(7.0))
+                                .py(px(4.5))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .child(styled_text(cell)),
+                        );
+                    }
+                    tbl = tbl.child(hrow);
+                }
+                for (ri, r) in rows.iter().enumerate() {
+                    let mut drow = div().w_full().flex().when(ri + 1 < rows.len(), |el| {
+                        el.border_b_1().border_color(rgb(t.border_subtle))
+                    });
+                    for ci in 0..col_count {
+                        let cell = r.get(ci).map(|s| s.as_str()).unwrap_or("");
+                        drow = drow.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .px(px(7.0))
+                                .py(px(4.0))
+                                .text_size(px(11.0))
+                                .text_color(rgb(t.text_dim))
+                                .child(styled_text(cell)),
+                        );
+                    }
+                    tbl = tbl.child(drow);
+                }
+                root = root.child(tbl);
+            }
+        }
+    }
+
+    root.into_any_element()
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum AgentChatPaneEvent {
     SwitchToTerminal {
@@ -4109,137 +4339,12 @@ impl AgentChatPaneView {
                         )
                     })
                     .child(
-                        // Top row inside composer card: multiline input + top-right circular ctx progress ring
+                        // Top row inside composer card: full-width multiline input
                         div()
                             .w_full()
                             .min_h(px(36.0))
                             .px(px(2.0))
-                            .flex()
-                            .items_start()
-                            .gap(px(6.0))
-                            .child(div().flex_1().min_w(px(0.0)).child(self.composer.clone()))
-                            .when_some(
-                                usage.and_then(|u| {
-                                    u.context_percent.map(|p| {
-                                        (p, u.context_tokens, u.context_window)
-                                    })
-                                }),
-                                |row, (ctx_pct, ctx_toks, ctx_win)| {
-                                    let clamped = ctx_pct.min(100);
-                                    let ring_col = if clamped >= 90 {
-                                        t.error
-                                    } else if clamped >= 70 {
-                                        t.blocked
-                                    } else {
-                                        t.online
-                                    };
-                                    let track_rgba = if t.dark {
-                                        0xFFFFFF24u32
-                                    } else {
-                                        0x0000001Au32
-                                    };
-                                    let tip_sub = match (ctx_toks > 0, ctx_win) {
-                                        (true, Some(win)) if win > 0 => Some(format!(
-                                            "{} / {} tokens",
-                                            format_compact_tokens(ctx_toks),
-                                            format_compact_tokens(win)
-                                        )),
-                                        (true, _) => Some(format!(
-                                            "{} tokens",
-                                            format_compact_tokens(ctx_toks)
-                                        )),
-                                        _ => None,
-                                    };
-                                    let tip_title = if matches!(lang, Lang::Zh) {
-                                        format!("上下文已用 {clamped}%")
-                                    } else {
-                                        format!("Context window {clamped}%")
-                                    };
-                                    row.child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "chat-ctx-ring-{}",
-                                                self.block_id
-                                            )))
-                                            .relative()
-                                            .w(px(26.0))
-                                            .h(px(26.0))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .tooltip(hover_tooltip(tip_title, tip_sub, t))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                canvas(
-                                                    |_, _, _| (),
-                                                    move |bounds, _, window, _| {
-                                                        let cx = f32::from(bounds.origin.x)
-                                                            + f32::from(bounds.size.width) * 0.5;
-                                                        let cy = f32::from(bounds.origin.y)
-                                                            + f32::from(bounds.size.height) * 0.5;
-                                                        let rad = (f32::from(bounds.size.width)
-                                                            .min(f32::from(bounds.size.height))
-                                                            * 0.5)
-                                                            - 2.2;
-                                                        if rad <= 1.0 {
-                                                            return;
-                                                        }
-                                                        let segs = 36usize;
-                                                        let mut track = PathBuilder::stroke(px(2.1));
-                                                        for i in 0..=segs {
-                                                            let a = -std::f32::consts::FRAC_PI_2
-                                                                + (i as f32 / segs as f32)
-                                                                    * std::f32::consts::TAU;
-                                                            let pt = point(
-                                                                px(cx + rad * a.cos()),
-                                                                px(cy + rad * a.sin()),
-                                                            );
-                                                            if i == 0 {
-                                                                track.move_to(pt);
-                                                            } else {
-                                                                track.line_to(pt);
-                                                            }
-                                                        }
-                                                        if let Ok(path) = track.build() {
-                                                            window.paint_path(path, rgba(track_rgba));
-                                                        }
-                                                        let frac = (clamped.max(2) as f32) / 100.0;
-                                                        let arc_segs = ((segs as f32 * frac).ceil() as usize).max(2);
-                                                        let mut arc = PathBuilder::stroke(px(2.1));
-                                                        for i in 0..=arc_segs {
-                                                            let a = -std::f32::consts::FRAC_PI_2
-                                                                + (i as f32 / arc_segs as f32)
-                                                                    * frac
-                                                                    * std::f32::consts::TAU;
-                                                            let pt = point(
-                                                                px(cx + rad * a.cos()),
-                                                                px(cy + rad * a.sin()),
-                                                            );
-                                                            if i == 0 {
-                                                                arc.move_to(pt);
-                                                            } else {
-                                                                arc.line_to(pt);
-                                                            }
-                                                        }
-                                                        if let Ok(path) = arc.build() {
-                                                            window.paint_path(path, rgb(ring_col));
-                                                        }
-                                                    },
-                                                )
-                                                .absolute()
-                                                .inset_0(),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(if clamped >= 100 { 6.5 } else { 7.5 }))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(t.text_dim))
-                                                    .child(format!("{clamped}")),
-                                            ),
-                                    )
-                                },
-                            ),
+                            .child(self.composer.clone()),
                     )
                     .child(
                         // Bottom toolbar row inside composer card:
@@ -4395,7 +4500,7 @@ impl AgentChatPaneView {
                                     .gap(px(5.0))
                                     .min_w(px(0.0))
                                     .child(
-                                        // Model selector pill -> opens inline interactive `/model` picker
+                                        // Model selector pill with leading circular ctx progress ring
                                         div()
                                             .id(SharedString::from(format!(
                                                 "chat-model-btn-{}",
@@ -4427,7 +4532,155 @@ impl AgentChatPaneView {
                                             }))
                                             .flex()
                                             .items_center()
-                                            .gap(px(3.5))
+                                            .gap(px(4.0))
+                                            .when_some(
+                                                usage.and_then(|u| {
+                                                    u.context_percent.map(|p| {
+                                                        (p, u.context_tokens, u.context_window)
+                                                    })
+                                                }),
+                                                |btn, (ctx_pct, ctx_toks, ctx_win)| {
+                                                    let clamped = ctx_pct.min(100);
+                                                    let ring_col = if clamped >= 90 {
+                                                        t.error
+                                                    } else if clamped >= 70 {
+                                                        t.blocked
+                                                    } else {
+                                                        t.online
+                                                    };
+                                                    let track_rgba = if t.dark {
+                                                        0xFFFFFF28u32
+                                                    } else {
+                                                        0x0000001Eu32
+                                                    };
+                                                    let tip_sub = match (ctx_toks > 0, ctx_win) {
+                                                        (true, Some(win)) if win > 0 => Some(format!(
+                                                            "{} / {} tokens",
+                                                            format_compact_tokens(ctx_toks),
+                                                            format_compact_tokens(win)
+                                                        )),
+                                                        (true, _) => Some(format!(
+                                                            "{} tokens",
+                                                            format_compact_tokens(ctx_toks)
+                                                        )),
+                                                        _ => None,
+                                                    };
+                                                    let tip_title = if matches!(lang, Lang::Zh) {
+                                                        format!("上下文已用 {clamped}%")
+                                                    } else {
+                                                        format!("Context window {clamped}%")
+                                                    };
+                                                    btn.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "chat-ctx-ring-{}",
+                                                                self.block_id
+                                                            )))
+                                                            .relative()
+                                                            .w(px(11.0))
+                                                            .h(px(11.0))
+                                                            .flex_shrink_0()
+                                                            .rounded_full()
+                                                            .tooltip(hover_tooltip(
+                                                                tip_title, tip_sub, t,
+                                                            ))
+                                                            .child(
+                                                                canvas(
+                                                                    |_, _, _| (),
+                                                                    move |bounds, _, window, _| {
+                                                                        let cx = f32::from(
+                                                                            bounds.origin.x,
+                                                                        ) + f32::from(
+                                                                            bounds.size.width,
+                                                                        ) * 0.5;
+                                                                        let cy = f32::from(
+                                                                            bounds.origin.y,
+                                                                        ) + f32::from(
+                                                                            bounds.size.height,
+                                                                        ) * 0.5;
+                                                                        let rad = (f32::from(
+                                                                            bounds.size.width,
+                                                                        )
+                                                                        .min(f32::from(
+                                                                            bounds.size.height,
+                                                                        ))
+                                                                            * 0.5)
+                                                                            - 1.2;
+                                                                        if rad <= 1.0 {
+                                                                            return;
+                                                                        }
+                                                                        let segs = 28usize;
+                                                                        let mut track =
+                                                                            PathBuilder::stroke(
+                                                                                px(1.6),
+                                                                            );
+                                                                        for i in 0..=segs {
+                                                                            let a = -std::f32::consts::FRAC_PI_2
+                                                                                + (i as f32 / segs as f32)
+                                                                                    * std::f32::consts::TAU;
+                                                                            let pt = point(
+                                                                                px(cx + rad * a.cos()),
+                                                                                px(cy + rad * a.sin()),
+                                                                            );
+                                                                            if i == 0 {
+                                                                                track.move_to(pt);
+                                                                            } else {
+                                                                                track.line_to(pt);
+                                                                            }
+                                                                        }
+                                                                        if let Ok(path) =
+                                                                            track.build()
+                                                                        {
+                                                                            window.paint_path(
+                                                                                path,
+                                                                                rgba(track_rgba),
+                                                                            );
+                                                                        }
+                                                                        let frac = (clamped.max(2)
+                                                                            as f32)
+                                                                            / 100.0;
+                                                                        let arc_segs =
+                                                                            ((segs as f32 * frac)
+                                                                                .ceil()
+                                                                                as usize)
+                                                                                .max(2);
+                                                                        let mut arc =
+                                                                            PathBuilder::stroke(
+                                                                                px(1.6),
+                                                                            );
+                                                                        for i in 0..=arc_segs {
+                                                                            let a = -std::f32::consts::FRAC_PI_2
+                                                                                + (i as f32
+                                                                                    / arc_segs
+                                                                                        as f32)
+                                                                                    * frac
+                                                                                    * std::f32::consts::TAU;
+                                                                            let pt = point(
+                                                                                px(cx + rad * a.cos()),
+                                                                                px(cy + rad * a.sin()),
+                                                                            );
+                                                                            if i == 0 {
+                                                                                arc.move_to(pt);
+                                                                            } else {
+                                                                                arc.line_to(pt);
+                                                                            }
+                                                                        }
+                                                                        if let Ok(path) =
+                                                                            arc.build()
+                                                                        {
+                                                                            window.paint_path(
+                                                                                path,
+                                                                                rgb(ring_col),
+                                                                            );
+                                                                        }
+                                                                    },
+                                                                )
+                                                                .absolute()
+                                                                .inset_0(),
+                                                            ),
+                                                    )
+                                                },
+                                            )
                                             .child(
                                                 div()
                                                     .max_w(px(160.0))
@@ -5514,25 +5767,37 @@ impl AgentChatPaneView {
                                         },
                                     )
                                     .when_some(
-                                        usage_opt.filter(|u| u.context_tokens > 0),
-                                        |el, u| {
-                                            let tok_text = match u.context_window {
-                                                Some(win) if win > 0 => format!(
-                                                    "{} / {}",
+                                        usage_opt.and_then(|u| {
+                                            match (u.context_percent, u.context_tokens > 0, u.context_window) {
+                                                (Some(pct), true, Some(win)) if win > 0 => Some(format!(
+                                                    "{pct}% · {}/{}",
                                                     format_compact_tokens(u.context_tokens),
                                                     format_compact_tokens(win)
-                                                ),
-                                                _ => format!(
+                                                )),
+                                                (Some(pct), true, _) => Some(format!(
+                                                    "{pct}% · {}",
+                                                    format_compact_tokens(u.context_tokens)
+                                                )),
+                                                (Some(pct), false, _) => Some(format!("ctx {pct}%")),
+                                                (None, true, Some(win)) if win > 0 => Some(format!(
+                                                    "{}/{}",
+                                                    format_compact_tokens(u.context_tokens),
+                                                    format_compact_tokens(win)
+                                                )),
+                                                (None, true, _) => Some(format!(
                                                     "{} tok",
                                                     format_compact_tokens(u.context_tokens)
-                                                ),
-                                            };
+                                                )),
+                                                _ => None,
+                                            }
+                                        }),
+                                        |el, ctx_text| {
                                             el.child(
                                                 div()
                                                     .font_family(self.font_family.clone())
                                                     .text_size(px(10.0))
                                                     .text_color(rgb(t.text_dim))
-                                                    .child(tok_text),
+                                                    .child(ctx_text),
                                             )
                                         },
                                     )

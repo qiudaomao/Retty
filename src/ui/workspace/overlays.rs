@@ -1648,13 +1648,12 @@ impl WorkspaceView {
                                             }),
                                     )
                                     .when(!localized.is_empty(), |card| {
-                                        card.child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .line_height(px(17.5))
-                                                .text_color(rgb(t.text_dim))
-                                                .child(localized),
-                                        )
+                                        let mono_font = SharedString::from(self.config.font_family.clone());
+                                        card.child(agent_chat::render_compact_markdown(
+                                            &localized,
+                                            t,
+                                            mono_font,
+                                        ))
                                     })
                             })),
                     ),

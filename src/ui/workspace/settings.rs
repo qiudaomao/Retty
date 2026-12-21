@@ -657,6 +657,7 @@ impl WorkspaceView {
                                             ),
                                     )
                                     .when_some(release_notes, |el, notes| {
+                                        let mono_font = SharedString::from(self.config.font_family.clone());
                                         el.child(
                                             div()
                                                 .id("settings-update-notes")
@@ -666,9 +667,11 @@ impl WorkspaceView {
                                                 .overflow_y_scroll()
                                                 .border_t_1()
                                                 .border_color(rgb(t.border_subtle))
-                                                .text_size(px(11.0))
-                                                .text_color(rgb(t.text_dim))
-                                                .child(notes),
+                                                .child(agent_chat::render_compact_markdown(
+                                                    &notes,
+                                                    t,
+                                                    mono_font,
+                                                )),
                                         )
                                     })
                                     .child(
