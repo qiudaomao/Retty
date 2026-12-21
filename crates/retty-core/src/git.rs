@@ -460,17 +460,14 @@ async fn run_git_command(target: &HostGitTarget, cwd: &str, args: &[&str]) -> Re
 
             #[cfg(not(feature = "mobile-ssh"))]
             {
-                cmd.arg("--")
-                    .arg(&ssh_target)
-                    .arg(remote_cmd)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true);
-                let out = timeout(Duration::from_secs(12), cmd.output())
-                    .await
-                    .context("remote git command timed out")?
-                    .with_context(|| format!("spawning ssh git to {ssh_target}"))?;
+                cmd.arg("--").arg(&ssh_target).arg(remote_cmd);
+                let out = crate::ssh::run_ssh_command_output(
+                    cmd,
+                    Duration::from_secs(12),
+                    "remote git command timed out",
+                )
+                .await
+                .with_context(|| format!("spawning ssh git to {ssh_target}"))?;
                 Ok((
                     out.status.success(),
                     String::from_utf8_lossy(&out.stdout).to_string(),

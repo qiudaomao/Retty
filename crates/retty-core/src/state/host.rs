@@ -1414,6 +1414,105 @@ impl Backend {
     /// Execute a read-only PowerShell script on a Windows host (`local://`, `herdr-core`
     /// `machine.exec`, or `ssh://`) using UTF-16LE `-EncodedCommand` so arbitrary quotes,
     /// paths, and UTF-8 JSON survive `cmd.exe`/OpenSSH untouched.
+    fn encode_powershell_utf16le_base64(script: &str) -> String {
+        use base64::Engine as _;
+        let utf16_bytes: Vec<u8> = script
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        base64::engine::general_purpose::STANDARD.encode(&utf16_bytes)
+    }
+
+    fn gzip_base64(input: &[u8]) -> String {
+        use base64::Engine as _;
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write as _;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        let _ = encoder.write_all(input);
+        let compressed = encoder.finish().unwrap_or_default();
+        base64::engine::general_purpose::STANDARD.encode(compressed)
+    }
+
+    pub(crate) fn build_unix_ssh_remote_command(
+        unix_script: &str,
+        args: &[&str],
+        compress: bool,
+    ) -> String {
+        let posix_quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
+        let mut remote_cmd = if compress {
+            let gz_b64 = Self::gzip_base64(unix_script.as_bytes());
+            format!(
+                "sh -c 'B=$1; shift; (printf %s \"$B\" | base64 -d 2>/dev/null || printf %s \"$B\" | base64 -D) | gzip -dc | sh -s -- \"$@\"' _ {}",
+                posix_quote(&gz_b64)
+            )
+        } else {
+            format!("sh -c {} _", posix_quote(unix_script))
+        };
+        for a in args {
+            remote_cmd.push(' ');
+            remote_cmd.push_str(&posix_quote(a));
+        }
+        remote_cmd
+    }
+
+    pub(crate) fn build_windows_ps_ssh_command(ps_script: &str) -> String {
+        let encoded = Self::encode_powershell_utf16le_base64(ps_script);
+        if encoded.len() <= 7_000 {
+            format!(
+                "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+            )
+        } else {
+            let gz_b64 = Self::gzip_base64(ps_script.as_bytes());
+            format!(
+                "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Invoke-Expression (New-Object IO.StreamReader((New-Object IO.Compression.GzipStream((New-Object IO.MemoryStream(,[Convert]::FromBase64String('{gz_b64}'))),[IO.Compression.CompressionMode]::Decompress)),[Text.Encoding]::UTF8)).ReadToEnd()\""
+            )
+        }
+    }
+
+    #[cfg(all(
+        not(any(target_os = "ios", target_os = "android")),
+        not(feature = "mobile-ssh")
+    ))]
+    async fn run_command_with_stdin_timeout(
+        mut cmd: tokio::process::Command,
+        stdin_bytes: Vec<u8>,
+        timeout_secs: u64,
+        max_bytes: usize,
+        timeout_msg: &'static str,
+    ) -> anyhow::Result<(i32, Vec<u8>)> {
+        use tokio::io::AsyncWriteExt as _;
+
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn()?;
+        let mut stdin = child.stdin.take();
+
+        let run = async {
+            let write_fut = async move {
+                if let Some(mut s) = stdin.take() {
+                    let _ = s.write_all(&stdin_bytes).await;
+                    let _ = s.shutdown().await;
+                }
+            };
+            let wait_fut = child.wait_with_output();
+            let ((), output_res) = tokio::join!(write_fut, wait_fut);
+            output_res
+        };
+
+        let out = tokio::time::timeout(Duration::from_secs(timeout_secs.max(2)), run)
+            .await
+            .map_err(|_| anyhow::anyhow!(timeout_msg))??;
+        let code = out.status.code().unwrap_or(-1);
+        let mut stdout = out.stdout;
+        if stdout.len() > max_bytes {
+            stdout.truncate(max_bytes);
+        }
+        Ok((code, stdout))
+    }
+
     pub async fn exec_host_powershell(
         self: &Arc<Self>,
         host_id: &str,
@@ -1421,27 +1520,46 @@ impl Backend {
         timeout_secs: u64,
         max_bytes: usize,
     ) -> anyhow::Result<(i32, Vec<u8>)> {
+        #[cfg(all(windows, not(feature = "mobile-ssh")))]
+        const PS_STDIN_BOOTSTRAP: &str = "$b=[Console]::In.ReadLine(); if($b){ Invoke-Expression ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b.Trim()))) }";
+
         let snap = self
             .snapshots()
             .into_iter()
             .find(|h| h.config.id == host_id)
             .ok_or_else(|| anyhow::anyhow!("Host not found"))?;
 
-        let utf16_bytes: Vec<u8> = ps_script
-            .encode_utf16()
-            .flat_map(|u| u.to_le_bytes())
-            .collect();
-        let encoded = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD.encode(&utf16_bytes)
-        };
+        let encoded = Self::encode_powershell_utf16le_base64(ps_script);
 
         let is_local = snap.active_url.starts_with("local://")
             || snap.active_url.starts_with("unix://")
             || snap.config.url.starts_with("local://");
 
         if is_local {
-            #[cfg(windows)]
+            #[cfg(all(windows, not(feature = "mobile-ssh")))]
+            {
+                let bootstrap_b64 = Self::encode_powershell_utf16le_base64(PS_STDIN_BOOTSTRAP);
+                let payload_stdin = format!("{encoded}\n").into_bytes();
+                let mut cmd = tokio::process::Command::new("powershell.exe");
+                cmd.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-EncodedCommand",
+                    &bootstrap_b64,
+                ])
+                .creation_flags(0x0800_0000);
+                return Self::run_command_with_stdin_timeout(
+                    cmd,
+                    payload_stdin,
+                    timeout_secs,
+                    max_bytes,
+                    "Local PowerShell command timed out",
+                )
+                .await;
+            }
+            #[cfg(all(windows, feature = "mobile-ssh"))]
             {
                 let mut cmd = tokio::process::Command::new("powershell.exe");
                 cmd.args([
@@ -1505,9 +1623,7 @@ impl Backend {
         }
 
         if let Some(ssh_target_raw) = snap.active_transport_url().strip_prefix("ssh://") {
-            let remote_cmd = format!(
-                "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}"
-            );
+            let remote_cmd = Self::build_windows_ps_ssh_command(ps_script);
 
             #[cfg(feature = "mobile-ssh")]
             {
@@ -1552,19 +1668,15 @@ impl Backend {
                     ]);
                 }
                 let ssh_url = format!("ssh://{ssh_target}");
-                cmd.arg(&ssh_url)
-                    .arg(&remote_cmd)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
+                cmd.arg("--").arg(&ssh_url).arg(&remote_cmd);
                 #[cfg(windows)]
                 cmd.creation_flags(0x0800_0000);
-                let out = tokio::time::timeout(
+                let out = crate::ssh::run_ssh_command_output(
+                    cmd,
                     Duration::from_secs(timeout_secs.max(2)),
-                    cmd.output(),
+                    "Remote Windows SSH command timed out",
                 )
-                .await
-                .map_err(|_| anyhow::anyhow!("Remote Windows SSH command timed out"))??;
+                .await?;
                 let code = out.status.code().unwrap_or(-1);
                 let mut stdout = out.stdout;
                 if stdout.len() > max_bytes {
@@ -1601,7 +1713,38 @@ impl Backend {
             || snap.config.url.starts_with("local://");
 
         if is_local {
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            #[cfg(all(
+                not(any(target_os = "ios", target_os = "android")),
+                not(feature = "mobile-ssh")
+            ))]
+            {
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.arg("-s").arg("--");
+                for a in args {
+                    cmd.arg(a);
+                }
+                #[cfg(windows)]
+                cmd.creation_flags(0x0800_0000);
+                // Append POSIX `exit` so `sh -s --` terminates immediately (preserving `$?`)
+                // even if Win32-OpenSSH or a pipe fails to forward stdin EOF.
+                let mut stdin_bytes = unix_script.as_bytes().to_vec();
+                if !stdin_bytes.ends_with(b"\n") {
+                    stdin_bytes.push(b'\n');
+                }
+                stdin_bytes.extend_from_slice(b"exit\n");
+                return Self::run_command_with_stdin_timeout(
+                    cmd,
+                    stdin_bytes,
+                    timeout_secs,
+                    max_bytes,
+                    "Local host command timed out",
+                )
+                .await;
+            }
+            #[cfg(all(
+                not(any(target_os = "ios", target_os = "android")),
+                feature = "mobile-ssh"
+            ))]
             {
                 let mut cmd = tokio::process::Command::new("sh");
                 cmd.arg("-c").arg(unix_script).arg("_");
@@ -1659,15 +1802,9 @@ impl Backend {
         }
 
         if let Some(ssh_target_raw) = snap.active_transport_url().strip_prefix("ssh://") {
-            let posix_quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
-            let mut remote_cmd = format!("sh -c {} _", posix_quote(unix_script));
-            for a in args {
-                remote_cmd.push(' ');
-                remote_cmd.push_str(&posix_quote(a));
-            }
-
             #[cfg(feature = "mobile-ssh")]
             {
+                let remote_cmd = Self::build_unix_ssh_remote_command(unix_script, args, false);
                 let (code, stdout, _stderr) = tokio::time::timeout(
                     Duration::from_secs(timeout_secs.max(2)),
                     crate::ssh_russh::exec_output_with_status(
@@ -1683,6 +1820,15 @@ impl Backend {
 
             #[cfg(not(feature = "mobile-ssh"))]
             {
+                let raw_cmd = Self::build_unix_ssh_remote_command(unix_script, args, false);
+                // Compress large Unix scripts with gzip+base64 on Windows so `CreateProcessW`
+                // stays well below its 32,767-char limit without piping stdin (which hangs on
+                // Win32-OpenSSH 9.5p2).
+                let remote_cmd = if cfg!(windows) && raw_cmd.len() > 24_000 {
+                    Self::build_unix_ssh_remote_command(unix_script, args, true)
+                } else {
+                    raw_cmd
+                };
                 let (ssh_target, jump_host) =
                     crate::config::split_ssh_authority_and_jump(ssh_target_raw);
                 let mut cmd = tokio::process::Command::new("ssh");
@@ -1709,19 +1855,15 @@ impl Backend {
                     ]);
                 }
                 let ssh_url = format!("ssh://{ssh_target}");
-                cmd.arg(&ssh_url)
-                    .arg(&remote_cmd)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
+                cmd.arg("--").arg(&ssh_url).arg(&remote_cmd);
                 #[cfg(windows)]
                 cmd.creation_flags(0x0800_0000);
-                let out = tokio::time::timeout(
+                let out = crate::ssh::run_ssh_command_output(
+                    cmd,
                     Duration::from_secs(timeout_secs.max(2)),
-                    cmd.output(),
+                    "Remote SSH command timed out",
                 )
-                .await
-                .map_err(|_| anyhow::anyhow!("Remote SSH command timed out"))??;
+                .await?;
                 let code = out.status.code().unwrap_or(-1);
                 let mut stdout = out.stdout;
                 if stdout.len() > max_bytes {
@@ -2320,7 +2462,6 @@ impl Backend {
                             active_model.as_deref(),
                         );
                         if !parsed.quota_windows.is_empty() {
-                            let have_both = parsed.quota_windows.len() >= 2;
                             if let Some(ref mut prev) = scraped {
                                 for qw in parsed.quota_windows {
                                     if let Some(ex) = prev.quota_windows.iter_mut().find(|w| w.label == qw.label) {
@@ -2340,13 +2481,21 @@ impl Backend {
                             } else {
                                 scraped = Some(parsed);
                             }
-                            let now_have_both = scraped
+                            let have_both_complete = scraped.as_ref().is_some_and(|s| {
+                                s.quota_windows.len() >= 2
+                                    && s.quota_windows.iter().all(|w| w.reset_hint.is_some())
+                            });
+                            let have_both_windows = scraped
                                 .as_ref()
                                 .is_some_and(|s| s.quota_windows.len() >= 2);
-                            if have_both
-                                || now_have_both
-                                || (!wants_agy_3p && started.elapsed() >= Duration::from_millis(1_200))
-                                || (wants_agy_3p && sent_page_down && started.elapsed() >= Duration::from_millis(2_200))
+                            if have_both_complete
+                                || (have_both_windows
+                                    && started.elapsed() >= Duration::from_millis(1_200))
+                                || (!wants_agy_3p
+                                    && started.elapsed() >= Duration::from_millis(1_400))
+                                || (wants_agy_3p
+                                    && sent_page_down
+                                    && started.elapsed() >= Duration::from_millis(2_200))
                             {
                                 break;
                             }

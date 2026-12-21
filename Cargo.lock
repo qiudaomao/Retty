@@ -4880,6 +4880,7 @@ dependencies = [
  "base64 0.22.1",
  "cc",
  "dirs",
+ "flate2",
  "futures-util",
  "gpui",
  "http",

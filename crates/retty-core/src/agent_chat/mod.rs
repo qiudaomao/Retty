@@ -534,6 +534,59 @@ fn is_clear_command_or_output(raw: &str, low: &str) -> bool {
         || clean.starts_with("new session started")
 }
 
+fn is_pre_banner_chrome(raw: &str, low: &str) -> bool {
+    is_transient_startup_notice(raw, low) || is_clear_command_or_output(raw, low)
+}
+
+fn is_visual_startup_banner_line(raw: &str, low: &str) -> bool {
+    raw.contains("▐▛███▜▌")
+        || raw.contains("▝▜█████▛▘")
+        || raw.contains("▘▘ ▝▝")
+        || raw.contains("▘▘▝▝")
+        || (raw.contains("▀▀█") && low.contains(" v"))
+        || (raw.contains("█▀") && low.contains("clear/exit") && low.contains("commands"))
+}
+
+fn is_unboxed_startup_banner_line(raw: &str, agent: AgentKind) -> bool {
+    let clean = trim_box_borders(raw).to_ascii_lowercase();
+    if clean.is_empty() || clean.ends_with('?') || clean.ends_with('？') {
+        return false;
+    }
+    let allow = |k: AgentKind| agent == AgentKind::Unknown || agent == k;
+    (allow(AgentKind::Claude)
+        && (clean.starts_with("claude code v") || clean.starts_with("welcome to claude")))
+        || (allow(AgentKind::Codex)
+            && (clean.starts_with("openai codex (v")
+                || clean.starts_with("openai codex v")
+                || clean.starts_with("to get started, describe a task")))
+        || (allow(AgentKind::OpenCode) && clean.starts_with("welcome to opencode"))
+        || (allow(AgentKind::Hermes)
+            && (clean == "hermes agent"
+                || clean.starts_with("hermes agent v")
+                || clean.starts_with("welcome to hermes")
+                || clean.starts_with("nous research · hermes")))
+        || ((allow(AgentKind::Omp) || allow(AgentKind::Pi))
+            && (clean.starts_with("oh my pi")
+                || clean.starts_with("pi can explain its own features")
+                || clean.starts_with("show full startup help")
+                || (clean.starts_with("pi v")
+                    && clean.as_bytes().get(4).is_some_and(u8::is_ascii_digit))))
+        || (allow(AgentKind::Agy)
+            && clean.starts_with("antigravity")
+            && (clean.contains("google ai") || clean.contains("v1.") || clean.contains("v0.")))
+}
+
+fn is_agent_turn_marker_line(raw: &str, low: &str) -> bool {
+    let t = raw.trim();
+    if t.starts_with('●') || t.starts_with('⏺') {
+        return true;
+    }
+    strip_prompt_prefix(t).is_some_and(|rest| {
+        let r = rest.trim();
+        !r.is_empty() && !is_prompt_placeholder(r) && !is_clear_command_or_output(t, low)
+    })
+}
+
 struct LiveScreenAnalysis {
     state: LiveScreenSessionState,
     composer_start: usize,
@@ -549,16 +602,39 @@ fn analyze_live_agent_screen(lines: &[&str], agent: AgentKind) -> LiveScreenAnal
         };
     }
 
-    // 1. First-run trust / security prompt -> brand-new unstarted agent
-    if lines
-        .iter()
-        .any(|l| is_trust_or_onboarding_line(&l.to_ascii_lowercase()))
-    {
-        return LiveScreenAnalysis {
-            state: LiveScreenSessionState::FreshEmpty,
-            composer_start: lines.len(),
-            banner_end: Some(lines.len()),
-        };
+    // 1. First-run trust / security prompt -> brand-new unstarted agent.
+    // Only treat as a real trust modal when the screen is short and has no conversation turns above it,
+    // so quoting/discussing trust prompts inside an ongoing chat never classifies as FreshEmpty.
+    if lines.len() <= 24 {
+        if let Some(trust_idx) = lines
+            .iter()
+            .position(|l| is_trust_or_onboarding_line(&l.to_ascii_lowercase()))
+        {
+            let has_prior_conversation = lines[..trust_idx].iter().any(|l| {
+                let t = l.trim();
+                let low = t.to_ascii_lowercase();
+                if t.starts_with('●') || t.starts_with('⏺') || strip_prompt_prefix(t).is_some() {
+                    return true;
+                }
+                !(is_pre_banner_chrome(t, &low)
+                    || is_trust_or_onboarding_line(&low)
+                    || is_startup_banner_anchor_line(t, &low, agent)
+                    || is_composer_divider(t)
+                    || t.starts_with('╭')
+                    || t.starts_with('┌')
+                    || t.starts_with('╰')
+                    || t.starts_with('└')
+                    || t.starts_with('│')
+                    || t.starts_with('┃'))
+            });
+            if !has_prior_conversation {
+                return LiveScreenAnalysis {
+                    state: LiveScreenSessionState::FreshEmpty,
+                    composer_start: lines.len(),
+                    banner_end: Some(lines.len()),
+                };
+            }
+        }
     }
 
     // 2. Locate the bottom composer region (`composer_start`)
@@ -635,10 +711,16 @@ fn analyze_live_agent_screen(lines: &[&str], agent: AgentKind) -> LiveScreenAnal
     // 3. Look for a boxed or unboxed startup welcome banner in `above`
     let mut banner_end: Option<usize> = None;
 
-    // 3a. Boxed startup welcome banner (`╭`/`┌` ... `╰`/`└`)
+    // 3a. Boxed startup welcome banner (`╭`/`┌` ... `╰`/`└`).
+    // Allow harmless shell scrollback before the banner, but stop as soon as an agent turn starts
+    // so quoted boxes inside an ongoing conversation never hijack session state.
     let mut i = 0usize;
     while i < above.len() {
         let l = above[i];
+        let low = l.to_ascii_lowercase();
+        if is_agent_turn_marker_line(l, &low) {
+            break;
+        }
         if l.starts_with('╭') || l.starts_with('┌') {
             if let Some(rel_close) = above[i + 1..]
                 .iter()
@@ -658,12 +740,43 @@ fn analyze_live_agent_screen(lines: &[&str], agent: AgentKind) -> LiveScreenAnal
         i += 1;
     }
 
-    // 3b. Unboxed / compact startup welcome banner (e.g. Claude Code 2.1.x mascot + version + cwd)
+    // 3b. Unboxed / compact startup welcome banner (e.g. Claude Code 2.1.x mascot + version + cwd).
+    // Pass 1 matches unmistakable visual mascot/logo lines (safe even after shell scrollback,
+    // stopping on the first agent turn marker). Pass 2 matches plain-text anchors only in the
+    // leading startup prefix so mentions of "Welcome back", "Claude Code v...", "Antigravity v0...",
+    // or "Hermes Agent" inside an ongoing chat never trigger FreshEmpty or StartupWithContent.
     if banner_end.is_none() {
         let mut last_anchor: Option<usize> = None;
         for (idx, &l) in above.iter().enumerate() {
-            if is_startup_banner_anchor_line(l, &l.to_ascii_lowercase(), agent) {
+            let low = l.to_ascii_lowercase();
+            if is_agent_turn_marker_line(l, &low) {
+                break;
+            }
+            if is_visual_startup_banner_line(l, &low) {
                 last_anchor = Some(idx);
+            }
+        }
+        if last_anchor.is_none() {
+            for (idx, &l) in above.iter().enumerate() {
+                let low = l.to_ascii_lowercase();
+                if !is_agent_turn_marker_line(l, &low)
+                    && !l.starts_with('•')
+                    && !l.starts_with("- ")
+                    && !l.starts_with("* ")
+                    && is_unboxed_startup_banner_line(l, agent)
+                {
+                    last_anchor = Some(idx);
+                } else if is_pre_banner_chrome(l, &low)
+                    || trim_box_borders(l).is_empty()
+                    || l.starts_with('╭')
+                    || l.starts_with('┌')
+                    || l.starts_with('╰')
+                    || l.starts_with('└')
+                {
+                    continue;
+                } else {
+                    break;
+                }
             }
         }
         if let Some(anchor_idx) = last_anchor {
@@ -799,11 +912,17 @@ pub fn select_best_session_candidate<'a>(
     if has_target_cwd {
         candidates
             .iter()
-            .find(|c| agent_ok(c) && c.cwd_match)
+            .find(|c| agent_ok(c) && c.cwd_match && c.fingerprint_hits > 0)
             .or_else(|| {
                 candidates
                     .iter()
-                    .find(|c| agent_ok(c) && c.cwd.is_none() && c.fingerprint_hits > 0)
+                    .find(|c| agent_ok(c) && c.fingerprint_hits >= 2)
+            })
+            .or_else(|| candidates.iter().find(|c| agent_ok(c) && c.cwd_match))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|c| agent_ok(c) && c.fingerprint_hits > 0)
             })
     } else {
         candidates
@@ -1368,10 +1487,22 @@ pub fn extract_vt_usage_and_limits_for_model(
     };
 
     let wants_third_party = is_agy_third_party_model(active_model);
+    // Antigravity (`agy`) only displays 5h / 7d quotas inside its `/usage` overlay or `agy usage`
+    // table; never scrape accidental `%` / `7d` prose from normal conversation scrollback.
+    let has_agy_quota_table = full_screen.iter().any(|l| {
+        let low = l.to_ascii_lowercase();
+        low == "quota:"
+            || low.contains("weekly limit remaining")
+            || low.contains("five hour limit remaining")
+            || low.contains("5-hour limit remaining")
+    });
+    let allow_quota_scrape =
+        agent != AgentKind::Agy || agy_overlay_start.is_some() || has_agy_quota_table;
 
     // (label, header_implied_remaining)
     let mut pending_section: Option<(&'static str, bool)> = None;
     let mut last_recorded: Option<&'static str> = None;
+    let mut pending_reset_label: Option<&'static str> = None;
     // Track current Antigravity model-group section (`"gemini"`, `"3p"`, or `"other"` footer).
     let mut agy_group: Option<&'static str> = None;
 
@@ -1432,6 +1563,7 @@ pub fn extract_vt_usage_and_limits_for_model(
                     agy_group = Some(grp);
                     pending_section = None;
                     last_recorded = None;
+                    pending_reset_label = None;
                 }
             }
         }
@@ -1499,40 +1631,71 @@ pub fn extract_vt_usage_and_limits_for_model(
         // 3. Detect multi-line `/usage` / `/status` section headers (e.g. Claude Code's
         //    `Current session` / `Current week (all models)` or Antigravity's
         //    `Five Hour Limit Remaining` / `Weekly Limit Remaining`).
-        let header_remaining = low.contains("remaining") || low.contains("left");
-        if (low.contains("current session")
-            || low.contains("session usage")
-            || low.contains("5-hour")
-            || low.contains("5 hour")
-            || low.contains("five hour")
-            || (low.contains("5h") && !low.contains('%')))
-            && !low.contains('%')
-        {
-            pending_section = Some(("5h", header_remaining));
-        } else if (low.contains("current week")
-            || low.contains("weekly usage")
-            || low.contains("weekly limit")
-            || low.contains("7-day")
-            || (low.contains("7d") && !low.contains('%')))
-            && !low.contains('%')
-            && !(out.quota_windows.iter().any(|w| w.label == "7d")
-                && (low.contains("sonnet only") || low.contains("opus only")))
-        {
-            pending_section = Some(("7d", header_remaining));
-        } else if low.contains("sonnet only") || low.contains("opus only") || low.contains("extra usage") {
-            // Do not overwrite the primary 7d bar with secondary per-model / extra-usage sub-bars
-            pending_section = None;
-        } else if low.starts_with("resets") || low.starts_with("refreshes") {
-            if let Some(lbl) = last_recorded {
-                if let Some(hint) = extract_reset_line_hint(line) {
-                    if let Some(existing) = out.quota_windows.iter_mut().find(|w| w.label == lbl) {
-                        if existing.reset_hint.is_none() {
-                            existing.reset_hint = Some(hint);
+        if allow_quota_scrape {
+            let clean_reset_line = line
+                .trim_start_matches(|c: char| matches!(c, '•' | '·' | '-' | '*' | ' '))
+                .trim();
+            let clean_reset_low = clean_reset_line.to_ascii_lowercase();
+            let header_remaining = low.contains("remaining") || low.contains("left");
+            if let Some(lbl) = pending_reset_label.take() {
+                if clean_reset_low.starts_with("in ") || clean_reset_low.starts_with("on ") {
+                    if let Some(hint) =
+                        extract_reset_line_hint(&format!("Refreshes {clean_reset_line}"))
+                    {
+                        if let Some(existing) = out.quota_windows.iter_mut().find(|w| w.label == lbl)
+                        {
+                            if existing.reset_hint.is_none() {
+                                existing.reset_hint = Some(hint);
+                            }
                         }
+                        continue;
                     }
                 }
             }
-            continue;
+            if (low.contains("current session")
+                || low.contains("session usage")
+                || low.contains("5-hour")
+                || low.contains("5 hour")
+                || low.contains("five hour")
+                || (low.contains("5h") && !low.contains('%')))
+                && !low.contains('%')
+            {
+                pending_section = Some(("5h", header_remaining));
+            } else if (low.contains("current week")
+                || low.contains("weekly usage")
+                || low.contains("weekly limit")
+                || low.contains("7-day")
+                || (low.contains("7d") && !low.contains('%')))
+                && !low.contains('%')
+                && !(out.quota_windows.iter().any(|w| w.label == "7d")
+                    && (low.contains("sonnet only") || low.contains("opus only")))
+            {
+                pending_section = Some(("7d", header_remaining));
+            } else if low.contains("sonnet only")
+                || low.contains("opus only")
+                || low.contains("extra usage")
+            {
+                // Do not overwrite the primary 7d bar with secondary per-model / extra-usage sub-bars
+                pending_section = None;
+            } else if clean_reset_low.starts_with("resets")
+                || clean_reset_low.starts_with("refreshes")
+            {
+                if let Some(lbl) = last_recorded {
+                    if let Some(hint) = extract_reset_line_hint(clean_reset_line) {
+                        if let Some(existing) = out.quota_windows.iter_mut().find(|w| w.label == lbl)
+                        {
+                            if existing.reset_hint.is_none() {
+                                existing.reset_hint = Some(hint);
+                            }
+                        }
+                    } else if clean_reset_low.trim_end_matches(':') == "refreshes"
+                        || clean_reset_low.trim_end_matches(':') == "resets"
+                    {
+                        pending_reset_label = Some(lbl);
+                    }
+                }
+                continue;
+            }
         }
 
         // 4. Split line by common status-bar separators (`·`, `|`, `•`, `│`) for targeted parsing
@@ -1559,6 +1722,10 @@ pub fn extract_vt_usage_and_limits_for_model(
             if seg_low.contains("ctx") || seg_low.contains("context") {
                 out.context_percent = Some(used);
                 matched_on_line = true;
+                continue;
+            }
+
+            if !allow_quota_scrape {
                 continue;
             }
 
@@ -1594,8 +1761,17 @@ pub fn extract_vt_usage_and_limits_for_model(
             };
 
             if let Some(lbl) = qlabel {
+                let no_inline_reset = reset_hint.is_none();
                 upsert_quota(&mut out.quota_windows, lbl, used, reset_hint);
                 last_recorded = Some(lbl);
+                if no_inline_reset
+                    && (seg_low.ends_with("refreshes")
+                        || seg_low.ends_with("resets")
+                        || seg_low.ends_with("refreshes:")
+                        || seg_low.ends_with("resets:"))
+                {
+                    pending_reset_label = Some(lbl);
+                }
                 pending_section = None;
                 matched_on_line = true;
             }
@@ -1603,7 +1779,7 @@ pub fn extract_vt_usage_and_limits_for_model(
 
         // 5. If a progress-bar line carried only `% used` / `% left` right under a section header
         //    (e.g. Claude Code `/usage`: `████████░░░░  32% used`), bind it to `pending_section`.
-        if !matched_on_line {
+        if allow_quota_scrape && !matched_on_line {
             if let Some((lbl, hdr_remaining)) = pending_section {
                 if let Some(pct) = find_percent_value(&low) {
                     let is_remaining =
@@ -1615,8 +1791,17 @@ pub fn extract_vt_usage_and_limits_for_model(
                     };
                     let reset_hint = extract_inline_reset_hint(line)
                         .or_else(|| extract_paren_hint(line));
+                    let no_inline_reset = reset_hint.is_none();
                     upsert_quota(&mut out.quota_windows, lbl, used, reset_hint);
                     last_recorded = Some(lbl);
+                    if no_inline_reset
+                        && (low.ends_with("refreshes")
+                            || low.ends_with("resets")
+                            || low.ends_with("refreshes:")
+                            || low.ends_with("resets:"))
+                    {
+                        pending_reset_label = Some(lbl);
+                    }
                     pending_section = None;
                 }
             }
@@ -2217,10 +2402,14 @@ fn extract_reset_line_hint(line: &str) -> Option<String> {
         .trim()
         .trim_start_matches(':')
         .trim();
-    let rest = rest.strip_prefix("in ").unwrap_or(rest).trim();
+    let rest = rest
+        .strip_prefix("in ")
+        .or_else(|| rest.strip_prefix("on "))
+        .unwrap_or(rest)
+        .trim();
     let before_paren = rest.split('(').next().unwrap_or(rest).trim();
     let compact = before_paren.split(" at ").next().unwrap_or(before_paren).trim();
-    if compact.is_empty() || compact.len() > 20 {
+    if compact.is_empty() || compact.len() > 32 {
         None
     } else {
         Some(compact.to_string())
@@ -3868,6 +4057,148 @@ Welcome to Hermes Agent! Type your message or /help for commands.
         assert!(
             fps.iter().any(|fp| fp.contains("发布更新吧")),
             "expected CJK screen fingerprint, got {fps:?}"
+        );
+    }
+
+    #[test]
+    fn ongoing_conversation_mentioning_banner_phrases_stays_ongoing() {
+        let ongoing_with_banner_mentions = "\
+❯ Summarize why Windows session binding failed in v0.1.28
+● We found that exec_host_shell overflowed Windows CreateProcessW when running DISCOVER_SESSIONS_SH.
+● Mentions of Welcome back or Claude Code v2.1.114 inside an ongoing reply must not reset state.
+● Same for Antigravity CLI v0.1.28, Hermes Agent, and even quoting \"do you trust the files in this folder\".
+────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────
+";
+        assert_eq!(
+            classify_live_agent_screen(ongoing_with_banner_mentions, AgentKind::Claude),
+            LiveScreenSessionState::Ongoing
+        );
+        let fps = extract_screen_fingerprints(ongoing_with_banner_mentions);
+        assert!(
+            fps.iter().any(|fp| fp.contains("Windows CreateProcessW")),
+            "expected full ongoing fingerprints to be preserved, got {fps:?}"
+        );
+
+        let ongoing_ending_with_banner_phrase = "\
+❯ Check the latest release notes and agent status
+● Release notes mention Claude Code v2.1.114 and Antigravity CLI v0.1.28
+● Welcome back
+────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────
+";
+        assert_eq!(
+            classify_live_agent_screen(ongoing_ending_with_banner_phrase, AgentKind::Agy),
+            LiveScreenSessionState::Ongoing
+        );
+
+        let ongoing_plain_prose = "\
+How does session binding work across OpenCode and Hermes Agent?
+The discovery script extracts SQLite message tails and matches live fingerprints.
+Welcome back to the thread once Hermes Agent finishes syncing.
+┃ Ask anything, / for commands, @ for context
+  tab agents   ctrl+p commands
+";
+        assert_eq!(
+            classify_live_agent_screen(ongoing_plain_prose, AgentKind::OpenCode),
+            LiveScreenSessionState::Ongoing
+        );
+    }
+
+    #[test]
+    fn ongoing_selection_prefers_fingerprint_hits_and_handles_cwd_mismatch() {
+        let mk = |id: &str, cwd: Option<&str>, cwd_match: bool, hits: u32| AgentSessionCandidate {
+            id: id.into(),
+            agent: AgentKind::Claude,
+            path: format!("/tmp/{id}.jsonl"),
+            title: id.into(),
+            cwd: cwd.map(String::from),
+            modified_ms: 1000,
+            file_bytes: 1024,
+            cwd_match,
+            fingerprint_hits: hits,
+            exact_match: false,
+        };
+
+        // Prefer cwd_match + fingerprint_hits > 0 over an earlier cwd_match with 0 hits
+        let cands = vec![
+            mk("stale-same-cwd", Some("/repo"), true, 0),
+            mk("active-same-cwd", Some("/repo"), true, 1),
+        ];
+        let picked = select_best_session_candidate(
+            &cands,
+            AgentKind::Claude,
+            Some("/repo"),
+            None,
+            None,
+            LiveScreenSessionState::Ongoing,
+        );
+        assert_eq!(picked.map(|c| c.id.as_str()), Some("active-same-cwd"));
+
+        // Strong fingerprint proof (>= 2 hits) still binds even when cwd formatting/symlink differs
+        let mismatch_cands = vec![
+            mk("wrong-0-hits", Some("/other-a"), false, 0),
+            mk("matched-symlink-cwd", Some("/private/repo"), false, 2),
+        ];
+        let picked_mismatch = select_best_session_candidate(
+            &mismatch_cands,
+            AgentKind::Claude,
+            Some("/repo"),
+            None,
+            None,
+            LiveScreenSessionState::Ongoing,
+        );
+        assert_eq!(
+            picked_mismatch.map(|c| c.id.as_str()),
+            Some("matched-symlink-cwd")
+        );
+    }
+
+    #[test]
+    fn agy_ignores_chat_prose_quotas_and_parses_wrapped_7d_refresh() {
+        let prose_only = "\
+❯ Check why 5h 6% 3h13m · 7d 26% is missing the weekly reset time
+● Looking into quota_cache.json where 7d 26% had no reset hint.
+                                                 Gemini Neon · XHigh";
+        let from_prose = extract_vt_usage_and_limits_for_model(
+            prose_only,
+            AgentKind::Agy,
+            Some("Gemini Neon (XHigh)"),
+        );
+        assert!(
+            from_prose.quota_windows.is_empty(),
+            "agy chat prose outside /usage overlay must not scrape quota_windows: {:?}",
+            from_prose.quota_windows
+        );
+
+        let wrapped_overlay = "\
+────────────────────────────────────────────────────────────────────────────────
+└ Models & Quota
+────────────────────────────────────────────────────────────────────────────────
+GEMINI MODELS
+  Weekly Limit Remaining
+    [█████████████████████████████████████░░░░░░░░░░░░░] 74.00%  Refreshes
+    in 5d 19h 57m
+  Five Hour Limit Remaining
+    [███████████████████████████████████████████████░░░] 94.00%
+    • Refreshes in 3h 13m
+  ↑/↓ Scroll · esc Close";
+        let parsed = extract_vt_usage_and_limits_for_model(
+            wrapped_overlay,
+            AgentKind::Agy,
+            Some("Gemini Neon (XHigh)"),
+        );
+        assert_eq!(parsed.quota_windows.len(), 2);
+        assert_eq!(parsed.quota_windows[0].label, "5h");
+        assert_eq!(parsed.quota_windows[0].used_percent, 6);
+        assert_eq!(parsed.quota_windows[0].reset_hint.as_deref(), Some("3h 13m"));
+        assert_eq!(parsed.quota_windows[1].label, "7d");
+        assert_eq!(parsed.quota_windows[1].used_percent, 26);
+        assert_eq!(
+            parsed.quota_windows[1].reset_hint.as_deref(),
+            Some("5d 19h 57m")
         );
     }
 }

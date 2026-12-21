@@ -300,8 +300,10 @@ pub fn join_rex_path(dir: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn live_local_rex_fs_list_dir_and_download() {
         let Some(sock) = crate::rex::transport::discover_local_rex_socket() else {

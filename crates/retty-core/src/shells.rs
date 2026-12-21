@@ -12,9 +12,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
+#[cfg(target_os = "windows")]
 use std::process::Stdio;
 use tokio::process::Command;
-use tokio::time::{timeout, Duration};
+use tokio::time::Duration;
+#[cfg(target_os = "windows")]
+use tokio::time::timeout;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -550,13 +553,14 @@ pub async fn probe_remote_shells_via_ssh(ssh_target_raw: &str) -> HostShellCatal
 
     // Try Unix probe first; if remote is Windows OpenSSH, fall back to PowerShell probe
     let mut cmd = build_ssh();
-    cmd.arg("--")
-        .arg(&ssh_url)
-        .arg(UNIX_PROBE_SCRIPT)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if let Ok(Ok(out)) = timeout(Duration::from_secs(6), cmd.output()).await {
+    cmd.arg("--").arg(&ssh_url).arg(UNIX_PROBE_SCRIPT);
+    if let Ok(out) = crate::ssh::run_ssh_command_output(
+        cmd,
+        Duration::from_secs(6),
+        "Remote shell probe timed out",
+    )
+    .await
+    {
         if out.status.success() {
             let parsed = parse_remote_probe_output(&String::from_utf8_lossy(&out.stdout));
             if !parsed.profiles.is_empty() {
@@ -568,15 +572,16 @@ pub async fn probe_remote_shells_via_ssh(ssh_target_raw: &str) -> HostShellCatal
     // Fallback for Windows OpenSSH targets (-EncodedCommand avoids cmd.exe / PowerShell quoting issues)
     let encoded_ps = encode_powershell_utf16le_base64(WIN_PS_PROBE_SCRIPT);
     let mut wcmd = build_ssh();
-    wcmd.arg("--")
-        .arg(&ssh_url)
-        .arg(format!(
-            "powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded_ps}"
-        ))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if let Ok(Ok(out)) = timeout(Duration::from_secs(6), wcmd.output()).await {
+    wcmd.arg("--").arg(&ssh_url).arg(format!(
+        "powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded_ps}"
+    ));
+    if let Ok(out) = crate::ssh::run_ssh_command_output(
+        wcmd,
+        Duration::from_secs(6),
+        "Remote shell probe timed out",
+    )
+    .await
+    {
         if out.status.success() {
             let parsed = parse_remote_probe_output(&String::from_utf8_lossy(&out.stdout));
             if !parsed.profiles.is_empty() {

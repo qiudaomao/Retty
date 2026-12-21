@@ -524,12 +524,7 @@ fn build_ssh_image_command(ssh_target_raw: &str, remote_cmd: &str) -> Command {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.arg("--")
-        .arg(&ssh_url)
-        .arg(remote_cmd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.arg("--").arg(&ssh_url).arg(remote_cmd);
     cmd
 }
 
@@ -543,10 +538,13 @@ pub async fn fetch_remote_image_via_ssh(
         let encoded = encode_ps_utf16le_base64(&windows_read_b64_ps_script(resolved_path));
         let remote_cmd =
             format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}");
-        let mut cmd = build_ssh_image_command(ssh_target_raw, &remote_cmd);
-        let out = timeout(Duration::from_secs(18), cmd.output())
-            .await
-            .map_err(|_| anyhow!("Timed out reading remote image over SSH"))??;
+        let cmd = build_ssh_image_command(ssh_target_raw, &remote_cmd);
+        let out = crate::ssh::run_ssh_command_output(
+            cmd,
+            Duration::from_secs(18),
+            "Timed out reading remote image over SSH",
+        )
+        .await?;
         return match out.status.code() {
             Some(0) => decode_base64_output(&out.stdout),
             Some(2) => Err(anyhow!("Remote file not found: {resolved_path}")),
@@ -576,10 +574,13 @@ pub async fn fetch_remote_image_via_ssh(
         single_quote_posix(&posix_script),
         single_quote_posix(resolved_path)
     );
-    let mut cmd = build_ssh_image_command(ssh_target_raw, &unix_cmd);
-    let out = timeout(Duration::from_secs(18), cmd.output())
-        .await
-        .map_err(|_| anyhow!("Timed out reading remote image over SSH"))??;
+    let cmd = build_ssh_image_command(ssh_target_raw, &unix_cmd);
+    let out = crate::ssh::run_ssh_command_output(
+        cmd,
+        Duration::from_secs(18),
+        "Timed out reading remote image over SSH",
+    )
+    .await?;
     match out.status.code() {
         Some(0) => {
             if out.stdout.len() > MAX_PREVIEW_BYTES {
@@ -594,8 +595,14 @@ pub async fn fetch_remote_image_via_ssh(
             let encoded = encode_ps_utf16le_base64(&windows_read_b64_ps_script(resolved_path));
             let wremote_cmd =
                 format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}");
-            let mut wcmd = build_ssh_image_command(ssh_target_raw, &wremote_cmd);
-            if let Ok(Ok(wout)) = timeout(Duration::from_secs(18), wcmd.output()).await {
+            let wcmd = build_ssh_image_command(ssh_target_raw, &wremote_cmd);
+            if let Ok(wout) = crate::ssh::run_ssh_command_output(
+                wcmd,
+                Duration::from_secs(18),
+                "Timed out reading remote image over SSH",
+            )
+            .await
+            {
                 if wout.status.success() {
                     return decode_base64_output(&wout.stdout);
                 }

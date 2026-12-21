@@ -472,6 +472,105 @@ pub async fn read_ssh_stderr_log(stderr: Option<tokio::process::ChildStderr>) ->
         .join("\n")
 }
 
+#[cfg(windows)]
+fn open_delete_on_close_temp_file(label: &str) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+
+    let dir = std::env::temp_dir().join("retty-ssh-io");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!(
+        "s-{}-{}-{label}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path)
+}
+
+/// Run a one-shot `ssh` command with `stdin = null`, capturing `stdout` and `stderr` under a
+/// bounded timeout.
+///
+/// On Windows, inbox `OpenSSH_for_Windows_9.5p2` (`C:\Windows\System32\OpenSSH\ssh.exe`) hangs
+/// indefinitely in `chan_shutdown_write` when `stdout` or `stderr` is an anonymous pipe
+/// (`Stdio::piped()`). Redirecting `stdout`/`stderr` to temporary `FILE_FLAG_DELETE_ON_CLOSE`
+/// file handles avoids the pipe-shutdown hang while keeping I/O in OS page cache and
+/// guaranteeing automatic file cleanup on handle drop.
+pub async fn run_ssh_command_output(
+    mut cmd: Command,
+    timeout_dur: std::time::Duration,
+    timeout_msg: &str,
+) -> anyhow::Result<std::process::Output> {
+    #[cfg(not(windows))]
+    {
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(timeout_dur, cmd.output())
+            .await
+            .map_err(|_| anyhow::anyhow!("{timeout_msg}"))??;
+        Ok(out)
+    }
+
+    #[cfg(windows)]
+    {
+        let mut stdout_file = open_delete_on_close_temp_file("out")?;
+        let mut stderr_file = open_delete_on_close_temp_file("err")?;
+        let child_out = stdout_file.try_clone()?;
+        let child_err = stderr_file.try_clone()?;
+
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(child_out))
+            .stderr(std::process::Stdio::from(child_err))
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn()?;
+        drop(cmd);
+
+        let status = match tokio::time::timeout(timeout_dur, child.wait()).await {
+            Ok(res) => res?,
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(anyhow::anyhow!("{timeout_msg}"));
+            }
+        };
+        drop(child);
+
+        let (stdout, stderr) =
+            tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+                use std::io::{Read, Seek, SeekFrom};
+
+                let mut out_buf = Vec::new();
+                stdout_file.seek(SeekFrom::Start(0))?;
+                stdout_file.read_to_end(&mut out_buf)?;
+
+                let mut err_buf = Vec::new();
+                stderr_file.seek(SeekFrom::Start(0))?;
+                stderr_file.read_to_end(&mut err_buf)?;
+
+                Ok((out_buf, err_buf))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("SSH output reader task failed: {e}"))??;
+
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+}
+
 #[cfg(unix)]
 fn tracked_child_pids() -> &'static Mutex<std::collections::HashSet<u32>> {
     static PIDS: OnceLock<Mutex<std::collections::HashSet<u32>>> = OnceLock::new();
@@ -1010,5 +1109,99 @@ Host relay
         assert_eq!(envs.get(ASKPASS_SECRET_ENV).map(String::as_str), Some("my-pass"));
         assert!(envs.contains_key(ASKPASS_CHAIN_ENV));
         assert!(envs.contains_key("SSH_ASKPASS"));
+    }
+
+    #[tokio::test]
+    async fn run_ssh_command_output_captures_stdout_and_stderr() {
+        #[cfg(windows)]
+        let cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo HELLO & echo ERR 1>&2"])
+                .creation_flags(0x0800_0000);
+            c
+        };
+        #[cfg(not(windows))]
+        let cmd = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "printf HELLO; printf ERR >&2"]);
+            c
+        };
+
+        let out = run_ssh_command_output(
+            cmd,
+            std::time::Duration::from_secs(5),
+            "test command timed out",
+        )
+        .await
+        .expect("run_ssh_command_output failed");
+        assert!(out.status.success(), "status={:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stdout.contains("HELLO"), "stdout={stdout:?}");
+        assert!(stderr.contains("ERR"), "stderr={stderr:?}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_ssh_command_output_discover_smoke() {
+        let ssh_url = std::env::var("RETTY_TEST_SSH_URL")
+            .expect("set RETTY_TEST_SSH_URL=ssh://user@host");
+        let cwd = std::env::var("RETTY_TEST_CWD").unwrap_or_else(|_| "/tmp".to_string());
+        let pids = std::env::var("RETTY_TEST_PIDS").unwrap_or_else(|_| "[]".to_string());
+        let remote_cmd = crate::state::host::Backend::build_unix_ssh_remote_command(
+            crate::agent_chat::remote::DISCOVER_SESSIONS_SH,
+            &[&cwd, "agy", "", "[]", &pids],
+            true,
+        );
+        assert!(
+            remote_cmd.len() < 16_000,
+            "compressed remote_cmd unexpectedly large: {}",
+            remote_cmd.len()
+        );
+        let mut cmd = Command::new("ssh");
+        cmd.args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=6",
+            "-o",
+            "ClearAllForwardings=yes",
+        ]);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        cmd.arg("--").arg(&ssh_url).arg(&remote_cmd);
+
+        let started = std::time::Instant::now();
+        let out = run_ssh_command_output(
+            cmd,
+            std::time::Duration::from_secs(8),
+            "live SSH discover timed out",
+        )
+        .await
+        .expect("live SSH discover failed");
+        let elapsed = started.elapsed();
+        assert!(
+            out.status.success(),
+            "rc={:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "took too long: {elapsed:?}"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
+        assert!(
+            parsed.get("candidates").and_then(|v| v.as_array()).is_some(),
+            "missing candidates array: {parsed}"
+        );
+        println!(
+            "live_ssh_command_output_discover_smoke OK in {}ms: exact_session_id={:?} candidates={}",
+            elapsed.as_millis(),
+            parsed.get("exact_session_id"),
+            parsed["candidates"].as_array().map(|a| a.len()).unwrap_or(0)
+        );
     }
 }

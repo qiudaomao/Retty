@@ -866,6 +866,27 @@ impl TranscriptTailCache {
         }
     }
 
+    fn preserve_reset_hints(prev: Option<&CachedQuota>, incoming: &mut [QuotaWindow]) {
+        let Some(prev) = prev else {
+            return;
+        };
+        if now_epoch_ms().saturating_sub(prev.updated_at_ms) > QUOTA_CACHE_TTL_MS {
+            return;
+        }
+        for w in incoming.iter_mut() {
+            if w.reset_hint.is_none() && w.used_percent > 0 {
+                if let Some(prev_rh) = prev
+                    .quota_windows
+                    .iter()
+                    .find(|pw| pw.label == w.label)
+                    .and_then(|pw| pw.reset_hint.as_ref())
+                {
+                    w.reset_hint = Some(prev_rh.clone());
+                }
+            }
+        }
+    }
+
     /// Store freshly scraped quota windows (e.g. from inner `/usage` or `/status`).
     pub fn store_quota(
         &self,
@@ -873,7 +894,7 @@ impl TranscriptTailCache {
         agent: AgentKind,
         active_model: Option<&str>,
         plan_label: Option<String>,
-        quota_windows: Vec<QuotaWindow>,
+        mut quota_windows: Vec<QuotaWindow>,
         cost_label: Option<String>,
     ) {
         if agent == AgentKind::Unknown || quota_windows.is_empty() {
@@ -882,8 +903,10 @@ impl TranscriptTailCache {
         if let Ok(mut guard) = self.quotas.lock() {
             let bucket = super::agy_quota_bucket(agent, active_model).to_string();
             let key = (host_id.to_string(), agent, bucket);
-            let existing_cost = guard.get(&key).and_then(|c| c.cost_label.clone());
-            let existing_plan = guard.get(&key).and_then(|c| c.plan_label.clone());
+            let existing = guard.get(&key);
+            Self::preserve_reset_hints(existing, &mut quota_windows);
+            let existing_cost = existing.and_then(|c| c.cost_label.clone());
+            let existing_plan = existing.and_then(|c| c.plan_label.clone());
             guard.insert(
                 key,
                 CachedQuota {
@@ -970,7 +993,8 @@ impl TranscriptTailCache {
             .is_some_and(|u| !u.quota_windows.is_empty());
 
         if has_fresh_quota {
-            if let Some(u) = usage.as_ref() {
+            if let Some(u) = usage.as_mut() {
+                Self::preserve_reset_hints(guard.get(&key), &mut u.quota_windows);
                 let changed = guard.get(&key).map_or(true, |prev| {
                     prev.quota_windows != u.quota_windows
                         || prev.plan_label != u.plan_label
@@ -1110,18 +1134,24 @@ fn resolve_local_agy_session_for_pids(pane_pids: &[i32]) -> Option<String> {
             .map(|p| p.to_string())
             .collect();
         if !valid_pids.is_empty() {
-            if let Ok(out) = std::process::Command::new("lsof")
-                .args(["-Fn", "-p", &valid_pids.join(",")])
+            let lsof_bin = if std::path::Path::new("/usr/sbin/lsof").is_file() {
+                "/usr/sbin/lsof"
+            } else {
+                "lsof"
+            };
+            // Parse stdout even when `lsof` exits non-zero (rc=1): `pane_pids` commonly
+            // includes root-owned ancestors such as `/usr/bin/login`, which causes `lsof`
+            // to emit all readable user PIDs and still exit 1.
+            if let Ok(out) = std::process::Command::new(lsof_bin)
+                .args(["-nP", "-Fn", "-p", &valid_pids.join(",")])
                 .output()
             {
-                if out.status.success() {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    for line in stdout.lines() {
-                        if let Some(path) = line.strip_prefix('n') {
-                            if path.contains("antigravity") {
-                                if let Some(id) = extract_lock_id(path) {
-                                    return Some(id);
-                                }
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                for line in stdout.lines() {
+                    if let Some(path) = line.strip_prefix('n') {
+                        if path.contains("antigravity") {
+                            if let Some(id) = extract_lock_id(path) {
+                                return Some(id);
                             }
                         }
                     }
@@ -2098,7 +2128,7 @@ pub fn encode_thumbnail_jpeg(raw_bytes: &[u8], max_dim: u32) -> Result<(Vec<u8>,
 
 /// POSIX shell wrapper invoking python3 to discover Claude Code, Codex, and Antigravity (`agy`) sessions.
 /// Args: `$1 = cwd`, `$2 = agent_hint` (`claude` | `codex` | `agy` | `""`), `$3 = pane_title`, `$4 = screen_fingerprints_json`, `$5 = pane_pids_json`.
-const DISCOVER_SESSIONS_SH: &str = r##"
+pub(crate) const DISCOVER_SESSIONS_SH: &str = r##"
 PY="$(command -v python3 || command -v python)"
 [ -n "$PY" ] || exit 127
 "$PY" - "$1" "$2" "$3" "$4" "${5:-[]}" <<'PYEOF'
@@ -2169,11 +2199,18 @@ if not exact_session_id and pane_pids and (not hint or hint == "agy"):
     if not exact_session_id:
         try:
             pid_csv = ",".join(str(p) for p in pane_pids[:4])
-            out = subprocess.check_output(
-                ["lsof", "-Fn", "-p", pid_csv],
+            lsof_bin = (
+                "/usr/sbin/lsof"
+                if os.path.isfile("/usr/sbin/lsof")
+                else ("/usr/bin/lsof" if os.path.isfile("/usr/bin/lsof") else "lsof")
+            )
+            proc = subprocess.run(
+                [lsof_bin, "-nP", "-Fn", "-p", pid_csv],
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                timeout=1.5,
-            ).decode("utf-8", errors="replace")
+                timeout=2.0,
+            )
+            out = (proc.stdout or b"").decode("utf-8", errors="replace")
             for ln in out.splitlines():
                 if ln.startswith("n"):
                     cid = _extract_agy_lock(ln[1:])
@@ -3209,7 +3246,9 @@ fn strip_home_prefix_to_tilde(norm_path: &str) -> Option<String> {
         return Some(norm_path.to_string());
     }
     let parts: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.len() >= 2 && (parts[0] == "Users" || parts[0] == "home") {
+    if parts.len() >= 2
+        && (parts[0].eq_ignore_ascii_case("users") || parts[0].eq_ignore_ascii_case("home"))
+    {
         let rest = &parts[2..];
         return Some(if rest.is_empty() {
             "~".to_string()
@@ -3217,7 +3256,10 @@ fn strip_home_prefix_to_tilde(norm_path: &str) -> Option<String> {
             format!("~/{}", rest.join("/"))
         });
     }
-    if parts.len() >= 3 && parts[0] == "var" && parts[1] == "home" {
+    if parts.len() >= 3
+        && parts[0].eq_ignore_ascii_case("var")
+        && parts[1].eq_ignore_ascii_case("home")
+    {
         let rest = &parts[3..];
         return Some(if rest.is_empty() {
             "~".to_string()
@@ -3225,7 +3267,7 @@ fn strip_home_prefix_to_tilde(norm_path: &str) -> Option<String> {
             format!("~/{}", rest.join("/"))
         });
     }
-    if !parts.is_empty() && parts[0] == "root" {
+    if !parts.is_empty() && parts[0].eq_ignore_ascii_case("root") {
         let rest = &parts[1..];
         return Some(if rest.is_empty() {
             "~".to_string()
@@ -3337,6 +3379,15 @@ fn read_head_lines(path: &std::path::Path, max_bytes: usize) -> Vec<String> {
         .collect()
 }
 
+fn normalize_tail_for_fingerprints(parts: &[String]) -> String {
+    parts
+        .iter()
+        .flat_map(|s| s.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
 fn read_tail_decoded_text(path: &std::path::Path, max_bytes: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(path) else {
@@ -3358,7 +3409,7 @@ fn read_tail_decoded_text(path: &std::path::Path, max_bytes: usize) -> String {
             collect_json_strings(&v, &mut pieces, 0);
         }
     }
-    pieces.join("\n").to_ascii_lowercase()
+    normalize_tail_for_fingerprints(&pieces)
 }
 
 fn collect_json_strings(v: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
@@ -4552,6 +4603,7 @@ foreach ($spec in $piSpecs) {{
 }}
 
 $fpJsonArg = if ($fps.Count -gt 0) {{ ConvertTo-Json -InputObject @($fps) -Compress }} else {{ '[]' }}
+$fpB64Arg = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($fpJsonArg))
 
 # 5. OpenCode SQLite (Windows: %LOCALAPPDATA%\opencode\opencode.db or ~/.local/share/opencode/opencode.db)
 if (-not $hint -or $hint -eq 'opencode') {{
@@ -4564,10 +4616,10 @@ if (-not $hint -or $hint -eq 'opencode') {{
   foreach ($db in ($ocDbs | Select-Object -Unique)) {{
     if (-not (Test-Path $db)) {{ continue }}
     if ($pyCmd) {{
-      $pyScript = "import json,sqlite3,sys
+      $pyScript = "import base64,json,sqlite3,sys
 con=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=2.0)
 cur=con.cursor()
-fps=[str(x).strip().lower() for x in json.loads(sys.argv[2]) if isinstance(x,str) and len(str(x).strip())>=4][:12] if len(sys.argv)>2 else []
+fps=[str(x).strip().lower() for x in json.loads(base64.b64decode(sys.argv[2]).decode('utf-8')) if isinstance(x,str) and len(str(x).strip())>=4][:12] if len(sys.argv)>2 else []
 tcwd=(sys.argv[3] if len(sys.argv)>3 else '').replace('\\\\','/').rstrip('/').lower()
 ts={{r[0] for r in cur.execute(""SELECT name FROM sqlite_master WHERE type='table'"").fetchall()}}
 q=""SELECT id,title,directory,time_updated,COALESCE(tokens_input,0)+COALESCE(tokens_output,0) FROM {{}} WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 30""
@@ -4601,7 +4653,7 @@ score_ids={{rows[i][0] for i in ranked[:15]}}
 out=[{{'id':r[0],'title':r[1] or '','directory':r[2] or '','time_updated':r[3] or 0,'toks':r[4] or 1,'fp_hits':oc_hits(r[0]) if r[0] in score_ids else 0}} for r in rows]
 con.close()
 print(json.dumps(out))"
-      $rawOc = & $pyCmd.Source -c $pyScript $db $fpJsonArg $targetCwd 2>$null
+      $rawOc = & $pyCmd.Source -c $pyScript $db $fpB64Arg $targetCwd 2>$null
       if ($rawOc) {{
         try {{
           foreach ($r in @(ConvertFrom-Json $rawOc)) {{
@@ -4631,10 +4683,10 @@ if (-not $hint -or $hint -eq 'hermes') {{
   foreach ($db in ($hmDbs | Select-Object -Unique)) {{
     if (-not (Test-Path $db)) {{ continue }}
     if ($pyCmd) {{
-      $pyScript = "import json,sqlite3,sys
+      $pyScript = "import base64,json,sqlite3,sys
 con=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=2.0)
 cur=con.cursor()
-fps=[str(x).strip().lower() for x in json.loads(sys.argv[2]) if isinstance(x,str) and len(str(x).strip())>=4][:12] if len(sys.argv)>2 else []
+fps=[str(x).strip().lower() for x in json.loads(base64.b64decode(sys.argv[2]).decode('utf-8')) if isinstance(x,str) and len(str(x).strip())>=4][:12] if len(sys.argv)>2 else []
 tcwd=(sys.argv[3] if len(sys.argv)>3 else '').replace('\\\\','/').rstrip('/').lower()
 ts={{r[0] for r in cur.execute(""SELECT name FROM sqlite_master WHERE type='table'"").fetchall()}}
 cols={{r[1] for r in cur.execute('PRAGMA table_info(sessions)').fetchall()}} if 'sessions' in ts else set()
@@ -4653,7 +4705,7 @@ score_ids={{rows[i][0] for i in ranked[:15]}}
 out=[{{'id':r[0],'title':r[1] or '','cwd':r[2] or '','ts':int(r[3]) if (r[3] or 0)>1e12 else int((r[3] or 0)*1000),'toks':r[4] or 1,'fp_hits':hm_hits(r[0]) if r[0] in score_ids else 0}} for r in rows]
 con.close()
 print(json.dumps(out))"
-      $rawHm = & $pyCmd.Source -c $pyScript $db $fpJsonArg $targetCwd 2>$null
+      $rawHm = & $pyCmd.Source -c $pyScript $db $fpB64Arg $targetCwd 2>$null
       if ($rawHm) {{
         try {{
           foreach ($r in @(ConvertFrom-Json $rawHm)) {{
@@ -5229,7 +5281,7 @@ async fn discover_rex_ws_sessions(
                                 },
                                 cwd_rank,
                                 score: 0,
-                                tail_lower: decoded_parts.join("\n").to_ascii_lowercase(),
+                                tail_lower: normalize_tail_for_fingerprints(&decoded_parts),
                             });
                         }
                     }
@@ -5413,7 +5465,7 @@ async fn discover_rex_ws_sessions(
                         },
                         cwd_rank,
                         score: 0,
-                        tail_lower: decoded_parts.join("\n").to_ascii_lowercase(),
+                        tail_lower: normalize_tail_for_fingerprints(&decoded_parts),
                     });
                 }
             }
@@ -5609,7 +5661,7 @@ async fn discover_rex_ws_sessions(
                             },
                             cwd_rank,
                             score: 0,
-                            tail_lower: hist_tail,
+                            tail_lower: normalize_tail_for_fingerprints(&[hist_tail]),
                         });
                     }
                     continue;
@@ -5760,7 +5812,7 @@ async fn discover_rex_ws_sessions(
                 },
                 cwd_rank,
                 score: 0,
-                tail_lower: decoded_parts.join("\n").to_ascii_lowercase(),
+                tail_lower: normalize_tail_for_fingerprints(&decoded_parts),
             });
         }
     }
@@ -6015,7 +6067,7 @@ async fn discover_rex_ws_sessions(
                     },
                     cwd_rank,
                     score: 0,
-                    tail_lower: decoded_parts.join("\n").to_ascii_lowercase(),
+                    tail_lower: normalize_tail_for_fingerprints(&decoded_parts),
                 });
             }
         }
@@ -8476,6 +8528,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn live_rex_ws_agent_chat_discovery_and_tail() {
         let Some(sock) = crate::rex::transport::discover_local_rex_socket() else {
@@ -8585,7 +8638,12 @@ mod tests {
         std::fs::write(base.join("src/main.rs"), "fn main() {}").unwrap();
         std::fs::write(base.join("node_modules/pkg/index.js"), "").unwrap();
 
-        let uri = format!("file://test-host{}", base.to_string_lossy());
+        let base_norm = base.to_string_lossy().replace('\\', "/");
+        let uri = if base_norm.starts_with('/') {
+            format!("file://test-host{base_norm}")
+        } else {
+            format!("file://test-host/{base_norm}")
+        };
         let files = list_local_workspace_files(&uri);
         assert!(files.contains(&"Cargo.toml".to_string()), "got: {files:?}");
         assert!(files.contains(&"src/main.rs".to_string()), "got: {files:?}");
@@ -9981,5 +10039,289 @@ mod tests {
         assert!(hm_res.candidates[0].fingerprint_hits >= 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_tail_for_fingerprints_matches_wrapped_multiline_text() {
+        let parts = vec![
+            "The host monitor promotes\n  the   first reachable\tbackup endpoint".to_string(),
+            "after   2 failed   probes in a row.".to_string(),
+        ];
+        let normalized = normalize_tail_for_fingerprints(&parts);
+        assert!(
+            normalized.contains("the host monitor promotes the first reachable backup endpoint after 2 failed probes"),
+            "unexpected normalized tail: {normalized:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_sessions_sh_works_via_sh_dash_s_stdin_with_small_cmdline() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = std::env::temp_dir().join(format!(
+            "retty-sh-dash-s-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cwd_path = dir.join("proj");
+        std::fs::create_dir_all(&cwd_path).unwrap();
+        let cwd = cwd_path.to_str().unwrap();
+
+        let posix_quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
+        let args = [cwd, "claude", "Retty", r#"["verify stdin piping"]"#, "[4242]"];
+        let mut remote_cmd = String::from("sh -s --");
+        for a in args {
+            remote_cmd.push(' ');
+            remote_cmd.push_str(&posix_quote(a));
+        }
+        assert!(
+            remote_cmd.len() < 1024,
+            "sh -s -- command line must stay tiny (well under Windows 32KB CreateProcessW limit), got {} bytes",
+            remote_cmd.len()
+        );
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-s", "--"])
+            .args(args)
+            .env("HOME", &dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn /bin/sh -s --");
+        let mut stdin_bytes = DISCOVER_SESSIONS_SH.as_bytes().to_vec();
+        if !stdin_bytes.ends_with(b"\n") {
+            stdin_bytes.push(b'\n');
+        }
+        child.stdin.as_mut().unwrap().write_all(&stdin_bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "DISCOVER_SESSIONS_SH via /bin/sh -s -- failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed = parse_discovery_json_payload(String::from_utf8_lossy(&output.stdout).trim())
+            .expect("valid discovery JSON payload");
+        assert!(parsed.candidates.is_empty());
+        assert_eq!(parsed.exact_session_id, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn agy_exact_lock_survives_uninspectable_root_ancestor_pid() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = std::env::temp_dir().join(format!(
+            "retty-agy-lsof-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let presence_dir = dir.join("antigravity-cli").join("presence");
+        std::fs::create_dir_all(&presence_dir).unwrap();
+        let lock_id = "11111111-2222-3333-4444-555555555555";
+        let lock_path = presence_dir.join(format!("{lock_id}.lock"));
+        let _lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open mock agy presence lock");
+
+        let self_pid = std::process::id() as i32;
+        // Include PID 1 (root-owned launchd/init) so `lsof` exits non-zero (rc=1) on macOS.
+        assert_eq!(
+            resolve_local_agy_session_for_pids(&[self_pid, 1]).as_deref(),
+            Some(lock_id)
+        );
+
+        let home_dir = dir.join("home");
+        let cwd_dir = dir.join("cwd");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+        let pids_json = format!("[{self_pid},1]");
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-s",
+                "--",
+                cwd_dir.to_str().unwrap(),
+                "agy",
+                "",
+                "[]",
+                &pids_json,
+            ])
+            .env("HOME", &home_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn /bin/sh -s --");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(DISCOVER_SESSIONS_SH.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "DISCOVER_SESSIONS_SH failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed = parse_discovery_json_payload(String::from_utf8_lossy(&output.stdout).trim())
+            .expect("valid discovery JSON");
+        assert_eq!(parsed.exact_session_id.as_deref(), Some(lock_id));
+
+        drop(_lock_file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_cache_preserves_reset_hint_when_followup_scrape_omits_it() {
+        let cache = TranscriptTailCache::new();
+        cache.store_quota(
+            "host-1",
+            AgentKind::Agy,
+            Some("Gemini Neon (XHigh)"),
+            Some("Ultra".into()),
+            vec![
+                QuotaWindow {
+                    label: "5h".into(),
+                    used_percent: 6,
+                    reset_hint: Some("3h 13m".into()),
+                },
+                QuotaWindow {
+                    label: "7d".into(),
+                    used_percent: 26,
+                    reset_hint: Some("5d 17h".into()),
+                },
+            ],
+            None,
+        );
+
+        // Follow-up scrape omits 7d reset_hint while used_percent > 0: must preserve "5d 17h"
+        cache.store_quota(
+            "host-1",
+            AgentKind::Agy,
+            Some("Gemini Neon (XHigh)"),
+            Some("Ultra".into()),
+            vec![
+                QuotaWindow {
+                    label: "5h".into(),
+                    used_percent: 7,
+                    reset_hint: Some("3h 10m".into()),
+                },
+                QuotaWindow {
+                    label: "7d".into(),
+                    used_percent: 26,
+                    reset_hint: None,
+                },
+            ],
+            None,
+        );
+
+        let mut merged = None;
+        cache.merge_and_cache_quota(
+            "host-1",
+            AgentKind::Agy,
+            Some("Gemini Neon (XHigh)"),
+            &mut merged,
+        );
+        let windows = merged.expect("cached usage").quota_windows;
+        assert_eq!(windows[1].label, "7d");
+        assert_eq!(windows[1].reset_hint.as_deref(), Some("5d 17h"));
+
+        // Freshly reset 0% window clears stale reset_hint
+        cache.store_quota(
+            "host-1",
+            AgentKind::Agy,
+            Some("Gemini Neon (XHigh)"),
+            Some("Ultra".into()),
+            vec![QuotaWindow {
+                label: "7d".into(),
+                used_percent: 0,
+                reset_hint: None,
+            }],
+            None,
+        );
+        let mut reset_merged = None;
+        cache.merge_and_cache_quota(
+            "host-1",
+            AgentKind::Agy,
+            Some("Gemini Neon (XHigh)"),
+            &mut reset_merged,
+        );
+        assert_eq!(reset_merged.unwrap().quota_windows[0].reset_hint, None);
+    }
+
+    #[test]
+    fn compressed_unix_ssh_command_stays_well_under_windows_limit_and_runs() {
+        let remote_cmd = Backend::build_unix_ssh_remote_command(
+            DISCOVER_SESSIONS_SH,
+            &["/tmp", "agy", "", "[]", "[]"],
+            true,
+        );
+        assert!(
+            remote_cmd.len() < 16_000,
+            "compressed remote_cmd must stay well below Windows 32KB CreateProcessW limit, got {} chars",
+            remote_cmd.len()
+        );
+        #[cfg(unix)]
+        {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&remote_cmd)
+                .output()
+                .expect("failed to run compressed unix command");
+            assert!(
+                out.status.success(),
+                "compressed command failed: rc={:?} stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("stdout must be valid JSON");
+            assert!(parsed.get("candidates").and_then(|v| v.as_array()).is_some());
+        }
+    }
+
+    #[test]
+    fn windows_ps_ssh_command_uses_encoded_for_small_and_dollar_free_gzip_for_large() {
+        let small = Backend::build_windows_ps_ssh_command("Write-Output 'hi'");
+        assert!(
+            small.contains("-EncodedCommand "),
+            "small PS script should use -EncodedCommand: {small}"
+        );
+
+        let large_script = format!(
+            "# header\n{}\nWrite-Output 'ok'\n",
+            (0..350)
+                .map(|i| format!("$v{i} = 'line_{i}_payload_for_compression_test'"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(large_script.len() > 12_000);
+        let large = Backend::build_windows_ps_ssh_command(&large_script);
+        assert!(
+            large.contains("-Command \""),
+            "large PS script should use gzip -Command wrapper"
+        );
+        assert!(
+            large.len() < 8_000,
+            "large PS script wrapper must fit under cmd.exe 8191-char limit, got {}",
+            large.len()
+        );
+        assert!(
+            !large.contains('$'),
+            "compressed PS wrapper must be dollar-free for PowerShell DefaultShell compatibility"
+        );
     }
 }
