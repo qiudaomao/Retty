@@ -1966,7 +1966,10 @@ fn strip_prompt_prefix(raw_line: &str) -> Option<&str> {
         Some(rest)
     } else if stripped.eq_ignore_ascii_case("hermes>") {
         Some("")
-    } else if stripped.len() > 7 && stripped[..7].eq_ignore_ascii_case("hermes>") {
+    } else if stripped
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("hermes>"))
+    {
         Some(&stripped[7..])
     } else {
         None
@@ -3837,6 +3840,34 @@ Welcome to Hermes Agent! Type your message or /help for commands.
         assert!(
             fps.iter().any(|fp| fp.contains("fix the auth bug")),
             "expected Hermes first turn fingerprint, got {fps:?}"
+        );
+    }
+
+    #[test]
+    fn strip_prompt_prefix_and_screen_analysis_handle_multibyte_cjk_safely() {
+        assert_eq!(strip_prompt_prefix("发布更新吧，目前似乎每天有太多的更新"), None);
+        assert_eq!(strip_prompt_prefix("双端均已完成部署并启动"), None);
+        assert_eq!(strip_prompt_prefix("🚀🎉✨🔥💻"), None);
+        assert_eq!(strip_prompt_prefix("HERMES>"), Some(""));
+        assert_eq!(strip_prompt_prefix("hermes> 中文测试"), Some(" 中文测试"));
+
+        let cjk_screen = "\
+发布更新吧，目前似乎每天有太多的更新，并且还没有到一个稳定版本
+双端均已完成部署并启动：
+- zfu-iPhone（iOS）：已完成重编并启动
+- ssh mini（macOS 桌面端）：已完成 release 编译并启动
+────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────
+";
+        assert_eq!(
+            classify_live_agent_screen(cjk_screen, AgentKind::Agy),
+            LiveScreenSessionState::Ongoing
+        );
+        let fps = extract_screen_fingerprints(cjk_screen);
+        assert!(
+            fps.iter().any(|fp| fp.contains("发布更新吧")),
+            "expected CJK screen fingerprint, got {fps:?}"
         );
     }
 }
