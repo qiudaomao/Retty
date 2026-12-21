@@ -4,14 +4,22 @@
 use crate::agent_chat::model::{
     AgentConversationSnapshot, AgentKind, AgentSessionCandidate, AgentUsageSummary, QuotaWindow,
 };
-use crate::agent_chat::parser::parse_transcript;
+use crate::agent_chat::parser::{parse_transcript, IncrementalTranscriptParser};
 use crate::state::host::Backend;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine as _;
 use serde::Deserialize;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hasher;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+fn hash_str_u64(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    h.write(s.as_bytes());
+    h.finish()
+}
 
 static OPENCODE_CACHE_BASE: OnceLock<std::path::PathBuf> = OnceLock::new();
 
@@ -31,6 +39,9 @@ fn opencode_rex_cache_root() -> std::path::PathBuf {
         .join("retty-opencode-rex-cache")
 }
 
+const FAST_INITIAL_BYTES: usize = 512_000;
+const EXPAND_HISTORY_STEP_LOCAL: usize = 4_000_000;
+const EXPAND_HISTORY_STEP_REMOTE: usize = 2_000_000;
 const MAX_LOCAL_INITIAL_BYTES: usize = 12_000_000;
 const MAX_INITIAL_BYTES: usize = 4_000_000;
 const MAX_CHUNK_BYTES: usize = 4_000_000;
@@ -74,10 +85,29 @@ impl Default for TranscriptTailCache {
     }
 }
 
+#[derive(Clone)]
+struct CachedParsedSnapshot {
+    content_gen: u64,
+    content_hash: u64,
+    content_len: usize,
+    agent: AgentKind,
+    session_id: String,
+    fallback_title: String,
+    is_working: bool,
+    file_bytes: u64,
+    snapshot: AgentConversationSnapshot,
+}
+
 #[derive(Clone, Default)]
 struct CachedTranscript {
     byte_offset: u64,
     buffer: String,
+    window_bytes: usize,
+    skipped_prefix_bytes: u64,
+    content_gen: u64,
+    parsed: Option<CachedParsedSnapshot>,
+    incremental: Option<IncrementalTranscriptParser>,
+    incremental_gen: u64,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -159,6 +189,385 @@ impl TranscriptTailCache {
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }
+    }
+
+    async fn parse_virtual_jsonl_cached(
+        &self,
+        host_id: &str,
+        session_path: &str,
+        agent: AgentKind,
+        eff_sid: &str,
+        fallback_title: &str,
+        jsonl: String,
+        is_working: bool,
+        force_reload: bool,
+    ) -> Result<AgentConversationSnapshot> {
+        let key = (host_id.to_string(), session_path.to_string());
+        let content_len = jsonl.len();
+        let file_bytes = content_len as u64;
+        let content_hash = hash_str_u64(&jsonl);
+
+        if !force_reload {
+            if let Ok(guard) = self.entries.lock() {
+                if let Some(cached) = guard.get(&key).and_then(|e| e.parsed.as_ref()) {
+                    if cached.content_hash == content_hash
+                        && cached.content_len == content_len
+                        && cached.agent == agent
+                        && cached.session_id == eff_sid
+                        && cached.fallback_title == fallback_title
+                        && cached.is_working == is_working
+                        && cached.file_bytes == file_bytes
+                    {
+                        return Ok(cached.snapshot.clone());
+                    }
+                }
+            }
+        }
+
+        let sid_owned = eff_sid.to_string();
+        let path_owned = session_path.to_string();
+        let title_owned = fallback_title.to_string();
+        let snap = tokio::task::spawn_blocking(move || {
+            parse_transcript(
+                agent,
+                &sid_owned,
+                &path_owned,
+                &title_owned,
+                &jsonl,
+                file_bytes,
+                is_working,
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("Transcript parse task failed: {e}"))?;
+
+        if let Ok(mut guard) = self.entries.lock() {
+            let entry = guard.entry(key).or_default();
+            entry.content_gen = entry.content_gen.wrapping_add(1);
+            entry.byte_offset = file_bytes;
+            entry.incremental = None;
+            entry.parsed = Some(CachedParsedSnapshot {
+                content_gen: entry.content_gen,
+                content_hash,
+                content_len,
+                agent,
+                session_id: eff_sid.to_string(),
+                fallback_title: fallback_title.to_string(),
+                is_working,
+                file_bytes,
+                snapshot: snap.clone(),
+            });
+        }
+
+        Ok(snap)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_tail_and_parse(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        session_path: &str,
+        agent: AgentKind,
+        fallback_title: &str,
+        is_working: bool,
+        prev_offset: u64,
+        file_bytes: u64,
+        reset: bool,
+        chunk_text: String,
+        target_init_bytes: usize,
+    ) -> Result<AgentConversationSnapshot> {
+        enum ParseWork {
+            CacheHit(AgentConversationSnapshot),
+            RebuildFromEvents {
+                content_gen: u64,
+                skipped_prefix_bytes: u64,
+                parser: IncrementalTranscriptParser,
+            },
+            IncrementalAppend {
+                content_gen: u64,
+                skipped_prefix_bytes: u64,
+                parser: IncrementalTranscriptParser,
+                appended: String,
+            },
+            FullParse {
+                content_gen: u64,
+                skipped_prefix_bytes: u64,
+                full_text: String,
+            },
+        }
+
+        let key = (host_id.to_string(), session_path.to_string());
+        let work = {
+            let mut guard = self
+                .entries
+                .lock()
+                .map_err(|_| anyhow!("Transcript cache lock poisoned"))?;
+            let entry = guard.entry(key.clone()).or_default();
+            let prev_gen = entry.content_gen;
+            let mut buffer_changed = false;
+            let mut was_reset = false;
+            let mut was_trimmed = false;
+            let mut appended = String::new();
+
+            if reset || prev_offset == 0 {
+                if reset || file_bytes >= entry.byte_offset {
+                    let same_empty = !reset
+                        && entry.byte_offset == 0
+                        && file_bytes == 0
+                        && entry.buffer.is_empty()
+                        && chunk_text.is_empty()
+                        && entry.parsed.is_some();
+                    if !same_empty {
+                        let loaded_len = chunk_text.len() as u64;
+                        entry.buffer = chunk_text;
+                        entry.byte_offset = file_bytes;
+                        entry.window_bytes = target_init_bytes.max(FAST_INITIAL_BYTES);
+                        entry.skipped_prefix_bytes =
+                            if file_bytes > target_init_bytes as u64 && file_bytes > loaded_len {
+                                file_bytes.saturating_sub(loaded_len)
+                            } else {
+                                0
+                            };
+                        entry.content_gen = entry.content_gen.wrapping_add(1);
+                        entry.parsed = None;
+                        entry.incremental = None;
+                        buffer_changed = true;
+                        was_reset = true;
+                    }
+                }
+            } else if entry.byte_offset == prev_offset {
+                if !chunk_text.is_empty() {
+                    if !entry.buffer.is_empty() && !entry.buffer.ends_with('\n') {
+                        entry.buffer.push('\n');
+                        appended.push('\n');
+                    }
+                    entry.buffer.push_str(&chunk_text);
+                    appended.push_str(&chunk_text);
+                    buffer_changed = true;
+                    // Keep memory bounded on ultra-long sessions by trimming oldest lines cleanly
+                    if entry.buffer.len() > MAX_CACHED_BUFFER_BYTES {
+                        let trim_at = entry.buffer.len() - MAX_CACHED_BUFFER_BYTES;
+                        if let Some(nl) = entry.buffer[trim_at..].find('\n') {
+                            let drained = trim_at + nl + 1;
+                            entry.buffer.drain(..drained);
+                            entry.skipped_prefix_bytes =
+                                entry.skipped_prefix_bytes.saturating_add(drained as u64);
+                            was_trimmed = true;
+                        }
+                    }
+                    entry.content_gen = entry.content_gen.wrapping_add(1);
+                    entry.parsed = None;
+                    if was_trimmed {
+                        entry.incremental = None;
+                    }
+                }
+                entry.byte_offset = file_bytes;
+            } else if file_bytes > entry.byte_offset
+                && prev_offset < entry.byte_offset
+                && !chunk_text.is_empty()
+            {
+                // A concurrent tail already appended up to `entry.byte_offset`; only append the
+                // strictly newer bytes beyond `entry.byte_offset` so lines are never duplicated.
+                let overlap = (entry.byte_offset - prev_offset) as usize;
+                if overlap < chunk_text.len() && chunk_text.is_char_boundary(overlap) {
+                    let tail_slice = &chunk_text[overlap..];
+                    if !tail_slice.is_empty() {
+                        if !entry.buffer.is_empty() && !entry.buffer.ends_with('\n') {
+                            entry.buffer.push('\n');
+                            appended.push('\n');
+                        }
+                        entry.buffer.push_str(tail_slice);
+                        appended.push_str(tail_slice);
+                        buffer_changed = true;
+                        if entry.buffer.len() > MAX_CACHED_BUFFER_BYTES {
+                            let trim_at = entry.buffer.len() - MAX_CACHED_BUFFER_BYTES;
+                            if let Some(nl) = entry.buffer[trim_at..].find('\n') {
+                                let drained = trim_at + nl + 1;
+                                entry.buffer.drain(..drained);
+                                entry.skipped_prefix_bytes =
+                                    entry.skipped_prefix_bytes.saturating_add(drained as u64);
+                                was_trimmed = true;
+                            }
+                        }
+                        entry.content_gen = entry.content_gen.wrapping_add(1);
+                        entry.parsed = None;
+                        if was_trimmed {
+                            entry.incremental = None;
+                        }
+                    }
+                    entry.byte_offset = file_bytes;
+                }
+            }
+
+            let cur_gen = entry.content_gen;
+            let skipped = entry.skipped_prefix_bytes;
+            if !buffer_changed {
+                if let Some(cached) = entry.parsed.as_ref() {
+                    if cached.content_gen == cur_gen
+                        && cached.agent == agent
+                        && cached.session_id == session_id
+                        && cached.fallback_title == fallback_title
+                        && cached.is_working == is_working
+                        && cached.file_bytes == file_bytes
+                    {
+                        ParseWork::CacheHit(cached.snapshot.clone())
+                    } else if let Some(parser) = entry.incremental.as_ref().filter(|p| {
+                        entry.incremental_gen == cur_gen && p.requested_agent() == agent
+                    }) {
+                        ParseWork::RebuildFromEvents {
+                            content_gen: cur_gen,
+                            skipped_prefix_bytes: skipped,
+                            parser: parser.clone(),
+                        }
+                    } else {
+                        ParseWork::FullParse {
+                            content_gen: cur_gen,
+                            skipped_prefix_bytes: skipped,
+                            full_text: entry.buffer.clone(),
+                        }
+                    }
+                } else if let Some(parser) = entry.incremental.as_ref().filter(|p| {
+                    entry.incremental_gen == cur_gen && p.requested_agent() == agent
+                }) {
+                    ParseWork::RebuildFromEvents {
+                        content_gen: cur_gen,
+                        skipped_prefix_bytes: skipped,
+                        parser: parser.clone(),
+                    }
+                } else {
+                    ParseWork::FullParse {
+                        content_gen: cur_gen,
+                        skipped_prefix_bytes: skipped,
+                        full_text: entry.buffer.clone(),
+                    }
+                }
+            } else if !was_reset
+                && !was_trimmed
+                && entry
+                    .incremental
+                    .as_ref()
+                    .is_some_and(|p| entry.incremental_gen == prev_gen && p.requested_agent() == agent)
+            {
+                let parser = entry.incremental.take().unwrap();
+                ParseWork::IncrementalAppend {
+                    content_gen: cur_gen,
+                    skipped_prefix_bytes: skipped,
+                    parser,
+                    appended,
+                }
+            } else {
+                ParseWork::FullParse {
+                    content_gen: cur_gen,
+                    skipped_prefix_bytes: skipped,
+                    full_text: entry.buffer.clone(),
+                }
+            }
+        };
+
+        let sid_owned = session_id.to_string();
+        let path_owned = session_path.to_string();
+        let title_owned = fallback_title.to_string();
+
+        let (content_gen, updated_parser, mut snap) = match work {
+            ParseWork::CacheHit(snap) => return Ok(snap),
+            ParseWork::RebuildFromEvents {
+                content_gen,
+                skipped_prefix_bytes,
+                parser,
+            } => {
+                let mut snap = tokio::task::spawn_blocking(move || {
+                    parser.build_snapshot(&sid_owned, &path_owned, &title_owned, file_bytes, is_working)
+                })
+                .await
+                .map_err(|e| anyhow!("Transcript rebuild task failed: {e}"))?;
+                snap.has_earlier_history = skipped_prefix_bytes > 0;
+                snap.earlier_bytes = skipped_prefix_bytes;
+                (content_gen, None, snap)
+            }
+            ParseWork::IncrementalAppend {
+                content_gen,
+                skipped_prefix_bytes,
+                mut parser,
+                appended,
+            } => {
+                let (parser, mut snap) = tokio::task::spawn_blocking(move || {
+                    parser.feed_chunk(&appended);
+                    let snap = parser.build_snapshot(
+                        &sid_owned,
+                        &path_owned,
+                        &title_owned,
+                        file_bytes,
+                        is_working,
+                    );
+                    (parser, snap)
+                })
+                .await
+                .map_err(|e| anyhow!("Incremental transcript parse task failed: {e}"))?;
+                snap.has_earlier_history = skipped_prefix_bytes > 0;
+                snap.earlier_bytes = skipped_prefix_bytes;
+                (content_gen, Some(parser), snap)
+            }
+            ParseWork::FullParse {
+                content_gen,
+                skipped_prefix_bytes,
+                full_text,
+            } => {
+                let (parser_opt, mut snap) = tokio::task::spawn_blocking(move || {
+                    if let Some(parser) = IncrementalTranscriptParser::new(agent, &full_text) {
+                        let snap = parser.build_snapshot(
+                            &sid_owned,
+                            &path_owned,
+                            &title_owned,
+                            file_bytes,
+                            is_working,
+                        );
+                        (Some(parser), snap)
+                    } else {
+                        let snap = parse_transcript(
+                            agent,
+                            &sid_owned,
+                            &path_owned,
+                            &title_owned,
+                            &full_text,
+                            file_bytes,
+                            is_working,
+                        );
+                        (None, snap)
+                    }
+                })
+                .await
+                .map_err(|e| anyhow!("Transcript parse task failed: {e}"))?;
+                snap.has_earlier_history = skipped_prefix_bytes > 0;
+                snap.earlier_bytes = skipped_prefix_bytes;
+                (content_gen, parser_opt, snap)
+            }
+        };
+
+        let _ = &mut snap;
+        if let Ok(mut guard) = self.entries.lock() {
+            if let Some(entry) = guard.get_mut(&key) {
+                if entry.content_gen == content_gen {
+                    if let Some(parser) = updated_parser {
+                        entry.incremental = Some(parser);
+                        entry.incremental_gen = content_gen;
+                    }
+                    entry.parsed = Some(CachedParsedSnapshot {
+                        content_gen,
+                        content_hash: 0,
+                        content_len: entry.buffer.len(),
+                        agent,
+                        session_id: session_id.to_string(),
+                        fallback_title: fallback_title.to_string(),
+                        is_working,
+                        file_bytes,
+                        snapshot: snap.clone(),
+                    });
+                }
+            }
+        }
+
+        Ok(snap)
     }
 
     pub fn clear_for_host(&self, host_id: &str) {
@@ -534,7 +943,136 @@ pub(crate) fn parse_hermes_virtual_path(path: &str) -> Option<(&str, &str)> {
     Some((db_path, session_id))
 }
 
+async fn tail_transcript_bytes(
+    backend: &Arc<Backend>,
+    host_id: &str,
+    session_path: &str,
+    prev_offset: u64,
+    target_init_bytes: usize,
+) -> Result<(u64, bool, String)> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let local_result = if backend.is_local_host(host_id) {
+        let path_owned = session_path.to_string();
+        let max_chunk = target_init_bytes.max(MAX_LOCAL_INITIAL_BYTES);
+        Some(
+            tokio::task::spawn_blocking(move || {
+                tail_local_file(&path_owned, prev_offset, target_init_bytes, max_chunk)
+            })
+            .await
+            .map_err(|e| anyhow!("Local transcript tail task failed: {e}"))??,
+        )
+    } else {
+        None
+    };
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let local_result: Option<(u64, bool, String)> = None;
+
+    if let Some(res) = local_result {
+        return Ok(res);
+    }
+    if let Some((base_url, sid, bid, true)) = backend.rex_fs_anchor(host_id) {
+        return tail_rex_ws_file(
+            &backend.rex_fs,
+            host_id,
+            &base_url,
+            &sid,
+            &bid,
+            session_path,
+            prev_offset,
+            target_init_bytes,
+        )
+        .await;
+    }
+    let max_chunk = target_init_bytes.max(MAX_CHUNK_BYTES);
+    if backend.host_remote_os(host_id) == crate::shells::RemoteOs::Windows
+        || looks_like_windows_path(session_path)
+    {
+        match tail_remote_windows_file(
+            backend,
+            host_id,
+            session_path,
+            prev_offset,
+            target_init_bytes,
+            max_chunk,
+        )
+        .await
+        {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
+                    tail_rex_ws_file(
+                        &backend.rex_fs,
+                        host_id,
+                        &base_url,
+                        &sid,
+                        &bid,
+                        session_path,
+                        prev_offset,
+                        target_init_bytes,
+                    )
+                    .await
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    } else {
+        let offset_str = prev_offset.to_string();
+        let max_init_str = target_init_bytes.to_string();
+        let max_chunk_str = max_chunk.to_string();
+
+        let shell_res = backend
+            .exec_host_shell(
+                host_id,
+                TAIL_TRANSCRIPT_SH,
+                &[session_path, &offset_str, &max_init_str, &max_chunk_str],
+                12,
+                max_chunk * 2,
+            )
+            .await;
+        match shell_res {
+            Ok((0, stdout)) => {
+                let resp: TailResponse = serde_json::from_slice(&stdout)
+                    .context("Failed to decode transcript tail response")?;
+
+                let chunk = if resp.data_b64.is_empty() {
+                    String::new()
+                } else {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(resp.data_b64.trim())
+                        .context("Failed to decode base64 transcript chunk")?;
+                    String::from_utf8_lossy(&bytes).into_owned()
+                };
+                Ok((resp.file_bytes, resp.reset, chunk))
+            }
+            other => {
+                if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
+                    tail_rex_ws_file(
+                        &backend.rex_fs,
+                        host_id,
+                        &base_url,
+                        &sid,
+                        &bid,
+                        session_path,
+                        prev_offset,
+                        target_init_bytes,
+                    )
+                    .await
+                } else {
+                    match other {
+                        Ok((code, _)) => Err(anyhow!(
+                            "Transcript read failed (exit {code}) for {session_path}"
+                        )),
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Incrementally tail `session_path` on `host_id` and parse into a normalized conversation snapshot.
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_transcript_snapshot(
     backend: &Arc<Backend>,
     cache: &TranscriptTailCache,
@@ -546,231 +1084,169 @@ pub async fn fetch_transcript_snapshot(
     is_working: bool,
     force_reload: bool,
 ) -> Result<AgentConversationSnapshot> {
+    fetch_transcript_snapshot_with_options(
+        backend,
+        cache,
+        host_id,
+        session_id,
+        session_path,
+        agent,
+        fallback_title,
+        is_working,
+        force_reload,
+        false,
+    )
+    .await
+}
+
+/// Incrementally tail `session_path` on `host_id` with optional `load_earlier` history expansion.
+/// Initial loads use a fast 512 KB tail window for instant rendering (auto-expanding to 4 MB if
+/// the trailing 512 KB has no complete turns), and `load_earlier = true` expands the window
+/// asynchronously by +4 MB (local) / +2 MB (remote) up to the platform cap.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_transcript_snapshot_with_options(
+    backend: &Arc<Backend>,
+    cache: &TranscriptTailCache,
+    host_id: &str,
+    session_id: &str,
+    session_path: &str,
+    agent: AgentKind,
+    fallback_title: &str,
+    is_working: bool,
+    force_reload: bool,
+    load_earlier: bool,
+) -> Result<AgentConversationSnapshot> {
     if let Some((db_path, oc_sid)) = parse_opencode_virtual_path(session_path) {
         let jsonl = fetch_opencode_session_jsonl(backend, host_id, db_path, oc_sid).await?;
-        let file_bytes = jsonl.len() as u64;
-        return Ok(parse_transcript(
-            AgentKind::OpenCode,
-            if session_id.is_empty() { oc_sid } else { session_id },
-            session_path,
-            fallback_title,
-            &jsonl,
-            file_bytes,
-            is_working,
-        ));
+        let eff_sid = if session_id.is_empty() { oc_sid } else { session_id };
+        return cache
+            .parse_virtual_jsonl_cached(
+                host_id,
+                session_path,
+                AgentKind::OpenCode,
+                eff_sid,
+                fallback_title,
+                jsonl,
+                is_working,
+                force_reload || load_earlier,
+            )
+            .await;
     }
 
     if let Some((db_path, hm_sid)) = parse_hermes_virtual_path(session_path) {
         let jsonl = fetch_hermes_session_jsonl(backend, host_id, db_path, hm_sid).await?;
-        let file_bytes = jsonl.len() as u64;
-        return Ok(parse_transcript(
-            AgentKind::Hermes,
-            if session_id.is_empty() { hm_sid } else { session_id },
-            session_path,
-            fallback_title,
-            &jsonl,
-            file_bytes,
-            is_working,
-        ));
+        let eff_sid = if session_id.is_empty() { hm_sid } else { session_id };
+        return cache
+            .parse_virtual_jsonl_cached(
+                host_id,
+                session_path,
+                AgentKind::Hermes,
+                eff_sid,
+                fallback_title,
+                jsonl,
+                is_working,
+                force_reload || load_earlier,
+            )
+            .await;
     }
 
-    let key = (host_id.to_string(), session_path.to_string());
-    let prev_offset = if force_reload {
-        cache.reset_path(host_id, session_path);
-        0
+    let is_local = {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            backend.is_local_host(host_id)
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            false
+        }
+    };
+    let max_cap = if is_local {
+        MAX_LOCAL_INITIAL_BYTES
     } else {
-        cache
+        MAX_INITIAL_BYTES
+    };
+    let expand_step = if is_local {
+        EXPAND_HISTORY_STEP_LOCAL
+    } else {
+        EXPAND_HISTORY_STEP_REMOTE
+    };
+
+    let key = (host_id.to_string(), session_path.to_string());
+    let (prev_offset, target_init_bytes) = if load_earlier {
+        let cur_win = cache
             .entries
             .lock()
             .ok()
-            .and_then(|g| g.get(&key).map(|c| c.byte_offset))
-            .unwrap_or(0)
-    };
-
-    let (file_bytes, reset, chunk_text) = {
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        let local_result = if backend.is_local_host(host_id) {
-            let path_owned = session_path.to_string();
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    tail_local_file(
-                        &path_owned,
-                        prev_offset,
-                        MAX_LOCAL_INITIAL_BYTES,
-                        MAX_LOCAL_INITIAL_BYTES,
-                    )
-                })
-                .await
-                .map_err(|e| anyhow!("Local transcript tail task failed: {e}"))??,
-            )
-        } else {
-            None
-        };
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        let local_result: Option<(u64, bool, String)> = None;
-
-        if let Some(res) = local_result {
-            res
-        } else if let Some((base_url, sid, bid, true)) = backend.rex_fs_anchor(host_id) {
-            tail_rex_ws_file(
-                &backend.rex_fs,
-                host_id,
-                &base_url,
-                &sid,
-                &bid,
-                session_path,
-                prev_offset,
-                MAX_INITIAL_BYTES,
-            )
-            .await?
-        } else if backend.host_remote_os(host_id) == crate::shells::RemoteOs::Windows
-            || looks_like_windows_path(session_path)
-        {
-            match tail_remote_windows_file(
-                backend,
-                host_id,
-                session_path,
-                prev_offset,
-                MAX_INITIAL_BYTES,
-                MAX_CHUNK_BYTES,
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(err) => {
-                    if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
-                        tail_rex_ws_file(
-                            &backend.rex_fs,
-                            host_id,
-                            &base_url,
-                            &sid,
-                            &bid,
-                            session_path,
-                            prev_offset,
-                            MAX_INITIAL_BYTES,
-                        )
-                        .await?
-                    } else {
-                        return Err(err);
-                    }
-                }
-            }
-        } else {
-            let offset_str = prev_offset.to_string();
-            let max_init_str = MAX_INITIAL_BYTES.to_string();
-            let max_chunk_str = MAX_CHUNK_BYTES.to_string();
-
-            let shell_res = backend
-                .exec_host_shell(
-                    host_id,
-                    TAIL_TRANSCRIPT_SH,
-                    &[session_path, &offset_str, &max_init_str, &max_chunk_str],
-                    12,
-                    MAX_CHUNK_BYTES * 2,
-                )
-                .await;
-            match shell_res {
-                Ok((0, stdout)) => {
-                    let resp: TailResponse = serde_json::from_slice(&stdout)
-                        .context("Failed to decode transcript tail response")?;
-
-                    let chunk = if resp.data_b64.is_empty() {
-                        String::new()
-                    } else {
-                        let bytes = base64::engine::general_purpose::STANDARD
-                            .decode(resp.data_b64.trim())
-                            .context("Failed to decode base64 transcript chunk")?;
-                        String::from_utf8_lossy(&bytes).into_owned()
-                    };
-                    (resp.file_bytes, resp.reset, chunk)
-                }
-                other => {
-                    if let Some((base_url, sid, bid, _)) = backend.rex_fs_anchor(host_id) {
-                        tail_rex_ws_file(
-                            &backend.rex_fs,
-                            host_id,
-                            &base_url,
-                            &sid,
-                            &bid,
-                            session_path,
-                            prev_offset,
-                            MAX_INITIAL_BYTES,
-                        )
-                        .await?
-                    } else {
-                        match other {
-                            Ok((code, _)) => {
-                                return Err(anyhow!(
-                                    "Transcript read failed (exit {code}) for {session_path}"
-                                ));
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                }
-            }
-        }
-    };
-
-    let full_text = {
-        let mut guard = cache
+            .and_then(|g| g.get(&key).map(|c| c.window_bytes))
+            .unwrap_or(FAST_INITIAL_BYTES);
+        let next_win = cur_win
+            .max(FAST_INITIAL_BYTES)
+            .saturating_add(expand_step)
+            .min(max_cap);
+        (0, next_win)
+    } else if force_reload {
+        cache.reset_path(host_id, session_path);
+        (0, FAST_INITIAL_BYTES)
+    } else {
+        let (off, win) = cache
             .entries
             .lock()
-            .map_err(|_| anyhow!("Transcript cache lock poisoned"))?;
-        let entry = guard.entry(key).or_default();
-        if reset || prev_offset == 0 {
-            if reset || file_bytes >= entry.byte_offset {
-                entry.buffer = chunk_text;
-                entry.byte_offset = file_bytes;
-            }
-        } else if entry.byte_offset == prev_offset {
-            if !chunk_text.is_empty() {
-                if !entry.buffer.is_empty() && !entry.buffer.ends_with('\n') {
-                    entry.buffer.push('\n');
-                }
-                entry.buffer.push_str(&chunk_text);
-                // Keep memory bounded on ultra-long sessions by trimming oldest lines cleanly
-                if entry.buffer.len() > MAX_CACHED_BUFFER_BYTES {
-                    let trim_at = entry.buffer.len() - MAX_CACHED_BUFFER_BYTES;
-                    if let Some(nl) = entry.buffer[trim_at..].find('\n') {
-                        entry.buffer.drain(..trim_at + nl + 1);
-                    }
-                }
-            }
-            entry.byte_offset = file_bytes;
-        } else if file_bytes > entry.byte_offset && prev_offset < entry.byte_offset && !chunk_text.is_empty() {
-            // A concurrent tail already appended up to `entry.byte_offset`; only append the
-            // strictly newer bytes beyond `entry.byte_offset` so lines are never duplicated.
-            let overlap = (entry.byte_offset - prev_offset) as usize;
-            if overlap < chunk_text.len() && chunk_text.is_char_boundary(overlap) {
-                let tail_slice = &chunk_text[overlap..];
-                if !tail_slice.is_empty() {
-                    if !entry.buffer.is_empty() && !entry.buffer.ends_with('\n') {
-                        entry.buffer.push('\n');
-                    }
-                    entry.buffer.push_str(tail_slice);
-                    if entry.buffer.len() > MAX_CACHED_BUFFER_BYTES {
-                        let trim_at = entry.buffer.len() - MAX_CACHED_BUFFER_BYTES;
-                        if let Some(nl) = entry.buffer[trim_at..].find('\n') {
-                            entry.buffer.drain(..trim_at + nl + 1);
-                        }
-                    }
-                }
-                entry.byte_offset = file_bytes;
-            }
-        }
-        entry.buffer.clone()
+            .ok()
+            .and_then(|g| g.get(&key).map(|c| (c.byte_offset, c.window_bytes)))
+            .unwrap_or((0, 0));
+        (off, if win > 0 { win } else { FAST_INITIAL_BYTES })
     };
 
-    Ok(parse_transcript(
-        agent,
-        session_id,
-        session_path,
-        fallback_title,
-        &full_text,
-        file_bytes,
-        is_working,
-    ))
+    let (file_bytes, reset, chunk_text) =
+        tail_transcript_bytes(backend, host_id, session_path, prev_offset, target_init_bytes)
+            .await?;
+
+    let snap = cache
+        .apply_tail_and_parse(
+            host_id,
+            session_id,
+            session_path,
+            agent,
+            fallback_title,
+            is_working,
+            prev_offset,
+            file_bytes,
+            reset || load_earlier,
+            chunk_text,
+            target_init_bytes,
+        )
+        .await?;
+
+    // Safety net: if a 512 KB fast tail landed inside a single giant trailing tool output
+    // leaving 0 complete user turns, automatically widen once to MAX_INITIAL_BYTES (4 MB).
+    let needs_wider_fallback = !load_earlier
+        && prev_offset == 0
+        && target_init_bytes < MAX_INITIAL_BYTES
+        && snap.has_earlier_history
+        && (snap.turns.is_empty()
+            || (snap.turns.len() == 1 && snap.turns[0].user_text.trim().is_empty()));
+    if needs_wider_fallback {
+        let wider = MAX_INITIAL_BYTES.min(max_cap);
+        let (fb2, _r2, chunk2) =
+            tail_transcript_bytes(backend, host_id, session_path, 0, wider).await?;
+        return cache
+            .apply_tail_and_parse(
+                host_id,
+                session_id,
+                session_path,
+                agent,
+                fallback_title,
+                is_working,
+                0,
+                fb2,
+                true,
+                chunk2,
+                wider,
+            )
+            .await;
+    }
+
+    Ok(snap)
 }
 
 /// Downscale raw image bytes to a crisp JPEG thumbnail for fast mobile carousel rendering.
@@ -6942,5 +7418,207 @@ mod tests {
             snap.usage.as_ref().and_then(|u| u.model.as_deref())
         );
         assert!(!snap.turns.is_empty(), "expected parsed OpenCode turns");
+    }
+
+    #[tokio::test]
+    async fn tail_cache_reuses_snapshot_on_no_change_and_parses_appends_incrementally() {
+        let dir = std::env::temp_dir().join(format!(
+            "retty-tail-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("transcript.jsonl");
+        let path_str = path.to_string_lossy().into_owned();
+
+        let line1 = "{\"type\":\"USER_INPUT\",\"content\":\"First question\",\"created_at\":\"2026-12-20T10:00:00Z\"}\n";
+        let line2 = "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-3-pro\",\"content\":\"First answer\",\"created_at\":\"2026-12-20T10:00:02Z\"}\n";
+        std::fs::write(&path, format!("{line1}{line2}")).unwrap();
+
+        let cache = TranscriptTailCache::with_storage_path(None);
+
+        // Initial read
+        let (off1, reset1, chunk1) = tail_local_file(&path_str, 0, 1024 * 1024, 1024 * 1024).unwrap();
+        let snap1 = cache
+            .apply_tail_and_parse(
+                "local",
+                "s1",
+                &path_str,
+                AgentKind::Agy,
+                "Agy",
+                false,
+                0,
+                off1,
+                reset1,
+                chunk1,
+                1024 * 1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap1.turns.len(), 1);
+        assert_eq!(snap1.turns[0].final_response.as_deref(), Some("First answer"));
+
+        // Unchanged second poll -> hits CachedParsedSnapshot
+        let (off2, reset2, chunk2) =
+            tail_local_file(&path_str, off1, 1024 * 1024, 1024 * 1024).unwrap();
+        assert_eq!(off2, off1);
+        assert!(chunk2.is_empty());
+        let snap2 = cache
+            .apply_tail_and_parse(
+                "local",
+                "s1",
+                &path_str,
+                AgentKind::Agy,
+                "Agy",
+                false,
+                off1,
+                off2,
+                reset2,
+                chunk2,
+                1024 * 1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap2, snap1);
+
+        // Append a second turn -> parsed incrementally
+        let line3 = "{\"type\":\"USER_INPUT\",\"content\":\"Second question\",\"created_at\":\"2026-12-20T10:01:00Z\"}\n";
+        let line4 = "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-3-pro\",\"content\":\"Second answer\",\"created_at\":\"2026-12-20T10:01:02Z\"}\n";
+        let full = format!("{line1}{line2}{line3}{line4}");
+        std::fs::write(&path, &full).unwrap();
+
+        let (off3, reset3, chunk3) =
+            tail_local_file(&path_str, off2, 1024 * 1024, 1024 * 1024).unwrap();
+        assert!(!reset3);
+        assert!(!chunk3.is_empty());
+        let snap3 = cache
+            .apply_tail_and_parse(
+                "local",
+                "s1",
+                &path_str,
+                AgentKind::Agy,
+                "Agy",
+                false,
+                off2,
+                off3,
+                reset3,
+                chunk3,
+                1024 * 1024,
+            )
+            .await
+            .unwrap();
+        let expected_full = parse_transcript(
+            AgentKind::Agy,
+            "s1",
+            &path_str,
+            "Agy",
+            &full,
+            off3,
+            false,
+        );
+        assert_eq!(snap3, expected_full);
+        assert_eq!(snap3.turns.len(), 2);
+
+        // Reset (force_reload equivalent) cleanly rebuilds from offset 0
+        cache.reset_path("local", &path_str);
+        let (off4, reset4, chunk4) =
+            tail_local_file(&path_str, 0, 1024 * 1024, 1024 * 1024).unwrap();
+        let snap4 = cache
+            .apply_tail_and_parse(
+                "local",
+                "s1",
+                &path_str,
+                AgentKind::Agy,
+                "Agy",
+                false,
+                0,
+                off4,
+                reset4,
+                chunk4,
+                1024 * 1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap4, expected_full);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fast_initial_tail_flags_earlier_history_and_expands_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "retty-fast-tail-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("large_transcript.jsonl");
+        let path_str = path.to_string_lossy().into_owned();
+
+        // Generate 80 turns totaling ~700 KB (> FAST_INITIAL_BYTES = 512 KB)
+        let pad = "x".repeat(8000);
+        let mut raw = String::with_capacity(750_000);
+        for i in 0..80 {
+            raw.push_str(&format!(
+                "{{\"type\":\"USER_INPUT\",\"content\":\"Turn {i} prompt\",\"created_at\":\"2026-12-20T10:00:00Z\"}}\n"
+            ));
+            raw.push_str(&format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-3-pro\",\"content\":\"Turn {i} reply {pad}\",\"created_at\":\"2026-12-20T10:00:01Z\"}}\n"
+            ));
+        }
+        std::fs::write(&path, &raw).unwrap();
+        assert!(raw.len() > FAST_INITIAL_BYTES);
+
+        let cache = TranscriptTailCache::with_storage_path(None);
+
+        // 1. Fast initial tail (512 KB) loads latest turns and flags has_earlier_history
+        let (off1, reset1, chunk1) =
+            tail_local_file(&path_str, 0, FAST_INITIAL_BYTES, MAX_LOCAL_INITIAL_BYTES).unwrap();
+        let snap_fast = cache
+            .apply_tail_and_parse(
+                "local",
+                "large",
+                &path_str,
+                AgentKind::Agy,
+                "Agy",
+                false,
+                0,
+                off1,
+                reset1,
+                chunk1,
+                FAST_INITIAL_BYTES,
+            )
+            .await
+            .unwrap();
+        assert!(snap_fast.has_earlier_history, "expected has_earlier_history=true");
+        assert!(snap_fast.earlier_bytes > 100_000);
+        assert!(snap_fast.turns.len() < 80 && snap_fast.turns.len() >= 40);
+        assert_eq!(snap_fast.turns.last().unwrap().user_text, "Turn 79 prompt");
+
+        // 2. Expanded load (4.5 MB) recovers all 80 turns and clears has_earlier_history
+        let wider = FAST_INITIAL_BYTES + EXPAND_HISTORY_STEP_LOCAL;
+        let (off2, reset2, chunk2) =
+            tail_local_file(&path_str, 0, wider, MAX_LOCAL_INITIAL_BYTES).unwrap();
+        let snap_full = cache
+            .apply_tail_and_parse(
+                "local",
+                "large",
+                &path_str,
+                AgentKind::Agy,
+                "Agy",
+                false,
+                0,
+                off2,
+                reset2 || true,
+                chunk2,
+                wider,
+            )
+            .await
+            .unwrap();
+        assert!(!snap_full.has_earlier_history, "expected has_earlier_history=false");
+        assert_eq!(snap_full.earlier_bytes, 0);
+        assert_eq!(snap_full.turns.len(), 80);
+        assert_eq!(snap_full.turns.first().unwrap().user_text, "Turn 0 prompt");
+        assert_eq!(snap_full.turns.last().unwrap().user_text, "Turn 79 prompt");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

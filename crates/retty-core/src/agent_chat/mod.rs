@@ -22,8 +22,8 @@ pub use model::{
 };
 pub use parser::{detect_agent_from_jsonl, format_duration, parse_transcript};
 pub use remote::{
-    discover_host_sessions, encode_thumbnail_jpeg, fetch_transcript_snapshot, list_workspace_files,
-    TranscriptTailCache,
+    discover_host_sessions, encode_thumbnail_jpeg, fetch_transcript_snapshot,
+    fetch_transcript_snapshot_with_options, list_workspace_files, TranscriptTailCache,
 };
 
 /// A workspace file candidate surfaced by `@` file-mention autocomplete in Agent Chat.

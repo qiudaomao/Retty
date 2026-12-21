@@ -3071,25 +3071,52 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> Entity<AgentChatPaneView> {
         let key = (host_id.to_string(), block_id.to_string());
+        self.rendered_chat_keys.insert(key.clone());
         if let Some(existing) = self.agent_chats.get(&key) {
             let entity = existing.clone();
             let copy_on_select = self.config.copy_on_select;
-            let font_family: SharedString = self.config.font_family.clone().into();
-            entity.update(cx, |view, cx| {
-                view.copy_on_select = copy_on_select;
-                view.font_family = font_family;
-                view.sync_context(
-                    session_id,
-                    self.theme,
-                    self.lang(),
-                    status_state,
-                    agent_kind_hint,
-                    cwd,
-                    pane_title,
-                    true,
-                    cx,
-                );
-            });
+            let chat_follow_latest = self.config.chat_follow_latest;
+            let lang = self.lang();
+            let needs_update = {
+                let v = entity.read(cx);
+                !v.is_visible
+                    || v.copy_on_select != copy_on_select
+                    || v.config_follow_latest != chat_follow_latest
+                    || v.font_family.as_ref() != self.config.font_family.as_str()
+                    || v.session_id != session_id
+                    || v.theme.name != self.theme.name
+                    || v.theme.dark != self.theme.dark
+                    || v.lang != lang
+                    || v.status_state != status_state
+                    || v.agent_kind_hint != agent_kind_hint
+                    || v.cwd != cwd
+                    || v.pane_title != pane_title
+            };
+            if needs_update {
+                let font_family: SharedString = self.config.font_family.clone().into();
+                entity.update(cx, |view, cx| {
+                    view.copy_on_select = copy_on_select;
+                    if view.config_follow_latest != chat_follow_latest {
+                        view.config_follow_latest = chat_follow_latest;
+                        view.follow_latest = chat_follow_latest;
+                        if chat_follow_latest {
+                            view.needs_scroll_bottom = true;
+                        }
+                    }
+                    view.font_family = font_family;
+                    view.sync_context(
+                        session_id,
+                        self.theme,
+                        lang,
+                        status_state,
+                        agent_kind_hint,
+                        cwd,
+                        pane_title,
+                        true,
+                        cx,
+                    );
+                });
+            }
             return entity;
         }
 
@@ -3098,6 +3125,7 @@ impl WorkspaceView {
         let theme = self.theme;
         let lang = self.lang();
         let copy_on_select = self.config.copy_on_select;
+        let chat_follow_latest = self.config.chat_follow_latest;
         let font_family: SharedString = self.config.font_family.clone().into();
         let hid = host_id.to_string();
         let sid = session_id.to_string();
@@ -3118,6 +3146,8 @@ impl WorkspaceView {
                 ecx,
             );
             v.copy_on_select = copy_on_select;
+            v.follow_latest = chat_follow_latest;
+            v.config_follow_latest = chat_follow_latest;
             v.font_family = font_family;
             v
         });
@@ -3180,6 +3210,7 @@ impl WorkspaceView {
         self.terminal_usage_last_poll.remove(&key);
         self.terminal_usage_was_working.remove(&key);
         self.terminal_usage_probing.remove(&key);
+        self.terminal_usage_session.remove(&key);
     }
 
     pub(super) fn poll_terminal_agent_usage(
@@ -3209,9 +3240,9 @@ impl WorkspaceView {
 
         let now = std::time::Instant::now();
         let interval = if is_working {
-            Duration::from_millis(2200)
+            Duration::from_millis(4000)
         } else {
-            Duration::from_millis(5500)
+            Duration::from_millis(15000)
         };
         let due = just_finished_turn
             || self
@@ -3222,12 +3253,27 @@ impl WorkspaceView {
         if due && !self.terminal_usage_in_flight.contains(&key) {
             self.terminal_usage_in_flight.insert(key.clone());
             self.terminal_usage_last_poll.insert(key.clone(), now);
+            let cached_session = if just_finished_turn {
+                None
+            } else {
+                self.terminal_usage_session
+                    .get(&key)
+                    .filter(|(_, _, cached_kind, ts)| {
+                        *cached_kind == agent_kind
+                            && now.duration_since(*ts) < Duration::from_secs(30)
+                    })
+                    .map(|(sid, spath, _, _)| (sid.clone(), spath.clone()))
+            };
+            let (cached_sid, cached_path) = match cached_session {
+                Some((sid, spath)) => (Some(sid), Some(spath)),
+                None => (None, None),
+            };
             let rx = self.backend.agent_chat_fetch_snapshot(
                 self.agent_chat_cache.clone(),
                 host_id.to_string(),
                 block_id.to_string(),
-                None,
-                None,
+                cached_sid,
+                cached_path,
                 Some(agent_kind),
                 false,
             );
@@ -3237,6 +3283,17 @@ impl WorkspaceView {
                 let _ = this.update(cx, |view, cx| {
                     view.terminal_usage_in_flight.remove(&key_done);
                     if let Some(snap) = res {
+                        if !snap.session_path.is_empty() {
+                            view.terminal_usage_session.insert(
+                                key_done.clone(),
+                                (
+                                    snap.session_id.clone(),
+                                    snap.session_path.clone(),
+                                    snap.agent,
+                                    std::time::Instant::now(),
+                                ),
+                            );
+                        }
                         if let Some(u) = snap.usage.filter(|u| !u.is_empty()) {
                             let changed =
                                 view.terminal_agent_usage.get(&key_done) != Some(&u);
@@ -3245,6 +3302,8 @@ impl WorkspaceView {
                                 cx.notify();
                             }
                         }
+                    } else {
+                        view.terminal_usage_session.remove(&key_done);
                     }
                 });
             })

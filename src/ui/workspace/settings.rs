@@ -249,6 +249,78 @@ impl WorkspaceView {
                                             ),
                                     )
                             })
+                            // Always follow latest reply in Agent Chat
+                            .child({
+                                let follow_latest = self.config.chat_follow_latest;
+                                div()
+                                    .w_full()
+                                    .p(px(12.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text))
+                                                    .child(lang.pick(
+                                                        "Always follow latest reply",
+                                                        "对话始终保持显示最新",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(lang.pick(
+                                                        "Automatically scroll Chat Mode to the bottom whenever new replies stream in",
+                                                        "有新回复或流式输出时自动滚动到底部",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("toggle-chat-follow-latest")
+                                            .flex_shrink_0()
+                                            .w(px(40.0))
+                                            .h(px(22.0))
+                                            .p(px(2.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(if follow_latest { t.accent } else { t.sidebar_active }))
+                                            .border_1()
+                                            .border_color(rgb(if follow_latest { t.accent } else { t.border }))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .when(follow_latest, |el| el.justify_end())
+                                            .when(!follow_latest, |el| el.justify_start())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.config.chat_follow_latest = !this.config.chat_follow_latest;
+                                                let _ = this.config.save();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(16.0))
+                                                    .h(px(16.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(rgb(0xFFFFFF))
+                                                    .shadow_xs(),
+                                            ),
+                                    )
+                            })
                             // Desktop Notifications card
                             .child({
                                 let notify_blocked = self.config.notify_on_blocked;

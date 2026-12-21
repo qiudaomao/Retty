@@ -80,6 +80,89 @@ enum RawEvent {
     },
 }
 
+/// Stateful incremental JSONL event parser for pure append-only transcript formats
+/// (`Agy`, `Claude`, `Codex`). Allows `TranscriptTailCache` to parse only newly appended
+/// bytes instead of re-deserializing multi-megabyte transcripts from line 1 on every update.
+#[derive(Clone)]
+enum IncrementalParserInner {
+    Agy(AgyParserState),
+    Claude(ClaudeParserState),
+    Codex(CodexParserState),
+}
+
+#[derive(Clone)]
+pub(crate) struct IncrementalTranscriptParser {
+    requested_agent: AgentKind,
+    inner: IncrementalParserInner,
+    events: Vec<RawEvent>,
+}
+
+impl IncrementalTranscriptParser {
+    pub(crate) fn new(requested_agent: AgentKind, initial_jsonl: &str) -> Option<Self> {
+        let effective = match requested_agent {
+            AgentKind::Unknown => detect_agent_from_jsonl(initial_jsonl),
+            other => other,
+        };
+        let mut inner = match effective {
+            AgentKind::Agy => IncrementalParserInner::Agy(AgyParserState::default()),
+            AgentKind::Claude => IncrementalParserInner::Claude(ClaudeParserState::default()),
+            AgentKind::Codex => IncrementalParserInner::Codex(CodexParserState::default()),
+            // Tree-structured (Pi/OMP) or full-export SQLite (OpenCode/Hermes) formats
+            // fall back to full snapshot parsing when content actually changes.
+            AgentKind::Omp
+            | AgentKind::Pi
+            | AgentKind::OpenCode
+            | AgentKind::Hermes
+            | AgentKind::Unknown => return None,
+        };
+        let mut events = Vec::new();
+        match &mut inner {
+            IncrementalParserInner::Agy(st) => st.feed(initial_jsonl, &mut events),
+            IncrementalParserInner::Claude(st) => st.feed(initial_jsonl, &mut events),
+            IncrementalParserInner::Codex(st) => st.feed(initial_jsonl, &mut events),
+        }
+        Some(Self {
+            requested_agent,
+            inner,
+            events,
+        })
+    }
+
+    pub(crate) fn requested_agent(&self) -> AgentKind {
+        self.requested_agent
+    }
+
+    pub(crate) fn feed_chunk(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        match &mut self.inner {
+            IncrementalParserInner::Agy(st) => st.feed(chunk, &mut self.events),
+            IncrementalParserInner::Claude(st) => st.feed(chunk, &mut self.events),
+            IncrementalParserInner::Codex(st) => st.feed(chunk, &mut self.events),
+        }
+    }
+
+    pub(crate) fn build_snapshot(
+        &self,
+        session_id: &str,
+        session_path: &str,
+        fallback_title: &str,
+        file_bytes: u64,
+        is_working: bool,
+    ) -> AgentConversationSnapshot {
+        build_snapshot(
+            self.requested_agent,
+            session_id,
+            session_path,
+            fallback_title,
+            self.events.clone(),
+            file_bytes,
+            is_working,
+        )
+    }
+}
+
 /// Parse a full or tailed JSONL transcript string into a normalized conversation snapshot.
 pub fn parse_transcript(
     agent: AgentKind,
@@ -185,13 +268,27 @@ pub fn detect_agent_from_jsonl(raw_jsonl: &str) -> AgentKind {
 // 1. Claude Code JSONL Parser
 // ============================================================================
 
+#[derive(Clone, Default)]
+struct ClaudeParserState {
+    seen_tool_ids: HashSet<String>,
+    seen_text_keys: HashSet<(String, String)>,
+    seen_thinking_keys: HashSet<(String, String)>,
+}
+
 fn parse_claude_events(raw_jsonl: &str) -> Vec<RawEvent> {
     let mut events = Vec::new();
-    let mut seen_tool_ids: HashSet<String> = HashSet::new();
-    let mut seen_text_keys: HashSet<(String, String)> = HashSet::new();
-    let mut seen_thinking_keys: HashSet<(String, String)> = HashSet::new();
+    let mut state = ClaudeParserState::default();
+    state.feed(raw_jsonl, &mut events);
+    events
+}
 
-    for line in raw_jsonl.lines() {
+impl ClaudeParserState {
+    fn feed(&mut self, raw_jsonl: &str, events: &mut Vec<RawEvent>) {
+        let seen_tool_ids = &mut self.seen_tool_ids;
+        let seen_text_keys = &mut self.seen_text_keys;
+        let seen_thinking_keys = &mut self.seen_thinking_keys;
+
+        for line in raw_jsonl.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
@@ -423,8 +520,7 @@ fn parse_claude_events(raw_jsonl: &str) -> Vec<RawEvent> {
             _ => {}
         }
     }
-
-    events
+    }
 }
 
 fn is_claude_synthetic_user_msg(s: &str) -> bool {
@@ -471,12 +567,25 @@ fn extract_claude_tool_result_text(content: Option<&Value>, tool_use_result: Opt
 // 2. Codex JSONL Parser (handles both modern wrapped & legacy top-level eras)
 // ============================================================================
 
+#[derive(Clone, Default)]
+struct CodexParserState {
+    last_agent_text: Option<String>,
+    last_user_text: Option<String>,
+}
+
 fn parse_codex_events(raw_jsonl: &str) -> Vec<RawEvent> {
     let mut events = Vec::new();
-    let mut last_agent_text: Option<String> = None;
-    let mut last_user_text: Option<String> = None;
+    let mut state = CodexParserState::default();
+    state.feed(raw_jsonl, &mut events);
+    events
+}
 
-    for line in raw_jsonl.lines() {
+impl CodexParserState {
+    fn feed(&mut self, raw_jsonl: &str, events: &mut Vec<RawEvent>) {
+        let last_agent_text = &mut self.last_agent_text;
+        let last_user_text = &mut self.last_user_text;
+
+        for line in raw_jsonl.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
@@ -551,7 +660,7 @@ fn parse_codex_events(raw_jsonl: &str) -> Vec<RawEvent> {
                         let cleaned = clean_user_prompt(raw);
                         if !cleaned.is_empty() && last_user_text.as_deref() != Some(cleaned.as_str())
                         {
-                            last_user_text = Some(cleaned.clone());
+                            *last_user_text = Some(cleaned.clone());
                             let mut images = extract_image_refs_from_text(&cleaned);
                             if let Some(arr) = p.get("local_images").or_else(|| p.get("images")).and_then(|x| x.as_array()) {
                                 for item in arr {
@@ -577,7 +686,7 @@ fn parse_codex_events(raw_jsonl: &str) -> Vec<RawEvent> {
                             .unwrap_or("")
                             .trim();
                         if !raw.is_empty() && last_agent_text.as_deref() != Some(raw) {
-                            last_agent_text = Some(raw.to_string());
+                            *last_agent_text = Some(raw.to_string());
                             events.push(RawEvent::AssistantText {
                                 text: raw.to_string(),
                                 ts_ms,
@@ -661,18 +770,17 @@ fn parse_codex_events(raw_jsonl: &str) -> Vec<RawEvent> {
             }
             "response_item" => {
                 let Some(p) = v.get("payload") else { continue };
-                parse_codex_item(p, ts_ms, &mut events, &mut last_user_text, &mut last_agent_text);
+                parse_codex_item(p, ts_ms, events, last_user_text, last_agent_text);
             }
             // Legacy top-level Codex rollout records
             "message" | "reasoning" | "function_call" | "function_call_output"
             | "custom_tool_call" | "custom_tool_call_output" => {
-                parse_codex_item(&v, ts_ms, &mut events, &mut last_user_text, &mut last_agent_text);
+                parse_codex_item(&v, ts_ms, events, last_user_text, last_agent_text);
             }
             _ => {}
         }
     }
-
-    events
+    }
 }
 
 fn parse_codex_item(
@@ -819,12 +927,24 @@ fn extract_codex_content_text(content: Option<&Value>) -> String {
 // 3. Antigravity CLI (`agy`) JSONL Parser
 // ============================================================================
 
+#[derive(Clone, Default)]
+struct AgyParserState {
+    pending_call_ids: Vec<String>,
+    synthetic_id: usize,
+}
+
 fn parse_agy_events(raw_jsonl: &str) -> Vec<RawEvent> {
     let mut events = Vec::new();
-    let mut pending_call_ids: Vec<String> = Vec::new();
-    let mut synthetic_id = 0usize;
+    let mut state = AgyParserState::default();
+    state.feed(raw_jsonl, &mut events);
+    events
+}
 
-    for line in raw_jsonl.lines() {
+impl AgyParserState {
+    fn feed(&mut self, raw_jsonl: &str, events: &mut Vec<RawEvent>) {
+        let pending_call_ids = &mut self.pending_call_ids;
+
+        for line in raw_jsonl.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
             continue;
@@ -899,12 +1019,12 @@ fn parse_agy_events(raw_jsonl: &str) -> Vec<RawEvent> {
                 }
                 if let Some(calls) = v.get("tool_calls").and_then(|x| x.as_array()) {
                     for call in calls {
-                        synthetic_id += 1;
+                        self.synthetic_id += 1;
                         let call_id = call
                             .get("id")
                             .and_then(|x| x.as_str())
                             .map(String::from)
-                            .unwrap_or_else(|| format!("agy-tc-{synthetic_id}"));
+                            .unwrap_or_else(|| format!("agy-tc-{}", self.synthetic_id));
                         let name = call
                             .get("name")
                             .and_then(|x| x.as_str())
@@ -958,8 +1078,7 @@ fn parse_agy_events(raw_jsonl: &str) -> Vec<RawEvent> {
             _ => {}
         }
     }
-
-    events
+    }
 }
 
 fn clean_agy_user_input(raw: &str) -> String {
@@ -3117,6 +3236,8 @@ fn build_snapshot(
         usage: usage_opt,
         vt_screen_lines: Vec::new(),
         pending_approval: None,
+        has_earlier_history: false,
+        earlier_bytes: 0,
     }
 }
 
@@ -3490,10 +3611,17 @@ fn short_filename(path: &str) -> String {
 
 fn first_line_truncated(s: &str, max_chars: usize) -> String {
     let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-    if line.chars().count() <= max_chars {
+    if line.char_indices().nth(max_chars).is_none() {
         line.to_string()
     } else {
-        let mut out: String = line.chars().take(max_chars.saturating_sub(1)).collect();
+        let keep = max_chars.saturating_sub(1);
+        let byte_idx = line
+            .char_indices()
+            .nth(keep)
+            .map(|(i, _)| i)
+            .unwrap_or(line.len());
+        let mut out = String::with_capacity(byte_idx + 3);
+        out.push_str(&line[..byte_idx]);
         out.push('…');
         out
     }
@@ -3505,10 +3633,17 @@ fn first_paragraph_compact(s: &str, max_chars: usize) -> String {
         return String::new();
     }
     let para = trimmed.split("\n\n").next().unwrap_or(trimmed).trim();
-    if para.chars().count() <= max_chars {
+    if para.char_indices().nth(max_chars).is_none() {
         para.to_string()
     } else {
-        let mut out: String = para.chars().take(max_chars.saturating_sub(1)).collect();
+        let keep = max_chars.saturating_sub(1);
+        let byte_idx = para
+            .char_indices()
+            .nth(keep)
+            .map(|(i, _)| i)
+            .unwrap_or(para.len());
+        let mut out = String::with_capacity(byte_idx + 3);
+        out.push_str(&para[..byte_idx]);
         out.push('…');
         out
     }
@@ -3516,12 +3651,14 @@ fn first_paragraph_compact(s: &str, max_chars: usize) -> String {
 
 fn truncate_preview(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        let mut out: String = trimmed.chars().take(max_chars).collect();
-        out.push('…');
-        out
+    match trimmed.char_indices().nth(max_chars) {
+        None => trimmed.to_string(),
+        Some((byte_idx, _)) => {
+            let mut out = String::with_capacity(byte_idx + 3);
+            out.push_str(&trimmed[..byte_idx]);
+            out.push('…');
+            out
+        }
     }
 }
 
@@ -3855,5 +3992,104 @@ mod tests {
         let usage = snap.usage.as_ref().unwrap();
         assert_eq!(usage.thinking_level.as_deref(), Some("High"));
         assert_eq!(usage.cost_label.as_deref(), Some("$0.18"));
+    }
+
+    #[test]
+    fn incremental_parser_matches_full_parse_for_agy_claude_and_codex() {
+        // 1. Antigravity (agy) split across tool call -> tool result -> second turn
+        let agy_c1 = concat!(
+            "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Check CPU</USER_REQUEST>\",\"created_at\":\"2026-12-20T10:00:00Z\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-3-pro\",\"input_tokens\":500,\"output_tokens\":80,\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"top\"}}],\"created_at\":\"2026-12-20T10:00:02Z\"}\n"
+        );
+        let agy_c2 = concat!(
+            "{\"type\":\"GENERIC\",\"exit_code\":0,\"content\":\"PID 123 160%\",\"created_at\":\"2026-12-20T10:00:04Z\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-3-pro\",\"input_tokens\":700,\"output_tokens\":90,\"content\":\"Found the hotspot.\",\"created_at\":\"2026-12-20T10:00:06Z\"}\n",
+            "{\"type\":\"USER_INPUT\",\"content\":\"Fix it\",\"created_at\":\"2026-12-20T10:00:10Z\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-3-pro\",\"content\":\"Fixed!\",\"created_at\":\"2026-12-20T10:00:12Z\"}\n"
+        );
+        let agy_full = format!("{agy_c1}{agy_c2}");
+        let expected_agy = parse_transcript(
+            AgentKind::Agy,
+            "s1",
+            "/tmp/agy.jsonl",
+            "Agy",
+            &agy_full,
+            agy_full.len() as u64,
+            false,
+        );
+        let mut inc_agy =
+            IncrementalTranscriptParser::new(AgentKind::Agy, agy_c1).expect("agy incremental");
+        inc_agy.feed_chunk(agy_c2);
+        let actual_agy =
+            inc_agy.build_snapshot("s1", "/tmp/agy.jsonl", "Agy", agy_full.len() as u64, false);
+        assert_eq!(actual_agy, expected_agy);
+
+        // 2. Claude Code split across duplicate message chunk + tool result
+        let claude_c1 = concat!(
+            "{\"type\":\"user\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"cwd\":\"/tmp/repo\",\"message\":{\"role\":\"user\",\"content\":\"Profile app\"}}\n",
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-20T10:00:02Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-4-6\",\"usage\":{\"input_tokens\":100,\"output_tokens\":20},\"content\":[{\"type\":\"text\",\"text\":\"Checking...\"},{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"Bash\",\"input\":{\"command\":\"ps\"}}]}}\n"
+        );
+        let claude_c2 = concat!(
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-20T10:00:03Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"Checking...\"},{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"Bash\",\"input\":{\"command\":\"ps\"}}]}}\n",
+            "{\"type\":\"user\",\"timestamp\":\"2026-12-20T10:00:04Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu1\",\"content\":\"ok\"}]}}\n",
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-20T10:00:06Z\",\"message\":{\"id\":\"m2\",\"model\":\"claude-opus-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"All clear.\"}]}}\n"
+        );
+        let claude_full = format!("{claude_c1}{claude_c2}");
+        let expected_claude = parse_transcript(
+            AgentKind::Claude,
+            "s2",
+            "/tmp/claude.jsonl",
+            "Claude",
+            &claude_full,
+            claude_full.len() as u64,
+            false,
+        );
+        let mut inc_claude = IncrementalTranscriptParser::new(AgentKind::Claude, claude_c1)
+            .expect("claude incremental");
+        inc_claude.feed_chunk(claude_c2);
+        let actual_claude = inc_claude.build_snapshot(
+            "s2",
+            "/tmp/claude.jsonl",
+            "Claude",
+            claude_full.len() as u64,
+            false,
+        );
+        assert_eq!(actual_claude, expected_claude);
+
+        // 3. Codex split across duplicate user_message + response_item + final agent_message
+        let codex_c1 = concat!(
+            "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"payload\":{\"cwd\":\"/tmp/repo\",\"model\":\"gpt-5.4\"}}\n",
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-20T10:00:01Z\",\"payload\":{\"type\":\"user_message\",\"message\":\"Run tests\"}}\n"
+        );
+        let codex_c2 = concat!(
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-20T10:00:02Z\",\"payload\":{\"type\":\"user_message\",\"message\":\"Run tests\"}}\n",
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-20T10:00:05Z\",\"payload\":{\"type\":\"agent_message\",\"message\":\"Tests passed.\"}}\n"
+        );
+        let codex_full = format!("{codex_c1}{codex_c2}");
+        let expected_codex = parse_transcript(
+            AgentKind::Codex,
+            "s3",
+            "/tmp/codex.jsonl",
+            "Codex",
+            &codex_full,
+            codex_full.len() as u64,
+            false,
+        );
+        let mut inc_codex = IncrementalTranscriptParser::new(AgentKind::Codex, codex_c1)
+            .expect("codex incremental");
+        inc_codex.feed_chunk(codex_c2);
+        let actual_codex = inc_codex.build_snapshot(
+            "s3",
+            "/tmp/codex.jsonl",
+            "Codex",
+            codex_full.len() as u64,
+            false,
+        );
+        assert_eq!(actual_codex, expected_codex);
+
+        // Verify truncate_preview boundary with UTF-8
+        assert_eq!(truncate_preview("  你好世界abc  ", 4), "你好世界…");
+        assert_eq!(truncate_preview("abcd", 4), "abcd");
+        assert_eq!(first_line_truncated("hello world", 5), "hell…");
     }
 }

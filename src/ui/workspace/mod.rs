@@ -144,12 +144,22 @@ pub struct WorkspaceView {
     terminals: HashMap<(String, String), Entity<TerminalView>>,
     agent_chats: HashMap<(String, String), Entity<AgentChatPaneView>>,
     agent_chat_panes: HashSet<(String, String)>,
+    rendered_chat_keys: HashSet<(String, String)>,
     agent_chat_cache: Arc<retty_core::agent_chat::TranscriptTailCache>,
     terminal_agent_usage: HashMap<(String, String), retty_core::agent_chat::AgentUsageSummary>,
     terminal_usage_in_flight: HashSet<(String, String)>,
     terminal_usage_probing: HashSet<(String, String)>,
     terminal_usage_last_poll: HashMap<(String, String), std::time::Instant>,
     terminal_usage_was_working: HashMap<(String, String), bool>,
+    terminal_usage_session: HashMap<
+        (String, String),
+        (
+            String,
+            String,
+            retty_core::agent_chat::AgentKind,
+            std::time::Instant,
+        ),
+    >,
     tab_scroll_handle: ScrollHandle,
     /// When true, the next render focuses the active TerminalView's focus_handle (unless an overlay is open).
     pending_terminal_focus: bool,
@@ -202,6 +212,7 @@ pub struct WorkspaceView {
     window_save_task: Option<gpui::Task<()>>,
     anim_epoch: std::time::Instant,
     anim_clock_task: Option<gpui::Task<()>>,
+    anim_clock_interval_ms: Option<u64>,
     image_preview: Option<ImagePreviewState>,
     add_host_popup: Option<AddHostPopupTab>,
     editing_host_id: Option<String>,
@@ -542,12 +553,14 @@ impl WorkspaceView {
             terminals: HashMap::new(),
             agent_chats: HashMap::new(),
             agent_chat_panes,
+            rendered_chat_keys: HashSet::new(),
             agent_chat_cache: Arc::new(retty_core::agent_chat::TranscriptTailCache::default()),
             terminal_agent_usage: HashMap::new(),
             terminal_usage_in_flight: HashSet::new(),
             terminal_usage_probing: HashSet::new(),
             terminal_usage_last_poll: HashMap::new(),
             terminal_usage_was_working: HashMap::new(),
+            terminal_usage_session: HashMap::new(),
             tab_scroll_handle: ScrollHandle::new(),
             pending_terminal_focus: true,
             was_overlay_open: false,
@@ -588,6 +601,7 @@ impl WorkspaceView {
             window_save_task: None,
             anim_epoch: std::time::Instant::now(),
             anim_clock_task: None,
+            anim_clock_interval_ms: None,
             image_preview: None,
             add_host_popup: None,
             editing_host_id: None,
@@ -705,20 +719,28 @@ impl WorkspaceView {
         ((ms % duration_ms) as f32) / (duration_ms as f32)
     }
 
-    /// True if at least one currently visible sidebar session, tab, or pane has a live working
-    /// animation that requires the shared 20 FPS timer clock.
-    fn has_visible_working_animation(&self, window: &Window) -> bool {
+    /// Desired shared animation tick interval in ms when at least one visible sidebar session,
+    /// tab, or active pane has a live working animation, or `None` when completely idle.
+    fn working_anim_interval_ms(&self, window: &Window) -> Option<u64> {
         if !self.should_animate(window) {
-            return false;
+            return None;
         }
+        let mut any_dot_working = false;
+        let mut active_pane_working = false;
+        let mut active_has_chat = false;
+
         let sidebar_visible = self.sidebar_open && self.pinned_sidebar_panel.is_none();
         if sidebar_visible {
             for h in self.snapshots.iter() {
                 if h.status != ConnStatus::Online || self.collapsed_hosts.contains(&h.config.id) {
                     continue;
                 }
-                if h.blocks.values().any(|b| b.top_status().is_some_and(|s| s.state == "working")) {
-                    return true;
+                if h.blocks
+                    .values()
+                    .any(|b| b.top_status().is_some_and(|s| s.state == "working"))
+                {
+                    any_dot_working = true;
+                    break;
                 }
             }
         }
@@ -728,20 +750,65 @@ impl WorkspaceView {
         ) {
             if let Some(h) = self.snapshots.iter().find(|h| h.config.id == hid) {
                 if let Some(v) = h.views.get(sid) {
-                    for w in &v.windows {
-                        if w.terminal_blocks().iter().any(|blk| {
-                            h.blocks
-                                .get(&blk.block_id)
+                    let active_win = self
+                        .selected_window_id
+                        .as_deref()
+                        .and_then(|wid| v.windows.iter().find(|w| w.window_id == wid))
+                        .or_else(|| v.windows.first());
+                    if let Some(aw) = active_win {
+                        if let Some(zoomed) = aw.zoomed_block_id.as_deref() {
+                            if h.blocks
+                                .get(zoomed)
                                 .and_then(|b| b.top_status())
                                 .is_some_and(|s| s.state == "working")
-                        }) {
-                            return true;
+                            {
+                                active_pane_working = true;
+                            }
+                            if self.is_agent_chat_active(hid, zoomed) {
+                                active_has_chat = true;
+                            }
+                        } else {
+                            for blk in aw.terminal_blocks() {
+                                if h.blocks
+                                    .get(&blk.block_id)
+                                    .and_then(|b| b.top_status())
+                                    .is_some_and(|s| s.state == "working")
+                                {
+                                    active_pane_working = true;
+                                }
+                                if self.is_agent_chat_active(hid, &blk.block_id) {
+                                    active_has_chat = true;
+                                }
+                            }
+                        }
+                    }
+                    if !any_dot_working {
+                        for w in &v.windows {
+                            if w.terminal_blocks().iter().any(|blk| {
+                                h.blocks
+                                    .get(&blk.block_id)
+                                    .and_then(|b| b.top_status())
+                                    .is_some_and(|s| s.state == "working")
+                            }) {
+                                any_dot_working = true;
+                                break;
+                            }
                         }
                     }
                 }
             }
         }
-        false
+
+        if !active_pane_working && !any_dot_working {
+            return None;
+        }
+        if active_has_chat {
+            Some(160)
+        } else if active_pane_working && self.config.working_icon_effect != WorkingIconEffect::Off {
+            Some(100)
+        } else {
+            Some(200)
+        }
     }
 
     fn is_block_in_active_window(&self, host_id: &str, block_id: &str) -> bool {
@@ -774,20 +841,20 @@ impl WorkspaceView {
         })
     }
 
-    fn sync_working_anim_clock(&mut self, active: bool, cx: &mut Context<Self>) {
-        if !active {
+    fn sync_working_anim_clock(&mut self, interval_ms: Option<u64>, cx: &mut Context<Self>) {
+        let Some(ms) = interval_ms else {
             self.anim_clock_task = None;
+            self.anim_clock_interval_ms = None;
+            return;
+        };
+        if self.anim_clock_task.is_some() && self.anim_clock_interval_ms == Some(ms) {
             return;
         }
-        if self.anim_clock_task.is_some() {
-            return;
-        }
+        self.anim_clock_interval_ms = Some(ms);
         self.anim_clock_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                // 12.5 FPS (80 ms) keeps 1.2s–1.8s working dots, breathing rings, and comet halos
-                // smooth while cutting full-workspace redraws ~10x on 120Hz/144Hz displays.
                 cx.background_executor()
-                    .timer(Duration::from_millis(80))
+                    .timer(Duration::from_millis(ms))
                     .await;
                 let keep_going = this
                     .update(cx, |ws, cx| {
@@ -796,6 +863,7 @@ impl WorkspaceView {
                             || ws.has_modal_covering_workspace()
                         {
                             ws.anim_clock_task = None;
+                            ws.anim_clock_interval_ms = None;
                             return false;
                         }
                         cx.notify();
@@ -1014,8 +1082,8 @@ impl Render for WorkspaceView {
         crate::ui::glyphs::set_render_scale_factor(window.scale_factor());
         self.last_window_active = window.is_window_active();
         self.window_visible = window.is_visible();
-        let needs_anim_clock = self.has_visible_working_animation(window);
-        self.sync_working_anim_clock(needs_anim_clock, cx);
+        let anim_interval_ms = self.working_anim_interval_ms(window);
+        self.sync_working_anim_clock(anim_interval_ms, cx);
         let t = self.theme;
         let lang = self.lang();
         let is_windows = cfg!(target_os = "windows")
@@ -1035,6 +1103,7 @@ impl Render for WorkspaceView {
                 .cloned()
         });
 
+        self.rendered_chat_keys.clear();
         let right_pane: AnyElement = if let (Some(host), Some(session)) = (active_host, active_session) {
             let view = host.views.get(&session.session_id).cloned();
             let windows = view.as_ref().map(|v| v.windows.clone()).unwrap_or_default();
@@ -1048,14 +1117,6 @@ impl Render for WorkspaceView {
             let show_top_bar = !self.config.vertical_tabs || !self.sidebar_open || is_windows;
             let tab_bar = show_top_bar
                 .then(|| self.render_tab_bar(&host, &session, &windows, window, cx));
-            // Pause background transcript polling on any AgentChatPaneView not rendered in this frame.
-        for chat in self.agent_chats.values() {
-            if chat.read(cx).is_visible {
-                chat.update(cx, |v, _| {
-                    v.is_visible = false;
-                });
-            }
-        }
 
         let body_bounds_cell = self.workspace_body_bounds.clone();
             let body: AnyElement = if let Some(win) = active_win {
@@ -1316,6 +1377,16 @@ impl Render for WorkspaceView {
                 )
                 .into_any_element()
         };
+
+        // Pause background transcript polling only on AgentChatPaneViews NOT rendered in this frame,
+        // without flipping currently visible chats `true -> false -> true` on every parent redraw.
+        for (k, chat) in &self.agent_chats {
+            if !self.rendered_chat_keys.contains(k) && chat.read(cx).is_visible {
+                chat.update(cx, |v, _| {
+                    v.is_visible = false;
+                });
+            }
+        }
 
         let overlay_open = self.has_blocking_overlay();
         if self.was_overlay_open && !overlay_open {

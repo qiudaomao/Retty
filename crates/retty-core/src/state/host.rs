@@ -1790,6 +1790,31 @@ impl Backend {
         agent_kind: Option<crate::agent_chat::AgentKind>,
         force_reload: bool,
     ) -> async_channel::Receiver<anyhow::Result<crate::agent_chat::AgentConversationSnapshot>> {
+        self.agent_chat_fetch_snapshot_with_options(
+            cache,
+            host_id,
+            block_id,
+            session_id,
+            session_path,
+            agent_kind,
+            force_reload,
+            false,
+        )
+    }
+
+    /// Fetch Agent Chat snapshot with optional `load_earlier` history expansion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn agent_chat_fetch_snapshot_with_options(
+        self: &Arc<Self>,
+        cache: Arc<crate::agent_chat::TranscriptTailCache>,
+        host_id: String,
+        block_id: String,
+        session_id: Option<String>,
+        session_path: Option<String>,
+        agent_kind: Option<crate::agent_chat::AgentKind>,
+        force_reload: bool,
+        load_earlier: bool,
+    ) -> async_channel::Receiver<anyhow::Result<crate::agent_chat::AgentConversationSnapshot>> {
         let (tx, rx) = async_channel::bounded(1);
         let b = self.clone();
         self.rt.spawn(async move {
@@ -1881,7 +1906,7 @@ impl Backend {
                     fallback_title,
                 )) = resolved
                 {
-                    crate::agent_chat::fetch_transcript_snapshot(
+                    crate::agent_chat::fetch_transcript_snapshot_with_options(
                         &b,
                         &cache,
                         &host_id,
@@ -1891,6 +1916,7 @@ impl Backend {
                         &fallback_title,
                         is_working,
                         force_reload,
+                        load_earlier,
                     )
                     .await?
                 } else {
@@ -1911,6 +1937,8 @@ impl Backend {
                         usage: None,
                         vt_screen_lines: Vec::new(),
                         pending_approval: None,
+                        has_earlier_history: false,
+                        earlier_bytes: 0,
                     }
                 };
                 if snap.cwd.is_none() {

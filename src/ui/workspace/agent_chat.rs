@@ -12,9 +12,135 @@ use retty_core::agent_chat::{
     ToolCategory, TranscriptTailCache,
 };
 use retty_core::state::host::FileAttachment;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::Hasher;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Instant;
+
+const DEFAULT_VISIBLE_TURNS: usize = 24;
+const LOAD_MORE_TURNS_STEP: usize = 24;
+const MAX_MD_CACHE_ENTRIES: usize = 128;
+
+fn hash_md_str(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    h.write(s.as_bytes());
+    h.finish()
+}
+
+#[derive(Clone)]
+struct CachedStyledText {
+    plain: String,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+#[derive(Clone)]
+enum CachedMdBlock {
+    Heading {
+        level: u8,
+        styled: CachedStyledText,
+    },
+    Paragraph(CachedStyledText),
+    BulletList(Vec<CachedStyledText>),
+    OrderedList(Vec<(usize, CachedStyledText)>),
+    Quote(CachedStyledText),
+    Rule,
+    Code {
+        language: String,
+        code: String,
+    },
+    Table {
+        col_widths: Vec<f32>,
+        total_w: f32,
+        headers: Vec<CachedStyledText>,
+        rows: Vec<Vec<CachedStyledText>>,
+    },
+}
+
+#[derive(Clone)]
+struct CachedMarkdownEntry {
+    content_hash: u64,
+    content_len: usize,
+    theme_name: &'static str,
+    theme_dark: bool,
+    blocks: Arc<Vec<CachedMdBlock>>,
+}
+
+fn build_cached_markdown_blocks(markdown: &str, theme: Theme) -> Vec<CachedMdBlock> {
+    let parse_styled = |input: &str| -> CachedStyledText {
+        let (plain, highlights) = parse_inline_markdown(input, theme);
+        CachedStyledText { plain, highlights }
+    };
+    let blocks = parse_markdown_blocks(markdown);
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            MdBlock::Heading { level, text } => out.push(CachedMdBlock::Heading {
+                level,
+                styled: parse_styled(&text),
+            }),
+            MdBlock::Paragraph(text) => out.push(CachedMdBlock::Paragraph(parse_styled(&text))),
+            MdBlock::BulletList(items) => out.push(CachedMdBlock::BulletList(
+                items.iter().map(|s| parse_styled(s)).collect(),
+            )),
+            MdBlock::OrderedList(items) => out.push(CachedMdBlock::OrderedList(
+                items
+                    .into_iter()
+                    .map(|(num, item)| (num, parse_styled(&item)))
+                    .collect(),
+            )),
+            MdBlock::Quote(text) => out.push(CachedMdBlock::Quote(parse_styled(&text))),
+            MdBlock::Rule => out.push(CachedMdBlock::Rule),
+            MdBlock::Code { language, code } => out.push(CachedMdBlock::Code { language, code }),
+            MdBlock::Table { headers, rows } => {
+                let col_count = headers
+                    .len()
+                    .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+                if col_count == 0 {
+                    continue;
+                }
+                let display_units = |s: &str| -> f32 {
+                    s.chars()
+                        .map(|c| if c.is_ascii() { 1.0_f32 } else { 1.65_f32 })
+                        .sum()
+                };
+                let col_widths: Vec<f32> = (0..col_count)
+                    .map(|ci| {
+                        let mut max_units = headers
+                            .get(ci)
+                            .map(|s| display_units(s))
+                            .unwrap_or(0.0);
+                        for r in &rows {
+                            if let Some(cell) = r.get(ci) {
+                                max_units = max_units.max(display_units(cell));
+                            }
+                        }
+                        (max_units * 7.8 + 24.0).clamp(88.0, 300.0)
+                    })
+                    .collect();
+                let total_w: f32 = col_widths.iter().sum::<f32>() + 2.0;
+                let parsed_headers: Vec<CachedStyledText> = (0..col_count)
+                    .map(|ci| parse_styled(headers.get(ci).map(|s| s.as_str()).unwrap_or("")))
+                    .collect();
+                let parsed_rows: Vec<Vec<CachedStyledText>> = rows
+                    .iter()
+                    .map(|r| {
+                        (0..col_count)
+                            .map(|ci| parse_styled(r.get(ci).map(|s| s.as_str()).unwrap_or("")))
+                            .collect()
+                    })
+                    .collect();
+                out.push(CachedMdBlock::Table {
+                    col_widths,
+                    total_w,
+                    headers: parsed_headers,
+                    rows: parsed_rows,
+                });
+            }
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug)]
 pub(super) enum AgentChatPaneEvent {
@@ -200,7 +326,7 @@ pub(super) struct AgentChatPaneView {
     pub(super) is_visible: bool,
 
     // Conversation & discovery state
-    snapshot: Option<AgentConversationSnapshot>,
+    snapshot: Option<Arc<AgentConversationSnapshot>>,
     available_sessions: Vec<AgentSessionCandidate>,
     selected_session_id: Option<String>,
     selected_session_path: Option<String>,
@@ -254,8 +380,16 @@ pub(super) struct AgentChatPaneView {
     usage_probe_in_flight: bool,
     sent_prompt_this_turn: bool,
     post_turn_usage_gen: u64,
-    needs_scroll_bottom: bool,
+    pub(super) needs_scroll_bottom: bool,
+    pub(super) follow_latest: bool,
+    pub(super) config_follow_latest: bool,
+    is_loading_earlier: bool,
+    last_live_scroll_sig: String,
     last_turn_count: usize,
+    visible_turn_limit: usize,
+
+    // Cached parsed Markdown blocks & inline spans keyed by turn/scope id
+    md_cache: HashMap<String, CachedMarkdownEntry>,
 
     // Decoded GPU thumbnails keyed by image path
     thumb_cache: HashMap<String, Arc<RenderImage>>,
@@ -515,7 +649,13 @@ impl AgentChatPaneView {
             sent_prompt_this_turn: false,
             post_turn_usage_gen: 0,
             needs_scroll_bottom: true,
+            follow_latest: true,
+            config_follow_latest: true,
+            is_loading_earlier: false,
+            last_live_scroll_sig: String::new(),
             last_turn_count: 0,
+            visible_turn_limit: DEFAULT_VISIBLE_TURNS,
+            md_cache: HashMap::new(),
             thumb_cache: HashMap::new(),
             thumb_in_flight: HashSet::new(),
             _poll_task: poll_task,
@@ -676,7 +816,8 @@ impl AgentChatPaneView {
             let _ = this.update(cx, |view, cx| {
                 view.usage_probe_in_flight = false;
                 if let Some(u) = fresh {
-                    if let Some(ref mut snap) = view.snapshot {
+                    if let Some(ref mut snap_arc) = view.snapshot {
+                        let snap = Arc::make_mut(snap_arc);
                         let target = snap.usage.get_or_insert_with(Default::default);
                         if u.plan_label.is_some() {
                             target.plan_label = u.plan_label;
@@ -738,10 +879,11 @@ impl AgentChatPaneView {
         self.in_flight_refresh = true;
         if initial {
             self.is_loading = true;
-        } else {
+            cx.notify();
+        } else if force_reload {
             self.is_refreshing = true;
+            cx.notify();
         }
-        cx.notify();
 
         let rx = self.backend.agent_chat_fetch_snapshot(
             self.cache.clone(),
@@ -765,14 +907,25 @@ impl AgentChatPaneView {
                 Err(_) => Err(anyhow::anyhow!("Refresh cancelled")),
             };
             let _ = this.update(cx, |view, cx| {
+                let was_loading = view.is_loading;
+                let was_refreshing = view.is_refreshing;
+                let had_error = view.error_message.is_some();
+                let prev_pending_len = view.pending_prompts.len();
+                let prev_expanded_len = view.expanded_turns.len();
+                let prev_needs_scroll = view.needs_scroll_bottom;
                 view.in_flight_refresh = false;
                 view.is_loading = false;
                 view.is_refreshing = false;
+                let mut should_notify = was_loading || was_refreshing;
                 match result {
                     Ok(snap) => {
+                        let snap_changed = view.snapshot.as_deref() != Some(&snap);
                         let was_near_bottom = view.is_near_bottom();
                         let prev_turns = view.last_turn_count;
                         view.error_message = None;
+                        if had_error {
+                            should_notify = true;
+                        }
                         if view.selected_session_path.is_none() && !snap.session_path.is_empty() {
                             view.selected_session_path = Some(snap.session_path.clone());
                             view.selected_session_id = Some(snap.session_id.clone());
@@ -816,16 +969,22 @@ impl AgentChatPaneView {
                             }
                         }
 
-                        // Update placeholder if agent kind became known
+                        // Update placeholder if agent kind became known (only when changed)
                         if snap.agent != AgentKind::Unknown {
                             let ph = Self::composer_placeholder(snap.agent, view.lang);
-                            view.composer.update(cx, |input, _| {
-                                input.placeholder = ph;
-                            });
+                            if view.composer.read(cx).placeholder != ph {
+                                view.composer.update(cx, |input, _| {
+                                    input.placeholder = ph;
+                                });
+                            }
                         }
 
-                        if !snap.available_sessions.is_empty() {
+                        let mut sessions_changed = false;
+                        if !snap.available_sessions.is_empty()
+                            && view.available_sessions != snap.available_sessions
+                        {
                             view.available_sessions = snap.available_sessions.clone();
+                            sessions_changed = true;
                         }
 
                         // Queue thumbnail fetches for any images in the snapshot
@@ -844,11 +1003,26 @@ impl AgentChatPaneView {
                             }
                         }
 
-                        if prev_turns == 0 || (new_turn_count > prev_turns && was_near_bottom) {
+                        let live_sig = Self::live_scroll_signature(&snap);
+                        let sig_changed = live_sig != view.last_live_scroll_sig;
+                        view.last_live_scroll_sig = live_sig;
+                        if prev_turns == 0
+                            || (sig_changed && (view.follow_latest || was_near_bottom))
+                        {
                             view.needs_scroll_bottom = true;
                         }
                         view.last_turn_count = new_turn_count;
-                        view.snapshot = Some(snap);
+                        if snap_changed {
+                            view.snapshot = Some(Arc::new(snap));
+                            should_notify = true;
+                        }
+                        if view.pending_prompts.len() != prev_pending_len
+                            || view.expanded_turns.len() != prev_expanded_len
+                            || sessions_changed
+                            || (view.needs_scroll_bottom && !prev_needs_scroll)
+                        {
+                            should_notify = true;
+                        }
                         for (path, cwd_opt) in paths_to_load {
                             view.request_thumbnail(path, cwd_opt, cx);
                         }
@@ -863,8 +1037,66 @@ impl AgentChatPaneView {
                     Err(e) => {
                         if view.snapshot.is_none() {
                             view.error_message = Some(e.to_string());
+                            should_notify = true;
                         }
                     }
+                }
+                if should_notify {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn live_scroll_signature(snap: &AgentConversationSnapshot) -> String {
+        let last = snap.turns.last();
+        let tl = last.map(|t| t.timeline.len()).unwrap_or(0);
+        let resp_len = last
+            .and_then(|t| t.final_response.as_ref())
+            .map(|r| r.len())
+            .unwrap_or(0);
+        let tail = snap.live_tail_lines.last().map(|s| s.as_str()).unwrap_or("");
+        format!("{}:{}:{}:{}", snap.turns.len(), tl, resp_len, tail)
+    }
+
+    fn trigger_load_earlier(&mut self, cx: &mut Context<Self>) {
+        if self.is_loading_earlier {
+            return;
+        }
+        self.is_loading_earlier = true;
+        cx.notify();
+
+        let rx = self.backend.agent_chat_fetch_snapshot_with_options(
+            self.cache.clone(),
+            self.host_id.clone(),
+            self.block_id.clone(),
+            self.selected_session_id.clone(),
+            self.selected_session_path.clone(),
+            self.selected_agent_kind.or_else(|| {
+                if self.agent_kind_hint == AgentKind::Unknown {
+                    None
+                } else {
+                    Some(self.agent_kind_hint)
+                }
+            }),
+            false,
+            true,
+        );
+
+        cx.spawn(async move |this, cx| {
+            let result = rx.recv().await.ok().and_then(|r| r.ok());
+            let _ = this.update(cx, |view, cx| {
+                view.is_loading_earlier = false;
+                if let Some(snap) = result {
+                    let prev_turns = view.last_turn_count;
+                    let added = snap.turns.len().saturating_sub(prev_turns);
+                    view.visible_turn_limit = view
+                        .visible_turn_limit
+                        .saturating_add(added.max(LOAD_MORE_TURNS_STEP));
+                    view.last_turn_count = snap.turns.len();
+                    view.last_live_scroll_sig = Self::live_scroll_signature(&snap);
+                    view.snapshot = Some(Arc::new(snap));
                 }
                 cx.notify();
             });
@@ -1342,6 +1574,8 @@ impl AgentChatPaneView {
             self.selected_session_id = None;
             self.selected_session_path = None;
             self.snapshot = None;
+            self.visible_turn_limit = DEFAULT_VISIBLE_TURNS;
+            self.md_cache.clear();
             self.pending_prompts.clear();
             self.burst_until = Some(Instant::now() + Duration::from_secs(10));
             self.backend.agent_chat_send_prompt(
@@ -1550,11 +1784,11 @@ impl AgentChatPaneView {
     ) -> AnyElement {
         let t = self.theme;
         let sel_bg: Hsla = rgba((t.accent << 8) | if t.dark { 0x5A } else { 0x3D }).into();
-        let active_range = {
+        let active_range = if let Some(ref sel) = self.selection {
             let blocks = self.live_blocks.borrow();
-            self.selection
-                .as_ref()
-                .and_then(|s| s.range_for_block(&block_key, &plain, &blocks))
+            sel.range_for_block(&block_key, &plain, &blocks)
+        } else {
+            None
         };
 
         let highlights = if let Some(sel_range) = active_range {
@@ -1871,16 +2105,6 @@ impl AgentChatPaneView {
         self.render_selectable_styled(block_key, text, Vec::new(), cx)
     }
 
-    fn render_selectable_markdown(
-        &self,
-        block_key: String,
-        input: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (plain, highlights) = parse_inline_markdown(input, self.theme);
-        self.render_selectable_styled(block_key, plain, highlights, cx)
-    }
-
     fn render_blocked_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.status_state.as_deref() != Some("blocked") {
             return None;
@@ -2177,7 +2401,7 @@ impl AgentChatPaneView {
     }
 
     fn render_turn(
-        &self,
+        &mut self,
         turn: &AgentTurn,
         kind: AgentKind,
         cwd: Option<String>,
@@ -2661,20 +2885,59 @@ impl AgentChatPaneView {
     }
 
     fn render_markdown(
-        &self,
+        &mut self,
         markdown: &str,
         scope_id: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
         let lang = self.lang;
-        let blocks = parse_markdown_blocks(markdown);
+        let content_hash = hash_md_str(markdown);
+        let content_len = markdown.len();
+        let blocks: Arc<Vec<CachedMdBlock>> = if let Some(cached) = self.md_cache.get(scope_id) {
+            if cached.content_hash == content_hash
+                && cached.content_len == content_len
+                && cached.theme_name == t.name
+                && cached.theme_dark == t.dark
+            {
+                cached.blocks.clone()
+            } else {
+                let built = Arc::new(build_cached_markdown_blocks(markdown, t));
+                self.md_cache.insert(
+                    scope_id.to_string(),
+                    CachedMarkdownEntry {
+                        content_hash,
+                        content_len,
+                        theme_name: t.name,
+                        theme_dark: t.dark,
+                        blocks: built.clone(),
+                    },
+                );
+                built
+            }
+        } else {
+            if self.md_cache.len() >= MAX_MD_CACHE_ENTRIES {
+                self.md_cache.clear();
+            }
+            let built = Arc::new(build_cached_markdown_blocks(markdown, t));
+            self.md_cache.insert(
+                scope_id.to_string(),
+                CachedMarkdownEntry {
+                    content_hash,
+                    content_len,
+                    theme_name: t.name,
+                    theme_dark: t.dark,
+                    blocks: built.clone(),
+                },
+            );
+            built
+        };
         let mut root = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(7.0));
 
-        for (idx, block) in blocks.into_iter().enumerate() {
+        for (idx, block) in blocks.iter().enumerate() {
             match block {
-                MdBlock::Heading { level, text } => {
-                    let size = match level {
+                CachedMdBlock::Heading { level, styled } => {
+                    let size = match *level {
                         1 => 17.5,
                         2 => 15.5,
                         3 => 14.0,
@@ -2688,30 +2951,32 @@ impl AgentChatPaneView {
                             .font_weight(FontWeight::BOLD)
                             .line_height(px(size + 6.0))
                             .text_color(rgb(t.text))
-                            .child(self.render_selectable_markdown(
+                            .child(self.render_selectable_styled(
                                 format!("md-{scope_id}-h-{idx}"),
-                                &text,
+                                styled.plain.clone(),
+                                styled.highlights.clone(),
                                 cx,
                             )),
                     );
                 }
-                MdBlock::Paragraph(text) => {
+                CachedMdBlock::Paragraph(styled) => {
                     root = root.child(
                         div()
                             .w_full()
                             .text_size(px(13.0))
                             .line_height(px(19.5))
                             .text_color(rgb(t.text))
-                            .child(self.render_selectable_markdown(
+                            .child(self.render_selectable_styled(
                                 format!("md-{scope_id}-p-{idx}"),
-                                &text,
+                                styled.plain.clone(),
+                                styled.highlights.clone(),
                                 cx,
                             )),
                     );
                 }
-                MdBlock::BulletList(items) => {
+                CachedMdBlock::BulletList(items) => {
                     let mut list = div().w_full().flex().flex_col().gap(px(3.5));
-                    for (li, item) in items.into_iter().enumerate() {
+                    for (li, styled) in items.iter().enumerate() {
                         list = list.child(
                             div()
                                 .w_full()
@@ -2733,9 +2998,10 @@ impl AgentChatPaneView {
                                         .text_size(px(13.0))
                                         .line_height(px(19.0))
                                         .text_color(rgb(t.text))
-                                        .child(self.render_selectable_markdown(
+                                        .child(self.render_selectable_styled(
                                             format!("md-{scope_id}-bl-{idx}-{li}"),
-                                            &item,
+                                            styled.plain.clone(),
+                                            styled.highlights.clone(),
                                             cx,
                                         )),
                                 ),
@@ -2743,9 +3009,9 @@ impl AgentChatPaneView {
                     }
                     root = root.child(list);
                 }
-                MdBlock::OrderedList(items) => {
+                CachedMdBlock::OrderedList(items) => {
                     let mut list = div().w_full().flex().flex_col().gap(px(3.5));
-                    for (li, (num, item)) in items.into_iter().enumerate() {
+                    for (li, (num, styled)) in items.iter().enumerate() {
                         list = list.child(
                             div()
                                 .w_full()
@@ -2768,9 +3034,10 @@ impl AgentChatPaneView {
                                         .text_size(px(13.0))
                                         .line_height(px(19.0))
                                         .text_color(rgb(t.text))
-                                        .child(self.render_selectable_markdown(
+                                        .child(self.render_selectable_styled(
                                             format!("md-{scope_id}-ol-{idx}-{li}"),
-                                            &item,
+                                            styled.plain.clone(),
+                                            styled.highlights.clone(),
                                             cx,
                                         )),
                                 ),
@@ -2778,7 +3045,7 @@ impl AgentChatPaneView {
                     }
                     root = root.child(list);
                 }
-                MdBlock::Quote(text) => {
+                CachedMdBlock::Quote(styled) => {
                     root = root.child(
                         div()
                             .w_full()
@@ -2789,14 +3056,15 @@ impl AgentChatPaneView {
                             .text_size(px(12.5))
                             .line_height(px(18.5))
                             .text_color(rgb(t.text_dim))
-                            .child(self.render_selectable_markdown(
+                            .child(self.render_selectable_styled(
                                 format!("md-{scope_id}-q-{idx}"),
-                                &text,
+                                styled.plain.clone(),
+                                styled.highlights.clone(),
                                 cx,
                             )),
                     );
                 }
-                MdBlock::Rule => {
+                CachedMdBlock::Rule => {
                     root = root.child(
                         div()
                             .w_full()
@@ -2805,7 +3073,7 @@ impl AgentChatPaneView {
                             .bg(rgb(t.border_subtle)),
                     );
                 }
-                MdBlock::Code { language, code } => {
+                CachedMdBlock::Code { language, code } => {
                     let copy_id = format!("code-{scope_id}-{idx}");
                     let is_copied = self.copied_key.as_deref() == Some(copy_id.as_str());
                     let code_click = code.clone();
@@ -2813,7 +3081,7 @@ impl AgentChatPaneView {
                     let lang_lbl = if language.is_empty() {
                         "code".to_string()
                     } else {
-                        language
+                        language.clone()
                     };
                     root = root.child(
                         div()
@@ -2900,45 +3168,20 @@ impl AgentChatPaneView {
                                     .text_color(rgb(t.text))
                                     .child(self.render_selectable_plain(
                                         format!("md-{scope_id}-code-{idx}"),
-                                        code,
+                                        code.clone(),
                                         cx,
                                     )),
                             ),
                     );
                 }
-                MdBlock::Table { headers, rows } => {
-                    let col_count = headers
-                        .len()
-                        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
-                    if col_count == 0 {
-                        continue;
-                    }
-                    // Precompute fixed column widths (88..300px) accounting for wide CJK glyphs
-                    // so wrapped multi-line cells expand row height cleanly and wide tables scroll
-                    // horizontally instead of clipping.
-                    let display_units = |s: &str| -> f32 {
-                        s.chars()
-                            .map(|c| if c.is_ascii() { 1.0_f32 } else { 1.65_f32 })
-                            .sum()
-                    };
-                    let col_widths: Vec<f32> = (0..col_count)
-                        .map(|ci| {
-                            let mut max_units = headers
-                                .get(ci)
-                                .map(|s| display_units(s))
-                                .unwrap_or(0.0);
-                            for r in &rows {
-                                if let Some(cell) = r.get(ci) {
-                                    max_units = max_units.max(display_units(cell));
-                                }
-                            }
-                            (max_units * 7.8 + 24.0).clamp(88.0, 300.0)
-                        })
-                        .collect();
-                    let total_w: f32 = col_widths.iter().sum::<f32>() + 2.0;
-
+                CachedMdBlock::Table {
+                    col_widths,
+                    total_w,
+                    headers,
+                    rows,
+                } => {
                     let mut table_col = div()
-                        .w(px(total_w))
+                        .w(px(*total_w))
                         .flex_shrink_0()
                         .rounded(px(8.0))
                         .overflow_hidden()
@@ -2957,7 +3200,7 @@ impl AgentChatPaneView {
                         .border_b_1()
                         .border_color(rgb(t.border_subtle));
                     for (ci, w) in col_widths.iter().enumerate() {
-                        let cell = headers.get(ci).cloned().unwrap_or_default();
+                        let cell = &headers[ci];
                         hdr_row = hdr_row.child(
                             div()
                                 .w(px(*w))
@@ -2969,9 +3212,10 @@ impl AgentChatPaneView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .line_height(px(16.5))
                                 .text_color(rgb(t.text))
-                                .child(self.render_selectable_markdown(
+                                .child(self.render_selectable_styled(
                                     format!("md-{scope_id}-th-{idx}-{ci}"),
-                                    &cell,
+                                    cell.plain.clone(),
+                                    cell.highlights.clone(),
                                     cx,
                                 )),
                         );
@@ -2989,7 +3233,7 @@ impl AgentChatPaneView {
                                 el.bg(rgba(if t.dark { 0xFFFFFF04 } else { 0x00000003 }))
                             });
                         for (ci, w) in col_widths.iter().enumerate() {
-                            let cell = row.get(ci).cloned().unwrap_or_default();
+                            let cell = &row[ci];
                             rdiv = rdiv.child(
                                 div()
                                     .w(px(*w))
@@ -3002,9 +3246,10 @@ impl AgentChatPaneView {
                                     .text_size(px(11.5))
                                     .line_height(px(16.5))
                                     .text_color(rgb(t.text))
-                                    .child(self.render_selectable_markdown(
+                                    .child(self.render_selectable_styled(
                                         format!("md-{scope_id}-td-{idx}-{ri}-{ci}"),
-                                        &cell,
+                                        cell.plain.clone(),
+                                        cell.highlights.clone(),
                                         cx,
                                     )),
                             );
@@ -4438,6 +4683,68 @@ impl AgentChatPaneView {
                                 11.0,
                             )),
                     )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chat-follow-{bid}")))
+                            .h(px(20.0))
+                            .px(px(6.0))
+                            .flex_shrink_0()
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .when(self.follow_latest, |el| {
+                                el.bg(rgba((t.accent << 8) | if t.dark { 0x28 } else { 0x1A }))
+                            })
+                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .tooltip(hover_tooltip(
+                                if self.follow_latest {
+                                    lang.pick(
+                                        "Following latest reply — click to pause auto-scroll",
+                                        "已开启自动跟随最新 — 点击暂停",
+                                    )
+                                } else {
+                                    lang.pick(
+                                        "Follow latest reply — click to auto-scroll on new messages",
+                                        "开启后有新回复自动滚动到底部",
+                                    )
+                                },
+                                None,
+                                t,
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.follow_latest = !this.follow_latest;
+                                if this.follow_latest {
+                                    this.scroll_handle.scroll_to_bottom();
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon_arrow_down(
+                                if self.follow_latest {
+                                    t.accent
+                                } else {
+                                    t.text_faint
+                                },
+                                10.0,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(if self.follow_latest {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if self.follow_latest {
+                                        t.accent
+                                    } else {
+                                        t.text_faint
+                                    }))
+                                    .child(lang.pick("Latest", "最新")),
+                            ),
+                    )
                     .when(self.copied_key.as_deref() == Some("__selection__"), |el| {
                         el.child(
                             div()
@@ -5307,6 +5614,8 @@ impl AgentChatPaneView {
                                     this.session_menu_open = false;
                                     this.expanded_turns.clear();
                                     this.did_auto_expand_turn = None;
+                                    this.visible_turn_limit = DEFAULT_VISIBLE_TURNS;
+                                    this.md_cache.clear();
                                     this.needs_scroll_bottom = true;
                                     this.trigger_refresh(true, true, cx);
                                 }))
@@ -5668,7 +5977,8 @@ impl Render for AgentChatPaneView {
             .flex_col()
             .gap(px(16.0));
 
-        if let Some(ref snap) = self.snapshot {
+        let snap_arc = self.snapshot.clone();
+        if let Some(ref snap) = snap_arc {
             if snap.turns.is_empty() && self.pending_prompts.is_empty() {
                 content = content.child(
                     div()
@@ -5691,7 +6001,111 @@ impl Render for AgentChatPaneView {
                         ),
                 );
             } else {
-                for turn in &snap.turns {
+                let total_turns = snap.turns.len();
+                let start_idx = total_turns.saturating_sub(self.visible_turn_limit);
+                if start_idx > 0 || snap.has_earlier_history {
+                    let bid = self.block_id.clone();
+                    let mut bar = div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .py(px(4.0));
+                    if start_idx > 0 {
+                        let step = start_idx.min(LOAD_MORE_TURNS_STEP);
+                        let load_label = if matches!(lang, Lang::Zh) {
+                            format!("显示更早 {step} 轮（已隐藏 {start_idx} 轮）")
+                        } else {
+                            format!("Show {step} earlier ({start_idx} hidden)")
+                        };
+                        bar = bar
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("chat-load-more-{bid}")))
+                                    .px(px(11.0))
+                                    .py(px(4.5))
+                                    .rounded(px(999.0))
+                                    .bg(rgb(t.sidebar_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(t.text_dim))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.visible_turn_limit = this
+                                            .visible_turn_limit
+                                            .saturating_add(LOAD_MORE_TURNS_STEP);
+                                        cx.notify();
+                                    }))
+                                    .child(load_label),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("chat-show-all-{bid}")))
+                                    .px(px(9.0))
+                                    .py(px(4.5))
+                                    .rounded(px(999.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(t.text_faint))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.visible_turn_limit = total_turns;
+                                        cx.notify();
+                                    }))
+                                    .child(lang.pick("Show all", "显示全部")),
+                            );
+                    } else if snap.has_earlier_history {
+                        let sz = format_byte_size(snap.earlier_bytes as usize);
+                        let earlier_label = if self.is_loading_earlier {
+                            lang.pick("Loading earlier history…", "正在加载更早对话历史…")
+                                .to_string()
+                        } else if matches!(lang, Lang::Zh) {
+                            format!("加载更早对话历史（约 {sz}）")
+                        } else {
+                            format!("Load earlier history (~{sz})")
+                        };
+                        bar = bar.child(
+                            div()
+                                .id(SharedString::from(format!("chat-load-earlier-{bid}")))
+                                .px(px(12.0))
+                                .py(px(4.5))
+                                .rounded(px(999.0))
+                                .bg(rgb(t.sidebar_bg))
+                                .border_1()
+                                .border_color(rgb(if self.is_loading_earlier {
+                                    t.accent
+                                } else {
+                                    t.border
+                                }))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .text_size(px(11.5))
+                                .text_color(rgb(if self.is_loading_earlier {
+                                    t.accent
+                                } else {
+                                    t.text_dim
+                                }))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_load_earlier(cx);
+                                }))
+                                .child(earlier_label),
+                        );
+                    }
+                    content = content.child(bar);
+                }
+                for turn in &snap.turns[start_idx..] {
                     content = content.child(self.render_turn(turn, kind, cwd.clone(), cx));
                 }
             }

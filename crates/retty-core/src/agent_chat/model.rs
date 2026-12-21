@@ -432,6 +432,13 @@ pub struct AgentConversationSnapshot {
     /// Structured tool approval & diff card when the agent is currently `blocked` waiting for confirmation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_approval: Option<AgentPendingApproval>,
+    /// True when the loaded transcript window covers only the recent tail of a larger file
+    /// and older turns can be loaded asynchronously on demand.
+    #[serde(default)]
+    pub has_earlier_history: bool,
+    /// Approximate byte offset from the start of the transcript file that was skipped on fast tail load.
+    #[serde(default)]
+    pub earlier_bytes: u64,
 }
 
 /// Capability flags exposed to the UI so both TranscriptPty and future ACP drivers

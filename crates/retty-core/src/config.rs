@@ -432,6 +432,10 @@ pub struct AppConfig {
     /// supported AI agent (Claude Code, Codex, Antigravity) is detected in that pane.
     #[serde(default)]
     pub auto_switch_agent_chat: bool,
+    /// Keep Agent Chat scrolled to the latest reply automatically whenever new messages or
+    /// streaming updates arrive.
+    #[serde(default = "default_true")]
+    pub chat_follow_latest: bool,
 }
 
 fn deserialize_keybindings<'de, D>(deserializer: D) -> Result<HashMap<String, Vec<String>>, D::Error>
@@ -564,6 +568,7 @@ impl Default for AppConfig {
             notify_on_done: false,
             agent_chat_panes: Vec::new(),
             auto_switch_agent_chat: false,
+            chat_follow_latest: true,
         }
     }
 }
