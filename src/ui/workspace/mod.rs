@@ -220,6 +220,8 @@ pub struct WorkspaceView {
     add_host_backend: HostBackend,
     add_host_error: Option<String>,
     copied_host_error_id: Option<String>,
+    pending_install_guide_hosts: HashSet<String>,
+    server_install_guide: Option<ServerInstallGuideState>,
     update_status: UpdateStatus,
     update_proxy_input: Entity<TextInputView>,
     onboarding_grace_done: bool,
@@ -609,6 +611,8 @@ impl WorkspaceView {
             add_host_backend: HostBackend::Rex,
             add_host_error: None,
             copied_host_error_id: None,
+            pending_install_guide_hosts: HashSet::new(),
+            server_install_guide: None,
             update_status: UpdateStatus::Idle,
             update_proxy_input,
             onboarding_grace_done: false,
@@ -708,6 +712,7 @@ impl WorkspaceView {
             || self.recent_updates_open
             || self.worktree_modal.is_some()
             || self.image_preview.is_some()
+            || self.server_install_guide.is_some()
     }
 
     pub(super) fn should_animate(&self, window: &Window) -> bool {
@@ -891,6 +896,7 @@ impl WorkspaceView {
             || self.rename_dialog.is_some()
             || self.worktree_modal.is_some()
             || self.image_preview.is_some()
+            || self.server_install_guide.is_some()
             || self.terminal_search.is_some()
     }
 
@@ -1618,6 +1624,9 @@ impl Render for WorkspaceView {
             })
             .when(self.action_menu_open, |el| el.child(self.render_action_menu(cx)))
             .when_some(self.settings_open, |el, tab| el.child(self.render_settings_modal(tab, cx)))
+            .when_some(self.server_install_guide.clone(), |el, guide| {
+                el.child(self.render_server_install_guide_modal(guide, cx))
+            })
             .when(self.about_open, |el| el.child(self.render_about_modal(cx)))
             .when(self.recent_updates_open, |el| el.child(self.render_recent_updates_modal(cx)))
             .when_some(self.context_menu.clone(), |el, menu| el.child(self.render_context_menu(menu, window, cx)))

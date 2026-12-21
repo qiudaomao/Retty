@@ -1,6 +1,6 @@
 [package]
 name = "retty-core"
-version = "0.1.28"
+version = "0.1.29"
 edition = "2021"
 license = "Apache-2.0"
 description = "Shared GPUI-free core engine for Retty (libghostty-vt, Rex, herdr-core, SSH, and workspace state)"

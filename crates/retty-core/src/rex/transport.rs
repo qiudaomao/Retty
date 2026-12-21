@@ -221,7 +221,13 @@ async fn connect_local_stdio_ws(path: &str, subprotocol: &str) -> Result<RexWebS
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = cmd.spawn().context("spawning local `rex __internal dial-stdio`")?;
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            anyhow!("rex was not found on this machine (local)")
+        } else {
+            anyhow!(err).context("spawning local `rex __internal dial-stdio`")
+        }
+    })?;
     let stdin = child.stdin.take().ok_or_else(|| anyhow!("missing child stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("missing child stdout"))?;
     let stream = ChildStdioStream::new(child, stdout, stdin);
@@ -343,6 +349,31 @@ fn remember_ssh_dialect(ssh_authority_raw: &str, dialect: SshDialDialect) {
     }
 }
 
+/// Returns `true` when remote Unix `sh` explicitly confirmed `rex` is not installed.
+/// Unlike `'sh' is not recognized` (Windows shell mismatch), retrying Windows dialects on a Unix
+/// host will only produce shell syntax errors (e.g. `bash: syntax error near unexpected token '&'`).
+fn is_rex_not_found_stderr(stderr_text: &str) -> bool {
+    let low = stderr_text.to_ascii_lowercase();
+    low.contains("rex was not found on this machine")
+}
+
+/// Returns `true` when remote stderr looks like a missing executable / missing path error across
+/// Unix, Windows `cmd.exe`, or PowerShell.
+fn is_missing_command_stderr(stderr_text: &str) -> bool {
+    let low = stderr_text.to_ascii_lowercase();
+    [
+        "rex was not found on this machine",
+        "is not recognized",
+        "cannot find the path specified",
+        "commandnotfoundexception",
+        "objectnotfound",
+        "command not found",
+        "no such file or directory",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
 /// Returns `true` when an SSH stderr log clearly indicates a transport or authentication failure
 /// (so retrying alternate remote shell dialects cannot succeed).
 fn is_ssh_transport_or_auth_error(stderr_text: &str) -> bool {
@@ -381,6 +412,7 @@ fn is_retryable_dialect_ws_error(err: &tokio_tungstenite::tungstenite::Error) ->
 async fn connect_ssh_ws(ssh_authority_raw: &str, path: &str, subprotocol: &str) -> Result<RexWebSocket> {
     let dialects = ordered_ssh_dialects(ssh_authority_raw);
     let mut last_err: Option<anyhow::Error> = None;
+    let mut saw_missing_command = false;
 
     for (idx, dialect) in dialects.iter().copied().enumerate() {
         let has_next = idx + 1 < dialects.len();
@@ -390,6 +422,10 @@ async fn connect_ssh_ws(ssh_authority_raw: &str, path: &str, subprotocol: &str) 
                 return Ok(ws);
             }
             Err((err, retryable)) => {
+                let err_str = format!("{err:#}");
+                if is_missing_command_stderr(&err_str) {
+                    saw_missing_command = true;
+                }
                 if has_next && retryable {
                     log::debug!(
                         "SSH dial dialect {:?} failed for {} ({err:#}); trying next dialect",
@@ -399,11 +435,19 @@ async fn connect_ssh_ws(ssh_authority_raw: &str, path: &str, subprotocol: &str) 
                     last_err = Some(err);
                     continue;
                 }
-                return Err(err);
+                if !retryable {
+                    return Err(err);
+                }
+                last_err = Some(err);
             }
         }
     }
 
+    if saw_missing_command {
+        return Err(anyhow!(
+            "SSH ssh://{ssh_authority_raw}: rex was not found on this machine"
+        ));
+    }
     Err(last_err.unwrap_or_else(|| anyhow!("SSH ssh://{ssh_authority_raw}: connection failed")))
 }
 
@@ -415,18 +459,29 @@ async fn connect_ssh_ws_with_cmd(
 ) -> std::result::Result<RexWebSocket, (anyhow::Error, bool)> {
     #[cfg(feature = "mobile-ssh")]
     {
-        let stream = crate::ssh_russh::exec_stream(ssh_authority_raw, remote_cmd)
+        let (stream, stderr_buf) = crate::ssh_russh::exec_stream_with_stderr(ssh_authority_raw, remote_cmd)
             .await
             .map_err(|e| (e, false))?;
         let req = ws_request(&format!("ws://127.0.0.1:7297{path}"), "127.0.0.1:7297", subprotocol)
             .map_err(|e| (e, false))?;
-        let (ws, _) = tokio_tungstenite::client_async_with_config(req, stream, Some(unlimited_ws_config()))
-            .await
-            .map_err(|err| {
-                let retryable = is_retryable_dialect_ws_error(&err);
-                (anyhow!("SSH ssh://{ssh_authority_raw}: {err}"), retryable)
-            })?;
-        return Ok(Box::pin(ws));
+        match tokio_tungstenite::client_async_with_config(req, stream, Some(unlimited_ws_config())).await {
+            Ok((ws, _)) => return Ok(Box::pin(ws)),
+            Err(err) => {
+                let err_text = crate::ssh_russh::read_russh_stderr_log(&stderr_buf).await;
+                if is_rex_not_found_stderr(&err_text) {
+                    return Err((
+                        anyhow!("SSH ssh://{ssh_authority_raw}: rex was not found on this machine"),
+                        false,
+                    ));
+                }
+                let retryable = is_retryable_dialect_ws_error(&err)
+                    && !is_ssh_transport_or_auth_error(&err_text);
+                if !err_text.is_empty() {
+                    return Err((anyhow!("SSH ssh://{ssh_authority_raw}:\n{err_text}"), retryable));
+                }
+                return Err((anyhow!("SSH ssh://{ssh_authority_raw}: {err}"), retryable));
+            }
+        }
     }
 
     #[cfg(not(feature = "mobile-ssh"))]
@@ -501,6 +556,12 @@ async fn connect_ssh_ws_with_cmd(
             Ok((ws, _)) => Ok(Box::pin(ws)),
             Err(err) => {
                 let err_text = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+                if is_rex_not_found_stderr(&err_text) {
+                    return Err((
+                        anyhow!("SSH {target}: rex was not found on this machine"),
+                        false,
+                    ));
+                }
                 let retryable = is_retryable_dialect_ws_error(&err)
                     && !is_ssh_transport_or_auth_error(&err_text);
                 if !err_text.is_empty() {
@@ -610,6 +671,22 @@ mod tests {
         assert!(!is_ssh_transport_or_auth_error(
             "rex was not found on this machine"
         ));
+    }
+
+    #[test]
+    fn rex_not_found_stderr_stops_dialect_retry_and_detects_windows_missing() {
+        assert!(is_rex_not_found_stderr("rex was not found on this machine"));
+        assert!(is_rex_not_found_stderr("SSH ssh://hk:\nrex was not found on this machine"));
+        assert!(!is_rex_not_found_stderr(
+            "'sh' is not recognized as an internal or external command"
+        ));
+        assert!(is_missing_command_stderr(
+            "'rex' is not recognized as an internal or external command"
+        ));
+        assert!(is_missing_command_stderr(
+            "The system cannot find the path specified."
+        ));
+        assert!(!is_missing_command_stderr("Permission denied (publickey)."));
     }
 
     #[test]

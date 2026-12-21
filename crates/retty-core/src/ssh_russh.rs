@@ -367,10 +367,13 @@ async fn get_or_connect(ssh_authority_raw: &str) -> Result<Arc<Handle<RettySshHa
     Ok(fresh)
 }
 
-/// Open an interactive bidirectional `exec` stdio stream over a pooled `russh` session.
-/// Never disconnects an active pooled session if `MaxSessions` is reached; opens an overflow
-/// connection instead so live Control / Data WebSockets are never interrupted.
-pub async fn exec_stream(ssh_authority_raw: &str, command: &str) -> Result<RusshExecStream> {
+/// Open an interactive bidirectional `exec` stdio stream over a pooled `russh` session,
+/// returning a shared stderr capture buffer (capped at 4 KiB) alongside the stream so callers
+/// can inspect remote errors such as `"rex was not found on this machine"` on early EOF.
+pub async fn exec_stream_with_stderr(
+    ssh_authority_raw: &str,
+    command: &str,
+) -> Result<(RusshExecStream, Arc<std::sync::Mutex<Vec<u8>>>)> {
     let handle = get_or_connect(ssh_authority_raw).await?;
     let (active_handle, channel) = match handle.channel_open_session().await {
         Ok(ch) => (handle, ch),
@@ -397,6 +400,8 @@ pub async fn exec_stream(ssh_authority_raw: &str, command: &str) -> Result<Russh
         .await
         .map_err(|e| anyhow!("SSH exec command failed: {e}"))?;
 
+    let stderr_buf: Arc<std::sync::Mutex<Vec<u8>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stderr_sink = stderr_buf.clone();
     let (client_io, bridge_io) = tokio::io::duplex(512 * 1024);
     let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge_io);
     tokio::spawn(async move {
@@ -416,6 +421,15 @@ pub async fn exec_stream(ssh_authority_raw: &str, command: &str) -> Result<Russh
                             }
                         }
                         Some(ChannelMsg::ExtendedData { data, ext }) => {
+                            if ext == 1 {
+                                if let Ok(mut buf) = stderr_sink.lock() {
+                                    let remain = 4096usize.saturating_sub(buf.len());
+                                    if remain > 0 {
+                                        let take = data.len().min(remain);
+                                        buf.extend_from_slice(&data[..take]);
+                                    }
+                                }
+                            }
                             let s = String::from_utf8_lossy(&data);
                             if !s.trim().is_empty() {
                                 log::warn!("russh pump ch={ch_id:?} ext={ext}: {}", s.trim());
@@ -466,7 +480,102 @@ pub async fn exec_stream(ssh_authority_raw: &str, command: &str) -> Result<Russh
         let _ = ch.close().await;
     });
 
-    Ok(RusshExecStream { stream: client_io })
+    Ok((RusshExecStream { stream: client_io }, stderr_buf))
+}
+
+/// Wait briefly for any trailing `ExtendedData` stderr captured from an `exec_stream_with_stderr`
+/// pump and return trimmed diagnostic lines.
+pub async fn read_russh_stderr_log(buf: &Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+    for _ in 0..6 {
+        let non_empty = buf.lock().map(|b| !b.is_empty()).unwrap_or(false);
+        if non_empty {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let bytes = buf.lock().map(|b| b.clone()).unwrap_or_default();
+    let raw = String::from_utf8_lossy(&bytes);
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Open an interactive bidirectional `exec` stdio stream over a pooled `russh` session.
+/// Never disconnects an active pooled session if `MaxSessions` is reached; opens an overflow
+/// connection instead so live Control / Data WebSockets are never interrupted.
+pub async fn exec_stream(ssh_authority_raw: &str, command: &str) -> Result<RusshExecStream> {
+    let (stream, _) = exec_stream_with_stderr(ssh_authority_raw, command).await?;
+    Ok(stream)
+}
+
+/// Run a remote command over `russh`, streaming both stdout (`Data`) and stderr (`ExtendedData`)
+/// chunks in real time to `on_chunk` until completion or cancellation via `cancel_rx`.
+pub async fn exec_stream_output_live<F>(
+    ssh_authority_raw: &str,
+    command: &str,
+    mut on_chunk: F,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Result<i32>
+where
+    F: FnMut(&[u8]) + Send,
+{
+    let handle = get_or_connect(ssh_authority_raw).await?;
+    let (_active_handle, mut channel) = match handle.channel_open_session().await {
+        Ok(ch) => (handle, ch),
+        Err(err) => {
+            log::warn!("russh live exec channel_open_session failed ({err:?}); opening fresh handle");
+            let fresh = if handle.is_closed() {
+                clear_pooled_session(ssh_authority_raw).await;
+                get_or_connect(ssh_authority_raw).await?
+            } else {
+                connect_fresh(ssh_authority_raw).await?
+            };
+            let ch = fresh
+                .channel_open_session()
+                .await
+                .map_err(|e| anyhow!("open SSH exec session channel: {e}"))?;
+            (fresh, ch)
+        }
+    };
+    channel
+        .exec(true, command)
+        .await
+        .map_err(|e| anyhow!("SSH exec command failed: {e}"))?;
+
+    let mut exit_code: Option<i32> = None;
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                let _ = channel.close().await;
+                return Err(anyhow!("Installation cancelled"));
+            }
+            msg = channel.wait() => {
+                match msg {
+                    Some(ChannelMsg::Data { data }) => {
+                        if !data.is_empty() {
+                            on_chunk(&data);
+                        }
+                    }
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        if !data.is_empty() {
+                            on_chunk(&data);
+                        }
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        exit_code = Some(exit_status as i32);
+                    }
+                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    let _ = channel.close().await;
+    Ok(exit_code.unwrap_or(0))
 }
 
 /// Run a one-shot remote command over `russh` and collect stdout bytes.

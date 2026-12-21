@@ -571,6 +571,141 @@ pub async fn run_ssh_command_output(
     }
 }
 
+/// Run a one-shot `ssh` command while streaming combined `stdout` and `stderr` chunks live to
+/// `on_chunk`, supporting cooperative cancellation via `cancel_rx`.
+///
+/// On Windows, avoids `OpenSSH_for_Windows_9.5p2`'s anonymous-pipe shutdown hang by redirecting
+/// `stdout`/`stderr` to temporary `FILE_FLAG_DELETE_ON_CLOSE` files and polling appended bytes
+/// every 150ms while the child runs.
+#[cfg(not(feature = "mobile-ssh"))]
+pub async fn run_ssh_command_streaming<F>(
+    mut cmd: Command,
+    mut on_chunk: F,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) -> anyhow::Result<i32>
+where
+    F: FnMut(&[u8]) + Send + 'static,
+{
+    #[cfg(not(windows))]
+    {
+        use tokio::io::AsyncReadExt as _;
+
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn()?;
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let mut out_buf = [0u8; 4096];
+        let mut err_buf = [0u8; 4096];
+
+        loop {
+            if stdout.is_none() && stderr.is_none() {
+                break;
+            }
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(anyhow::anyhow!("Installation cancelled"));
+                }
+                res = async {
+                    match stdout.as_mut() {
+                        Some(s) => s.read(&mut out_buf).await,
+                        None => std::future::pending().await,
+                    }
+                }, if stdout.is_some() => {
+                    match res {
+                        Ok(0) | Err(_) => { stdout = None; }
+                        Ok(n) => on_chunk(&out_buf[..n]),
+                    }
+                }
+                res = async {
+                    match stderr.as_mut() {
+                        Some(s) => s.read(&mut err_buf).await,
+                        None => std::future::pending().await,
+                    }
+                }, if stderr.is_some() => {
+                    match res {
+                        Ok(0) | Err(_) => { stderr = None; }
+                        Ok(n) => on_chunk(&err_buf[..n]),
+                    }
+                }
+            }
+        }
+
+        let status = tokio::select! {
+            _ = &mut cancel_rx => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(anyhow::anyhow!("Installation cancelled"));
+            }
+            st = child.wait() => st?,
+        };
+        Ok(status.code().unwrap_or(-1))
+    }
+
+    #[cfg(windows)]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut stdout_file = open_delete_on_close_temp_file("stream-out")?;
+        let mut stderr_file = open_delete_on_close_temp_file("stream-err")?;
+        let child_out = stdout_file.try_clone()?;
+        let child_err = stderr_file.try_clone()?;
+
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(child_out))
+            .stderr(std::process::Stdio::from(child_err))
+            .kill_on_drop(true);
+
+        let mut child = cmd.spawn()?;
+        drop(cmd);
+
+        let mut out_pos: u64 = 0;
+        let mut err_pos: u64 = 0;
+        let mut drain_new = |f: &mut std::fs::File, pos: &mut u64, cb: &mut F| {
+            if f.seek(SeekFrom::Start(*pos)).is_ok() {
+                let mut buf = Vec::new();
+                if let Ok(n) = f.read_to_end(&mut buf) {
+                    if n > 0 {
+                        *pos += n as u64;
+                        cb(&buf);
+                    }
+                }
+            }
+        };
+
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(150));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let status = loop {
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(anyhow::anyhow!("Installation cancelled"));
+                }
+                st = child.wait() => {
+                    break st?;
+                }
+                _ = ticker.tick() => {
+                    drain_new(&mut stdout_file, &mut out_pos, &mut on_chunk);
+                    drain_new(&mut stderr_file, &mut err_pos, &mut on_chunk);
+                }
+            }
+        };
+        drop(child);
+
+        drain_new(&mut stdout_file, &mut out_pos, &mut on_chunk);
+        drain_new(&mut stderr_file, &mut err_pos, &mut on_chunk);
+
+        Ok(status.code().unwrap_or(-1))
+    }
+}
+
 #[cfg(unix)]
 fn tracked_child_pids() -> &'static Mutex<std::collections::HashSet<u32>> {
     static PIDS: OnceLock<Mutex<std::collections::HashSet<u32>>> = OnceLock::new();

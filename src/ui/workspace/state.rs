@@ -67,6 +67,7 @@ impl WorkspaceView {
         let prev = std::mem::replace(&mut self.snapshots, Arc::new(self.backend.snapshots()));
         self.config.hosts = self.snapshots.iter().map(|h| h.config.clone()).collect();
         self.track_transitions(&prev, cx);
+        self.check_pending_server_install_guides();
         self.try_restore_last_selection(cx);
         self.ensure_valid_selection();
 
@@ -3592,6 +3593,20 @@ impl WorkspaceView {
             }
             return;
         }
+        if let Some(ref guide) = self.server_install_guide {
+            if ks.key.eq_ignore_ascii_case("escape") {
+                let is_running = guide
+                    .install_task_id
+                    .and_then(|id| self.backend.server_install_task(id))
+                    .is_some_and(|s| s.running);
+                if !is_running {
+                    self.server_install_guide = None;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.about_open {
             if ks.key.eq_ignore_ascii_case("escape") {
                 self.about_open = false;
@@ -4159,6 +4174,7 @@ impl WorkspaceView {
                     cfg.backup_url = backup_url;
                     cfg.jump_hops = final_hops;
                     cfg.ssh_password = ssh_password;
+                    self.pending_install_guide_hosts.insert(cfg.id.clone());
                     self.backend.send(HostCommand::UpdateHost { config: cfg });
                 } else {
                     let mut cfg =
@@ -4166,6 +4182,7 @@ impl WorkspaceView {
                     cfg.backup_url = backup_url;
                     cfg.jump_hops = final_hops;
                     cfg.ssh_password = ssh_password;
+                    self.pending_install_guide_hosts.insert(cfg.id.clone());
                     self.backend.send(HostCommand::AddHost { config: cfg });
                     self.add_host_popup = None;
                 }
@@ -4193,7 +4210,138 @@ impl WorkspaceView {
             backend,
             remote.jump_host.clone(),
         );
+        self.pending_install_guide_hosts.insert(cfg.id.clone());
         self.backend.send(HostCommand::AddHost { config: cfg });
         cx.notify();
+    }
+
+    pub(super) fn check_pending_server_install_guides(&mut self) {
+        let mut to_open: Option<ServerInstallGuideState> = None;
+        for snap in self.snapshots.iter() {
+            let hid = &snap.config.id;
+            if snap.status == ConnStatus::Online {
+                self.pending_install_guide_hosts.remove(hid);
+                // Auto-close passive install guide modal when host connects; keep open if the
+                // user ran the one-click SSH installer so they can see the completion log.
+                if self
+                    .server_install_guide
+                    .as_ref()
+                    .is_some_and(|g| g.host_id == *hid && g.install_task_id.is_none())
+                {
+                    self.server_install_guide = None;
+                }
+            } else if snap.status == ConnStatus::Offline
+                && snap
+                    .error
+                    .as_deref()
+                    .is_some_and(retty_core::state::host::is_server_not_installed_error)
+                && self.pending_install_guide_hosts.remove(hid)
+            {
+                to_open = Some(ServerInstallGuideState {
+                    host_id: snap.config.id.clone(),
+                    host_label: snap.config.label.clone(),
+                    host_url: snap.active_transport_url(),
+                    backend: snap.config.backend,
+                    copied_key: None,
+                    install_task_id: None,
+                    install_start_error: None,
+                });
+            }
+        }
+        if let Some(guide) = to_open {
+            self.server_install_guide = Some(guide);
+        }
+    }
+
+    pub(super) fn open_server_install_guide_for_host(
+        &mut self,
+        host: &HostSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.server_install_guide = Some(ServerInstallGuideState {
+            host_id: host.config.id.clone(),
+            host_label: host.config.label.clone(),
+            host_url: host.active_transport_url(),
+            backend: host.config.backend,
+            copied_key: None,
+            install_task_id: None,
+            install_start_error: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn start_server_install_over_ssh(
+        &mut self,
+        host_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref guide) = self.server_install_guide {
+            if let Some(prev_id) = guide.install_task_id {
+                if self
+                    .backend
+                    .server_install_task(prev_id)
+                    .is_some_and(|s| s.running)
+                {
+                    return;
+                }
+            }
+        }
+        match self.backend.start_ssh_server_install(&host_id) {
+            Ok(task_id) => {
+                if let Some(ref mut guide) = self.server_install_guide {
+                    guide.install_task_id = Some(task_id);
+                    guide.install_start_error = None;
+                }
+            }
+            Err(err) => {
+                if let Some(ref mut guide) = self.server_install_guide {
+                    guide.install_start_error = Some(format!("{err:#}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_server_install_guide(
+        &mut self,
+        cancel_if_running: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if cancel_if_running {
+            if let Some(task_id) = self
+                .server_install_guide
+                .as_ref()
+                .and_then(|g| g.install_task_id)
+            {
+                self.backend.cancel_ssh_server_install(task_id);
+            }
+        }
+        self.server_install_guide = None;
+        cx.notify();
+    }
+
+    pub(super) fn copy_server_install_guide_cmd(
+        &mut self,
+        key: &'static str,
+        cmd: &str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(cmd.to_string()));
+        if let Some(ref mut guide) = self.server_install_guide {
+            guide.copied_key = Some(key);
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some(ref mut guide) = v.server_install_guide {
+                    if guide.copied_key == Some(key) {
+                        guide.copied_key = None;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 }

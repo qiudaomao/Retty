@@ -586,6 +586,646 @@ impl WorkspaceView {
             )
     }
 
+    pub(super) fn render_server_install_guide_modal(
+        &self,
+        guide: ServerInstallGuideState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let lang = self.lang();
+        let is_herdr = guide.backend == HostBackend::HerdrCore;
+        let server_name = if is_herdr { "herdr-core" } else { "Rex Server" };
+        let guide_url = if is_herdr {
+            retty_core::state::host::HERDR_CORE_INSTALL_GUIDE_URL
+        } else {
+            retty_core::state::host::REX_INSTALL_GUIDE_URL
+        };
+        let unix_cmd = if is_herdr {
+            retty_core::state::host::HERDR_CORE_UNIX_INSTALL_CMD
+        } else {
+            retty_core::state::host::REX_UNIX_INSTALL_CMD
+        };
+        let win_cmd = if is_herdr {
+            retty_core::state::host::HERDR_CORE_WINDOWS_INSTALL_CMD
+        } else {
+            retty_core::state::host::REX_WINDOWS_INSTALL_CMD
+        };
+        let cmd_bg = if t.dark { 0x16181D } else { 0xF1F3F6 };
+        let copied_unix = guide.copied_key == Some("unix");
+        let copied_win = guide.copied_key == Some("win");
+        let copied_log = guide.copied_key == Some("log");
+        let can_ssh_install = guide.host_url.starts_with("ssh://");
+        let install_snap = guide
+            .install_task_id
+            .and_then(|tid| self.backend.server_install_task(tid));
+        let install_running = install_snap.as_ref().is_some_and(|s| s.running);
+        let install_succeeded = install_snap.as_ref().and_then(|s| s.succeeded);
+        let host_online = self
+            .snapshots
+            .iter()
+            .any(|h| h.config.id == guide.host_id && h.status == ConnStatus::Online);
+        let hid_recon = guide.host_id.clone();
+        let hid_install = guide.host_id.clone();
+        let hid_retry = guide.host_id.clone();
+        let cancel_task_id = guide.install_task_id;
+
+        let title = if is_herdr {
+            lang.pick("herdr-core Is Not Installed", "目标主机未安装 herdr-core")
+        } else {
+            lang.pick("Rex Server Is Not Installed", "目标主机未安装 Rex Server")
+        };
+        let subtitle = if lang.pick("en", "zh") == "zh" {
+            format!(
+                "已通过 SSH 连接至 {}，但未在该主机上找到 {}。你可以直接通过 SSH 一键安装，或参考官网指南手动安装后重新连接。",
+                guide.host_label, server_name
+            )
+        } else {
+            format!(
+                "SSH connected to {}, but {} was not found on this host. Install it directly over SSH below, or follow the official guide and reconnect.",
+                guide.host_label, server_name
+            )
+        };
+
+        div()
+            .id("server-install-guide-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(if t.dark { 0x0000007A } else { 0x0000003E }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if !install_running {
+                        this.close_server_install_guide(false, cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .id("server-install-guide-card")
+                    .w(px(if install_snap.is_some() { 580.0 } else { 520.0 }))
+                    .max_w(px(620.0))
+                    .p(px(22.0))
+                    .rounded(px(14.0))
+                    .bg(rgb(t.pane_bg))
+                    .border_1()
+                    .border_color(rgb(t.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(if is_herdr {
+                                        div()
+                                            .w(px(30.0))
+                                            .h(px(30.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgba((t.accent << 8) | 0x24))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(t.accent))
+                                            .child("hc")
+                                            .into_any_element()
+                                    } else {
+                                        program_badge("rex", &t).into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(t.text))
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(guide.host_url.clone()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("server-install-guide-close-x")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_server_install_guide(true, cx);
+                                    }))
+                                    .child(icon_close(t.text_dim, 13.0)),
+                            ),
+                    )
+                    // Subtitle
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(px(18.0))
+                            .text_color(rgb(t.text_dim))
+                            .child(subtitle),
+                    )
+                    .when_some(guide.install_start_error.clone(), |el, err| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(7.0))
+                                .bg(rgba((t.error << 8) | 0x1E))
+                                .text_size(px(11.5))
+                                .text_color(rgb(t.error))
+                                .child(err),
+                        )
+                    })
+                    // Live streaming terminal log panel when SSH install has been started
+                    .when_some(install_snap.clone(), |el, snap| {
+                        let (status_color, status_text) = if snap.running {
+                            (
+                                t.blocked,
+                                lang.pick("Installing over SSH…", "正在通过 SSH 安装…").to_string(),
+                            )
+                        } else if snap.succeeded == Some(true) {
+                            if host_online {
+                                (
+                                    t.online,
+                                    lang.pick("Installed & Connected ✓", "安装成功并已连接 ✓")
+                                        .to_string(),
+                                )
+                            } else {
+                                (
+                                    t.online,
+                                    lang.pick("Installed · Reconnecting…", "安装完成 · 正在重连…")
+                                        .to_string(),
+                                )
+                            }
+                        } else if let Some(code) = snap.exit_code {
+                            (
+                                t.error,
+                                if lang.pick("en", "zh") == "zh" {
+                                    format!("安装失败（退出码 {code}）")
+                                } else {
+                                    format!("Install failed (exit {code})")
+                                },
+                            )
+                        } else {
+                            (
+                                t.error,
+                                lang.pick("Install stopped", "安装已中止").to_string(),
+                            )
+                        };
+                        let log_for_copy = snap.log.clone();
+                        let log_lines: Vec<String> = snap
+                            .log
+                            .lines()
+                            .map(|l| l.to_string())
+                            .collect();
+                        el.child(
+                            div()
+                                .w_full()
+                                .rounded(px(9.0))
+                                .bg(rgb(0x0F1116))
+                                .border_1()
+                                .border_color(rgb(if t.dark { 0x2B303B } else { 0x222630 }))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                // Terminal log header bar
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .bg(rgb(0x171A21))
+                                        .border_b_1()
+                                        .border_color(rgb(0x252A34))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(7.5))
+                                                        .h(px(7.5))
+                                                        .rounded(px(999.0))
+                                                        .bg(rgb(status_color)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(status_color))
+                                                        .child(status_text),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("server-install-guide-copy-log")
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(0x252A34))
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(if copied_log {
+                                                    t.online
+                                                } else {
+                                                    0xC8CDD6
+                                                }))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0x313744)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.copy_server_install_guide_cmd(
+                                                        "log",
+                                                        &log_for_copy,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(if copied_log {
+                                                    lang.pick("Copied ✓", "已复制 ✓")
+                                                } else {
+                                                    lang.pick("Copy Log", "复制日志")
+                                                }),
+                                        ),
+                                )
+                                // Scrollable monospace terminal output
+                                .child(
+                                    div()
+                                        .id("server-install-guide-log-scroll")
+                                        .w_full()
+                                        .h(px(240.0))
+                                        .overflow_y_scroll()
+                                        .p(px(10.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.5))
+                                        .font_family(self.config.font_family.clone())
+                                        .text_size(px(11.0))
+                                        .line_height(px(15.5))
+                                        .text_color(rgb(0xD7DCE4))
+                                        .children(log_lines.into_iter().map(|line| {
+                                            let col = if line.starts_with("[Retty]") {
+                                                0x7DCFFF
+                                            } else if line.starts_with("$ ") {
+                                                0x9ECE6A
+                                            } else {
+                                                0xD7DCE4
+                                            };
+                                            div()
+                                                .w_full()
+                                                .min_w(px(0.0))
+                                                .text_color(rgb(col))
+                                                .child(if line.is_empty() {
+                                                    " ".to_string()
+                                                } else {
+                                                    line
+                                                })
+                                        })),
+                                ),
+                        )
+                    })
+                    // Manual copyable command cards (shown before SSH install starts)
+                    .when(install_snap.is_none(), |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .p(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(cmd_bg))
+                                .border_1()
+                                .border_color(rgb(t.border_subtle))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.text_dim))
+                                                .child("Linux / macOS"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("server-install-guide-copy-unix")
+                                                .px(px(8.0))
+                                                .py(px(2.5))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(t.sidebar_hover))
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(if copied_unix {
+                                                    t.online
+                                                } else {
+                                                    t.text
+                                                }))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.copy_server_install_guide_cmd(
+                                                        "unix", unix_cmd, cx,
+                                                    );
+                                                }))
+                                                .child(if copied_unix {
+                                                    lang.pick("Copied ✓", "已复制 ✓")
+                                                } else {
+                                                    lang.pick("Copy", "复制")
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .line_height(px(16.0))
+                                        .font_family(self.config.font_family.clone())
+                                        .text_color(rgb(t.text))
+                                        .child(unix_cmd),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .p(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(cmd_bg))
+                                .border_1()
+                                .border_color(rgb(t.border_subtle))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.text_dim))
+                                                .child("Windows (PowerShell)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("server-install-guide-copy-win")
+                                                .px(px(8.0))
+                                                .py(px(2.5))
+                                                .rounded(px(5.0))
+                                                .bg(rgb(t.sidebar_hover))
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(if copied_win {
+                                                    t.online
+                                                } else {
+                                                    t.text
+                                                }))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.copy_server_install_guide_cmd(
+                                                        "win", win_cmd, cx,
+                                                    );
+                                                }))
+                                                .child(if copied_win {
+                                                    lang.pick("Copied ✓", "已复制 ✓")
+                                                } else {
+                                                    lang.pick("Copy", "复制")
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .line_height(px(16.0))
+                                        .font_family(self.config.font_family.clone())
+                                        .text_color(rgb(t.text))
+                                        .child(win_cmd),
+                                ),
+                        )
+                    })
+                    // Footer actions
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    // Primary CTA: Run over SSH (when ssh:// and not running / not succeeded)
+                                    .when(
+                                        can_ssh_install
+                                            && !install_running
+                                            && install_succeeded != Some(true),
+                                        |row| {
+                                            let hid_click = if install_snap.is_some() {
+                                                hid_retry.clone()
+                                            } else {
+                                                hid_install.clone()
+                                            };
+                                            row.child(
+                                                div()
+                                                    .id("server-install-guide-run-ssh")
+                                                    .px(px(13.0))
+                                                    .py(px(7.5))
+                                                    .rounded(px(8.0))
+                                                    .bg(rgb(t.accent))
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(0xFFFFFF))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.opacity(0.9))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.start_server_install_over_ssh(
+                                                            hid_click.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(if install_snap.is_some() {
+                                                        lang.pick("Retry over SSH", "重试 SSH 安装")
+                                                    } else {
+                                                        lang.pick(
+                                                            "Install over SSH",
+                                                            "通过 SSH 一键安装",
+                                                        )
+                                                    }),
+                                            )
+                                        },
+                                    )
+                                    .when(install_running, |row| {
+                                        row.child(
+                                            div()
+                                                .id("server-install-guide-cancel-ssh")
+                                                .px(px(12.0))
+                                                .py(px(7.5))
+                                                .rounded(px(8.0))
+                                                .bg(rgba((t.error << 8) | 0x22))
+                                                .border_1()
+                                                .border_color(rgba((t.error << 8) | 0x66))
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.error))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgba((t.error << 8) | 0x34)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(tid) = cancel_task_id {
+                                                        this.backend.cancel_ssh_server_install(tid);
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(lang.pick("Cancel Install", "取消安装")),
+                                        )
+                                    })
+                                    // Official Install Guide link button
+                                    .child(
+                                        div()
+                                            .id("server-install-guide-open-url")
+                                            .px(px(12.0))
+                                            .py(px(7.5))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(if can_ssh_install {
+                                                t.sidebar_hover
+                                            } else {
+                                                t.accent
+                                            }))
+                                            .when(can_ssh_install, |btn| {
+                                                btn.border_1().border_color(rgb(t.border_subtle))
+                                            })
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(if can_ssh_install {
+                                                t.text
+                                            } else {
+                                                0xFFFFFF
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                if can_ssh_install {
+                                                    s.bg(rgb(t.sidebar_active))
+                                                } else {
+                                                    s.opacity(0.9)
+                                                }
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                cx.open_url(guide_url);
+                                            })
+                                            .child(lang.pick(
+                                                "Official Guide ↗",
+                                                "官网指南 ↗",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when(!install_running && !host_online, |row| {
+                                        row.child(
+                                            div()
+                                                .id("server-install-guide-reconnect")
+                                                .px(px(12.0))
+                                                .py(px(7.5))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(t.sidebar_hover))
+                                                .border_1()
+                                                .border_color(rgb(t.border_subtle))
+                                                .text_size(px(12.5))
+                                                .text_color(rgb(t.text))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_active)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.close_server_install_guide(false, cx);
+                                                    this.backend.send(HostCommand::Reconnect {
+                                                        host_id: hid_recon.clone(),
+                                                    });
+                                                }))
+                                                .child(lang.pick("Reconnect", "重新连接")),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("server-install-guide-close")
+                                            .px(px(12.0))
+                                            .py(px(7.5))
+                                            .rounded(px(8.0))
+                                            .bg(if host_online && install_succeeded == Some(true) {
+                                                rgb(t.accent)
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_size(px(12.5))
+                                            .font_weight(if host_online && install_succeeded == Some(true) {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(if host_online && install_succeeded == Some(true) {
+                                                0xFFFFFF
+                                            } else {
+                                                t.text_dim
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                if host_online && install_succeeded == Some(true) {
+                                                    s.opacity(0.9)
+                                                } else {
+                                                    s.bg(rgb(t.sidebar_hover))
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.close_server_install_guide(true, cx);
+                                            }))
+                                            .child(if host_online && install_succeeded == Some(true) {
+                                                lang.pick("Done", "完成")
+                                            } else {
+                                                lang.pick("Close", "关闭")
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     pub(super) fn render_about_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let lang = self.lang();

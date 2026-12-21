@@ -367,6 +367,7 @@ pub(super) struct AgentChatPaneView {
     thinking_menu_open: bool,
     tasks_expanded: Option<bool>,
     inline_vt_open: bool,
+    live_activity_expanded: bool,
     inline_vt_cmd_label: Option<String>,
     inline_vt_focus_handle: FocusHandle,
     slash_selected_idx: usize,
@@ -597,6 +598,9 @@ impl AgentChatPaneView {
 
                 let ok = this.update(cx, |view, cx| {
                     if view.is_visible {
+                        if woke_by_push && view.inline_vt_open {
+                            cx.notify();
+                        }
                         view.trigger_refresh(false, false, cx);
                     }
                 });
@@ -643,6 +647,7 @@ impl AgentChatPaneView {
             thinking_menu_open: false,
             tasks_expanded: None,
             inline_vt_open: false,
+            live_activity_expanded: false,
             inline_vt_cmd_label: None,
             inline_vt_focus_handle: cx.focus_handle(),
             slash_selected_idx: 0,
@@ -742,6 +747,9 @@ impl AgentChatPaneView {
         if self.is_agent_busy() {
             // Cancel any pending post-turn `/usage` probe once a new turn starts.
             self.post_turn_usage_gen = self.post_turn_usage_gen.wrapping_add(1);
+        }
+        if prev_working && self.status_state.as_deref() != Some("working") {
+            self.live_activity_expanded = false;
         }
 
         // If the live pane's detected agent exited to a shell or disagrees with an auto-discovered
@@ -3477,47 +3485,143 @@ impl AgentChatPaneView {
         root.into_any_element()
     }
 
-    fn render_live_activity_card(&self) -> Option<AnyElement> {
-        if self.status_state.as_deref() != Some("working") {
+    fn live_vt_screen_lines(&self, max_lines: usize) -> Vec<String> {
+        self.backend
+            .terminal_state(&self.host_id, &self.block_id)
+            .map(|st| extract_vt_screen_lines(&st.snapshot_frame().plain_text(), max_lines))
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                self.snapshot
+                    .as_ref()
+                    .map(|s| s.vt_screen_lines.clone())
+                    .filter(|v| !v.is_empty())
+            })
+            .or_else(|| {
+                self.snapshot
+                    .as_ref()
+                    .map(|s| s.live_tail_lines.clone())
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or_default()
+    }
+
+    fn render_live_activity_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.status_state.as_deref() != Some("working") || self.inline_vt_open {
             return None;
         }
         let t = self.theme;
         let lang = self.lang;
+        let hid = self.host_id.clone();
+        let bid = self.block_id.clone();
+        let expanded = self.live_activity_expanded;
         let lines = self
             .snapshot
             .as_ref()
             .map(|s| s.live_tail_lines.clone())
             .unwrap_or_default();
+        let preview_line = lines.last().cloned().unwrap_or_default();
+
         Some(
             div()
                 .w_full()
-                .px(px(11.0))
-                .py(px(8.5))
                 .rounded(px(10.0))
                 .bg(rgba((t.working << 8) | if t.dark { 0x18 } else { 0x10 }))
                 .border_1()
                 .border_color(rgba((t.working << 8) | 0x42))
+                .overflow_hidden()
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
                 .child(
                     div()
+                        .id(SharedString::from(format!(
+                            "chat-live-activity-toggle-{}",
+                            self.block_id
+                        )))
+                        .w_full()
+                        .px(px(11.0))
+                        .py(px(7.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgba((t.working << 8) | if t.dark { 0x22 } else { 0x16 })))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.live_activity_expanded = !this.live_activity_expanded;
+                            cx.notify();
+                        }))
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(t.working)))
+                        .gap(px(6.5))
                         .child(
                             div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(t.working)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(t.working))
                                 .child(lang.pick("Live terminal activity", "终端实时动态")),
+                        )
+                        .child(if !expanded && !preview_line.is_empty() {
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .font_family(self.font_family.clone())
+                                .text_size(px(10.5))
+                                .text_color(rgb(t.text_dim))
+                                .child(preview_line)
+                        } else {
+                            div().flex_1().min_w(px(0.0))
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "chat-live-activity-open-term-{}",
+                                    self.block_id
+                                )))
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .flex_shrink_0()
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                .tooltip(hover_tooltip(
+                                    lang.pick("Open Terminal", "切回终端"),
+                                    None,
+                                    t,
+                                ))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(AgentChatPaneEvent::SwitchToTerminal {
+                                        host_id: hid.clone(),
+                                        block_id: bid.clone(),
+                                    });
+                                }))
+                                .child(icon_terminal(t.text_dim, 12.0)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(rgb(t.text_faint))
+                                .child(if expanded { "▾" } else { "▸" }),
                         ),
                 )
-                .when(!lines.is_empty(), |el| {
+                .when(expanded && !lines.is_empty(), |el| {
                     el.child(
                         div()
                             .w_full()
+                            .px(px(11.0))
+                            .pb(px(8.5))
                             .font_family(self.font_family.clone())
                             .text_size(px(11.0))
                             .line_height(px(16.0))
@@ -4005,12 +4109,137 @@ impl AgentChatPaneView {
                         )
                     })
                     .child(
-                        // Top row inside composer card: full-width multiline input
+                        // Top row inside composer card: multiline input + top-right circular ctx progress ring
                         div()
                             .w_full()
                             .min_h(px(36.0))
                             .px(px(2.0))
-                            .child(self.composer.clone()),
+                            .flex()
+                            .items_start()
+                            .gap(px(6.0))
+                            .child(div().flex_1().min_w(px(0.0)).child(self.composer.clone()))
+                            .when_some(
+                                usage.and_then(|u| {
+                                    u.context_percent.map(|p| {
+                                        (p, u.context_tokens, u.context_window)
+                                    })
+                                }),
+                                |row, (ctx_pct, ctx_toks, ctx_win)| {
+                                    let clamped = ctx_pct.min(100);
+                                    let ring_col = if clamped >= 90 {
+                                        t.error
+                                    } else if clamped >= 70 {
+                                        t.blocked
+                                    } else {
+                                        t.online
+                                    };
+                                    let track_rgba = if t.dark {
+                                        0xFFFFFF24u32
+                                    } else {
+                                        0x0000001Au32
+                                    };
+                                    let tip_sub = match (ctx_toks > 0, ctx_win) {
+                                        (true, Some(win)) if win > 0 => Some(format!(
+                                            "{} / {} tokens",
+                                            format_compact_tokens(ctx_toks),
+                                            format_compact_tokens(win)
+                                        )),
+                                        (true, _) => Some(format!(
+                                            "{} tokens",
+                                            format_compact_tokens(ctx_toks)
+                                        )),
+                                        _ => None,
+                                    };
+                                    let tip_title = if matches!(lang, Lang::Zh) {
+                                        format!("上下文已用 {clamped}%")
+                                    } else {
+                                        format!("Context window {clamped}%")
+                                    };
+                                    row.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "chat-ctx-ring-{}",
+                                                self.block_id
+                                            )))
+                                            .relative()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .tooltip(hover_tooltip(tip_title, tip_sub, t))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                canvas(
+                                                    |_, _, _| (),
+                                                    move |bounds, _, window, _| {
+                                                        let cx = f32::from(bounds.origin.x)
+                                                            + f32::from(bounds.size.width) * 0.5;
+                                                        let cy = f32::from(bounds.origin.y)
+                                                            + f32::from(bounds.size.height) * 0.5;
+                                                        let rad = (f32::from(bounds.size.width)
+                                                            .min(f32::from(bounds.size.height))
+                                                            * 0.5)
+                                                            - 2.2;
+                                                        if rad <= 1.0 {
+                                                            return;
+                                                        }
+                                                        let segs = 36usize;
+                                                        let mut track = PathBuilder::stroke(px(2.1));
+                                                        for i in 0..=segs {
+                                                            let a = -std::f32::consts::FRAC_PI_2
+                                                                + (i as f32 / segs as f32)
+                                                                    * std::f32::consts::TAU;
+                                                            let pt = point(
+                                                                px(cx + rad * a.cos()),
+                                                                px(cy + rad * a.sin()),
+                                                            );
+                                                            if i == 0 {
+                                                                track.move_to(pt);
+                                                            } else {
+                                                                track.line_to(pt);
+                                                            }
+                                                        }
+                                                        if let Ok(path) = track.build() {
+                                                            window.paint_path(path, rgba(track_rgba));
+                                                        }
+                                                        let frac = (clamped.max(2) as f32) / 100.0;
+                                                        let arc_segs = ((segs as f32 * frac).ceil() as usize).max(2);
+                                                        let mut arc = PathBuilder::stroke(px(2.1));
+                                                        for i in 0..=arc_segs {
+                                                            let a = -std::f32::consts::FRAC_PI_2
+                                                                + (i as f32 / arc_segs as f32)
+                                                                    * frac
+                                                                    * std::f32::consts::TAU;
+                                                            let pt = point(
+                                                                px(cx + rad * a.cos()),
+                                                                px(cy + rad * a.sin()),
+                                                            );
+                                                            if i == 0 {
+                                                                arc.move_to(pt);
+                                                            } else {
+                                                                arc.line_to(pt);
+                                                            }
+                                                        }
+                                                        if let Ok(path) = arc.build() {
+                                                            window.paint_path(path, rgb(ring_col));
+                                                        }
+                                                    },
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(if clamped >= 100 { 6.5 } else { 7.5 }))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(format!("{clamped}")),
+                                            ),
+                                    )
+                                },
+                            ),
                     )
                     .child(
                         // Bottom toolbar row inside composer card:
@@ -4690,18 +4919,7 @@ impl AgentChatPaneView {
 
         // Read directly from the live in-memory libghostty-vt frame for 0ms interactive updates,
         // falling back to snapshot.vt_screen_lines if terminal_state is temporarily absent.
-        let lines: Vec<String> = self
-            .backend
-            .terminal_state(&self.host_id, &self.block_id)
-            .map(|st| extract_vt_screen_lines(&st.snapshot_frame().plain_text(), 22))
-            .filter(|v| !v.is_empty())
-            .or_else(|| {
-                self.snapshot
-                    .as_ref()
-                    .map(|s| s.vt_screen_lines.clone())
-                    .filter(|v| !v.is_empty())
-            })
-            .unwrap_or_default();
+        let lines = self.live_vt_screen_lines(22);
 
         let title_label = self
             .inline_vt_cmd_label
@@ -5296,48 +5514,25 @@ impl AgentChatPaneView {
                                         },
                                     )
                                     .when_some(
-                                        usage_opt.and_then(|u| {
-                                            u.context_percent.map(|p| (p, u.context_tokens))
-                                        }),
-                                        |el, (ctx_pct, ctx_toks)| {
-                                            let ctx_text = if ctx_toks > 0 {
-                                                format!(
-                                                    "ctx {ctx_pct}% ({})",
-                                                    format_compact_tokens(ctx_toks)
-                                                )
-                                            } else {
-                                                format!("ctx {ctx_pct}%")
-                                            };
-                                            el.child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .child(meter_bar(ctx_pct, 30.0))
-                                                    .child(
-                                                        div()
-                                                            .font_family(self.font_family.clone())
-                                                            .text_size(px(10.0))
-                                                            .text_color(rgb(t.text_dim))
-                                                            .child(ctx_text),
-                                                    ),
-                                            )
-                                        },
-                                    )
-                                    .when_some(
-                                        usage_opt.filter(|u| {
-                                            u.context_percent.is_none() && u.context_tokens > 0
-                                        }),
+                                        usage_opt.filter(|u| u.context_tokens > 0),
                                         |el, u| {
+                                            let tok_text = match u.context_window {
+                                                Some(win) if win > 0 => format!(
+                                                    "{} / {}",
+                                                    format_compact_tokens(u.context_tokens),
+                                                    format_compact_tokens(win)
+                                                ),
+                                                _ => format!(
+                                                    "{} tok",
+                                                    format_compact_tokens(u.context_tokens)
+                                                ),
+                                            };
                                             el.child(
                                                 div()
                                                     .font_family(self.font_family.clone())
                                                     .text_size(px(10.0))
                                                     .text_color(rgb(t.text_dim))
-                                                    .child(format!(
-                                                        "{} tok",
-                                                        format_compact_tokens(u.context_tokens)
-                                                    )),
+                                                    .child(tok_text),
                                             )
                                         },
                                     )
@@ -5346,16 +5541,17 @@ impl AgentChatPaneView {
                                             .into_iter()
                                             .flat_map(|u| u.quota_windows.iter().take(2))
                                             .map(|qw: &QuotaWindow| {
-                                                let compact_rh = qw
+                                                let full_rh = qw
                                                     .reset_hint
                                                     .as_deref()
-                                                    .map(retty_core::agent_chat::format_compact_reset_hint)
-                                                    .filter(|s| !s.is_empty());
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(String::from);
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(4.0))
-                                                    .child(meter_bar(qw.used_percent, 26.0))
+                                                    .gap(px(4.5))
+                                                    .child(meter_bar(qw.used_percent, 28.0))
                                                     .child(
                                                         div()
                                                             .font_family(self.font_family.clone())
@@ -5372,7 +5568,7 @@ impl AgentChatPaneView {
                                                                 qw.label, qw.used_percent
                                                             )),
                                                     )
-                                                    .when_some(compact_rh, |el, rh| {
+                                                    .when_some(full_rh, |el, rh| {
                                                         el.child(
                                                             div()
                                                                 .font_family(
@@ -6719,8 +6915,8 @@ impl Render for AgentChatPaneView {
             );
         }
 
-        // Live VT activity card while working
-        if let Some(live_card) = self.render_live_activity_card() {
+        // Live VT activity pill (only shown when working and the floating thumbnail was dismissed)
+        if let Some(live_card) = self.render_live_activity_card(cx) {
             content = content.child(live_card);
         }
 

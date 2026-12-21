@@ -2628,6 +2628,8 @@ impl WorkspaceView {
                                     // Full multi-line scrollable SSH / connection error log box
                                     .when_some(host_err, |el, err| {
                                         let err_for_copy = err.clone();
+                                        let is_missing_server = retty_core::state::host::is_server_not_installed_error(&err);
+                                        let hid_for_guide = hid_err_copy.clone();
                                         let lines: Vec<String> = err
                                             .lines()
                                             .map(|l| l.to_string())
@@ -2672,38 +2674,65 @@ impl WorkspaceView {
                                                                 )
                                                                 .child(
                                                                     div()
-                                                                        .id(SharedString::from(format!("host-err-copy-{hid_err_copy}")))
-                                                                        .px(px(6.0))
-                                                                        .py(px(1.5))
-                                                                        .rounded(px(4.0))
-                                                                        .bg(rgb(t.pane_bg))
-                                                                        .border_1()
-                                                                        .border_color(err_border)
-                                                                        .text_size(px(10.0))
-                                                                        .text_color(rgb(if err_copied { t.online } else { t.text_dim }))
-                                                                        .cursor_pointer()
-                                                                        .hover(move |s| s.text_color(rgb(t.text)))
-                                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                                            cx.write_to_clipboard(ClipboardItem::new_string(err_for_copy.clone()));
-                                                                            this.copied_host_error_id = Some(hid_err_copy.clone());
-                                                                            cx.notify();
-                                                                            let expected = hid_err_copy.clone();
-                                                                            cx.spawn(async move |weak, cx| {
-                                                                                cx.background_executor().timer(Duration::from_secs(2)).await;
-                                                                                let _ = weak.update(cx, |this, cx| {
-                                                                                    if this.copied_host_error_id.as_deref() == Some(expected.as_str()) {
-                                                                                        this.copied_host_error_id = None;
-                                                                                        cx.notify();
-                                                                                    }
-                                                                                });
-                                                                            })
-                                                                            .detach();
-                                                                        }))
-                                                                        .child(if err_copied {
-                                                                            lang.pick("Copied ✓", "已复制 ✓")
-                                                                        } else {
-                                                                            lang.pick("Copy Log", "复制日志")
-                                                                        }),
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(5.0))
+                                                                        .when(is_missing_server, |row| {
+                                                                            row.child(
+                                                                                div()
+                                                                                    .id(SharedString::from(format!("host-err-guide-{hid_for_guide}")))
+                                                                                    .px(px(6.5))
+                                                                                    .py(px(1.5))
+                                                                                    .rounded(px(4.0))
+                                                                                    .bg(rgb(t.accent))
+                                                                                    .text_size(px(10.0))
+                                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                                    .text_color(rgb(0xFFFFFF))
+                                                                                    .cursor_pointer()
+                                                                                    .hover(|s| s.opacity(0.9))
+                                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                        if let Some(snap) = this.snapshots.iter().find(|h| h.config.id == hid_for_guide).cloned() {
+                                                                                            this.open_server_install_guide_for_host(&snap, cx);
+                                                                                        }
+                                                                                    }))
+                                                                                    .child(lang.pick("Install Guide ↗", "安装指南 ↗")),
+                                                                            )
+                                                                        })
+                                                                        .child(
+                                                                            div()
+                                                                                .id(SharedString::from(format!("host-err-copy-{hid_err_copy}")))
+                                                                                .px(px(6.0))
+                                                                                .py(px(1.5))
+                                                                                .rounded(px(4.0))
+                                                                                .bg(rgb(t.pane_bg))
+                                                                                .border_1()
+                                                                                .border_color(err_border)
+                                                                                .text_size(px(10.0))
+                                                                                .text_color(rgb(if err_copied { t.online } else { t.text_dim }))
+                                                                                .cursor_pointer()
+                                                                                .hover(move |s| s.text_color(rgb(t.text)))
+                                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                    cx.write_to_clipboard(ClipboardItem::new_string(err_for_copy.clone()));
+                                                                                    this.copied_host_error_id = Some(hid_err_copy.clone());
+                                                                                    cx.notify();
+                                                                                    let expected = hid_err_copy.clone();
+                                                                                    cx.spawn(async move |weak, cx| {
+                                                                                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                                                                                        let _ = weak.update(cx, |this, cx| {
+                                                                                            if this.copied_host_error_id.as_deref() == Some(expected.as_str()) {
+                                                                                                this.copied_host_error_id = None;
+                                                                                                cx.notify();
+                                                                                            }
+                                                                                        });
+                                                                                    })
+                                                                                    .detach();
+                                                                                }))
+                                                                                .child(if err_copied {
+                                                                                    lang.pick("Copied ✓", "已复制 ✓")
+                                                                                } else {
+                                                                                    lang.pick("Copy Log", "复制日志")
+                                                                                }),
+                                                                        ),
                                                                 ),
                                                         )
                                                         .child(

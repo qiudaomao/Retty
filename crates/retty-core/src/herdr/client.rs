@@ -116,6 +116,7 @@ impl HerdrClient {
         if let Some(ssh_target) = url.strip_prefix("ssh://") {
             let dialects = ordered_herdr_ssh_dialects(ssh_target);
             let mut last_err: Option<anyhow::Error> = None;
+            let mut saw_missing_command = false;
             for (idx, dialect) in dialects.iter().copied().enumerate() {
                 let has_next = idx + 1 < dialects.len();
                 let (io, stderr) = match open_ssh_herdr_with_cmd(ssh_target, dialect.command()).await {
@@ -128,6 +129,10 @@ impl HerdrClient {
                         return Ok(client);
                     }
                     Err((err, retryable)) => {
+                        let err_str = format!("{err:#}");
+                        if is_herdr_missing_command_stderr(&err_str) {
+                            saw_missing_command = true;
+                        }
                         if has_next && retryable {
                             log::debug!(
                                 "herdr-core SSH dialect {:?} failed for {} ({err:#}); trying next dialect",
@@ -137,9 +142,17 @@ impl HerdrClient {
                             last_err = Some(err);
                             continue;
                         }
-                        return Err(err);
+                        if !retryable {
+                            return Err(err);
+                        }
+                        last_err = Some(err);
                     }
                 }
+            }
+            if saw_missing_command {
+                return Err(anyhow!(
+                    "SSH {url}: herdr-core was not found on this machine"
+                ));
             }
             return Err(last_err.unwrap_or_else(|| anyhow!("SSH {url}: herdr-core connection failed")));
         }
@@ -153,7 +166,7 @@ impl HerdrClient {
     async fn connect_with_io(
         url: &str,
         mut io: BoxedHerdrIo,
-        mut stderr: Option<tokio::process::ChildStderr>,
+        mut stderr: Option<HerdrStderr>,
     ) -> std::result::Result<Self, (anyhow::Error, bool)> {
         // 1. Plain newline-delimited JSON-RPC `hello` requesting framed mode
         let hello_req = json!({
@@ -168,7 +181,10 @@ impl HerdrClient {
         let mut line = serde_json::to_vec(&hello_req).map_err(|e| (e.into(), false))?;
         line.push(b'\n');
         if let Err(err) = io.write_all(&line).await {
-            let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+            let se = read_herdr_stderr(stderr.take()).await;
+            if is_herdr_not_found_stderr(&se) {
+                return Err((anyhow!("SSH {url}: herdr-core was not found on this machine"), false));
+            }
             let retryable = !is_herdr_ssh_transport_or_auth_error(&se);
             if !se.is_empty() {
                 return Err((anyhow!("SSH {url}:\n{se}"), retryable));
@@ -176,7 +192,10 @@ impl HerdrClient {
             return Err((anyhow!(err).context("send herdr-core hello"), retryable));
         }
         if let Err(err) = io.flush().await {
-            let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+            let se = read_herdr_stderr(stderr.take()).await;
+            if is_herdr_not_found_stderr(&se) {
+                return Err((anyhow!("SSH {url}: herdr-core was not found on this machine"), false));
+            }
             let retryable = !is_herdr_ssh_transport_or_auth_error(&se);
             if !se.is_empty() {
                 return Err((anyhow!("SSH {url}:\n{se}"), retryable));
@@ -190,7 +209,10 @@ impl HerdrClient {
         let n = match reader.read_line(&mut reply_line).await {
             Ok(n) => n,
             Err(err) => {
-                let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+                let se = read_herdr_stderr(stderr.take()).await;
+                if is_herdr_not_found_stderr(&se) {
+                    return Err((anyhow!("SSH {url}: herdr-core was not found on this machine"), false));
+                }
                 let retryable = !is_herdr_ssh_transport_or_auth_error(&se);
                 if !se.is_empty() {
                     return Err((anyhow!("SSH {url}:\n{se}"), retryable));
@@ -199,7 +221,10 @@ impl HerdrClient {
             }
         };
         if n == 0 {
-            let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+            let se = read_herdr_stderr(stderr.take()).await;
+            if is_herdr_not_found_stderr(&se) {
+                return Err((anyhow!("SSH {url}: herdr-core was not found on this machine"), false));
+            }
             let retryable = !is_herdr_ssh_transport_or_auth_error(&se);
             if !se.is_empty() {
                 return Err((anyhow!("SSH {url}:\n{se}"), retryable));
@@ -209,7 +234,10 @@ impl HerdrClient {
         let reply: Value = match serde_json::from_str(reply_line.trim()) {
             Ok(v) => v,
             Err(err) => {
-                let se = crate::ssh::read_ssh_stderr_log(stderr.take()).await;
+                let se = read_herdr_stderr(stderr.take()).await;
+                if is_herdr_not_found_stderr(&se) {
+                    return Err((anyhow!("SSH {url}: herdr-core was not found on this machine"), false));
+                }
                 let retryable = !is_herdr_ssh_transport_or_auth_error(&se);
                 if !se.is_empty() {
                     return Err((
@@ -893,7 +921,24 @@ fn find_local_hc_binary() -> Option<PathBuf> {
     None
 }
 
-async fn open_herdr_io(url: &str) -> Result<(BoxedHerdrIo, Option<tokio::process::ChildStderr>)> {
+enum HerdrStderr {
+    #[cfg(not(feature = "mobile-ssh"))]
+    Child(tokio::process::ChildStderr),
+    #[cfg(feature = "mobile-ssh")]
+    Russh(Arc<StdMutex<Vec<u8>>>),
+}
+
+async fn read_herdr_stderr(stderr: Option<HerdrStderr>) -> String {
+    match stderr {
+        None => String::new(),
+        #[cfg(not(feature = "mobile-ssh"))]
+        Some(HerdrStderr::Child(se)) => crate::ssh::read_ssh_stderr_log(Some(se)).await,
+        #[cfg(feature = "mobile-ssh")]
+        Some(HerdrStderr::Russh(buf)) => crate::ssh_russh::read_russh_stderr_log(&buf).await,
+    }
+}
+
+async fn open_herdr_io(url: &str) -> Result<(BoxedHerdrIo, Option<HerdrStderr>)> {
     if url.starts_with("local://") {
         return open_local_herdr().await.map(|io| (io, None));
     }
@@ -1029,6 +1074,28 @@ fn remember_herdr_ssh_dialect(ssh_target_raw: &str, dialect: HerdrSshDialect) {
     }
 }
 
+fn is_herdr_not_found_stderr(stderr_text: &str) -> bool {
+    let low = stderr_text.to_ascii_lowercase();
+    low.contains("herdr-core/hc not found on remote path")
+        || low.contains("herdr-core was not found on this machine")
+}
+
+fn is_herdr_missing_command_stderr(stderr_text: &str) -> bool {
+    let low = stderr_text.to_ascii_lowercase();
+    [
+        "herdr-core/hc not found on remote path",
+        "herdr-core was not found on this machine",
+        "is not recognized",
+        "cannot find the path specified",
+        "commandnotfoundexception",
+        "objectnotfound",
+        "command not found",
+        "no such file or directory",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
 fn is_herdr_ssh_transport_or_auth_error(stderr_text: &str) -> bool {
     let low = stderr_text.to_ascii_lowercase();
     [
@@ -1053,11 +1120,12 @@ fn is_herdr_ssh_transport_or_auth_error(stderr_text: &str) -> bool {
 async fn open_ssh_herdr_with_cmd(
     ssh_target_raw: &str,
     remote_cmd: &str,
-) -> Result<(BoxedHerdrIo, Option<tokio::process::ChildStderr>)> {
+) -> Result<(BoxedHerdrIo, Option<HerdrStderr>)> {
     #[cfg(feature = "mobile-ssh")]
     {
-        let stream = crate::ssh_russh::exec_stream(ssh_target_raw, remote_cmd).await?;
-        return Ok((Box::pin(stream), None));
+        let (stream, stderr_buf) =
+            crate::ssh_russh::exec_stream_with_stderr(ssh_target_raw, remote_cmd).await?;
+        return Ok((Box::pin(stream), Some(HerdrStderr::Russh(stderr_buf))));
     }
 
     #[cfg(not(feature = "mobile-ssh"))]
@@ -1120,7 +1188,7 @@ async fn open_ssh_herdr_with_cmd(
             .stdout
             .take()
             .ok_or_else(|| anyhow!("missing ssh stdout"))?;
-        let stderr = child.stderr.take();
+        let stderr = child.stderr.take().map(HerdrStderr::Child);
         Ok((
             Box::pin(ChildStdioIo::new(child, stdout, stdin)),
             stderr,
@@ -1394,6 +1462,25 @@ mod tests {
         ));
         assert!(!is_herdr_ssh_transport_or_auth_error(
             "'export' is not recognized as an internal or external command"
+        ));
+    }
+
+    #[test]
+    fn herdr_not_found_stderr_stops_dialect_retry() {
+        assert!(is_herdr_not_found_stderr(
+            "herdr-core/hc not found on remote PATH"
+        ));
+        assert!(is_herdr_not_found_stderr(
+            "SSH ssh://hk: herdr-core was not found on this machine"
+        ));
+        assert!(!is_herdr_not_found_stderr(
+            "'export' is not recognized as an internal or external command"
+        ));
+        assert!(is_herdr_missing_command_stderr(
+            "'herdr-core' is not recognized as an internal or external command"
+        ));
+        assert!(!is_herdr_missing_command_stderr(
+            "Permission denied (publickey)."
         ));
     }
 

@@ -490,7 +490,23 @@ impl WorkspaceView {
                                                 .child(
                                                     div()
                                                         .flex()
-                                                        .justify_end()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .id("onboarding-rex-docs")
+                                                                .text_size(px(11.0))
+                                                                .text_color(rgb(t.accent))
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.underline())
+                                                                .on_click(|_, _, cx| {
+                                                                    cx.open_url(
+                                                                        retty_core::state::host::REX_INSTALL_GUIDE_URL,
+                                                                    );
+                                                                })
+                                                                .child(lang.pick("Official Guide ↗", "官网指南 ↗")),
+                                                        )
                                                         .child(
                                                             div()
                                                                 .id("onboarding-copy-rex")
@@ -655,7 +671,23 @@ impl WorkspaceView {
                                                     .child(
                                                         div()
                                                             .flex()
-                                                            .justify_end()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(6.0))
+                                                            .child(
+                                                                div()
+                                                                    .id("onboarding-hc-docs")
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(rgb(t.accent))
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| s.underline())
+                                                                    .on_click(|_, _, cx| {
+                                                                        cx.open_url(
+                                                                            retty_core::state::host::HERDR_CORE_INSTALL_GUIDE_URL,
+                                                                        );
+                                                                    })
+                                                                    .child(lang.pick("Official Guide ↗", "官网指南 ↗")),
+                                                            )
                                                             .child(
                                                                 div()
                                                                     .id("onboarding-copy-hc")

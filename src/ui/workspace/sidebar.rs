@@ -301,14 +301,52 @@ impl WorkspaceView {
                                 .error
                                 .clone()
                                 .unwrap_or_else(|| lang.pick("Connecting…", "正在连接…").to_string());
+                            let is_missing_server = host
+                                .error
+                                .as_deref()
+                                .is_some_and(retty_core::state::host::is_server_not_installed_error);
+                            let host_for_guide = host.clone();
+                            let hid_guide = hid.clone();
                             el.child(
                                 div()
                                     .px(px(10.0))
                                     .py(px(3.0))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(if host.status == ConnStatus::Offline { t.blocked } else { t.text_faint }))
-                                    .truncate()
-                                    .child(msg),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(if host.status == ConnStatus::Offline { t.blocked } else { t.text_faint }))
+                                            .truncate()
+                                            .child(msg),
+                                    )
+                                    .when(is_missing_server, |col| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .items_start()
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!("sidebar-install-guide-{hid_guide}")))
+                                                        .px(px(7.0))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.0))
+                                                        .bg(rgba((t.accent << 8) | if t.dark { 0x28 } else { 0x1A }))
+                                                        .border_1()
+                                                        .border_color(rgba((t.accent << 8) | 0x55))
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(t.accent))
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(rgba((t.accent << 8) | 0x38)))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.open_server_install_guide_for_host(&host_for_guide, cx);
+                                                        }))
+                                                        .child(lang.pick("Install Guide ↗", "安装指南 ↗")),
+                                                ),
+                                        )
+                                    }),
                             )
                         })
                         // Modern Rex-style pill rows for Sessions

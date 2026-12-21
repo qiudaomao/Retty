@@ -48,6 +48,177 @@ pub enum ConnStatus {
     Offline,
 }
 
+/// Official Rex Server installation documentation URL.
+pub const REX_INSTALL_GUIDE_URL: &str = "https://www.superlogical.com/rex/docs/installation";
+/// Official `herdr-core` website & installation documentation URL.
+pub const HERDR_CORE_INSTALL_GUIDE_URL: &str = "https://herdr.dev/";
+/// Quick Linux/macOS install command for Rex Server.
+pub const REX_UNIX_INSTALL_CMD: &str =
+    "curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh && rex server install";
+/// Quick Windows PowerShell install command for Rex Server.
+pub const REX_WINDOWS_INSTALL_CMD: &str = "winget source add --name rex --arg https://pkgs.superlogical.com/rex/winget --type Microsoft.Rest --explicit; winget install Superlogical.RexServer --source rex --installer-type msi; rex server install";
+/// Quick Linux/macOS install command for `herdr-core`.
+pub const HERDR_CORE_UNIX_INSTALL_CMD: &str =
+    "curl -fsSL https://releases.herdr.dev/core/install.sh | sh";
+/// Quick Windows PowerShell install command for `herdr-core`.
+pub const HERDR_CORE_WINDOWS_INSTALL_CMD: &str =
+    "irm https://releases.herdr.dev/core/install.ps1 | iex";
+
+/// Live state snapshot of an in-flight or completed one-click SSH server installation.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ServerInstallTaskSnapshot {
+    pub task_id: u64,
+    pub host_id: String,
+    pub backend: HostBackend,
+    pub running: bool,
+    pub succeeded: Option<bool>,
+    pub exit_code: Option<i32>,
+    /// Accumulated ANSI-stripped terminal output log (capped at 128 KiB).
+    pub log: String,
+}
+
+const SERVER_INSTALL_LOG_MAX_BYTES: usize = 128 * 1024;
+
+/// Strip ANSI CSI/OSC escape sequences from raw SSH bytes and append them cleanly into `log`,
+/// folding carriage-return progress bar updates (`\r`) onto the current line.
+pub(crate) fn append_install_log_chunk(log: &mut String, chunk: &[u8]) {
+    let raw = String::from_utf8_lossy(chunk);
+    let bytes = raw.as_bytes();
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                // CSI sequence: ESC [ ... <0x40..=0x7e>
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            } else {
+                i += 2.min(bytes.len() - i);
+                continue;
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            cleaned.push(ch);
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut chars = cleaned.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    log.push('\n');
+                } else {
+                    // Carriage-return overwrite (e.g. curl progress bar): clear current partial line.
+                    if let Some(last_nl) = log.rfind('\n') {
+                        log.truncate(last_nl + 1);
+                    } else {
+                        log.clear();
+                    }
+                }
+            }
+            '\x08' => {
+                if log.chars().last().is_some_and(|c| c != '\n') {
+                    log.pop();
+                }
+            }
+            c if c.is_control() && c != '\n' && c != '\t' => {}
+            c => log.push(c),
+        }
+    }
+
+    if log.len() > SERVER_INSTALL_LOG_MAX_BYTES {
+        let mut cut = log.len() - SERVER_INSTALL_LOG_MAX_BYTES;
+        while cut < log.len() && !log.is_char_boundary(cut) {
+            cut += 1;
+        }
+        if let Some(nl) = log[cut..].find('\n') {
+            cut += nl + 1;
+        }
+        log.drain(..cut);
+    }
+}
+
+/// Non-interactive `(unix_sh_cmd, windows_ps_cmd)` commands for one-click SSH server installation.
+pub(crate) fn ssh_install_commands_for_backend(backend: HostBackend) -> (&'static str, &'static str) {
+    match backend {
+        HostBackend::Rex => (
+            "sh -c 'if command -v curl >/dev/null 2>&1; then DL=\"curl -fsSL\"; elif command -v fetch >/dev/null 2>&1; then DL=\"fetch -o -\"; elif command -v wget >/dev/null 2>&1; then DL=\"wget -qO-\"; else echo \"Error: curl, fetch, or wget is required\" >&2; exit 1; fi; \
+             if [ \"$(id -u)\" -eq 0 ] || sudo -n true 2>/dev/null; then $DL https://pkgs.superlogical.com/rex/install.sh | sh; else echo \"[Retty] Installing Rex for current user (~/.local/bin, no sudo required)...\"; $DL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --user; fi && \
+             export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" && \
+             if command -v rex >/dev/null 2>&1; then rex version; rex server install || rex server start || true; fi'",
+            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"winget source add --name rex --arg https://pkgs.superlogical.com/rex/winget --type Microsoft.Rest --explicit; winget install Superlogical.RexServer --source rex --installer-type msi --accept-source-agreements --accept-package-agreements; rex server install\"",
+        ),
+        HostBackend::HerdrCore => (
+            "sh -c 'curl -fsSL https://releases.herdr.dev/core/install.sh | sh && \
+             export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\" && \
+             (hc --version || herdr-core --version || true)'",
+            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"irm https://releases.herdr.dev/core/install.ps1 | iex\"",
+        ),
+    }
+}
+
+/// Returns `true` when a host connection error clearly indicates that `rex` or `herdr-core` is
+/// not installed on the target host (as opposed to SSH authentication, DNS, or network failures).
+pub fn is_server_not_installed_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    let is_auth_or_net = [
+        "permission denied",
+        "authentication failed",
+        "too many authentication failures",
+        "connection refused",
+        "connection timed out",
+        "operation timed out",
+        "could not resolve hostname",
+        "nodename nor servname",
+        "no route to host",
+        "network is unreachable",
+        "host key verification failed",
+        "kex_exchange_identification",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle));
+    if is_auth_or_net {
+        return false;
+    }
+
+    [
+        "rex was not found on this machine",
+        "herdr-core was not found on this machine",
+        "herdr-core/hc not found on remote path",
+        "could not find local `hc` or `herdr-core` binary",
+        "rex: command not found",
+        "herdr-core: command not found",
+    ]
+    .iter()
+    .any(|needle| low.contains(needle))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BlockMeta {
     pub session_id: String,
@@ -746,6 +917,9 @@ pub struct Backend {
     discovering: Arc<RwLock<bool>>,
     git_probes: Arc<std::sync::Mutex<HashMap<(String, String), GitProbeEntry>>>,
     last_worktree_op: Arc<std::sync::Mutex<Option<WorktreeOpResult>>>,
+    server_install_tasks: Arc<std::sync::Mutex<HashMap<u64, ServerInstallTaskSnapshot>>>,
+    server_install_cancel: Arc<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>>,
+    next_server_install_id: std::sync::atomic::AtomicU64,
     pub rex_fs: Arc<crate::rex::fs::RexFsPool>,
 }
 
@@ -786,6 +960,9 @@ impl Backend {
             discovering: Arc::new(RwLock::new(false)),
             git_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             last_worktree_op: Arc::new(std::sync::Mutex::new(None)),
+            server_install_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            server_install_cancel: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_server_install_id: std::sync::atomic::AtomicU64::new(1),
             rex_fs: Arc::new(crate::rex::fs::RexFsPool::new()),
         });
 
@@ -830,6 +1007,214 @@ impl Backend {
 
     pub fn snapshots(&self) -> Vec<HostSnapshot> {
         self.snapshots.read().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub fn server_install_task(&self, task_id: u64) -> Option<ServerInstallTaskSnapshot> {
+        self.server_install_tasks
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&task_id).cloned())
+    }
+
+    pub fn cancel_ssh_server_install(&self, task_id: u64) {
+        if let Ok(mut cancels) = self.server_install_cancel.lock() {
+            if let Some(tx) = cancels.remove(&task_id) {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// Run the official `rex` or `herdr-core` installer over the host's configured SSH connection,
+    /// streaming live ANSI-cleaned terminal output into `server_install_tasks[task_id]` and
+    /// triggering automatic `HostCommand::Reconnect` on success.
+    pub fn start_ssh_server_install(self: &Arc<Self>, host_id: &str) -> anyhow::Result<u64> {
+        let snap = self
+            .snapshots()
+            .into_iter()
+            .find(|h| h.config.id == host_id)
+            .ok_or_else(|| anyhow::anyhow!("Host not found"))?;
+        let transport_url = snap.active_transport_url();
+        let ssh_target_raw = transport_url
+            .strip_prefix("ssh://")
+            .ok_or_else(|| anyhow::anyhow!("One-click install requires an ssh:// host"))?
+            .to_string();
+        let backend = snap.config.backend;
+        let server_name = match backend {
+            HostBackend::Rex => "Rex Server",
+            HostBackend::HerdrCore => "herdr-core",
+        };
+        let (ssh_display, _) = crate::config::split_ssh_authority_and_jump(&ssh_target_raw);
+
+        let task_id = self
+            .next_server_install_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let initial = ServerInstallTaskSnapshot {
+            task_id,
+            host_id: host_id.to_string(),
+            backend,
+            running: true,
+            succeeded: None,
+            exit_code: None,
+            log: format!("$ ssh {ssh_display}  # Installing {server_name}...\n"),
+        };
+        if let Ok(mut map) = self.server_install_tasks.lock() {
+            map.insert(task_id, initial);
+        }
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        if let Ok(mut cancels) = self.server_install_cancel.lock() {
+            cancels.insert(task_id, cancel_tx);
+        }
+        self.notify_ui();
+
+        let this = Arc::clone(self);
+        let host_id_owned = host_id.to_string();
+        self.rt.spawn(async move {
+            let (unix_cmd, win_cmd) = ssh_install_commands_for_backend(backend);
+
+            let run_one = |remote_cmd: &str,
+                           cancel_rx: tokio::sync::oneshot::Receiver<()>| {
+                let this_c = Arc::clone(&this);
+                let ssh_raw = ssh_target_raw.clone();
+                let rcmd = remote_cmd.to_string();
+                async move {
+                    let on_chunk = {
+                        let tasks = Arc::clone(&this_c.server_install_tasks);
+                        let notify_backend = Arc::clone(&this_c);
+                        move |bytes: &[u8]| {
+                            if let Ok(mut map) = tasks.lock() {
+                                if let Some(entry) = map.get_mut(&task_id) {
+                                    append_install_log_chunk(&mut entry.log, bytes);
+                                }
+                            }
+                            notify_backend.notify_ui();
+                        }
+                    };
+
+                    #[cfg(feature = "mobile-ssh")]
+                    {
+                        crate::ssh_russh::exec_stream_output_live(&ssh_raw, &rcmd, on_chunk, cancel_rx)
+                            .await
+                    }
+
+                    #[cfg(not(feature = "mobile-ssh"))]
+                    {
+                        let (ssh_target, jump_host) =
+                            crate::config::split_ssh_authority_and_jump(&ssh_raw);
+                        let mut cmd = tokio::process::Command::new("ssh");
+                        cmd.arg("-T")
+                            .arg("-o")
+                            .arg("ConnectTimeout=10")
+                            .arg("-o")
+                            .arg("ClearAllForwardings=yes");
+                        crate::ssh::configure_ssh_auth(&mut cmd, &ssh_raw);
+                        if let Some(jump) = jump_host {
+                            if let Ok(Some(j)) = crate::config::normalize_jump_host(jump) {
+                                cmd.arg("-J").arg(j);
+                            }
+                        }
+                        #[cfg(unix)]
+                        if let Some(ctl) = crate::rex::transport::ssh_control_path(&ssh_raw) {
+                            cmd.args([
+                                "-o",
+                                "ControlMaster=auto",
+                                "-o",
+                                &format!("ControlPath={}", ctl.display()),
+                                "-o",
+                                "ControlPersist=60",
+                            ]);
+                        }
+                        let ssh_url = format!("ssh://{ssh_target}");
+                        cmd.arg("--").arg(&ssh_url).arg(&rcmd);
+                        #[cfg(windows)]
+                        cmd.creation_flags(0x0800_0000);
+                        crate::ssh::run_ssh_command_streaming(cmd, on_chunk, cancel_rx).await
+                    }
+                }
+            };
+
+            let mut final_res = run_one(unix_cmd, cancel_rx).await;
+
+            // If remote host is Windows (`sh` not recognized), automatically retry with PowerShell.
+            if let Ok(code) = final_res {
+                if code != 0 {
+                    let looks_windows = this
+                        .server_install_tasks
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&task_id).map(|s| s.log.to_ascii_lowercase()))
+                        .is_some_and(|l| {
+                            l.contains("'sh' is not recognized")
+                                || l.contains("the term 'sh' is not recognized")
+                        });
+                    if looks_windows {
+                        if let Ok(mut map) = this.server_install_tasks.lock() {
+                            if let Some(entry) = map.get_mut(&task_id) {
+                                entry.log.push_str(
+                                    "\n[Retty] Detected Windows remote host — running PowerShell installer...\n",
+                                );
+                            }
+                        }
+                        this.notify_ui();
+                        let (cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
+                        if let Ok(mut cancels) = this.server_install_cancel.lock() {
+                            cancels.insert(task_id, cancel_tx2);
+                        }
+                        final_res = run_one(win_cmd, cancel_rx2).await;
+                    }
+                }
+            }
+
+            if let Ok(mut cancels) = this.server_install_cancel.lock() {
+                cancels.remove(&task_id);
+            }
+
+            let mut should_reconnect = false;
+            if let Ok(mut map) = this.server_install_tasks.lock() {
+                if let Some(entry) = map.get_mut(&task_id) {
+                    entry.running = false;
+                    match final_res {
+                        Ok(0) => {
+                            entry.succeeded = Some(true);
+                            entry.exit_code = Some(0);
+                            if !entry.log.ends_with('\n') {
+                                entry.log.push('\n');
+                            }
+                            entry.log.push_str(
+                                "\n[Retty] Installation completed. Reconnecting to host...\n",
+                            );
+                            should_reconnect = true;
+                        }
+                        Ok(code) => {
+                            entry.succeeded = Some(false);
+                            entry.exit_code = Some(code);
+                            if !entry.log.ends_with('\n') {
+                                entry.log.push('\n');
+                            }
+                            entry.log.push_str(&format!(
+                                "\n[Retty] Installer exited with code {code}.\n"
+                            ));
+                        }
+                        Err(err) => {
+                            entry.succeeded = Some(false);
+                            entry.exit_code = None;
+                            if !entry.log.ends_with('\n') {
+                                entry.log.push('\n');
+                            }
+                            entry.log.push_str(&format!("\n[Retty] {err:#}\n"));
+                        }
+                    }
+                }
+            }
+            this.notify_ui();
+
+            if should_reconnect {
+                this.send(HostCommand::Reconnect {
+                    host_id: host_id_owned,
+                });
+            }
+        });
+
+        Ok(task_id)
     }
 
     /// Synchronously insert a new host into the visible snapshot list (if no host with
@@ -1156,7 +1541,7 @@ impl Backend {
             run_block_stream(
                 base_url,
                 st_clone,
-                colors,
+                theme_slot,
                 move || {
                     let rh = running_hosts.clone();
                     let hid = host_id_s.clone();
@@ -7907,6 +8292,9 @@ async fn run_herdr_terminal_stream(
                 if let Ok(mut vt) = state.vt.lock() {
                     let (cw, ch) = state.desired_cell_px();
                     vt.resize(init_cols, init_rows, cw, ch);
+                    if let Some(d) = display {
+                        vt.set_default_colors(d.fg, d.bg, d.cursor);
+                    }
                 }
                 state.bump_stream_gen();
                 state.set_status(StreamStatus::Live);
@@ -8671,5 +9059,58 @@ mod tests {
         assert!(meta.acknowledge_done_on_focus());
         assert_eq!(meta.top_status().map(|s| s.state.as_str()), Some("blocked"));
         assert!(!meta.unseen);
+    }
+
+    #[test]
+    fn detects_server_not_installed_errors_without_matching_auth_or_network_errors() {
+        assert!(is_server_not_installed_error(
+            "SSH ssh://hk: rex was not found on this machine"
+        ));
+        assert!(is_server_not_installed_error(
+            "SSH ssh://hk: herdr-core was not found on this machine"
+        ));
+        assert!(is_server_not_installed_error(
+            "SSH ssh://hk:\nherdr-core/hc not found on remote PATH"
+        ));
+        assert!(is_server_not_installed_error(
+            "Could not find local `hc` or `herdr-core` binary"
+        ));
+        assert!(is_server_not_installed_error(
+            "rex was not found on this machine (local)"
+        ));
+
+        assert!(!is_server_not_installed_error(
+            "SSH ssh://hk:\nPermission denied (publickey,password)."
+        ));
+        assert!(!is_server_not_installed_error(
+            "SSH ssh://hk:\nssh: connect to host hk port 22: Connection refused"
+        ));
+        assert!(!is_server_not_installed_error(
+            "SSH ssh://hk:\nssh: Could not resolve hostname hk: nodename nor servname provided"
+        ));
+        assert!(!is_server_not_installed_error(
+            "SSH ssh://hk:\nHost key verification failed."
+        ));
+    }
+
+    #[test]
+    fn append_install_log_chunk_strips_ansi_and_collapses_cr_progress() {
+        let mut log = String::new();
+        append_install_log_chunk(&mut log, b"\x1b[32mDownloading\x1b[0m...\n");
+        append_install_log_chunk(&mut log, b"  10% ###\r  50% #######\r 100% #########\n");
+        append_install_log_chunk(&mut log, b"\x1b]0;title\x07Done!\r\n");
+        assert_eq!(log, "Downloading...\n 100% #########\nDone!\n");
+    }
+
+    #[test]
+    fn ssh_install_commands_cover_rex_and_herdr_non_interactive_unix_and_windows() {
+        let (rex_unix, rex_win) = ssh_install_commands_for_backend(HostBackend::Rex);
+        assert!(rex_unix.contains("pkgs.superlogical.com/rex/install.sh"));
+        assert!(rex_unix.contains("--user"));
+        assert!(rex_win.contains("Superlogical.RexServer"));
+
+        let (hc_unix, hc_win) = ssh_install_commands_for_backend(HostBackend::HerdrCore);
+        assert!(hc_unix.contains("releases.herdr.dev/core/install.sh"));
+        assert!(hc_win.contains("releases.herdr.dev/core/install.ps1"));
     }
 }

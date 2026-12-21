@@ -329,3 +329,14 @@ pub(super) struct ImagePreviewState {
     pub(super) status: ImagePreviewStatus,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ServerInstallGuideState {
+    pub(super) host_id: String,
+    pub(super) host_label: String,
+    pub(super) host_url: String,
+    pub(super) backend: HostBackend,
+    pub(super) copied_key: Option<&'static str>,
+    pub(super) install_task_id: Option<u64>,
+    pub(super) install_start_error: Option<String>,
+}
+

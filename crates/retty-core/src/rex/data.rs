@@ -573,6 +573,14 @@ enum WsReadEvent {
     Eof,
 }
 
+fn resolve_theme_colors(
+    slot: &Arc<std::sync::RwLock<crate::theme::TerminalThemeSpec>>,
+) -> (u32, u32, u32) {
+    slot.read()
+        .map(|t| (t.fg, t.bg, t.cursor))
+        .unwrap_or((0xE6E8EC, 0x17181B, 0x5B9BF8))
+}
+
 /// Runs a resumable Rex `/api/data` WebSocket stream for one terminal block, restoring its `GHOSTSNP`
 /// snapshot into `libghostty-vt` and streaming live output until cancelled or ended.
 ///
@@ -582,7 +590,7 @@ enum WsReadEvent {
 pub async fn run_block_stream<F, Fut>(
     base_url: String,
     state: Arc<LiveTerminalState>,
-    default_colors: (u32, u32, u32),
+    default_theme: Arc<std::sync::RwLock<crate::theme::TerminalThemeSpec>>,
     mut get_ticket: F,
     mut cancel_rx: watch::Receiver<bool>,
 ) where
@@ -846,7 +854,11 @@ pub async fn run_block_stream<F, Fut>(
                                     StreamChunk::Output(bytes) => {
                                         if !snapshot_applied && !snapshot_buf.is_empty() {
                                             drop(vt_guard.take());
-                                            apply_snapshot(&state, &snapshot_buf, default_colors);
+                                            apply_snapshot(
+                                                &state,
+                                                &snapshot_buf,
+                                                resolve_theme_colors(&default_theme),
+                                            );
                                             snapshot_buf.clear();
                                             snapshot_applied = true;
                                             force_flush = true;
@@ -863,7 +875,11 @@ pub async fn run_block_stream<F, Fut>(
                                     StreamChunk::Message(msg) => {
                                         if !snapshot_applied && !snapshot_buf.is_empty() {
                                             drop(vt_guard.take());
-                                            apply_snapshot(&state, &snapshot_buf, default_colors);
+                                            apply_snapshot(
+                                                &state,
+                                                &snapshot_buf,
+                                                resolve_theme_colors(&default_theme),
+                                            );
                                             snapshot_buf.clear();
                                             snapshot_applied = true;
                                         } else {
@@ -879,7 +895,11 @@ pub async fn run_block_stream<F, Fut>(
                                     attempts = 0;
                                     if !snapshot_applied && !snapshot_buf.is_empty() {
                                         drop(vt_guard.take());
-                                        apply_snapshot(&state, &snapshot_buf, default_colors);
+                                        apply_snapshot(
+                                            &state,
+                                            &snapshot_buf,
+                                            resolve_theme_colors(&default_theme),
+                                        );
                                         snapshot_buf.clear();
                                         snapshot_applied = true;
                                         vt_guard = state.vt.lock().ok();
@@ -1233,7 +1253,9 @@ mod tests {
                 let handle = tokio::spawn(run_block_stream(
                     "local://".into(),
                     st_task,
-                    (0xE6E8EC, 0x17181B, 0x5B9BF8),
+                    Arc::new(std::sync::RwLock::new(
+                        crate::theme::Theme::REX_DARK.terminal_spec(),
+                    )),
                     move || {
                         let c = c_ticket.clone();
                         let s = sid_t.clone();
@@ -1336,5 +1358,30 @@ mod tests {
                 .status();
             res
         });
+    }
+
+    #[test]
+    fn apply_snapshot_uses_latest_default_theme_colors() {
+        let light = crate::theme::Theme::REX_LIGHT.terminal_spec();
+        let dark = crate::theme::Theme::REX_DARK.terminal_spec();
+        let theme_slot = Arc::new(std::sync::RwLock::new(light));
+
+        // Initial terminal created while system was in Light mode.
+        let (fg0, bg0, cur0) = resolve_theme_colors(&theme_slot);
+        assert_eq!(bg0, light.bg);
+        let state = LiveTerminalState::new(80, 24, fg0, bg0, cur0);
+        assert_eq!(state.snapshot_frame().default_bg, light.bg);
+
+        // System switches to Dark mode while connected, then a network switch reconnects.
+        *theme_slot.write().unwrap() = dark;
+        let (fg1, bg1, cur1) = resolve_theme_colors(&theme_slot);
+        assert_eq!((fg1, bg1, cur1), (dark.fg, dark.bg, dark.cursor));
+
+        if let Ok(mut vt) = state.vt.lock() {
+            vt.set_default_colors(fg1, bg1, cur1);
+        }
+        state.rerender();
+        assert_eq!(state.snapshot_frame().default_bg, dark.bg);
+        assert_eq!(state.snapshot_frame().default_fg, dark.fg);
     }
 }
