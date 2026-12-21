@@ -29,6 +29,17 @@ fn hash_md_str(s: &str) -> u64 {
     h.finish()
 }
 
+/// Returns `true` when a scroll event is horizontal-dominant or Shift-modified, so inner
+/// horizontal scroll containers (tables, code blocks, image strips) consume it without
+/// leaking vertical scroll/jitter or pausing `follow_latest` on the outer chat viewport.
+fn should_consume_horizontal_scroll(ev: &ScrollEvent) -> bool {
+    let (dx, dy) = match ev.delta {
+        ScrollDelta::Lines(pt) => (pt.x, pt.y),
+        ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
+    };
+    ev.modifiers.shift || (dx != 0.0 && dx.abs() > dy.abs())
+}
+
 #[derive(Clone)]
 struct CachedStyledText {
     plain: String,
@@ -733,13 +744,14 @@ impl AgentChatPaneView {
             self.post_turn_usage_gen = self.post_turn_usage_gen.wrapping_add(1);
         }
 
-        // If the live pane's detected agent disagrees with an auto-discovered session
-        // (e.g., initial poll ran before BlockMeta settled), drop the mismatched binding and re-discover.
+        // If the live pane's detected agent exited to a shell or disagrees with an auto-discovered
+        // session, drop the stale binding and re-discover.
         if !self.user_selected_session
-            && agent_kind_hint != AgentKind::Unknown
-            && self
-                .selected_agent_kind
-                .is_some_and(|k| k != AgentKind::Unknown && k != agent_kind_hint)
+            && ((agent_kind_hint == AgentKind::Unknown && self.selected_session_path.is_some())
+                || (agent_kind_hint != AgentKind::Unknown
+                    && self
+                        .selected_agent_kind
+                        .is_some_and(|k| k != AgentKind::Unknown && k != agent_kind_hint)))
         {
             self.selected_session_id = None;
             self.selected_session_path = None;
@@ -752,7 +764,9 @@ impl AgentChatPaneView {
             self.load_earlier_error = None;
             self.md_cache.clear();
             self.needs_scroll_bottom = true;
-            self.trigger_refresh(true, true, cx);
+            if agent_kind_hint != AgentKind::Unknown {
+                self.trigger_refresh(true, true, cx);
+            }
         }
 
         if theme_changed || lang_changed || kind_changed {
@@ -924,7 +938,7 @@ impl AgentChatPaneView {
             cx.notify();
         }
 
-        let rx = self.backend.agent_chat_fetch_snapshot(
+        let rx = self.backend.agent_chat_fetch_snapshot_with_options(
             self.cache.clone(),
             self.host_id.clone(),
             self.block_id.clone(),
@@ -938,6 +952,8 @@ impl AgentChatPaneView {
                 }
             }),
             force_reload,
+            false,
+            self.user_selected_session,
         );
 
         cx.spawn(async move |this, cx| {
@@ -965,14 +981,24 @@ impl AgentChatPaneView {
                         if had_error {
                             should_notify = true;
                         }
-                        if view.selected_session_path.is_none()
-                            && !snap.session_path.is_empty()
-                            && (view.agent_kind_hint == AgentKind::Unknown
-                                || snap.agent == view.agent_kind_hint)
-                        {
-                            view.selected_session_path = Some(snap.session_path.clone());
-                            view.selected_session_id = Some(snap.session_id.clone());
-                            view.selected_agent_kind = Some(snap.agent);
+                        if !view.user_selected_session {
+                            if snap.session_path.is_empty() {
+                                if view.selected_session_path.is_some() {
+                                    view.selected_session_path = None;
+                                    view.selected_session_id = None;
+                                    view.selected_agent_kind = None;
+                                    view.md_cache.clear();
+                                }
+                            } else if view.selected_session_path.as_deref()
+                                != Some(snap.session_path.as_str())
+                                && (view.agent_kind_hint == AgentKind::Unknown
+                                    || snap.agent == view.agent_kind_hint)
+                            {
+                                view.selected_session_path = Some(snap.session_path.clone());
+                                view.selected_session_id = Some(snap.session_id.clone());
+                                view.selected_agent_kind = Some(snap.agent);
+                                view.md_cache.clear();
+                            }
                         }
                         // Prune optimistic pending prompts once confirmed in transcript
                         let new_turn_count = snap.turns.len();
@@ -1137,6 +1163,7 @@ impl AgentChatPaneView {
             }),
             false,
             true,
+            self.user_selected_session,
         );
 
         cx.spawn(async move |this, cx| {
@@ -1172,6 +1199,9 @@ impl AgentChatPaneView {
     }
 
     fn handle_scroll_event(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        if should_consume_horizontal_scroll(ev) {
+            return;
+        }
         // In GPUI (`div.rs`: `scroll_offset.y += delta_y`), positive delta_y scrolls UP
         // toward earlier history and negative delta_y scrolls DOWN toward the latest reply.
         let delta_y = match ev.delta {
@@ -2408,17 +2438,25 @@ impl AgentChatPaneView {
 
         Some(
             div()
-                .mx(px(12.0))
-                .mt(px(8.0))
-                .p(px(10.0))
-                .rounded(px(10.0))
-                .bg(rgba((t.blocked << 8) | if t.dark { 0x1A } else { 0x10 }))
-                .border_1()
-                .border_color(rgba((t.blocked << 8) | 0x55))
+                .w_full()
                 .flex_shrink_0()
+                .px(px(12.0))
+                .pt(px(8.0))
                 .flex()
                 .flex_col()
-                .gap(px(7.0))
+                .items_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(760.0))
+                        .p(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(rgba((t.blocked << 8) | if t.dark { 0x1A } else { 0x10 }))
+                        .border_1()
+                        .border_color(rgba((t.blocked << 8) | 0x55))
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.0))
                 .child(
                     div()
                         .flex()
@@ -2509,6 +2547,7 @@ impl AgentChatPaneView {
                             .w_full()
                             .max_h(px(180.0))
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(rgba(if t.dark { 0x00000048 } else { 0x00000008 }))
@@ -2542,6 +2581,7 @@ impl AgentChatPaneView {
                         .flex_wrap()
                         .gap(px(6.0))
                         .children(option_buttons),
+                ),
                 )
                 .into_any_element(),
         )
@@ -2978,6 +3018,11 @@ impl AgentChatPaneView {
             .pl(px(4.0))
             .overflow_x_scroll()
             .restrict_scroll_to_axis()
+            .on_scroll(|ev: &ScrollEvent, _window, cx| {
+                if should_consume_horizontal_scroll(ev) {
+                    cx.stop_propagation();
+                }
+            })
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -3307,6 +3352,11 @@ impl AgentChatPaneView {
                                     .min_w(px(0.0))
                                     .overflow_x_scroll()
                                     .restrict_scroll_to_axis()
+                                    .on_scroll(|ev: &ScrollEvent, _window, cx| {
+                                        if should_consume_horizontal_scroll(ev) {
+                                            cx.stop_propagation();
+                                        }
+                                    })
                                     .px(px(10.0))
                                     .py(px(8.0))
                                     .font_family(self.font_family.clone())
@@ -3412,6 +3462,11 @@ impl AgentChatPaneView {
                             .flex()
                             .overflow_x_scroll()
                             .restrict_scroll_to_axis()
+                            .on_scroll(|ev: &ScrollEvent, _window, cx| {
+                                if should_consume_horizontal_scroll(ev) {
+                                    cx.stop_propagation();
+                                }
+                            })
                             .pb(px(2.0))
                             .child(table_col),
                     );
@@ -3520,7 +3575,7 @@ impl AgentChatPaneView {
 
         Some(
             div()
-                .mx(px(12.0))
+                .w_full()
                 .mt(px(4.0))
                 .flex_shrink_0()
                 .rounded(px(10.0))
@@ -3652,19 +3707,11 @@ impl AgentChatPaneView {
         div()
             .w_full()
             .flex_shrink_0()
-            .px(px(12.0))
             .pt(px(6.0))
             .pb(px(8.0))
             .flex()
             .flex_col()
-            .items_center()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(760.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
+            .gap(px(5.0))
             .when_some(upload_status, |el, msg| {
                 let is_err = msg.to_ascii_lowercase().contains("fail")
                     || msg.to_ascii_lowercase().contains("error");
@@ -4310,8 +4357,7 @@ impl AgentChatPaneView {
                             ),
                     ),
             )
-            .child(self.render_footer_strip(cx)),
-            )
+            .child(self.render_footer_strip(cx))
     }
 
     fn render_at_mention_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -4331,7 +4377,6 @@ impl AgentChatPaneView {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(12.0))
                 .pb(px(2.0))
                 .child(
                     div()
@@ -4449,7 +4494,6 @@ impl AgentChatPaneView {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(12.0))
                 .pb(px(2.0))
                 .child(
                     div()
@@ -4707,7 +4751,6 @@ impl AgentChatPaneView {
             div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(12.0))
                 .pt(px(4.0))
                 .pb(px(2.0))
                 .child(
@@ -5404,7 +5447,7 @@ impl AgentChatPaneView {
 
         Some(
             div()
-                .mx(px(12.0))
+                .w_full()
                 .mt(px(4.0))
                 .flex_shrink_0()
                 .rounded(px(10.0))
@@ -5702,21 +5745,38 @@ impl AgentChatPaneView {
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("think-dd-panel-{}", self.block_id)))
                         .absolute()
+                        .left_0()
+                        .right_0()
                         .bottom(px(46.0))
-                        .right(px(12.0))
-                        .w(px(190.0))
-                        .rounded(px(10.0))
-                        .bg(rgb(t.sidebar_bg))
-                        .border_1()
-                        .border_color(rgb(t.border_subtle))
-                        .shadow_lg()
-                        .p(px(5.0))
+                        .px(px(12.0))
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(760.0))
+                                .flex()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "think-dd-panel-{}",
+                                            self.block_id
+                                        )))
+                                        .w(px(190.0))
+                                        .rounded(px(10.0))
+                                        .bg(rgb(t.sidebar_bg))
+                                        .border_1()
+                                        .border_color(rgb(t.border_subtle))
+                                        .shadow_lg()
+                                        .p(px(5.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
                         .child(
                             div()
                                 .px(px(8.0))
@@ -5813,6 +5873,8 @@ impl AgentChatPaneView {
                                     lang.pick("Open /effort picker…", "打开 /effort 选择器…")
                                 }),
                         ),
+                                ),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -5844,23 +5906,40 @@ impl AgentChatPaneView {
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("sess-dd-panel-{}", self.block_id)))
                         .absolute()
+                        .left_0()
+                        .right_0()
                         .bottom(px(46.0))
-                        .left(px(12.0))
-                        .w(px(340.0))
-                        .max_h(px(320.0))
-                        .overflow_y_scroll()
-                        .p(px(6.0))
-                        .rounded(px(10.0))
-                        .bg(rgb(t.sidebar_bg))
-                        .border_1()
-                        .border_color(rgb(t.border))
-                        .shadow_lg()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .px(px(12.0))
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(760.0))
+                                .flex()
+                                .justify_start()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "sess-dd-panel-{}",
+                                            self.block_id
+                                        )))
+                                        .w(px(340.0))
+                                        .max_h(px(320.0))
+                                        .overflow_y_scroll()
+                                        .p(px(6.0))
+                                        .rounded(px(10.0))
+                                        .bg(rgb(t.sidebar_bg))
+                                        .border_1()
+                                        .border_color(rgb(t.border))
+                                        .shadow_lg()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
                         .child(
                             div()
                                 .px(px(8.0))
@@ -5951,6 +6030,8 @@ impl AgentChatPaneView {
                                 )
                                 .when(selected, |el| el.child(icon_check(t.accent, 13.0)))
                         })),
+                                ),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -6060,6 +6141,7 @@ impl AgentChatPaneView {
                                 .flex_1()
                                 .min_h(px(0.0))
                                 .overflow_y_scroll()
+                                .restrict_scroll_to_axis()
                                 .p(px(12.0))
                                 .flex()
                                 .flex_col()
@@ -6818,6 +6900,7 @@ impl Render for AgentChatPaneView {
                             .inset_0()
                             .size_full()
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .track_scroll(&self.scroll_handle)
                             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _window, cx| {
                                 this.handle_scroll_event(ev, cx);
@@ -6901,12 +6984,28 @@ impl Render for AgentChatPaneView {
                         )
                     }),
             )
-            .when_some(self.render_inline_vt_panel(cx), |el, vt| el.child(vt))
-            .when_some(self.render_tasks_card(cx), |el, card| el.child(card))
-            .when_some(self.render_queued_messages_card(cx), |el, q| el.child(q))
-            .when_some(self.render_at_mention_menu(cx), |el, menu| el.child(menu))
-            .when_some(self.render_slash_menu(cx), |el, menu| el.child(menu))
-            .child(self.render_composer(cx))
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(760.0))
+                            .flex()
+                            .flex_col()
+                            .when_some(self.render_inline_vt_panel(cx), |el, vt| el.child(vt))
+                            .when_some(self.render_tasks_card(cx), |el, card| el.child(card))
+                            .when_some(self.render_queued_messages_card(cx), |el, q| el.child(q))
+                            .when_some(self.render_at_mention_menu(cx), |el, menu| el.child(menu))
+                            .when_some(self.render_slash_menu(cx), |el, menu| el.child(menu))
+                            .child(self.render_composer(cx)),
+                    ),
+            )
             .when_some(self.render_session_dropdown(cx), |el, dd| el.child(dd))
             .when_some(self.render_thinking_dropdown(cx), |el, dd| el.child(dd))
             .when_some(self.render_step_inspector(cx), |el, insp| el.child(insp))
@@ -7813,5 +7912,44 @@ mod tests {
         };
         assert_eq!(stale.selected_text(&blocks), None);
         assert_eq!(stale.range_for_block("zh1", &blocks[1].plain, &blocks), None);
+    }
+
+    #[test]
+    fn horizontal_scroll_consumption_filters_shift_and_dominant_x() {
+        let mk_scroll = |delta: ScrollDelta, shift: bool| ScrollEvent {
+            position: gpui::point(px(0.0), px(0.0)),
+            delta,
+            modifiers: gpui::Modifiers {
+                shift,
+                ..gpui::Modifiers::default()
+            },
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        };
+
+        assert!(should_consume_horizontal_scroll(&mk_scroll(
+            ScrollDelta::Lines(gpui::point(3.0, 0.0)),
+            true,
+        )));
+        assert!(should_consume_horizontal_scroll(&mk_scroll(
+            ScrollDelta::Lines(gpui::point(0.0, 3.0)),
+            true,
+        )));
+        assert!(should_consume_horizontal_scroll(&mk_scroll(
+            ScrollDelta::Pixels(gpui::point(px(-14.0), px(2.0))),
+            false,
+        )));
+        assert!(!should_consume_horizontal_scroll(&mk_scroll(
+            ScrollDelta::Lines(gpui::point(0.0, -3.0)),
+            false,
+        )));
+        assert!(!should_consume_horizontal_scroll(&mk_scroll(
+            ScrollDelta::Pixels(gpui::point(px(2.0), px(-15.0))),
+            false,
+        )));
+        assert!(!should_consume_horizontal_scroll(&mk_scroll(
+            ScrollDelta::Pixels(gpui::point(px(5.0), px(5.0))),
+            false,
+        )));
     }
 }

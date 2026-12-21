@@ -1764,15 +1764,18 @@ impl Backend {
                     }
                     fingerprints = crate::agent_chat::extract_screen_fingerprints(&plain);
                 }
-                crate::agent_chat::discover_host_sessions(
+                let pane_pids = crate::agent_chat::extract_pane_agent_pids(meta.as_ref(), kind);
+                crate::agent_chat::discover_host_sessions_for_pane(
                     &b,
                     &host_id,
                     cwd.as_deref(),
                     kind,
                     title.as_deref(),
                     &fingerprints,
+                    &pane_pids,
                 )
                 .await
+                .map(|r| r.candidates)
             }
             .await;
             let _ = tx.send(res).await;
@@ -1832,10 +1835,11 @@ impl Backend {
             agent_kind,
             force_reload,
             false,
+            false,
         )
     }
 
-    /// Fetch Agent Chat snapshot with optional `load_earlier` history expansion.
+    /// Fetch Agent Chat snapshot with optional `load_earlier` history expansion and `user_selected` pinning.
     #[allow(clippy::too_many_arguments)]
     pub fn agent_chat_fetch_snapshot_with_options(
         self: &Arc<Self>,
@@ -1847,6 +1851,7 @@ impl Backend {
         agent_kind: Option<crate::agent_chat::AgentKind>,
         force_reload: bool,
         load_earlier: bool,
+        user_selected: bool,
     ) -> async_channel::Receiver<anyhow::Result<crate::agent_chat::AgentConversationSnapshot>> {
         let (tx, rx) = async_channel::bounded(1);
         let b = self.clone();
@@ -1879,49 +1884,86 @@ impl Backend {
                         kind = crate::agent_chat::detect_agent_from_screen(plain);
                     }
                 }
+                let pane_pids = crate::agent_chat::extract_pane_agent_pids(meta.as_ref(), kind);
+                let pid_changed = cache.pane_agent_pid_changed(&host_id, &block_id, &pane_pids);
+                let screen_state = live_plain
+                    .as_deref()
+                    .map(|p| crate::agent_chat::classify_live_agent_screen(p, kind))
+                    .unwrap_or(crate::agent_chat::LiveScreenSessionState::Ongoing);
                 let fingerprints = live_plain
                     .as_deref()
                     .map(crate::agent_chat::extract_screen_fingerprints)
                     .unwrap_or_default();
 
+                #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_mut))]
+                let mut local_exact_changed = false;
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                if !user_selected && b.is_local_host(&host_id) && !pane_pids.is_empty() {
+                    if let Some(home) = dirs::home_dir() {
+                        let live_sid = match kind {
+                            crate::agent_chat::AgentKind::Claude => {
+                                crate::agent_chat::resolve_local_claude_session_for_pids(
+                                    &home, &pane_pids,
+                                )
+                                .map(|(sid, _)| sid)
+                            }
+                            crate::agent_chat::AgentKind::Omp => {
+                                crate::agent_chat::resolve_local_omp_session_for_pids(
+                                    &home, &pane_pids,
+                                )
+                                .map(|(sid, _)| sid)
+                            }
+                            _ => None,
+                        };
+                        if let Some(live_sid) = live_sid {
+                            if session_id.as_deref() != Some(live_sid.as_str()) {
+                                local_exact_changed = true;
+                            }
+                        }
+                    }
+                }
+
+                let drop_auto_binding = !user_selected
+                    && (screen_state == crate::agent_chat::LiveScreenSessionState::FreshEmpty
+                        || pid_changed
+                        || local_exact_changed
+                        || (force_reload && session_path.is_some()));
+                let (effective_session_id, effective_session_path) = if drop_auto_binding {
+                    (None, None)
+                } else {
+                    (session_id, session_path)
+                };
+
                 let mut available_sessions = Vec::new();
                 let resolved: Option<(String, String, crate::agent_chat::AgentKind, String)> =
-                    if let Some(p) = session_path.filter(|s| !s.trim().is_empty()) {
+                    if let Some(p) = effective_session_path.filter(|s| !s.trim().is_empty()) {
                         Some((
                             p,
-                            session_id.unwrap_or_default(),
+                            effective_session_id.unwrap_or_default(),
                             kind,
                             title.clone().unwrap_or_default(),
                         ))
                     } else {
-                        let candidates = crate::agent_chat::discover_host_sessions(
+                        let disc = crate::agent_chat::discover_host_sessions_for_pane(
                             &b,
                             &host_id,
                             cwd.as_deref(),
                             kind,
                             title.as_deref(),
                             &fingerprints,
+                            &pane_pids,
                         )
                         .await?;
-                        let has_target_cwd =
-                            cwd.as_deref().is_some_and(|s| !s.trim().is_empty());
-                        let agent_ok = |c: &crate::agent_chat::AgentSessionCandidate| -> bool {
-                            kind == crate::agent_chat::AgentKind::Unknown || c.agent == kind
-                        };
-                        let picked = if let Some(ref want_sid) = session_id {
-                            candidates.iter().find(|c| &c.id == want_sid)
-                        } else if has_target_cwd {
-                            // Never auto-bind a pane to a transcript whose known workspace belongs
-                            // to a different project or a different agent kind.
-                            candidates
-                                .iter()
-                                .find(|c| agent_ok(c) && c.cwd_match)
-                                .or_else(|| candidates.iter().find(|c| agent_ok(c) && c.cwd.is_none()))
-                        } else {
-                            candidates.iter().find(|c| agent_ok(c))
-                        };
+                        let picked = crate::agent_chat::select_best_session_candidate(
+                            &disc.candidates,
+                            kind,
+                            cwd.as_deref(),
+                            effective_session_id.as_deref(),
+                            disc.exact_session_id.as_deref(),
+                            screen_state,
+                        );
                         let picked_owned = picked.cloned();
-                        available_sessions = candidates;
+                        available_sessions = disc.candidates;
                         picked_owned.map(|cand| {
                             let ft = if cand.title.trim().is_empty() {
                                 title.clone().unwrap_or_default()

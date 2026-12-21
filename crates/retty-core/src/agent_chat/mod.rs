@@ -22,8 +22,10 @@ pub use model::{
 };
 pub use parser::{detect_agent_from_jsonl, format_duration, parse_transcript};
 pub use remote::{
-    discover_host_sessions, encode_thumbnail_jpeg, fetch_transcript_snapshot,
-    fetch_transcript_snapshot_with_options, list_workspace_files, TranscriptTailCache,
+    discover_host_sessions, discover_host_sessions_for_pane, encode_thumbnail_jpeg,
+    fetch_transcript_snapshot, fetch_transcript_snapshot_with_options, list_workspace_files,
+    resolve_local_claude_session_for_pids, resolve_local_omp_session_for_pids,
+    SessionDiscoveryResult, TranscriptTailCache,
 };
 
 /// A workspace file candidate surfaced by `@` file-mention autocomplete in Agent Chat.
@@ -312,12 +314,544 @@ pub fn detect_agent_from_screen(plain_text: &str) -> AgentKind {
     detect_agent_in_slice(&low)
 }
 
+/// Live terminal screen state for auto-binding an unbound Agent Chat pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveScreenSessionState {
+    /// The live terminal clearly shows a freshly launched (or freshly `/clear`ed)
+    /// agent with NO conversation turns yet — MUST NOT auto-bind to any old transcript.
+    FreshEmpty,
+    /// The agent's startup welcome banner is STILL visible at the top of the screen,
+    /// with some post-banner content below it (e.g., user just sent their 1st prompt).
+    /// Only auto-bind to a candidate with verified content overlap (`fingerprint_hits > 0`)
+    /// or an exact OS-level PID match.
+    StartupWithContent,
+    /// Normal ongoing conversation (welcome banner scrolled away or resumed session),
+    /// or insufficient screen info to classify as fresh.
+    Ongoing,
+}
+
+/// Extract live OS PIDs associated with the running agent in this pane, ordered from most
+/// specific (alive status owner matching `agent`, matching foreground process, matching
+/// ancestor process) to fallback foreground/ancestor PIDs.
+pub fn extract_pane_agent_pids(meta: Option<&BlockMeta>, agent: AgentKind) -> Vec<i32> {
+    let Some(m) = meta else {
+        return Vec::new();
+    };
+    let mut out: Vec<i32> = Vec::new();
+    let mut push_unique = |pid: i32| {
+        if pid > 0 && !out.contains(&pid) {
+            out.push(pid);
+        }
+    };
+
+    // 1. Alive Rex status owners matching this agent kind
+    for st in &m.statuses {
+        if let Some(ref owner) = st.owner {
+            if owner.pid > 0 && m.status_belongs_to_live_tree(st) {
+                let owner_kind = AgentKind::parse_hint(&owner.name);
+                let app_kind = st
+                    .effective_app
+                    .as_deref()
+                    .or(st.app.as_deref())
+                    .map(AgentKind::parse_hint)
+                    .unwrap_or(AgentKind::Unknown);
+                if agent == AgentKind::Unknown || owner_kind == agent || app_kind == agent {
+                    push_unique(owner.pid);
+                }
+            }
+        }
+    }
+
+    // 2. Live foreground PID when foreground matches this agent kind
+    if let Some(fg_pid) = m.foreground_pid.filter(|&p| p > 0) {
+        let fg_matches = agent == AgentKind::Unknown
+            || [
+                m.process.as_deref(),
+                m.argv0.as_deref(),
+                m.invoked_path.as_deref(),
+                m.script.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|s| AgentKind::parse_hint(s) == agent);
+        if fg_matches {
+            push_unique(fg_pid);
+        }
+    }
+
+    // 3. Ancestor PIDs whose name matches this agent kind (e.g. `claude`/`agy` running a child tool)
+    for (idx, &pid) in m.ancestor_pids.iter().enumerate() {
+        if pid > 0 {
+            let matches_name = m
+                .ancestor_names
+                .get(idx)
+                .is_some_and(|n| agent == AgentKind::Unknown || AgentKind::parse_hint(n) == agent);
+            if matches_name {
+                push_unique(pid);
+            }
+        }
+    }
+
+    // 4. Fallback: any remaining live foreground & ancestor PIDs (wrapper binaries like `node`, versioned bins)
+    if let Some(fg_pid) = m.foreground_pid.filter(|&p| p > 0) {
+        push_unique(fg_pid);
+    }
+    for &pid in &m.ancestor_pids {
+        push_unique(pid);
+    }
+
+    out
+}
+
+fn is_trust_or_onboarding_line(low: &str) -> bool {
+    low.contains("do you trust the files in this folder")
+        || low.contains("yes, i trust this folder")
+        || low.contains("quick safety check")
+        || (low.contains("trust this folder") && low.contains("proceed"))
+}
+
+fn trim_box_borders(raw: &str) -> &str {
+    raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            '│' | '┃' | '║' | '┌' | '┐' | '└' | '┘' | '╭' | '╮' | '╰' | '╯' | '─' | '═' | ' ' | '\t'
+        )
+    })
+    .trim()
+}
+
+fn is_startup_banner_anchor_line(raw: &str, low: &str, agent: AgentKind) -> bool {
+    let _ = agent;
+    // Claude Code mascot blocks (boxed or unboxed 2.x compact banner)
+    if raw.contains("▐▛███▜▌")
+        || raw.contains("▝▜█████▛▘")
+        || raw.contains("▘▘ ▝▝")
+        || raw.contains("▘▘▝▝")
+    {
+        return true;
+    }
+    // Pi half-block logo / compact header
+    if (raw.contains("▀▀█") && low.contains(" v"))
+        || (raw.contains("█▀") && low.contains("clear/exit") && low.contains("commands"))
+    {
+        return true;
+    }
+    low.contains("claude code v")
+        || low.contains("welcome back")
+        || low.contains("welcome to claude")
+        || low.contains("tips for getting started")
+        || low.contains("recent activity")
+        || low.contains("no recent activity")
+        || low.contains("/resume for more")
+        || low.contains("run /init to create")
+        || low.contains("openai codex (v")
+        || low.contains("openai codex v")
+        || low.contains("to get started, describe a task")
+        || low.contains("welcome to opencode")
+        || low.contains("hermes agent")
+        || low.contains("welcome to hermes")
+        || low.contains("nous research · hermes")
+        || low.contains("oh my pi")
+        || low.contains("pi can explain its own features")
+        || low.contains("show full startup help")
+        || (low.starts_with("pi v")
+            && low.as_bytes().get(4).is_some_and(u8::is_ascii_digit))
+        || (low.contains("antigravity") && (low.contains("google ai") || low.contains("v1.") || low.contains("v0.")))
+}
+
+fn is_transient_startup_notice(raw: &str, low: &str) -> bool {
+    let stripped = trim_box_borders(raw);
+    if stripped.is_empty() || is_composer_divider(raw) {
+        return true;
+    }
+    if stripped.chars().all(|c| !c.is_alphanumeric() && !is_cjk_char(c)) {
+        return true;
+    }
+    low.starts_with("tip:")
+        || low.starts_with("tips:")
+        || low.starts_with("update available")
+        || low.starts_with("using ") && low.contains("claude.md")
+        || low.starts_with("loaded ") && low.contains("claude.md")
+        || low.contains("mcp server")
+        || low.contains("/release-notes")
+        || low.contains("what's new")
+        || low.contains("type /help")
+        || low.contains("/help for commands")
+        || low.contains("welcome to hermes")
+        || low.contains("commits behind")
+        || low.contains("pi can explain its own features")
+        || low.contains("show full startup help")
+        || low.starts_with("model scope:")
+        || (low.contains("clear/exit") && low.contains("/ commands"))
+        || low.contains("to cycle thinking level")
+        || low.contains("to cycle models")
+        || low.contains("to expand tools")
+        || low.contains("to queue follow-up")
+        || low.contains("drop files to attach")
+        || low.starts_with("[context]")
+        || low.starts_with("[skills]")
+        || low.starts_with("[extensions]")
+        || low.starts_with("[prompts]")
+        || low.starts_with("[themes]")
+        || low.contains("/model to change")
+        || low.contains("ask codex to do anything")
+        || low.starts_with("model:")
+        || low.starts_with("directory:")
+        || low.starts_with("provider:")
+        || (low.contains("tab agents") && low.contains("commands"))
+        || low.contains("ctrl+p commands")
+        || low == "new session"
+        || low.contains("press ctrl")
+        || low.contains("run /init")
+        || low.contains("/resume for more")
+        || low.contains("no recent activity")
+        || low.contains("claude max")
+        || low.contains("claude pro")
+        || low.contains("api usage billing")
+        || low.contains("google ai ultra")
+        || low.contains("google ai pro")
+        || low.starts_with("~/")
+        || low.starts_with("/users/")
+        || low.starts_with("/home/")
+        || is_generic_tui_boilerplate(low)
+}
+
+fn is_clear_command_or_output(raw: &str, low: &str) -> bool {
+    if let Some(rest) = strip_prompt_prefix(raw) {
+        let cmd = rest.trim().to_ascii_lowercase();
+        if cmd == "/clear" || cmd == "/new" || cmd == "/reset" {
+            return true;
+        }
+    }
+    let clean = low
+        .trim_start_matches(|c: char| matches!(c, '⎿' | '└' | '╰' | '●' | '⏺' | '•' | ' '))
+        .trim();
+    clean == "(no content)"
+        || clean.starts_with("cleared conversation")
+        || clean.starts_with("conversation cleared")
+        || clean.starts_with("started new session")
+        || clean.starts_with("started a new session")
+        || clean.starts_with("new session started")
+}
+
+struct LiveScreenAnalysis {
+    state: LiveScreenSessionState,
+    composer_start: usize,
+    banner_end: Option<usize>,
+}
+
+fn analyze_live_agent_screen(lines: &[&str], agent: AgentKind) -> LiveScreenAnalysis {
+    if lines.is_empty() {
+        return LiveScreenAnalysis {
+            state: LiveScreenSessionState::Ongoing,
+            composer_start: 0,
+            banner_end: None,
+        };
+    }
+
+    // 1. First-run trust / security prompt -> brand-new unstarted agent
+    if lines
+        .iter()
+        .any(|l| is_trust_or_onboarding_line(&l.to_ascii_lowercase()))
+    {
+        return LiveScreenAnalysis {
+            state: LiveScreenSessionState::FreshEmpty,
+            composer_start: lines.len(),
+            banner_end: Some(lines.len()),
+        };
+    }
+
+    // 2. Locate the bottom composer region (`composer_start`)
+    let mut composer_start: Option<usize> = None;
+    let tail_start = lines.len().saturating_sub(18);
+    let tail = &lines[tail_start..];
+    let div_indices: Vec<usize> = tail
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| is_composer_divider(l).then_some(tail_start + i))
+        .collect();
+    if div_indices.len() >= 2 {
+        for pair in div_indices.windows(2).rev() {
+            let (top, bot) = (pair[0], pair[1]);
+            if lines[top + 1..bot]
+                .iter()
+                .any(|l| strip_prompt_prefix(l).is_some())
+            {
+                composer_start = Some(top);
+                break;
+            }
+        }
+        // Pi / OMP empty composers have two adjacent dividers near the bottom (blank lines filtered out)
+        // or only placeholder text between them without a `❯` prefix.
+        if composer_start.is_none() {
+            let min_top = lines.len().saturating_sub(8);
+            for pair in div_indices.windows(2).rev() {
+                let (top, bot) = (pair[0], pair[1]);
+                if top >= min_top
+                    && (top + 1 == bot
+                        || lines[top + 1..bot]
+                            .iter()
+                            .all(|l| is_prompt_placeholder(trim_box_borders(l))))
+                {
+                    composer_start = Some(top);
+                    break;
+                }
+            }
+        }
+    }
+    if composer_start.is_none() {
+        // Single divider directly above a bottom prompt line, or unprefixed OpenCode / Codex placeholder
+        let search_start = lines.len().saturating_sub(10);
+        for i in (search_start..lines.len()).rev() {
+            if let Some(rest) = strip_prompt_prefix(lines[i]) {
+                if i > 0 && is_composer_divider(lines[i - 1]) {
+                    composer_start = Some(i - 1);
+                    break;
+                }
+                if is_prompt_placeholder(rest) {
+                    composer_start = Some(i);
+                    break;
+                }
+            }
+            let clean = trim_box_borders(lines[i]).to_ascii_lowercase();
+            if clean.starts_with("ask anything") || clean.starts_with("ask codex to do anything") {
+                if i > 0
+                    && (is_composer_divider(lines[i - 1])
+                        || lines[i - 1].starts_with('╭')
+                        || lines[i - 1].starts_with('┌'))
+                {
+                    composer_start = Some(i - 1);
+                } else {
+                    composer_start = Some(i);
+                }
+                break;
+            }
+        }
+    }
+
+    let eff_composer_start = composer_start.unwrap_or(lines.len());
+    let above = &lines[..eff_composer_start];
+
+    // 3. Look for a boxed or unboxed startup welcome banner in `above`
+    let mut banner_end: Option<usize> = None;
+
+    // 3a. Boxed startup welcome banner (`╭`/`┌` ... `╰`/`└`)
+    let mut i = 0usize;
+    while i < above.len() {
+        let l = above[i];
+        if l.starts_with('╭') || l.starts_with('┌') {
+            if let Some(rel_close) = above[i + 1..]
+                .iter()
+                .position(|cl| (cl.starts_with('╰') || cl.starts_with('└')) && cl.contains('─'))
+            {
+                let close_idx = i + 1 + rel_close;
+                let has_anchor = above[i..=close_idx]
+                    .iter()
+                    .any(|bl| is_startup_banner_anchor_line(bl, &bl.to_ascii_lowercase(), agent));
+                if has_anchor {
+                    banner_end = Some(close_idx + 1);
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 3b. Unboxed / compact startup welcome banner (e.g. Claude Code 2.1.x mascot + version + cwd)
+    if banner_end.is_none() {
+        let mut last_anchor: Option<usize> = None;
+        for (idx, &l) in above.iter().enumerate() {
+            if is_startup_banner_anchor_line(l, &l.to_ascii_lowercase(), agent) {
+                last_anchor = Some(idx);
+            }
+        }
+        if let Some(anchor_idx) = last_anchor {
+            let mut end = anchor_idx + 1;
+            // Absorb immediate trailing startup metadata lines (model/plan, cwd, tips, etc.)
+            while end < above.len() && end <= anchor_idx + 4 {
+                let low = above[end].to_ascii_lowercase();
+                if is_transient_startup_notice(above[end], &low)
+                    || is_startup_banner_anchor_line(above[end], &low, agent)
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            banner_end = Some(end);
+        }
+    }
+
+    // 4. Inspect lines after the startup banner (or all of `above` if no banner)
+    if let Some(b_end) = banner_end {
+        let post_banner = &above[b_end..];
+        let has_real_content = post_banner.iter().any(|l| {
+            let low = l.to_ascii_lowercase();
+            !is_transient_startup_notice(l, &low) && !is_clear_command_or_output(l, &low)
+        });
+        return LiveScreenAnalysis {
+            state: if has_real_content {
+                LiveScreenSessionState::StartupWithContent
+            } else {
+                LiveScreenSessionState::FreshEmpty
+            },
+            composer_start: eff_composer_start,
+            banner_end: Some(b_end),
+        };
+    }
+
+    // 5. No startup banner visible: check for freshly `/clear`ed screen or completely empty above-composer
+    if composer_start.is_some() {
+        let substantive: Vec<&str> = above
+            .iter()
+            .copied()
+            .filter(|l| {
+                let low = l.to_ascii_lowercase();
+                !is_transient_startup_notice(l, &low)
+            })
+            .collect();
+        if substantive.is_empty()
+            || substantive
+                .iter()
+                .all(|l| is_clear_command_or_output(l, &l.to_ascii_lowercase()))
+        {
+            return LiveScreenAnalysis {
+                state: LiveScreenSessionState::FreshEmpty,
+                composer_start: eff_composer_start,
+                banner_end: None,
+            };
+        }
+    }
+
+    LiveScreenAnalysis {
+        state: LiveScreenSessionState::Ongoing,
+        composer_start: eff_composer_start,
+        banner_end: None,
+    }
+}
+
+/// Classify a live `libghostty-vt` screen into `FreshEmpty`, `StartupWithContent`, or `Ongoing`
+/// so brand-new / empty / freshly `/clear`ed agent sessions never cross-bind to old chat transcripts.
+pub fn classify_live_agent_screen(plain_text: &str, agent: AgentKind) -> LiveScreenSessionState {
+    let lines: Vec<&str> = plain_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    analyze_live_agent_screen(&lines, agent).state
+}
+
+/// Select the best discovered transcript candidate for a pane without cross-binding
+/// brand-new or mismatched sessions.
+///
+/// Priority:
+/// 1. Explicit user-requested `session_id`
+/// 2. Deterministic OS-level `exact_pid_session_id` (e.g. `~/.claude/sessions/<pid>.json`
+///    or Antigravity `presence/<uuid>.lock` FD) — if set and not on disk yet, returns `None`!
+/// 3. `FreshEmpty` live screen -> returns `None`
+/// 4. `StartupWithContent` -> requires verified `fingerprint_hits > 0`
+/// 5. `Ongoing` -> prefers `exact_match`, then `cwd_match` (ranked with strong fingerprint weights),
+///    never falling back to `cwd.is_none()` unless `fingerprint_hits > 0`.
+pub fn select_best_session_candidate<'a>(
+    candidates: &'a [AgentSessionCandidate],
+    agent_hint: AgentKind,
+    target_cwd: Option<&str>,
+    requested_session_id: Option<&str>,
+    exact_pid_session_id: Option<&str>,
+    screen_state: LiveScreenSessionState,
+) -> Option<&'a AgentSessionCandidate> {
+    if let Some(want_sid) = requested_session_id.filter(|s| !s.trim().is_empty()) {
+        return candidates.iter().find(|c| c.id == want_sid);
+    }
+
+    if let Some(exact_sid) = exact_pid_session_id.filter(|s| !s.trim().is_empty()) {
+        // Deterministic PID -> sessionId mapping: ONLY bind to this exact session.
+        // If its transcript file does not exist yet (brand-new `claude` with zero messages),
+        // return `None` instead of cross-binding to another chat!
+        return candidates.iter().find(|c| c.id == exact_sid);
+    }
+
+    if screen_state == LiveScreenSessionState::FreshEmpty {
+        return None;
+    }
+
+    let agent_ok = |c: &AgentSessionCandidate| {
+        agent_hint == AgentKind::Unknown || c.agent == agent_hint
+    };
+
+    if screen_state == LiveScreenSessionState::StartupWithContent {
+        return candidates
+            .iter()
+            .find(|c| agent_ok(c) && c.cwd_match && c.fingerprint_hits > 0)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|c| agent_ok(c) && c.fingerprint_hits > 0)
+            });
+    }
+
+    if let Some(exact) = candidates.iter().find(|c| agent_ok(c) && c.exact_match) {
+        return Some(exact);
+    }
+
+    let has_target_cwd = target_cwd.is_some_and(|s| !s.trim().is_empty());
+    if has_target_cwd {
+        candidates
+            .iter()
+            .find(|c| agent_ok(c) && c.cwd_match)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|c| agent_ok(c) && c.cwd.is_none() && c.fingerprint_hits > 0)
+            })
+    } else {
+        candidates
+            .iter()
+            .find(|c| agent_ok(c) && c.fingerprint_hits > 0)
+            .or_else(|| candidates.iter().find(|c| agent_ok(c)))
+    }
+}
+
 /// Extract distinctive text fingerprints from a live terminal screen (`RenderedFrame::plain_text`)
 /// so host-side session discovery matches the EXACT transcript running in this pane—even when
 /// multiple Claude Code, Codex, or Antigravity sessions are open in the same directory.
 pub fn extract_screen_fingerprints(plain_text: &str) -> Vec<String> {
+    let lines: Vec<&str> = plain_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let analysis = analyze_live_agent_screen(&lines, AgentKind::Unknown);
+    if analysis.state == LiveScreenSessionState::FreshEmpty {
+        return Vec::new();
+    }
+
+    let slice_start = analysis.banner_end.unwrap_or(0).min(analysis.composer_start);
+    let scan_lines = &lines[slice_start..analysis.composer_start];
+
     let mut cleaned_lines: Vec<String> = Vec::new();
-    for raw in plain_text.lines() {
+    for &raw in scan_lines {
+        let raw_low = raw.to_ascii_lowercase();
+        if is_clear_command_or_output(raw, &raw_low) {
+            continue;
+        }
+        // When a startup banner is still visible, also capture short post-banner user prompts
+        // (`❯ hello` / `❯ fix bug`) down to 4 chars so the first turn matches immediately.
+        if analysis.state == LiveScreenSessionState::StartupWithContent {
+            if let Some(rest) = strip_prompt_prefix(raw) {
+                let prompt = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !prompt.is_empty()
+                    && !is_prompt_placeholder(&prompt)
+                    && !prompt.starts_with('/')
+                    && prompt.chars().count() >= 4
+                    && !cleaned_lines.contains(&prompt)
+                {
+                    cleaned_lines.push(prompt);
+                    continue;
+                }
+            }
+        }
         let stripped: String = raw
             .chars()
             .map(|c| if is_tui_chrome_char(c) { ' ' } else { c })
@@ -351,7 +885,7 @@ pub fn extract_screen_fingerprints(plain_text: &str) -> Vec<String> {
         } else {
             collapsed
         };
-        if fp.chars().count() >= 6 && !cleaned_lines.contains(&fp) {
+        if fp.chars().count() >= 4 && !cleaned_lines.contains(&fp) {
             cleaned_lines.push(fp);
         }
     }
@@ -435,6 +969,24 @@ fn is_generic_tui_boilerplate(low: &str) -> bool {
         "send a message",
         "enter to send",
         "auto-compact",
+        "tips for getting started",
+        "recent activity",
+        "no recent activity",
+        "/resume for more",
+        "run /init to create",
+        "welcome back",
+        "claude code v",
+        "to get started, describe a task",
+        "do you trust the files in this folder",
+        "what's new",
+        "ask codex to do anything",
+        "ask anything, / for commands",
+        "ctrl+p commands",
+        "tab agents",
+        "/help for commands",
+        "pi can explain its own features",
+        "show full startup help",
+        "welcome to hermes",
     ];
     NOISE.iter().any(|n| low.contains(n))
 }
@@ -1412,6 +1964,10 @@ fn strip_prompt_prefix(raw_line: &str) -> Option<&str> {
         Some("")
     } else if let Some(rest) = stripped.strip_prefix("> ") {
         Some(rest)
+    } else if stripped.eq_ignore_ascii_case("hermes>") {
+        Some("")
+    } else if stripped.len() > 7 && stripped[..7].eq_ignore_ascii_case("hermes>") {
+        Some(&stripped[7..])
     } else {
         None
     }
@@ -2968,5 +3524,319 @@ esc to cancel                           auto · Orchestrator · Gemini Neon · x
 Nous Research · Hermes Agent\n\
 > /reasoning high\n";
         assert_eq!(detect_agent_from_screen(hermes_screen), AgentKind::Hermes);
+    }
+
+    #[test]
+    fn classifies_fresh_claude_screens_and_filters_recent_activity_fingerprints() {
+        let boxed_welcome = "\
+╭─── Claude Code v2.1.337 ─────────────────────────────────────────╮\n\
+│  Welcome back zfu!       Tips for getting started                │\n\
+│      ▐▛███▜▌             Run /init to create a CLAUDE.md         │\n\
+│     ▝▜█████▛▘            ──────────────────────────────────────  │\n\
+│       ▘▘ ▝▝              Recent activity                         │\n\
+│  Opus 4.6 · Claude Max   Fix macOS scroll-up auto-follow bug     │\n\
+│  ~/proj/retty            Add Hermes agent chat support           │\n\
+│                          /resume for more                        │\n\
+╰──────────────────────────────────────────────────────────────────╯\n\
+────────────────────────────────────────────────────────────────────\n\
+❯ Try \"how does agent_chat.rs work?\"\n\
+────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts\n";
+        assert_eq!(
+            classify_live_agent_screen(boxed_welcome, AgentKind::Claude),
+            LiveScreenSessionState::FreshEmpty
+        );
+        assert!(
+            extract_screen_fingerprints(boxed_welcome).is_empty(),
+            "Recent activity titles inside welcome box must NEVER become fingerprints"
+        );
+
+        let unboxed_welcome = "\
+zfu@mac ~/proj/retty (main) -> git status\n\
+On branch main — nothing to commit, working tree clean\n\
+zfu@mac ~/proj/retty (main) -> claude\n\
+ ▐▛███▜▌   Claude Code v2.1.337\n\
+▝▜█████▛▘  Opus 4.6 · Claude Max\n\
+  ▘▘ ▝▝    ~/proj/retty\n\
+────────────────────────────────────────────────────────────────────\n\
+❯\n\
+────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts\n";
+        assert_eq!(
+            classify_live_agent_screen(unboxed_welcome, AgentKind::Claude),
+            LiveScreenSessionState::FreshEmpty
+        );
+        assert!(extract_screen_fingerprints(unboxed_welcome).is_empty());
+
+        let cleared = "\
+❯ /clear\n\
+  ⎿  (no content)\n\
+────────────────────────────────────────────────────────────────────\n\
+❯\n\
+────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts\n";
+        assert_eq!(
+            classify_live_agent_screen(cleared, AgentKind::Claude),
+            LiveScreenSessionState::FreshEmpty
+        );
+
+        let trust_prompt = "\
+Do you trust the files in this folder?\n\
+  /Users/zfu/proj/new-repo\n\
+❯ 1. Yes, proceed\n\
+  2. No, exit\n";
+        assert_eq!(
+            classify_live_agent_screen(trust_prompt, AgentKind::Claude),
+            LiveScreenSessionState::FreshEmpty
+        );
+
+        let first_turn = "\
+ ▐▛███▜▌   Claude Code v2.1.337\n\
+▝▜█████▛▘  Opus 4.6 · Claude Max\n\
+  ▘▘ ▝▝    ~/proj/retty\n\
+\n\
+❯ fix sidebar width\n\
+────────────────────────────────────────────────────────────────────\n\
+❯\n\
+────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts\n";
+        assert_eq!(
+            classify_live_agent_screen(first_turn, AgentKind::Claude),
+            LiveScreenSessionState::StartupWithContent
+        );
+        let fps = extract_screen_fingerprints(first_turn);
+        assert!(
+            fps.iter().any(|f| f.contains("fix sidebar width")),
+            "expected short first prompt in fingerprints, got: {fps:?}"
+        );
+
+        let ongoing = "\
+● I updated render_tasks_card and render_queued_messages_card to align with 760px.\n\
+  All 113 retty-core tests passed cleanly on macOS arm64.\n\
+────────────────────────────────────────────────────────────────────\n\
+❯\n\
+────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts\n";
+        assert_eq!(
+            classify_live_agent_screen(ongoing, AgentKind::Claude),
+            LiveScreenSessionState::Ongoing
+        );
+    }
+
+    #[test]
+    fn select_best_session_candidate_enforces_exact_pid_and_prevents_fresh_cross_binding() {
+        let old_same_cwd = AgentSessionCandidate {
+            id: "old-session".into(),
+            agent: AgentKind::Claude,
+            path: "/tmp/old-session.jsonl".into(),
+            title: "Old chat".into(),
+            cwd: Some("/Users/zfu/proj/retty".into()),
+            modified_ms: 2000,
+            file_bytes: 5000,
+            cwd_match: true,
+            fingerprint_hits: 0,
+            exact_match: false,
+        };
+        let new_matched = AgentSessionCandidate {
+            id: "new-session".into(),
+            agent: AgentKind::Claude,
+            path: "/tmp/new-session.jsonl".into(),
+            title: "New chat".into(),
+            cwd: Some("/Users/zfu/proj/retty".into()),
+            modified_ms: 1500,
+            file_bytes: 500,
+            cwd_match: true,
+            fingerprint_hits: 2,
+            exact_match: true,
+        };
+        let unknown_cwd_other = AgentSessionCandidate {
+            id: "mystery".into(),
+            agent: AgentKind::Claude,
+            path: "/tmp/mystery.jsonl".into(),
+            title: "Other project".into(),
+            cwd: None,
+            modified_ms: 9999,
+            file_bytes: 1000,
+            cwd_match: false,
+            fingerprint_hits: 0,
+            exact_match: false,
+        };
+
+        let only_old = [old_same_cwd.clone()];
+        let both = [old_same_cwd.clone(), new_matched.clone()];
+
+        assert!(select_best_session_candidate(
+            &only_old,
+            AgentKind::Claude,
+            Some("/Users/zfu/proj/retty"),
+            None,
+            Some("brand-new-uuid-not-on-disk"),
+            LiveScreenSessionState::Ongoing,
+        )
+        .is_none());
+
+        let picked = select_best_session_candidate(
+            &both,
+            AgentKind::Claude,
+            Some("/Users/zfu/proj/retty"),
+            None,
+            Some("new-session"),
+            LiveScreenSessionState::Ongoing,
+        )
+        .expect("should pick exact PID session");
+        assert_eq!(picked.id, "new-session");
+
+        assert!(select_best_session_candidate(
+            &only_old,
+            AgentKind::Claude,
+            Some("/Users/zfu/proj/retty"),
+            None,
+            None,
+            LiveScreenSessionState::FreshEmpty,
+        )
+        .is_none());
+
+        let manual = select_best_session_candidate(
+            &only_old,
+            AgentKind::Claude,
+            Some("/Users/zfu/proj/retty"),
+            Some("old-session"),
+            Some("brand-new-uuid"),
+            LiveScreenSessionState::FreshEmpty,
+        )
+        .expect("manual selection should always resolve");
+        assert_eq!(manual.id, "old-session");
+
+        assert!(select_best_session_candidate(
+            &only_old,
+            AgentKind::Claude,
+            Some("/Users/zfu/proj/retty"),
+            None,
+            None,
+            LiveScreenSessionState::StartupWithContent,
+        )
+        .is_none());
+        let fp_hit = select_best_session_candidate(
+            &both,
+            AgentKind::Claude,
+            Some("/Users/zfu/proj/retty"),
+            None,
+            None,
+            LiveScreenSessionState::StartupWithContent,
+        )
+        .expect("should pick fingerprint-matched candidate");
+        assert_eq!(fp_hit.id, "new-session");
+
+        assert!(select_best_session_candidate(
+            &[unknown_cwd_other],
+            AgentKind::Claude,
+            Some("/Users/zfu/proj/new-dir"),
+            None,
+            None,
+            LiveScreenSessionState::Ongoing,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn classifies_fresh_screens_for_pi_codex_opencode_and_hermes() {
+        let fresh_pi = "\
+▀▀█ v1.5.2
+█▀ █ esc interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more
+Press ctrl+o to show full startup help and loaded resources.
+
+Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.
+────────────────────────────────────────────────────────────────────────
+────────────────────────────────────────────────────────────────────────
+~/proj/retty (main)     0.0%/200k (auto)   claude-sonnet-4-6
+";
+        assert_eq!(
+            classify_live_agent_screen(fresh_pi, AgentKind::Pi),
+            LiveScreenSessionState::FreshEmpty
+        );
+        assert!(extract_screen_fingerprints(fresh_pi).is_empty());
+
+        let ongoing_pi = "\
+Can you inspect the SQLite query timeout in remote.rs?
+I checked remote.rs and found the read-only timeout is set to 2.0 seconds.
+────────────────────────────────────────────────────────────────────────
+────────────────────────────────────────────────────────────────────────
+~/proj/retty (main)     12.4%/200k (auto)   claude-sonnet-4-6
+";
+        assert_eq!(
+            classify_live_agent_screen(ongoing_pi, AgentKind::Pi),
+            LiveScreenSessionState::Ongoing
+        );
+
+        let fresh_codex = "\
+OpenAI Codex v0.149.0
+model: gpt-5-codex high   /model to change
+directory: ~/proj/retty
+────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────
+";
+        assert_eq!(
+            classify_live_agent_screen(fresh_codex, AgentKind::Codex),
+            LiveScreenSessionState::FreshEmpty
+        );
+        assert!(extract_screen_fingerprints(fresh_codex).is_empty());
+
+        let fresh_opencode = "\
+█▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀█ █▀▀█ █▀▀▄ █▀▀█
+█  █ █  █ █▀▀▀ █  █ █    █  █ █  █ █▀▀▀
+▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀  ▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀  ▀▀▀▀
+┃ Ask anything, / for commands, @ for context
+  tab agents   ctrl+p commands
+~/proj/retty   2.5.1
+";
+        assert_eq!(
+            classify_live_agent_screen(fresh_opencode, AgentKind::OpenCode),
+            LiveScreenSessionState::FreshEmpty
+        );
+        assert!(extract_screen_fingerprints(fresh_opencode).is_empty());
+
+        let ongoing_opencode = "\
+How does tailscale failover choose the backup host?
+The host monitor promotes the first reachable backup endpoint after 2 failed probes.
+┃ Ask anything, / for commands, @ for context
+  tab agents   ctrl+p commands
+";
+        assert_eq!(
+            classify_live_agent_screen(ongoing_opencode, AgentKind::OpenCode),
+            LiveScreenSessionState::Ongoing
+        );
+
+        let fresh_hermes = "\
+╭──────────── Hermes Agent ────────────╮
+│  Model: claude-sonnet-4-6            │
+│  42 tools · 18 skills · /help for commands │
+╰──────────────────────────────────────╯
+Welcome to Hermes Agent! Type your message or /help for commands.
+❯
+";
+        assert_eq!(
+            classify_live_agent_screen(fresh_hermes, AgentKind::Hermes),
+            LiveScreenSessionState::FreshEmpty
+        );
+        assert!(extract_screen_fingerprints(fresh_hermes).is_empty());
+
+        let hermes_first_turn = "\
+╭──────────── Hermes Agent ────────────╮
+│  Model: claude-sonnet-4-6            │
+│  42 tools · 18 skills · /help for commands │
+╰──────────────────────────────────────╯
+Welcome to Hermes Agent! Type your message or /help for commands.
+❯ fix the auth bug
+";
+        assert_eq!(
+            classify_live_agent_screen(hermes_first_turn, AgentKind::Hermes),
+            LiveScreenSessionState::StartupWithContent
+        );
+        let fps = extract_screen_fingerprints(hermes_first_turn);
+        assert!(
+            fps.iter().any(|fp| fp.contains("fix the auth bug")),
+            "expected Hermes first turn fingerprint, got {fps:?}"
+        );
     }
 }

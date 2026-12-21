@@ -79,6 +79,7 @@ pub struct TranscriptTailCache {
     quotas: Mutex<HashMap<(String, AgentKind, String), CachedQuota>>,
     slash_usage_in_flight: Mutex<HashSet<(String, String)>>,
     slash_usage_last_auto: Mutex<HashMap<(String, String), Instant>>,
+    last_pane_pids: Mutex<HashMap<(String, String), Vec<i32>>>,
     quota_storage_path: Option<std::path::PathBuf>,
 }
 
@@ -170,8 +171,34 @@ impl TranscriptTailCache {
             quotas: Mutex::new(initial_quotas),
             slash_usage_in_flight: Mutex::new(HashSet::new()),
             slash_usage_last_auto: Mutex::new(HashMap::new()),
+            last_pane_pids: Mutex::new(HashMap::new()),
             quota_storage_path: path,
         }
+    }
+
+    /// Track live OS PIDs associated with the pane's agent process.
+    /// Returns `true` when a previously non-empty PID set has ZERO overlap with `current_pids`
+    /// (meaning the previous agent process exited and a new agent process was started in this pane).
+    pub fn pane_agent_pid_changed(
+        &self,
+        host_id: &str,
+        block_id: &str,
+        current_pids: &[i32],
+    ) -> bool {
+        let Ok(mut guard) = self.last_pane_pids.lock() else {
+            return false;
+        };
+        let key = (host_id.to_string(), block_id.to_string());
+        if current_pids.is_empty() {
+            guard.remove(&key);
+            return false;
+        }
+        let changed = match guard.get(&key) {
+            Some(prev) if !prev.is_empty() => !prev.iter().any(|p| current_pids.contains(p)),
+            _ => false,
+        };
+        guard.insert(key, current_pids.to_vec());
+        changed
     }
 
     fn persist_quotas_locked(&self, map: &HashMap<(String, AgentKind, String), CachedQuota>) {
@@ -986,15 +1013,282 @@ impl TranscriptTailCache {
     }
 }
 
+/// Result of discovering transcript sessions for a host pane, including any deterministic
+/// OS-level PID-to-session mapping (`exact_session_id`) when available.
+#[derive(Clone, Debug, Default, serde::Serialize, Deserialize)]
+pub struct SessionDiscoveryResult {
+    #[serde(default)]
+    pub candidates: Vec<AgentSessionCandidate>,
+    /// Deterministic OS-level session ID pinned to this pane's live process PID
+    /// (e.g. `~/.claude/sessions/<pid>.json` for Claude Code, or open
+    /// `~/.gemini/antigravity-cli/presence/<uuid>.lock` FD for Antigravity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_session_id: Option<String>,
+}
+
+/// Fast local lookup of `~/.claude/sessions/<pid>.json` for the given live PIDs.
+/// Returns `(session_id, optional_cwd)` when found.
+pub fn resolve_local_claude_session_for_pids(
+    home: &std::path::Path,
+    pane_pids: &[i32],
+) -> Option<(String, Option<String>)> {
+    let sess_dir = home.join(".claude").join("sessions");
+    for &pid in pane_pids {
+        if pid <= 0 {
+            continue;
+        }
+        let p = sess_dir.join(format!("{pid}.json"));
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(sid) = v
+            .get("sessionId")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let cwd = v
+                .get("cwd")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            return Some((sid.to_string(), cwd));
+        }
+    }
+    None
+}
+
+/// Best-effort local lookup of Antigravity (`agy`) exact conversation ID via open
+/// `~/.gemini/antigravity-cli/presence/<uuid>.lock` file descriptors held by `pane_pids`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn resolve_local_agy_session_for_pids(pane_pids: &[i32]) -> Option<String> {
+    let extract_lock_id = |path: &str| -> Option<String> {
+        let marker = "/presence/";
+        let pos = path.find(marker)?;
+        let rest = &path[pos + marker.len()..];
+        let id = rest.strip_suffix(".lock")?;
+        if !id.is_empty() && !id.contains('/') && !id.contains('\\') {
+            Some(id.to_string())
+        } else {
+            None
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        for &pid in pane_pids {
+            if pid <= 0 {
+                continue;
+            }
+            let fd_dir = format!("/proc/{pid}/fd");
+            if let Ok(entries) = std::fs::read_dir(&fd_dir) {
+                for ent in entries.flatten() {
+                    if let Ok(target) = std::fs::read_link(ent.path()) {
+                        let s = target.to_string_lossy();
+                        if s.contains("antigravity") {
+                            if let Some(id) = extract_lock_id(&s) {
+                                return Some(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let valid_pids: Vec<String> = pane_pids
+            .iter()
+            .copied()
+            .filter(|&p| p > 0)
+            .take(4)
+            .map(|p| p.to_string())
+            .collect();
+        if !valid_pids.is_empty() {
+            if let Ok(out) = std::process::Command::new("lsof")
+                .args(["-Fn", "-p", &valid_pids.join(",")])
+                .output()
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    for line in stdout.lines() {
+                        if let Some(path) = line.strip_prefix('n') {
+                            if path.contains("antigravity") {
+                                if let Some(id) = extract_lock_id(path) {
+                                    return Some(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn resolve_local_agy_session_for_pids(_pane_pids: &[i32]) -> Option<String> {
+    None
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn omp_session_id_from_path(path: &std::path::Path) -> Option<String> {
+    if path.is_file() {
+        for line in read_head_lines(path, 65_536) {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if v.get("type").and_then(|x| x.as_str()) == Some("session") {
+                    if let Some(id) = v
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let stem = path.file_stem()?.to_str()?.trim();
+    if stem.is_empty() {
+        return None;
+    }
+    let derived = stem
+        .rsplit_once('_')
+        .map(|(_, tail)| tail.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(stem);
+    Some(derived.to_string())
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+pub(crate) fn resolve_omp_session_for_tty_key(
+    home: &std::path::Path,
+    tty_key: &str,
+) -> Option<(String, std::path::PathBuf)> {
+    let key = tty_key.trim();
+    if key.is_empty() || key.contains('/') || key.contains('\\') || key.contains("..") {
+        return None;
+    }
+    let breadcrumb = home
+        .join(".omp")
+        .join("agent")
+        .join("terminal-sessions")
+        .join(key);
+    let raw = std::fs::read_to_string(&breadcrumb).ok()?;
+    let sess_line = raw.lines().nth(1)?.trim();
+    if !sess_line.ends_with(".jsonl") {
+        return None;
+    }
+    let home_str = home.to_string_lossy();
+    let expanded = expand_tilde_with_home(sess_line, Some(home_str.as_ref()));
+    let path = std::path::PathBuf::from(expanded);
+    let sid = omp_session_id_from_path(&path)?;
+    Some((sid, path))
+}
+
+/// Deterministic local lookup of Oh My Pi (`omp`) exact session via controlling TTY breadcrumb
+/// `~/.omp/agent/terminal-sessions/<tty_key>` for the given live `pane_pids`.
+/// Returns `(session_id, session_jsonl_path)` even for brand-new `fresh` sessions whose `.jsonl`
+/// does not exist on disk yet.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn resolve_local_omp_session_for_pids(
+    home: &std::path::Path,
+    pane_pids: &[i32],
+) -> Option<(String, std::path::PathBuf)> {
+    for &pid in pane_pids {
+        if pid <= 0 {
+            continue;
+        }
+        let mut tty_key: Option<String> = None;
+
+        #[cfg(target_os = "linux")]
+        {
+            for fd in ["0", "1", "2"] {
+                let fd_path = format!("/proc/{pid}/fd/{fd}");
+                if let Ok(target) = std::fs::read_link(&fd_path) {
+                    let s = target.to_string_lossy();
+                    if let Some(rest) = s.strip_prefix("/dev/") {
+                        if rest != "null" && !rest.is_empty() {
+                            tty_key = Some(rest.replace('/', "-"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if tty_key.is_none() {
+            if let Ok(out) = std::process::Command::new("ps")
+                .args(["-o", "tty=", "-p", &pid.to_string()])
+                .output()
+            {
+                if out.status.success() {
+                    let raw = String::from_utf8_lossy(&out.stdout);
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && trimmed != "?" && trimmed != "??" {
+                        let stripped = trimmed.strip_prefix("/dev/").unwrap_or(trimmed);
+                        if !stripped.is_empty() {
+                            tty_key = Some(stripped.replace('/', "-"));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref key) = tty_key {
+            if let Some(found) = resolve_omp_session_for_tty_key(home, key) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn resolve_local_omp_session_for_pids(
+    _home: &std::path::Path,
+    _pane_pids: &[i32],
+) -> Option<(String, std::path::PathBuf)> {
+    None
+}
+
+fn parse_discovery_json_payload(trimmed: &str) -> Result<SessionDiscoveryResult> {
+    if trimmed.is_empty() {
+        return Ok(SessionDiscoveryResult::default());
+    }
+    if trimmed.starts_with('{') {
+        serde_json::from_str::<SessionDiscoveryResult>(trimmed).with_context(|| {
+            let preview: String = trimmed.chars().take(200).collect();
+            format!("Failed to parse discovered sessions object JSON: {preview}")
+        })
+    } else {
+        let candidates: Vec<AgentSessionCandidate> =
+            serde_json::from_str(trimmed).with_context(|| {
+                let preview: String = trimmed.chars().take(200).collect();
+                format!("Failed to parse discovered sessions JSON: {preview}")
+            })?;
+        Ok(SessionDiscoveryResult {
+            candidates,
+            exact_session_id: None,
+        })
+    }
+}
+
 /// Discover Claude Code, Codex, and Antigravity (`agy`) transcript sessions on `host_id`,
-/// disambiguating multiple concurrent sessions in the same directory using exact CWD,
-/// pane title, and live terminal screen fingerprints.
-///
-/// Transport dispatch:
-/// - **Local desktop (macOS / Windows / Linux):** Pure-Rust `std::fs` scan (zero shell or Python dependency).
-/// - **Direct Rex WebSocket (`ws://` / `wss://` / `http(s)://`, e.g. Tailscale):** Native Rex rev-13 `list_dir` + `download_begin` (zero SSH).
-/// - **Remote Windows (`RemoteOs::Windows`):** PowerShell `-EncodedCommand` over SSH / `herdr-core`.
-/// - **Remote POSIX (Linux / macOS):** `sh` + `python3`/`python` over SSH / `herdr-core` (with Rex WebSocket fallback).
+/// disambiguating multiple concurrent sessions in the same directory using exact PID mapping,
+/// exact CWD, pane title, and live terminal screen fingerprints.
 pub async fn discover_host_sessions(
     backend: &Arc<Backend>,
     host_id: &str,
@@ -1003,21 +1297,53 @@ pub async fn discover_host_sessions(
     pane_title: Option<&str>,
     screen_fingerprints: &[String],
 ) -> Result<Vec<AgentSessionCandidate>> {
+    Ok(discover_host_sessions_for_pane(
+        backend,
+        host_id,
+        cwd,
+        agent_hint,
+        pane_title,
+        screen_fingerprints,
+        &[],
+    )
+    .await?
+    .candidates)
+}
+
+/// Pane-aware session discovery returning both ranked candidates and any deterministic
+/// OS-level `exact_session_id` resolved from `pane_pids`.
+///
+/// Transport dispatch:
+/// - **Local desktop (macOS / Windows / Linux):** Pure-Rust `std::fs` scan (zero shell or Python dependency).
+/// - **Direct Rex WebSocket (`ws://` / `wss://` / `http(s)://`, e.g. Tailscale):** Native Rex rev-13 `list_dir` + `download_begin` (zero SSH).
+/// - **Remote Windows (`RemoteOs::Windows`):** PowerShell `-EncodedCommand` over SSH / `herdr-core`.
+/// - **Remote POSIX (Linux / macOS):** `sh` + `python3`/`python` over SSH / `herdr-core` (with Rex WebSocket fallback).
+pub async fn discover_host_sessions_for_pane(
+    backend: &Arc<Backend>,
+    host_id: &str,
+    cwd: Option<&str>,
+    agent_hint: AgentKind,
+    pane_title: Option<&str>,
+    screen_fingerprints: &[String],
+    pane_pids: &[i32],
+) -> Result<SessionDiscoveryResult> {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     if backend.is_local_host(host_id) {
         let cwd_owned = cwd.map(String::from);
         let title_owned = pane_title.map(String::from);
         let fps = screen_fingerprints.to_vec();
+        let pids = pane_pids.to_vec();
         return tokio::task::spawn_blocking(move || {
             let Some(home) = dirs::home_dir() else {
-                return Ok(Vec::new());
+                return Ok(SessionDiscoveryResult::default());
             };
-            Ok(discover_local_sessions_in_home(
+            Ok(discover_local_sessions_in_home_with_pids(
                 &home,
                 cwd_owned.as_deref(),
                 agent_hint,
                 title_owned.as_deref(),
                 &fps,
+                &pids,
             ))
         })
         .await
@@ -1036,6 +1362,7 @@ pub async fn discover_host_sessions(
             agent_hint,
             pane_title,
             screen_fingerprints,
+            pane_pids,
         )
         .await;
     }
@@ -1050,6 +1377,7 @@ pub async fn discover_host_sessions(
             agent_hint,
             pane_title,
             screen_fingerprints,
+            pane_pids,
         )
         .await;
         return match win_res {
@@ -1066,6 +1394,7 @@ pub async fn discover_host_sessions(
                         agent_hint,
                         pane_title,
                         screen_fingerprints,
+                        pane_pids,
                     )
                     .await
                 } else {
@@ -1082,11 +1411,12 @@ pub async fn discover_host_sessions(
     };
     let title_arg = pane_title.unwrap_or("");
     let fp_json = serde_json::to_string(screen_fingerprints).unwrap_or_else(|_| "[]".to_string());
+    let pids_json = serde_json::to_string(pane_pids).unwrap_or_else(|_| "[]".to_string());
     let shell_res = backend
         .exec_host_shell(
             host_id,
             DISCOVER_SESSIONS_SH,
-            &[cwd_arg, hint_arg, title_arg, &fp_json],
+            &[cwd_arg, hint_arg, title_arg, &fp_json, &pids_json],
             12,
             512 * 1024,
         )
@@ -1105,6 +1435,7 @@ pub async fn discover_host_sessions(
                     agent_hint,
                     pane_title,
                     screen_fingerprints,
+                    pane_pids,
                 )
                 .await;
             }
@@ -1115,6 +1446,7 @@ pub async fn discover_host_sessions(
                 agent_hint,
                 pane_title,
                 screen_fingerprints,
+                pane_pids,
             )
             .await
             {
@@ -1135,6 +1467,7 @@ pub async fn discover_host_sessions(
                 agent_hint,
                 pane_title,
                 screen_fingerprints,
+                pane_pids,
             )
             .await;
         }
@@ -1145,6 +1478,7 @@ pub async fn discover_host_sessions(
             agent_hint,
             pane_title,
             screen_fingerprints,
+            pane_pids,
         )
         .await
         {
@@ -1153,16 +1487,7 @@ pub async fn discover_host_sessions(
         return Err(anyhow!("Session discovery failed on host (exit {code})"));
     }
     let text = String::from_utf8_lossy(&stdout);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let list: Vec<AgentSessionCandidate> =
-        serde_json::from_str(trimmed).with_context(|| {
-            let preview: String = trimmed.chars().take(200).collect();
-            format!("Failed to parse discovered sessions JSON: {preview}")
-        })?;
-    Ok(list)
+    parse_discovery_json_payload(text.trim())
 }
 
 #[derive(Deserialize)]
@@ -1772,28 +2097,158 @@ pub fn encode_thumbnail_jpeg(raw_bytes: &[u8], max_dim: u32) -> Result<(Vec<u8>,
 }
 
 /// POSIX shell wrapper invoking python3 to discover Claude Code, Codex, and Antigravity (`agy`) sessions.
-/// Args: `$1 = cwd`, `$2 = agent_hint` (`claude` | `codex` | `agy` | `""`), `$3 = pane_title`, `$4 = screen_fingerprints_json`.
+/// Args: `$1 = cwd`, `$2 = agent_hint` (`claude` | `codex` | `agy` | `""`), `$3 = pane_title`, `$4 = screen_fingerprints_json`, `$5 = pane_pids_json`.
 const DISCOVER_SESSIONS_SH: &str = r##"
 PY="$(command -v python3 || command -v python)"
 [ -n "$PY" ] || exit 127
-"$PY" - "$1" "$2" "$3" "$4" <<'PYEOF'
-import glob, json, os, sqlite3, sys
+"$PY" - "$1" "$2" "$3" "$4" "${5:-[]}" <<'PYEOF'
+import glob, json, os, sqlite3, subprocess, sys
 from urllib.parse import unquote
 
 cwd_in = (sys.argv[1] or "").strip() if len(sys.argv) > 1 else ""
 hint = (sys.argv[2] or "").strip().lower() if len(sys.argv) > 2 else ""
 pane_title_in = (sys.argv[3] or "").strip() if len(sys.argv) > 3 else ""
 fp_raw = (sys.argv[4] or "[]").strip() if len(sys.argv) > 4 else "[]"
+pids_raw = (sys.argv[5] or "[]").strip() if len(sys.argv) > 5 else "[]"
 try:
     fingerprints = [
         " ".join(str(x).split()).lower()
         for x in json.loads(fp_raw)
-        if isinstance(x, str) and len(x.strip()) >= 6
+        if isinstance(x, str) and len(x.strip()) >= 4
     ][:12]
 except Exception:
     fingerprints = []
+try:
+    pane_pids = [int(p) for p in json.loads(pids_raw) if isinstance(p, (int, float)) and int(p) > 0][:8]
+except Exception:
+    pane_pids = []
 
 home = os.path.expanduser("~")
+
+exact_session_id = None
+exact_session_cwd = ""
+if pane_pids and (not hint or hint == "claude"):
+    for pid in pane_pids:
+        sp = os.path.join(home, ".claude", "sessions", f"{pid}.json")
+        if os.path.isfile(sp):
+            try:
+                with open(sp, "r", encoding="utf-8", errors="replace") as sfh:
+                    so = json.load(sfh)
+                sid = str(so.get("sessionId") or "").strip()
+                if sid:
+                    exact_session_id = sid
+                    exact_session_cwd = str(so.get("cwd") or "").strip()
+                    break
+            except Exception:
+                pass
+
+if not exact_session_id and pane_pids and (not hint or hint == "agy"):
+    def _extract_agy_lock(p):
+        if "antigravity" in p and "/presence/" in p and p.endswith(".lock"):
+            base = os.path.basename(p)[:-5]
+            if base and "/" not in base:
+                return base
+        return None
+    for pid in pane_pids:
+        fddir = f"/proc/{pid}/fd"
+        if os.path.isdir(fddir):
+            try:
+                for fn in os.listdir(fddir):
+                    try:
+                        tgt = os.readlink(os.path.join(fddir, fn))
+                        cid = _extract_agy_lock(tgt)
+                        if cid:
+                            exact_session_id = cid
+                            break
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        if exact_session_id:
+            break
+    if not exact_session_id:
+        try:
+            pid_csv = ",".join(str(p) for p in pane_pids[:4])
+            out = subprocess.check_output(
+                ["lsof", "-Fn", "-p", pid_csv],
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            ).decode("utf-8", errors="replace")
+            for ln in out.splitlines():
+                if ln.startswith("n"):
+                    cid = _extract_agy_lock(ln[1:])
+                    if cid:
+                        exact_session_id = cid
+                        break
+        except Exception:
+            pass
+
+exact_omp_path = ""
+if not exact_session_id and pane_pids and (not hint or hint == "omp"):
+    def _pid_tty_key(pid):
+        for fd in ("0", "1", "2"):
+            fdp = f"/proc/{pid}/fd/{fd}"
+            if os.path.islink(fdp):
+                try:
+                    tgt = os.readlink(fdp)
+                    if tgt.startswith("/dev/") and tgt != "/dev/null":
+                        return tgt[5:].replace("/", "-")
+                except Exception:
+                    pass
+        try:
+            out = subprocess.check_output(
+                ["ps", "-o", "tty=", "-p", str(pid)],
+                stderr=subprocess.DEVNULL,
+                timeout=1.0,
+            ).decode("utf-8", errors="replace").strip()
+            if out and out not in ("?", "??"):
+                if out.startswith("/dev/"):
+                    out = out[5:]
+                return out.replace("/", "-")
+        except Exception:
+            pass
+        return None
+
+    def _omp_sid_from_path(p):
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                    for i, ln in enumerate(fh):
+                        if i > 40:
+                            break
+                        ln = ln.strip()
+                        if ln.startswith("{"):
+                            o = json.loads(ln)
+                            if o.get("type") == "session" and isinstance(o.get("id"), str) and o["id"].strip():
+                                return o["id"].strip()
+            except Exception:
+                pass
+        stem = os.path.splitext(os.path.basename(p))[0]
+        if "_" in stem:
+            tail = stem.rsplit("_", 1)[1].strip()
+            if tail:
+                return tail
+        return stem or None
+
+    for pid in pane_pids:
+        tkey = _pid_tty_key(pid)
+        if not tkey:
+            continue
+        tf = os.path.join(home, ".omp", "agent", "terminal-sessions", tkey)
+        if not os.path.isfile(tf):
+            continue
+        try:
+            with open(tf, "r", encoding="utf-8", errors="replace") as fh:
+                tlines = [ln.strip() for ln in fh.readlines()[:4]]
+            if len(tlines) >= 2 and tlines[1].endswith(".jsonl"):
+                ep = os.path.expanduser(tlines[1])
+                sid = _omp_sid_from_path(ep)
+                if sid:
+                    exact_session_id = sid
+                    exact_omp_path = os.path.normpath(ep)
+                    break
+        except Exception:
+            pass
 
 def norm_path(p):
     if not p:
@@ -1894,14 +2349,123 @@ def extract_tail_plain_text(path, max_bytes=65536):
     except Exception:
         return ""
 
+_sqlite_ro_conns = {}
+_sqlite_tables_cache = {}
+
+def _get_sqlite_ro_conn(db_path):
+    if db_path in _sqlite_ro_conns:
+        return _sqlite_ro_conns[db_path]
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+        _sqlite_ro_conns[db_path] = con
+        _sqlite_tables_cache[db_path] = {
+            r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        return con
+    except Exception:
+        _sqlite_ro_conns[db_path] = None
+        return None
+
+def _collect_json_strings(obj, chunks):
+    stack = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > 4:
+            continue
+        if isinstance(cur, str):
+            if 4 <= len(cur) <= 12000:
+                chunks.append(cur)
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if k in ("encrypted_content", "signature", "raw_summary"):
+                    continue
+                stack.append((v, depth + 1))
+        elif isinstance(cur, list):
+            for item in cur[:30]:
+                stack.append((item, depth + 1))
+
+def extract_opencode_tail_text(vpath):
+    try:
+        rest = vpath[len("opencode://"):]
+        db_path, sid = rest.rsplit("#", 1)
+        con = _get_sqlite_ro_conn(db_path)
+        if con is None:
+            return ""
+        tables = _sqlite_tables_cache.get(db_path, set())
+        chunks = []
+        for tbl in ("session_part", "part"):
+            if tbl not in tables:
+                continue
+            rows = con.execute(
+                f"SELECT data FROM {tbl} WHERE session_id=? ORDER BY time_created DESC LIMIT 30",
+                (sid,),
+            ).fetchall()
+            for (raw,) in rows:
+                if not isinstance(raw, str) or not raw.strip():
+                    continue
+                try:
+                    _collect_json_strings(json.loads(raw), chunks)
+                except Exception:
+                    if len(raw) >= 4:
+                        chunks.append(raw)
+            if chunks:
+                break
+        return " ".join(" ".join(chunks).split()).lower()
+    except Exception:
+        return ""
+
+def extract_hermes_tail_text(vpath):
+    try:
+        rest = vpath[len("hermes://"):]
+        db_path, sid = rest.rsplit("#", 1)
+        con = _get_sqlite_ro_conn(db_path)
+        if con is None:
+            return ""
+        tables = _sqlite_tables_cache.get(db_path, set())
+        if "messages" not in tables:
+            return ""
+        mcols = {r[1] for r in con.execute("PRAGMA table_info(messages)").fetchall()}
+        where_active = "AND active = 1" if "active" in mcols else ""
+        rows = con.execute(
+            f"SELECT COALESCE(content, '') FROM messages "
+            f"WHERE session_id=? AND role IN ('user', 'assistant') {where_active} "
+            f"ORDER BY id DESC LIMIT 24",
+            (sid,),
+        ).fetchall()
+        chunks = [c for (c,) in rows if isinstance(c, str) and c.strip()]
+        return " ".join(" ".join(chunks).split()).lower()
+    except Exception:
+        return ""
+
 results = []
 seen_paths = set()
 
 # 1. Claude Code (~/.claude/projects/*/*.jsonl)
 if not hint or hint == "claude":
-    cfiles = glob.glob(os.path.join(home, ".claude", "projects", "*", "*.jsonl"))
-    cfiles.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
-    for f in cfiles[:40]:
+    cfiles_all = glob.glob(os.path.join(home, ".claude", "projects", "*", "*.jsonl"))
+    cfiles_all.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
+    priority_cfiles = []
+    if exact_session_id:
+        for p in cfiles_all:
+            if os.path.splitext(os.path.basename(p))[0] == exact_session_id:
+                priority_cfiles.append(p)
+                break
+    if target_cwd:
+        enc_cwd = target_cwd.replace("/", "-").replace("_", "-").replace(".", "-")
+        enc_alt = target_cwd.replace("/", "-")
+        for slug in (enc_cwd, enc_alt):
+            sdir = os.path.join(home, ".claude", "projects", slug)
+            if os.path.isdir(sdir):
+                sfiles = glob.glob(os.path.join(sdir, "*.jsonl"))
+                sfiles.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
+                priority_cfiles.extend(sfiles[:20])
+    cfiles = []
+    cseen = set()
+    for p in priority_cfiles + cfiles_all[:40]:
+        if p not in cseen:
+            cseen.add(p)
+            cfiles.append(p)
+    for f in cfiles:
         try:
             st = os.stat(f)
             if st.st_size == 0:
@@ -2092,6 +2656,12 @@ if not hint or hint == "agy":
     for root in agy_roots:
         afiles.extend(glob.glob(os.path.join(root, "brain", "*", ".system_generated", "logs", "transcript.jsonl")))
     afiles.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
+    if exact_session_id:
+        for root in agy_roots:
+            ep = os.path.join(root, "brain", exact_session_id, ".system_generated", "logs", "transcript.jsonl")
+            if os.path.isfile(ep):
+                afiles = [ep] + [p for p in afiles if p != ep]
+                break
     for f in afiles[:60]:
         if f in seen_paths:
             continue
@@ -2193,6 +2763,8 @@ for agent_key, default_title, roots in pi_family_specs:
     # Deduplicate and skip hidden lock/temp files
     pfiles = [p for p in dict.fromkeys(pfiles) if not os.path.basename(p).startswith(".")]
     pfiles.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
+    if agent_key == "omp" and exact_omp_path and os.path.isfile(exact_omp_path):
+        pfiles = [exact_omp_path] + [p for p in pfiles if os.path.normpath(p) != exact_omp_path]
     for f in pfiles[:40]:
         if f in seen_paths:
             continue
@@ -2242,6 +2814,8 @@ for agent_key, default_title, roots in pi_family_specs:
                                 if isinstance(msg["richText"][0], str):
                                     title = clean_title(msg["richText"][0])
             rank = cwd_match_rank(fcwd)
+            if agent_key == "omp" and exact_omp_path and os.path.normpath(f) == exact_omp_path:
+                exact_session_id = sid
             seen_paths.add(f)
             results.append({
                 "id": sid,
@@ -2253,7 +2827,7 @@ for agent_key, default_title, roots in pi_family_specs:
                 "file_bytes": st.st_size,
                 "cwd_match": rank > 0,
                 "_cwd_rank": rank,
-                "_tty_active": (agent_key == "omp" and os.path.normpath(f) in omp_tty_active),
+                "_tty_active": (agent_key == "omp" and not exact_omp_path and os.path.normpath(f) in omp_tty_active),
             })
         except Exception:
             continue
@@ -2375,10 +2949,11 @@ if not hint or hint == "hermes":
         except Exception:
             continue
 
-# Pre-sort by (agent match, cwd_rank, mtime) so we inspect the most plausible 18 candidates
-# against the pane's live terminal screen fingerprints + title.
+# Pre-sort by (exact match, agent match, cwd_rank, mtime) so we inspect the most plausible
+# 18 candidates against the pane's live terminal screen fingerprints + title.
 results.sort(
     key=lambda r: (
+        1 if (exact_session_id and r["id"] == exact_session_id) else 0,
         1 if (hint and r["agent"] == hint) else 0,
         r["_cwd_rank"],
         r["modified_ms"],
@@ -2405,19 +2980,37 @@ for idx, r in enumerate(results):
         elif target_title in cand_title or cand_title in target_title:
             score += 220
 
-    # Score live terminal screen fingerprint overlap on top 18 plausible candidates
-    if fingerprints and idx < 18 and not r["path"].startswith(("opencode://", "hermes://")):
-        tail_text = extract_tail_plain_text(r["path"])
+    # Score live terminal screen fingerprint overlap on top 18 plausible candidates (JSONL + SQLite)
+    hits = 0
+    if fingerprints and idx < 18:
+        p = r["path"]
+        if p.startswith("opencode://"):
+            tail_text = extract_opencode_tail_text(p)
+        elif p.startswith("hermes://"):
+            tail_text = extract_hermes_tail_text(p)
+        else:
+            tail_text = extract_tail_plain_text(p)
         if tail_text:
-            hits = 0
             for fp in fingerprints:
                 if fp in tail_text:
                     hits += 1
             if hits > 0:
-                score += hits * 200
+                score += 1500 + hits * 400
+    r["fingerprint_hits"] = hits
+    is_exact = bool(exact_session_id and r["id"] == exact_session_id)
+    r["exact_match"] = is_exact
+    if is_exact:
+        score += 100000
     if r.get("_tty_active") and (hint == "hermes" or r["_cwd_rank"] > 0):
         score += 300
     r["_score"] = score
+
+for _con in _sqlite_ro_conns.values():
+    if _con is not None:
+        try:
+            _con.close()
+        except Exception:
+            pass
 
 results.sort(key=lambda r: (r["_score"], r["modified_ms"]), reverse=True)
 
@@ -2428,7 +3021,7 @@ for r in results[:15]:
     r.pop("_tty_active", None)
     clean_out.append(r)
 
-print(json.dumps(clean_out, ensure_ascii=False))
+print(json.dumps({"exact_session_id": exact_session_id, "candidates": clean_out}, ensure_ascii=False))
 PYEOF
 "##;
 
@@ -2803,6 +3396,7 @@ fn first_line_clean(s: &str, max_chars: usize) -> String {
 }
 
 /// Pure-Rust local session discovery across Windows, Linux, and macOS (zero shell / Python dependency).
+#[cfg(test)]
 pub(crate) fn discover_local_sessions_in_home(
     home: &std::path::Path,
     cwd: Option<&str>,
@@ -2810,6 +3404,46 @@ pub(crate) fn discover_local_sessions_in_home(
     pane_title: Option<&str>,
     screen_fingerprints: &[String],
 ) -> Vec<AgentSessionCandidate> {
+    discover_local_sessions_in_home_with_pids(
+        home,
+        cwd,
+        agent_hint,
+        pane_title,
+        screen_fingerprints,
+        &[],
+    )
+    .candidates
+}
+
+/// Pure-Rust local session discovery with optional live `pane_pids` for exact PID -> sessionId lookup.
+pub(crate) fn discover_local_sessions_in_home_with_pids(
+    home: &std::path::Path,
+    cwd: Option<&str>,
+    agent_hint: AgentKind,
+    pane_title: Option<&str>,
+    screen_fingerprints: &[String],
+    pane_pids: &[i32],
+) -> SessionDiscoveryResult {
+    discover_local_sessions_in_home_inner(
+        home,
+        cwd,
+        agent_hint,
+        pane_title,
+        screen_fingerprints,
+        pane_pids,
+        None,
+    )
+}
+
+fn discover_local_sessions_in_home_inner(
+    home: &std::path::Path,
+    cwd: Option<&str>,
+    agent_hint: AgentKind,
+    pane_title: Option<&str>,
+    screen_fingerprints: &[String],
+    pane_pids: &[i32],
+    exact_omp_override: Option<(String, std::path::PathBuf)>,
+) -> SessionDiscoveryResult {
     let home_str = home.to_string_lossy();
     let target_cwd_owned = expand_tilde_with_home(cwd.unwrap_or(""), Some(home_str.as_ref()));
     let target_cwd = target_cwd_owned.as_str();
@@ -2817,7 +3451,7 @@ pub(crate) fn discover_local_sessions_in_home(
     let fps_low: Vec<String> = screen_fingerprints
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.chars().count() >= 6)
+        .filter(|s| s.chars().count() >= 4)
         .take(12)
         .collect();
 
@@ -2837,6 +3471,33 @@ pub(crate) fn discover_local_sessions_in_home(
     let want_opencode = matches!(agent_hint, AgentKind::OpenCode | AgentKind::Unknown);
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let want_hermes = matches!(agent_hint, AgentKind::Hermes | AgentKind::Unknown);
+
+    // Deterministic OS-level PID / TTY -> sessionId lookup
+    let mut exact_session_id: Option<String> = None;
+    let mut exact_omp_path: Option<std::path::PathBuf> = None;
+    if want_claude && !pane_pids.is_empty() {
+        if let Some((sid, _exact_cwd)) = resolve_local_claude_session_for_pids(home, pane_pids) {
+            exact_session_id = Some(sid);
+        }
+    }
+    if exact_session_id.is_none() && want_agy && !pane_pids.is_empty() {
+        if let Some(cid) = resolve_local_agy_session_for_pids(pane_pids) {
+            exact_session_id = Some(cid);
+        }
+    }
+    if exact_session_id.is_none() && want_omp {
+        let resolved_omp = exact_omp_override.or_else(|| {
+            if !pane_pids.is_empty() {
+                resolve_local_omp_session_for_pids(home, pane_pids)
+            } else {
+                None
+            }
+        });
+        if let Some((sid, path)) = resolved_omp {
+            exact_session_id = Some(sid);
+            exact_omp_path = Some(path);
+        }
+    }
 
     // 1. Claude Code: <home>/.claude/projects/*/*.jsonl
     let claude_root = home.join(".claude").join("projects");
@@ -2858,7 +3519,48 @@ pub(crate) fn discover_local_sessions_in_home(
             }
         }
         files.sort_by(|a, b| b.0.cmp(&a.0));
-        for (mod_ms, bytes, p) in files.into_iter().take(40) {
+        let target_slug = if target_cwd.is_empty() {
+            String::new()
+        } else {
+            encode_claude_project_slug(target_cwd).to_ascii_lowercase()
+        };
+        let mut selected: Vec<(u64, u64, std::path::PathBuf)> = Vec::new();
+        let mut seen_paths: HashSet<std::path::PathBuf> = HashSet::new();
+        // Priority 1: exact PID-matched session file (even if older than global top 40)
+        if let Some(ref exact_sid) = exact_session_id {
+            for item in &files {
+                if item.2.file_stem().and_then(|s| s.to_str()) == Some(exact_sid.as_str())
+                    && seen_paths.insert(item.2.clone())
+                {
+                    selected.push(item.clone());
+                }
+            }
+        }
+        // Priority 2: files inside the target CWD's encoded Claude project folder
+        if !target_slug.is_empty() {
+            for item in &files {
+                let parent_low = item
+                    .2
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if parent_low == target_slug && seen_paths.insert(item.2.clone()) {
+                    selected.push(item.clone());
+                    if selected.len() >= 25 {
+                        break;
+                    }
+                }
+            }
+        }
+        // Priority 3: global top 40 most recently modified Claude files
+        for item in files.into_iter().take(40) {
+            if seen_paths.insert(item.2.clone()) {
+                selected.push(item);
+            }
+        }
+        for (mod_ms, bytes, p) in selected {
             let mut cand_cwd: Option<String> = None;
             let mut title = String::new();
             for line in read_head_lines(&p, 65_536) {
@@ -2888,7 +3590,22 @@ pub(crate) fn discover_local_sessions_in_home(
                 .and_then(|s| s.to_str())
                 .unwrap_or("claude")
                 .to_string();
-            let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+            let mut cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+            if cwd_rank == 0 && !target_slug.is_empty() {
+                let parent_low = p
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if parent_low == target_slug {
+                    cwd_rank = 2;
+                    if cand_cwd.is_none() {
+                        cand_cwd = Some(target_cwd.to_string());
+                    }
+                }
+            }
+            let is_exact = exact_session_id.as_deref() == Some(id.as_str());
             found.push(Scored {
                 cand: AgentSessionCandidate {
                     id,
@@ -2899,6 +3616,8 @@ pub(crate) fn discover_local_sessions_in_home(
                     modified_ms: mod_ms,
                     file_bytes: bytes,
                     cwd_match: cwd_rank > 0,
+                    fingerprint_hits: 0,
+                    exact_match: is_exact,
                 },
                 cwd_rank,
                 score: 0,
@@ -2981,6 +3700,8 @@ pub(crate) fn discover_local_sessions_in_home(
                     modified_ms: mod_ms,
                     file_bytes: bytes,
                     cwd_match: cwd_rank > 0,
+                    fingerprint_hits: 0,
+                    exact_match: false,
                 },
                 cwd_rank,
                 score: 0,
@@ -3028,6 +3749,12 @@ pub(crate) fn discover_local_sessions_in_home(
             }
         }
         files.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some(ref exact_sid) = exact_session_id {
+            if let Some(pos) = files.iter().position(|(_, _, cid, _)| cid == exact_sid) {
+                let exact_entry = files.remove(pos);
+                files.insert(0, exact_entry);
+            }
+        }
         for (mod_ms, bytes, conv_id, p) in files.into_iter().take(60) {
             let mut title = String::new();
             let mut cand_cwd: Option<String> = agy_history_cwd.get(&conv_id).cloned();
@@ -3085,6 +3812,7 @@ pub(crate) fn discover_local_sessions_in_home(
                 }
             }
             let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+            let is_exact = exact_session_id.as_deref() == Some(conv_id.as_str());
             found.push(Scored {
                 cand: AgentSessionCandidate {
                     id: conv_id,
@@ -3099,6 +3827,8 @@ pub(crate) fn discover_local_sessions_in_home(
                     modified_ms: mod_ms,
                     file_bytes: bytes,
                     cwd_match: cwd_rank > 0,
+                    fingerprint_hits: 0,
+                    exact_match: is_exact,
                 },
                 cwd_rank,
                 score: 0,
@@ -3192,6 +3922,23 @@ pub(crate) fn discover_local_sessions_in_home(
             }
         }
         files.sort_by(|a, b| b.0.cmp(&a.0));
+        if agent_kind == AgentKind::Omp {
+            if let Some(ref ep) = exact_omp_path {
+                if let Ok(meta) = std::fs::metadata(ep) {
+                    if meta.is_file() && meta.len() > 0 {
+                        let ep_norm = normalize_path_for_compare(&ep.to_string_lossy());
+                        if let Some(pos) = files.iter().position(|(_, _, p)| {
+                            normalize_path_for_compare(&p.to_string_lossy()) == ep_norm
+                        }) {
+                            let exact_item = files.remove(pos);
+                            files.insert(0, exact_item);
+                        } else {
+                            files.insert(0, (mtime_ms(&meta), meta.len(), ep.clone()));
+                        }
+                    }
+                }
+            }
+        }
         for (mod_ms, bytes, p) in files.into_iter().take(40) {
             let mut cand_cwd: Option<String> = None;
             let mut title = String::new();
@@ -3259,7 +4006,17 @@ pub(crate) fn discover_local_sessions_in_home(
             }
             let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
             let p_str = p.to_string_lossy().into_owned();
+            let is_exact = agent_kind == AgentKind::Omp
+                && (exact_session_id.as_deref() == Some(sid.as_str())
+                    || exact_omp_path.as_ref().is_some_and(|ep| {
+                        normalize_path_for_compare(&ep.to_string_lossy())
+                            == normalize_path_for_compare(&p_str)
+                    }));
+            if is_exact {
+                exact_session_id = Some(sid.clone());
+            }
             let tty_boost = if agent_kind == AgentKind::Omp
+                && exact_omp_path.is_none()
                 && omp_tty_active.contains(&normalize_path_for_compare(&p_str))
             {
                 300
@@ -3280,6 +4037,8 @@ pub(crate) fn discover_local_sessions_in_home(
                     modified_ms: mod_ms,
                     file_bytes: bytes,
                     cwd_match: cwd_rank > 0,
+                    fingerprint_hits: 0,
+                    exact_match: is_exact,
                 },
                 cwd_rank,
                 score: tty_boost,
@@ -3316,9 +4075,12 @@ pub(crate) fn discover_local_sessions_in_home(
         }
     }
 
-    // Score & rank (agent hint + CWD + pane title + live VT screen fingerprints)
+    // Score & rank (exact PID match + agent hint + CWD + pane title + live VT screen fingerprints)
     for item in &mut found {
         let mut score = item.score;
+        if item.cand.exact_match {
+            score += 100_000;
+        }
         if agent_hint != AgentKind::Unknown && item.cand.agent == agent_hint {
             score += 400;
         }
@@ -3366,14 +4128,20 @@ pub(crate) fn discover_local_sessions_in_home(
                 read_tail_decoded_text(std::path::Path::new(&item.cand.path), 160 * 1024)
             };
             if !tail.is_empty() {
-                let hits = fps_low.iter().filter(|fp| tail.contains(fp.as_str())).count() as i64;
-                item.score += hits * 200;
+                let hits = fps_low.iter().filter(|fp| tail.contains(fp.as_str())).count() as u32;
+                item.cand.fingerprint_hits = hits;
+                if hits > 0 {
+                    item.score += 1500 + (hits as i64) * 400;
+                }
             }
         }
     }
 
     found.sort_by(|a, b| (b.score, b.cand.modified_ms).cmp(&(a.score, a.cand.modified_ms)));
-    found.into_iter().take(15).map(|s| s.cand).collect()
+    SessionDiscoveryResult {
+        candidates: found.into_iter().take(15).map(|s| s.cand).collect(),
+        exact_session_id,
+    }
 }
 
 /// Pure-Rust line-aligned incremental JSONL file reader for local Windows / Linux / macOS hosts.
@@ -3556,7 +4324,8 @@ async fn discover_remote_windows_sessions(
     agent_hint: AgentKind,
     pane_title: Option<&str>,
     screen_fingerprints: &[String],
-) -> Result<Vec<AgentSessionCandidate>> {
+    pane_pids: &[i32],
+) -> Result<SessionDiscoveryResult> {
     let cwd_ps = ps_single_quote(cwd.unwrap_or(""));
     let hint_ps = ps_single_quote(match agent_hint {
         AgentKind::Unknown => "",
@@ -3565,6 +4334,8 @@ async fn discover_remote_windows_sessions(
     let title_ps = ps_single_quote(pane_title.unwrap_or(""));
     let fp_json = serde_json::to_string(screen_fingerprints).unwrap_or_else(|_| "[]".to_string());
     let fp_ps = ps_single_quote(&fp_json);
+    let pids_json = serde_json::to_string(pane_pids).unwrap_or_else(|_| "[]".to_string());
+    let pids_ps = ps_single_quote(&pids_json);
 
     let script = format!(
         r#"$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -3573,8 +4344,22 @@ $targetCwd = ({cwd_ps}).Trim().Replace('\','/').TrimEnd('/').ToLowerInvariant()
 $hint = ({hint_ps}).Trim().ToLowerInvariant()
 $paneTitle = ({title_ps}).Trim().ToLowerInvariant()
 $fps = @()
-try {{ $fps = @(ConvertFrom-Json {fp_ps} | ForEach-Object {{ $_.ToString().Trim().ToLowerInvariant() }} | Where-Object {{ $_.Length -ge 6 }} | Select-Object -First 10) }} catch {{}}
+try {{ $fps = @(ConvertFrom-Json {fp_ps} | ForEach-Object {{ $_.ToString().Trim().ToLowerInvariant() }} | Where-Object {{ $_.Length -ge 4 }} | Select-Object -First 10) }} catch {{}}
+$panePids = @()
+try {{ $panePids = @(ConvertFrom-Json {pids_ps} | ForEach-Object {{ [int]$_ }} | Where-Object {{ $_ -gt 0 }} | Select-Object -First 8) }} catch {{}}
 $homeDir = $env:USERPROFILE
+$exactSessionId = $null
+if ((-not $hint -or $hint -eq 'claude') -and $panePids.Count -gt 0) {{
+  foreach ($pidNum in $panePids) {{
+    $sp = Join-Path $homeDir ('.claude\sessions\' + $pidNum + '.json')
+    if (Test-Path $sp) {{
+      try {{
+        $so = ConvertFrom-Json (Get-Content -LiteralPath $sp -Raw -Encoding UTF8)
+        if ($so.sessionId) {{ $exactSessionId = ([string]$so.sessionId).Trim(); break }}
+      }} catch {{}}
+    }}
+  }}
+}}
 $epoch = [DateTime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)
 $items = New-Object System.Collections.Generic.List[object]
 
@@ -3600,7 +4385,31 @@ function CwdRank([string]$c) {{
 # 1. Claude Code
 $claudeRoot = Join-Path $homeDir '.claude\projects'
 if ((-not $hint -or $hint -eq 'claude') -and (Test-Path $claudeRoot)) {{
-  Get-ChildItem -Path $claudeRoot -Filter '*.jsonl' -Recurse -File | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 30 | ForEach-Object {{
+  $allClaude = @(Get-ChildItem -Path $claudeRoot -Filter '*.jsonl' -Recurse -File | Sort-Object LastWriteTimeUtc -Descending)
+  $pickedClaude = New-Object System.Collections.Generic.List[object]
+  $seenClaude = @{{}}
+  if ($exactSessionId) {{
+    foreach ($cf in $allClaude) {{
+      if ($cf.BaseName -eq $exactSessionId -and -not $seenClaude.ContainsKey($cf.FullName)) {{
+        $seenClaude[$cf.FullName] = $true; $pickedClaude.Add($cf); break
+      }}
+    }}
+  }}
+  $targetSlug = if ($targetCwd) {{ ($targetCwd -replace '[:/\\_.]', '-') }} else {{ '' }}
+  if ($targetSlug) {{
+    foreach ($cf in $allClaude) {{
+      if ($cf.Directory.Name.ToLowerInvariant() -eq $targetSlug -and -not $seenClaude.ContainsKey($cf.FullName)) {{
+        $seenClaude[$cf.FullName] = $true; $pickedClaude.Add($cf)
+        if ($pickedClaude.Count -ge 20) {{ break }}
+      }}
+    }}
+  }}
+  foreach ($cf in ($allClaude | Select-Object -First 30)) {{
+    if (-not $seenClaude.ContainsKey($cf.FullName)) {{
+      $seenClaude[$cf.FullName] = $true; $pickedClaude.Add($cf)
+    }}
+  }}
+  $pickedClaude | ForEach-Object {{
     $cwdVal = $null; $titleVal = ''
     foreach ($l in (Get-Content -LiteralPath $_.FullName -TotalCount 40 -Encoding UTF8)) {{
       if (-not $l.TrimStart().StartsWith('{{')) {{ continue }}
@@ -3614,6 +4423,10 @@ if ((-not $hint -or $hint -eq 'claude') -and (Test-Path $claudeRoot)) {{
     }}
     if ($titleVal.Length -gt 64) {{ $titleVal = $titleVal.Substring(0,64) }}
     $cr = CwdRank $cwdVal
+    if ($cr -eq 0 -and $targetSlug -and $_.Directory.Name.ToLowerInvariant() -eq $targetSlug) {{
+      $cr = 2
+      if (-not $cwdVal) {{ $cwdVal = $targetCwd }}
+    }}
     $items.Add([pscustomobject]@{{
       id = $_.BaseName; agent = 'claude'; path = $_.FullName;
       title = if ($titleVal) {{ $titleVal }} else {{ 'Claude Code' }};
@@ -3738,6 +4551,8 @@ foreach ($spec in $piSpecs) {{
   }}
 }}
 
+$fpJsonArg = if ($fps.Count -gt 0) {{ ConvertTo-Json -InputObject @($fps) -Compress }} else {{ '[]' }}
+
 # 5. OpenCode SQLite (Windows: %LOCALAPPDATA%\opencode\opencode.db or ~/.local/share/opencode/opencode.db)
 if (-not $hint -or $hint -eq 'opencode') {{
   $ocDbs = @()
@@ -3749,8 +4564,44 @@ if (-not $hint -or $hint -eq 'opencode') {{
   foreach ($db in ($ocDbs | Select-Object -Unique)) {{
     if (-not (Test-Path $db)) {{ continue }}
     if ($pyCmd) {{
-      $pyScript = "import json,sqlite3,sys; con=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=2.0); cur=con.cursor(); ts={{r[0] for r in cur.execute(""SELECT name FROM sqlite_master WHERE type='table'"").fetchall()}}; q=""SELECT id,title,directory,time_updated,COALESCE(tokens_input,0)+COALESCE(tokens_output,0) FROM {{}} WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 30""; rows=cur.execute(q.format('session_v2')).fetchall() if 'session_v2' in ts else []; rows=rows or (cur.execute(q.format('session')).fetchall() if 'session' in ts else []); print(json.dumps([{{'id':r[0],'title':r[1] or '','directory':r[2] or '','time_updated':r[3] or 0,'toks':r[4] or 1}} for r in rows]))"
-      $rawOc = & $pyCmd.Source -c $pyScript $db 2>$null
+      $pyScript = "import json,sqlite3,sys
+con=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=2.0)
+cur=con.cursor()
+fps=[str(x).strip().lower() for x in json.loads(sys.argv[2]) if isinstance(x,str) and len(str(x).strip())>=4][:12] if len(sys.argv)>2 else []
+tcwd=(sys.argv[3] if len(sys.argv)>3 else '').replace('\\\\','/').rstrip('/').lower()
+ts={{r[0] for r in cur.execute(""SELECT name FROM sqlite_master WHERE type='table'"").fetchall()}}
+q=""SELECT id,title,directory,time_updated,COALESCE(tokens_input,0)+COALESCE(tokens_output,0) FROM {{}} WHERE parent_id IS NULL AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 30""
+rows=cur.execute(q.format('session_v2')).fetchall() if 'session_v2' in ts else []
+rows=rows or (cur.execute(q.format('session')).fetchall() if 'session' in ts else [])
+def collect(o,out):
+  st=[(o,0)]
+  while st:
+    c,d=st.pop()
+    if d>4: continue
+    if isinstance(c,str) and 4<=len(c)<=12000: out.append(c)
+    elif isinstance(c,dict):
+      for k,v in c.items():
+        if k not in ('encrypted_content','signature','raw_summary'): st.append((v,d+1))
+    elif isinstance(c,list):
+      for it in c[:30]: st.append((it,d+1))
+def oc_hits(sid):
+  if not fps: return 0
+  ch=[]
+  for tbl in ('session_part','part'):
+    if tbl not in ts: continue
+    for (raw,) in cur.execute(f'SELECT data FROM {{tbl}} WHERE session_id=? ORDER BY time_created DESC LIMIT 30',(sid,)).fetchall():
+      if isinstance(raw,str) and raw.strip():
+        try: collect(json.loads(raw),ch)
+        except Exception: ch.append(raw)
+    if ch: break
+  t=' '.join(' '.join(ch).split()).lower()
+  return sum(1 for fp in fps if fp in t) if t else 0
+ranked=sorted(range(len(rows)),key=lambda i:(1 if (tcwd and (rows[i][2] or '').replace('\\\\','/').rstrip('/').lower()==tcwd) else 0,rows[i][3] or 0),reverse=True)
+score_ids={{rows[i][0] for i in ranked[:15]}}
+out=[{{'id':r[0],'title':r[1] or '','directory':r[2] or '','time_updated':r[3] or 0,'toks':r[4] or 1,'fp_hits':oc_hits(r[0]) if r[0] in score_ids else 0}} for r in rows]
+con.close()
+print(json.dumps(out))"
+      $rawOc = & $pyCmd.Source -c $pyScript $db $fpJsonArg $targetCwd 2>$null
       if ($rawOc) {{
         try {{
           foreach ($r in @(ConvertFrom-Json $rawOc)) {{
@@ -3760,7 +4611,8 @@ if (-not $hint -or $hint -eq 'opencode') {{
             $items.Add([pscustomobject]@{{
               id = [string]$r.id; agent = 'opencode'; path = ('opencode://' + $db + '#' + [string]$r.id);
               title = $tval; cwd = [string]$r.directory; modified_ms = [int64]$r.time_updated;
-              file_bytes = [int64]([Math]::Max([int64]$r.toks, 1)); cwd_match = ($cr -gt 0); _cwd_rank = $cr
+              file_bytes = [int64]([Math]::Max([int64]$r.toks, 1)); cwd_match = ($cr -gt 0); _cwd_rank = $cr;
+              _fp_hits = [int]($r.fp_hits)
             }})
           }}
         }} catch {{}}
@@ -3779,8 +4631,29 @@ if (-not $hint -or $hint -eq 'hermes') {{
   foreach ($db in ($hmDbs | Select-Object -Unique)) {{
     if (-not (Test-Path $db)) {{ continue }}
     if ($pyCmd) {{
-      $pyScript = "import json,sqlite3,sys; con=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=2.0); cur=con.cursor(); ts={{r[0] for r in cur.execute(""SELECT name FROM sqlite_master WHERE type='table'"").fetchall()}}; cols={{r[1] for r in cur.execute('PRAGMA table_info(sessions)').fetchall()}} if 'sessions' in ts else set(); st='COALESCE(last_activity_at,ended_at,started_at,0)' if 'last_activity_at' in cols else 'COALESCE(ended_at,started_at,0)'; wa='WHERE COALESCE(archived,0)=0' if 'archived' in cols else ''; rows=cur.execute(f'SELECT id,COALESCE(title,""""),COALESCE(cwd,""""),{{st}},COALESCE(input_tokens,0)+COALESCE(output_tokens,0) FROM sessions {{wa}} ORDER BY {{st}} DESC LIMIT 30').fetchall() if 'sessions' in ts else []; print(json.dumps([{{'id':r[0],'title':r[1] or '','cwd':r[2] or '','ts':int(r[3]) if (r[3] or 0)>1e12 else int((r[3] or 0)*1000),'toks':r[4] or 1}} for r in rows]))"
-      $rawHm = & $pyCmd.Source -c $pyScript $db 2>$null
+      $pyScript = "import json,sqlite3,sys
+con=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True,timeout=2.0)
+cur=con.cursor()
+fps=[str(x).strip().lower() for x in json.loads(sys.argv[2]) if isinstance(x,str) and len(str(x).strip())>=4][:12] if len(sys.argv)>2 else []
+tcwd=(sys.argv[3] if len(sys.argv)>3 else '').replace('\\\\','/').rstrip('/').lower()
+ts={{r[0] for r in cur.execute(""SELECT name FROM sqlite_master WHERE type='table'"").fetchall()}}
+cols={{r[1] for r in cur.execute('PRAGMA table_info(sessions)').fetchall()}} if 'sessions' in ts else set()
+st='COALESCE(last_activity_at,ended_at,started_at,0)' if 'last_activity_at' in cols else 'COALESCE(ended_at,started_at,0)'
+wa='WHERE COALESCE(archived,0)=0' if 'archived' in cols else ''
+rows=cur.execute(f'SELECT id,COALESCE(title,""""),COALESCE(cwd,""""),{{st}},COALESCE(input_tokens,0)+COALESCE(output_tokens,0) FROM sessions {{wa}} ORDER BY {{st}} DESC LIMIT 30').fetchall() if 'sessions' in ts else []
+mcols={{r[1] for r in cur.execute('PRAGMA table_info(messages)').fetchall()}} if 'messages' in ts else set()
+mwa='AND active = 1' if 'active' in mcols else ''
+def hm_hits(sid):
+  if not fps or 'messages' not in ts: return 0
+  ch=[c for (c,) in cur.execute(f""SELECT COALESCE(content,'') FROM messages WHERE session_id=? AND role IN ('user','assistant') {{mwa}} ORDER BY id DESC LIMIT 24"",(sid,)).fetchall() if isinstance(c,str) and c.strip()]
+  t=' '.join(' '.join(ch).split()).lower()
+  return sum(1 for fp in fps if fp in t) if t else 0
+ranked=sorted(range(len(rows)),key=lambda i:(1 if (tcwd and (rows[i][2] or '').replace('\\\\','/').rstrip('/').lower()==tcwd) else 0,rows[i][3] or 0),reverse=True)
+score_ids={{rows[i][0] for i in ranked[:15]}}
+out=[{{'id':r[0],'title':r[1] or '','cwd':r[2] or '','ts':int(r[3]) if (r[3] or 0)>1e12 else int((r[3] or 0)*1000),'toks':r[4] or 1,'fp_hits':hm_hits(r[0]) if r[0] in score_ids else 0}} for r in rows]
+con.close()
+print(json.dumps(out))"
+      $rawHm = & $pyCmd.Source -c $pyScript $db $fpJsonArg $targetCwd 2>$null
       if ($rawHm) {{
         try {{
           foreach ($r in @(ConvertFrom-Json $rawHm)) {{
@@ -3790,7 +4663,8 @@ if (-not $hint -or $hint -eq 'hermes') {{
             $items.Add([pscustomobject]@{{
               id = [string]$r.id; agent = 'hermes'; path = ('hermes://' + $db + '#' + [string]$r.id);
               title = $tval; cwd = [string]$r.cwd; modified_ms = [int64]$r.ts;
-              file_bytes = [int64]([Math]::Max([int64]$r.toks, 1)); cwd_match = ($cr -gt 0); _cwd_rank = $cr
+              file_bytes = [int64]([Math]::Max([int64]$r.toks, 1)); cwd_match = ($cr -gt 0); _cwd_rank = $cr;
+              _fp_hits = [int]($r.fp_hits)
             }})
           }}
         }} catch {{}}
@@ -3807,23 +4681,34 @@ $scored = foreach ($it in $items) {{
     $tl = $it.title.ToLowerInvariant()
     if ($tl.Length -ge 4 -and ($paneTitle.Contains($tl) -or $tl.Contains($paneTitle))) {{ $s += 180 }}
   }}
-  if ($fps.Count -gt 0 -and -not ([string]$it.path).StartsWith('opencode://') -and -not ([string]$it.path).StartsWith('hermes://')) {{
-    $tail = (Get-Content -LiteralPath $it.path -Tail 80 -Encoding UTF8) -join "`n"
-    if ($tail) {{
-      $tl2 = $tail.ToLowerInvariant()
-      foreach ($fp in $fps) {{ if ($tl2.Contains($fp)) {{ $s += 200 }} }}
+  $hits = 0
+  if ($fps.Count -gt 0) {{
+    if (([string]$it.path).StartsWith('opencode://') -or ([string]$it.path).StartsWith('hermes://')) {{
+      if ($null -ne $it._fp_hits) {{ $hits = [int]$it._fp_hits }}
+      if ($hits -gt 0) {{ $s += 1500 + ($hits * 400) }}
+    }} else {{
+      $tail = (Get-Content -LiteralPath $it.path -Tail 80 -Encoding UTF8) -join "`n"
+      if ($tail) {{
+        $tl2 = $tail.ToLowerInvariant()
+        foreach ($fp in $fps) {{ if ($tl2.Contains($fp)) {{ $hits += 1 }} }}
+        if ($hits -gt 0) {{ $s += 1500 + ($hits * 400) }}
+      }}
     }}
   }}
-  [pscustomobject]@{{ score = $s; item = $it }}
+  $isExact = [bool]($exactSessionId -and ($it.id -eq $exactSessionId))
+  if ($isExact) {{ $s += 100000 }}
+  [pscustomobject]@{{ score = $s; hits = $hits; exact = $isExact; item = $it }}
 }}
 
 $out = @($scored | Sort-Object @{{Expression={{$_.score}};Descending=$true}}, @{{Expression={{$_.item.modified_ms}};Descending=$true}} | Select-Object -First 15 | ForEach-Object {{
   [pscustomobject]@{{
     id = $_.item.id; agent = $_.item.agent; path = $_.item.path; title = $_.item.title;
-    cwd = $_.item.cwd; modified_ms = $_.item.modified_ms; file_bytes = $_.item.file_bytes; cwd_match = $_.item.cwd_match
+    cwd = $_.item.cwd; modified_ms = $_.item.modified_ms; file_bytes = $_.item.file_bytes;
+    cwd_match = $_.item.cwd_match; fingerprint_hits = [int]$_.hits; exact_match = [bool]$_.exact
   }}
 }})
-if ($out.Count -eq 0) {{ '[]' }} else {{ ConvertTo-Json -InputObject $out -Depth 4 -Compress }}
+$payload = [pscustomobject]@{{ exact_session_id = $exactSessionId; candidates = $out }}
+ConvertTo-Json -InputObject $payload -Depth 5 -Compress
 "#
     );
 
@@ -3836,16 +4721,7 @@ if ($out.Count -eq 0) {{ '[]' }} else {{ ConvertTo-Json -InputObject $out -Depth
         ));
     }
     let text = String::from_utf8_lossy(&stdout);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let list: Vec<AgentSessionCandidate> =
-        serde_json::from_str(trimmed).with_context(|| {
-            let preview: String = trimmed.chars().take(200).collect();
-            format!("Failed to parse Windows discovered sessions JSON: {preview}")
-        })?;
-    Ok(list)
+    parse_discovery_json_payload(text.trim())
 }
 
 async fn tail_remote_windows_file(
@@ -4071,7 +4947,8 @@ async fn discover_rex_ws_sessions(
     agent_hint: AgentKind,
     pane_title: Option<&str>,
     screen_fingerprints: &[String],
-) -> Result<Vec<AgentSessionCandidate>> {
+    pane_pids: &[i32],
+) -> Result<SessionDiscoveryResult> {
     use crate::rex::fs::join_rex_path;
 
     let mut target_cwd_owned = crate::state::host::normalize_pwd_path(cwd.unwrap_or(""))
@@ -4081,7 +4958,7 @@ async fn discover_rex_ws_sessions(
     let fps_low: Vec<String> = screen_fingerprints
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.chars().count() >= 6)
+        .filter(|s| s.chars().count() >= 4)
         .take(10)
         .collect();
 
@@ -4100,6 +4977,51 @@ async fn discover_rex_ws_sessions(
     let want_pi = matches!(agent_hint, AgentKind::Pi | AgentKind::Unknown);
     let want_opencode = matches!(agent_hint, AgentKind::OpenCode | AgentKind::Unknown);
     let want_hermes = matches!(agent_hint, AgentKind::Hermes | AgentKind::Unknown);
+
+    // Deterministic OS-level PID -> sessionId lookup for Claude Code over Rex WS (`~/.claude/sessions/<pid>.json`)
+    let mut exact_session_id: Option<String> = None;
+    let mut exact_session_cwd: Option<String> = None;
+    if want_claude && !pane_pids.is_empty() {
+        for &pid in pane_pids.iter().take(6) {
+            if pid <= 0 {
+                continue;
+            }
+            let spath = format!("~/.claude/sessions/{pid}.json");
+            if let Ok((sz, _, bytes)) = fs
+                .download_file(
+                    host_id,
+                    base_url,
+                    session_id,
+                    block_id,
+                    &spath,
+                    16 * 1024,
+                    false,
+                    None,
+                )
+                .await
+            {
+                if sz > 0 {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if let Some(sid) = v
+                            .get("sessionId")
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            exact_session_id = Some(sid.to_string());
+                            exact_session_cwd = v
+                                .get("cwd")
+                                .and_then(|x| x.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 1. Claude Code: ~/.claude/projects/*/*.jsonl
     if want_claude {
@@ -4127,6 +5049,10 @@ async fn discover_rex_ws_sessions(
                 } else {
                     encode_claude_project_slug(target_cwd).to_ascii_lowercase()
                 };
+                let exact_slug = exact_session_cwd
+                    .as_deref()
+                    .map(|c| encode_claude_project_slug(c).to_ascii_lowercase())
+                    .unwrap_or_default();
                 let mut proj_dirs: Vec<String> = proj_res
                     .entries
                     .into_iter()
@@ -4135,12 +5061,14 @@ async fn discover_rex_ws_sessions(
                     .collect();
                 proj_dirs.sort_by_key(|name| {
                     let nl = name.to_ascii_lowercase();
-                    if !target_slug.is_empty() && nl == target_slug {
+                    if !exact_slug.is_empty() && nl == exact_slug {
                         0
-                    } else if !target_slug.is_empty() && (nl.contains(&target_slug) || target_slug.contains(&nl)) {
+                    } else if !target_slug.is_empty() && nl == target_slug {
                         1
-                    } else {
+                    } else if !target_slug.is_empty() && (nl.contains(&target_slug) || target_slug.contains(&nl)) {
                         2
+                    } else {
+                        3
                     }
                 });
                 let base_proj = if proj_res.path.is_empty() {
@@ -4162,12 +5090,19 @@ async fn discover_rex_ws_sessions(
                         } else {
                             files_res.path
                         };
-                        let jsonl_files: Vec<_> = files_res
+                        let mut jsonl_files: Vec<_> = files_res
                             .entries
                             .into_iter()
                             .filter(|e| e.file && e.name.ends_with(".jsonl"))
-                            .take(10)
                             .collect();
+                        if let Some(ref exact_sid) = exact_session_id {
+                            let want_name = format!("{exact_sid}.jsonl");
+                            if let Some(pos) = jsonl_files.iter().position(|e| e.name == want_name) {
+                                let exact_ent = jsonl_files.remove(pos);
+                                jsonl_files.insert(0, exact_ent);
+                            }
+                        }
+                        jsonl_files.truncate(10);
                         for ent in jsonl_files {
                             let fpath = join_rex_path(&dir_abs, &ent.name);
                             let Ok((size, truncated, tail_bytes)) = fs
@@ -4271,7 +5206,14 @@ async fn discover_rex_ws_sessions(
                             cand_cwd = Some(target_cwd.to_string());
                         }
                     }
-                    let cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+                    let mut cwd_rank = cwd_match_rank(cand_cwd.as_deref(), target_cwd);
+                    if cwd_rank == 0 && !target_slug.is_empty() && dname.to_ascii_lowercase() == target_slug {
+                        cwd_rank = 2;
+                        if cand_cwd.is_none() {
+                            cand_cwd = Some(target_cwd.to_string());
+                        }
+                    }
+                    let is_exact = exact_session_id.as_deref() == Some(id.as_str());
                             found.push(Scored {
                                 cand: AgentSessionCandidate {
                                     id,
@@ -4282,6 +5224,8 @@ async fn discover_rex_ws_sessions(
                                     modified_ms: mod_ms,
                                     file_bytes: size,
                                     cwd_match: cwd_rank > 0,
+                                    fingerprint_hits: 0,
+                                    exact_match: is_exact,
                                 },
                                 cwd_rank,
                                 score: 0,
@@ -4464,6 +5408,8 @@ async fn discover_rex_ws_sessions(
                             modified_ms: mod_ms,
                             file_bytes: size,
                             cwd_match: cwd_rank > 0,
+                            fingerprint_hits: 0,
+                            exact_match: false,
                         },
                         cwd_rank,
                         score: 0,
@@ -4658,6 +5604,8 @@ async fn discover_rex_ws_sessions(
                                 modified_ms: hist_ts,
                                 file_bytes: 1,
                                 cwd_match: cwd_rank > 0,
+                                fingerprint_hits: 0,
+                                exact_match: false,
                             },
                             cwd_rank,
                             score: 0,
@@ -4807,6 +5755,8 @@ async fn discover_rex_ws_sessions(
                     modified_ms: mod_ms,
                     file_bytes: size,
                     cwd_match: cwd_rank > 0,
+                    fingerprint_hits: 0,
+                    exact_match: false,
                 },
                 cwd_rank,
                 score: 0,
@@ -5060,6 +6010,8 @@ async fn discover_rex_ws_sessions(
                         modified_ms: mod_ms,
                         file_bytes: size,
                         cwd_match: cwd_rank > 0,
+                        fingerprint_hits: 0,
+                        exact_match: false,
                     },
                     cwd_rank,
                     score: 0,
@@ -5302,6 +6254,9 @@ async fn discover_rex_ws_sessions(
     let target_cwd = target_cwd_owned.as_str();
     for item in &mut found {
         let mut score = item.score;
+        if item.cand.exact_match {
+            score += 100_000;
+        }
         if agent_hint != AgentKind::Unknown && item.cand.agent == agent_hint {
             score += 400;
         }
@@ -5321,14 +6276,20 @@ async fn discover_rex_ws_sessions(
             let hits = fps_low
                 .iter()
                 .filter(|fp| item.tail_lower.contains(fp.as_str()))
-                .count() as i64;
-            score += hits * 200;
+                .count() as u32;
+            item.cand.fingerprint_hits = hits;
+            if hits > 0 {
+                score += 1500 + (hits as i64) * 400;
+            }
         }
         item.score = score;
     }
 
     found.sort_by(|a, b| (b.score, b.cand.modified_ms).cmp(&(a.score, a.cand.modified_ms)));
-    Ok(found.into_iter().take(15).map(|s| s.cand).collect())
+    Ok(SessionDiscoveryResult {
+        candidates: found.into_iter().take(15).map(|s| s.cand).collect(),
+        exact_session_id,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6494,6 +7455,8 @@ fn discover_opencode_sessions_in_db(
                 modified_ms: time_updated.max(0) as u64,
                 file_bytes: toks.max(1) as u64,
                 cwd_match: cwd_rank > 0,
+                fingerprint_hits: 0,
+                exact_match: false,
             },
             cwd_rank,
             tail_lower,
@@ -6551,7 +7514,12 @@ fn read_opencode_tail_text_on_conn(conn: &rusqlite::Connection, session_id: &str
             }
         }
     }
-    chunks.join("\n").to_ascii_lowercase()
+    chunks
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -7239,6 +8207,8 @@ fn discover_hermes_sessions_in_db(
                 modified_ms: hermes_ts_to_ms(ts_raw),
                 file_bytes: toks.max(1) as u64,
                 cwd_match: cwd_rank > 0,
+                fingerprint_hits: 0,
+                exact_match: false,
             },
             cwd_rank,
             bonus,
@@ -7293,7 +8263,12 @@ fn read_hermes_tail_text_on_conn(conn: &rusqlite::Connection, session_id: &str) 
             }
         }
     }
-    chunks.join("\n").to_ascii_lowercase()
+    chunks
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -7550,9 +8525,11 @@ mod tests {
             AgentKind::Unknown,
             None,
             &[],
+            &[],
         )
         .await
-        .expect("discover_rex_ws_sessions");
+        .expect("discover_rex_ws_sessions")
+        .candidates;
         eprintln!("rex ws discovered {} sessions", sessions.len());
         if let Some(first) = sessions.first() {
             eprintln!(
@@ -8259,9 +9236,11 @@ mod tests {
             AgentKind::OpenCode,
             None,
             &[],
+            &[],
         )
         .await
-        .expect("discover_rex_ws_sessions for OpenCode");
+        .expect("discover_rex_ws_sessions for OpenCode")
+        .candidates;
         assert!(!cands.is_empty(), "expected at least one OpenCode candidate");
         let first = &cands[0];
         println!(
@@ -8672,6 +9651,334 @@ mod tests {
         assert_eq!(res.start_offset, 0);
         assert!(res.chunk.contains("Early prompt"));
         assert!(res.chunk.contains(&giant_payload[..64]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_pid_session_file_gives_exact_match_and_prevents_fresh_cross_binding() {
+        let dir = std::env::temp_dir().join(format!("retty_claude_pid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cwd = "/Users/zfu/proj/demo";
+        let proj_dir = dir
+            .join(".claude")
+            .join("projects")
+            .join("-Users-zfu-proj-demo");
+        let sess_dir = dir.join(".claude").join("sessions");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&sess_dir).unwrap();
+
+        let older_id = "11111111-1111-1111-1111-111111111111";
+        let newer_id = "22222222-2222-2222-2222-222222222222";
+        let fresh_id = "33333333-3333-3333-3333-333333333333";
+
+        std::fs::write(
+            proj_dir.join(format!("{older_id}.jsonl")),
+            format!("{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"content\":\"Older pinned chat\"}}}}\n"),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            proj_dir.join(format!("{newer_id}.jsonl")),
+            format!("{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"content\":\"Newer unrelated chat\"}}}}\n"),
+        )
+        .unwrap();
+
+        // PID 42001 belongs to `older_id`, even though `newer_id` has a fresher mtime in the same CWD!
+        std::fs::write(
+            sess_dir.join("42001.json"),
+            format!("{{\"pid\":42001,\"sessionId\":\"{older_id}\",\"cwd\":\"{cwd}\"}}"),
+        )
+        .unwrap();
+        let disc_existing = discover_local_sessions_in_home_with_pids(
+            &dir,
+            Some(cwd),
+            AgentKind::Claude,
+            None,
+            &[],
+            &[42001],
+        );
+        assert_eq!(disc_existing.exact_session_id.as_deref(), Some(older_id));
+        assert_eq!(disc_existing.candidates.first().map(|c| c.id.as_str()), Some(older_id));
+        assert!(disc_existing.candidates[0].exact_match);
+        let picked_existing = crate::agent_chat::select_best_session_candidate(
+            &disc_existing.candidates,
+            AgentKind::Claude,
+            Some(cwd),
+            None,
+            disc_existing.exact_session_id.as_deref(),
+            crate::agent_chat::LiveScreenSessionState::Ongoing,
+        )
+        .expect("should bind to exact PID session");
+        assert_eq!(picked_existing.id, older_id);
+
+        // PID 42002 is a brand-new `claude` whose `fresh_id.jsonl` has not been created yet -> MUST NOT cross-bind!
+        std::fs::write(
+            sess_dir.join("42002.json"),
+            format!("{{\"pid\":42002,\"sessionId\":\"{fresh_id}\",\"cwd\":\"{cwd}\"}}"),
+        )
+        .unwrap();
+        let disc_fresh = discover_local_sessions_in_home_with_pids(
+            &dir,
+            Some(cwd),
+            AgentKind::Claude,
+            None,
+            &[],
+            &[42002],
+        );
+        assert_eq!(disc_fresh.exact_session_id.as_deref(), Some(fresh_id));
+        assert!(crate::agent_chat::select_best_session_candidate(
+            &disc_fresh.candidates,
+            AgentKind::Claude,
+            Some(cwd),
+            None,
+            disc_fresh.exact_session_id.as_deref(),
+            crate::agent_chat::LiveScreenSessionState::Ongoing,
+        )
+        .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn omp_tty_session_file_gives_exact_match_and_prevents_fresh_cross_binding() {
+        let dir = std::env::temp_dir().join(format!(
+            "retty-omp-exact-tty-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sess_dir = dir
+            .join(".omp")
+            .join("agent")
+            .join("sessions")
+            .join("-proj-retty");
+        let tty_dir = dir.join(".omp").join("agent").join("terminal-sessions");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        std::fs::create_dir_all(&tty_dir).unwrap();
+
+        let cwd = "/Users/zfu/proj/retty";
+        let older_id = "01a25478-038c-7764-9123-6ef8f33c6858";
+        let newer_id = "01a29388-4398-7579-8983-d516dda366c5";
+        let fresh_id = "01a2ffff-1111-2222-3333-444455556666";
+        let older_path = sess_dir.join(format!("2026-12-08T07-04-41-100Z_{older_id}.jsonl"));
+        let newer_path = sess_dir.join(format!("2026-12-20T12-58-30-680Z_{newer_id}.jsonl"));
+        let fresh_path = sess_dir.join(format!("2026-12-21T05-00-00-000Z_{fresh_id}.jsonl"));
+
+        std::fs::write(
+            &older_path,
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"{older_id}\",\"cwd\":\"{cwd}\"}}\n\
+                 {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"Older pinned omp chat\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &newer_path,
+            format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":\"{newer_id}\",\"cwd\":\"{cwd}\"}}\n\
+                 {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"Newer unrelated omp chat\"}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        // TTY ttys042 points to `older_path` even though `newer_path` is fresher in the same CWD
+        std::fs::write(
+            tty_dir.join("ttys042"),
+            format!("{cwd}\n{}\ncwdstat 1 2\n", older_path.display()),
+        )
+        .unwrap();
+        let exact_existing = resolve_omp_session_for_tty_key(&dir, "ttys042")
+            .expect("should resolve existing OMP session from TTY breadcrumb");
+        assert_eq!(exact_existing.0, older_id);
+
+        let disc_existing = discover_local_sessions_in_home_inner(
+            &dir,
+            Some(cwd),
+            AgentKind::Omp,
+            None,
+            &[],
+            &[],
+            Some(exact_existing),
+        );
+        assert_eq!(disc_existing.exact_session_id.as_deref(), Some(older_id));
+        assert_eq!(
+            disc_existing.candidates.first().map(|c| c.id.as_str()),
+            Some(older_id)
+        );
+        assert!(disc_existing.candidates[0].exact_match);
+
+        // TTY ttys042 switches to a brand-new `fresh` session whose `.jsonl` does not exist yet
+        std::fs::write(
+            tty_dir.join("ttys042"),
+            format!("{cwd}\n{}\nfresh\ncwdstat 1 2\n", fresh_path.display()),
+        )
+        .unwrap();
+        let exact_fresh = resolve_omp_session_for_tty_key(&dir, "ttys042")
+            .expect("should resolve fresh OMP UUID from filename");
+        assert_eq!(exact_fresh.0, fresh_id);
+
+        let disc_fresh = discover_local_sessions_in_home_inner(
+            &dir,
+            Some(cwd),
+            AgentKind::Omp,
+            None,
+            &[],
+            &[],
+            Some(exact_fresh),
+        );
+        assert_eq!(disc_fresh.exact_session_id.as_deref(), Some(fresh_id));
+        assert!(crate::agent_chat::select_best_session_candidate(
+            &disc_fresh.candidates,
+            AgentKind::Omp,
+            Some(cwd),
+            None,
+            disc_fresh.exact_session_id.as_deref(),
+            crate::agent_chat::LiveScreenSessionState::Ongoing,
+        )
+        .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_unix_discovery_script_scores_opencode_and_hermes_sqlite_fingerprints() {
+        let dir = std::env::temp_dir().join(format!(
+            "retty-ssh-sqlite-fp-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let oc_dir = dir.join(".local").join("share").join("opencode");
+        let hm_dir = dir.join(".hermes");
+        std::fs::create_dir_all(&oc_dir).unwrap();
+        std::fs::create_dir_all(&hm_dir).unwrap();
+
+        let cwd = "/Users/zfu/proj/retty";
+
+        // 1. OpenCode SQLite (`opencode.db`) with two sessions in the same CWD
+        {
+            let conn = rusqlite::Connection::open(oc_dir.join("opencode.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session_v2 (
+                    id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT,
+                    time_updated INTEGER, time_archived INTEGER,
+                    tokens_input INTEGER, tokens_output INTEGER
+                );
+                CREATE TABLE session_part (
+                    id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_v2 VALUES (?1, NULL, 'Older OC chat', ?2, 1700000001000, NULL, 100, 50)",
+                rusqlite::params!["oc-older", cwd],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_v2 VALUES (?1, NULL, 'Newer OC chat', ?2, 1700000009000, NULL, 100, 50)",
+                rusqlite::params!["oc-newer", cwd],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_part VALUES ('p1', 'oc-older', 10, ?1)",
+                rusqlite::params![r#"{"type":"text","text":"Fixing tailscale certificate rotation bug in proxy"}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_part VALUES ('p2', 'oc-newer', 20, ?1)",
+                rusqlite::params![r#"{"type":"text","text":"Unrelated docker compose refactor discussion"}"#],
+            )
+            .unwrap();
+        }
+
+        // 2. Hermes SQLite (`state.db`) with two active CLI sessions in the same CWD
+        {
+            let conn = rusqlite::Connection::open(hm_dir.join("state.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, title TEXT, cwd TEXT, source TEXT,
+                    started_at REAL, ended_at REAL, last_activity_at REAL,
+                    archived INTEGER, input_tokens INTEGER, output_tokens INTEGER
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT,
+                    role TEXT, content TEXT, active INTEGER DEFAULT 1
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions VALUES ('hm-older', 'Older Hermes', ?1, 'cli', 1700000001, NULL, 1700000001, 0, 100, 50)",
+                rusqlite::params![cwd],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions VALUES ('hm-newer', 'Newer Hermes', ?1, 'cli', 1700000009, NULL, 1700000009, 0, 100, 50)",
+                rusqlite::params![cwd],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content, active) VALUES ('hm-older', 'assistant', 'Verified PS5 sunshine KMS capture wake sequence', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content, active) VALUES ('hm-newer', 'assistant', 'Completely different rust macro build note', 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let run_sh = |hint: &str, fp_json: &str| -> SessionDiscoveryResult {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let mut child = Command::new("sh")
+                .args(["-s", "--", cwd, hint, "", fp_json, "[]"])
+                .env("HOME", &dir)
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("HERMES_HOME")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn sh for DISCOVER_SESSIONS_SH");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(DISCOVER_SESSIONS_SH.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "DISCOVER_SESSIONS_SH failed (hint={hint}): stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_discovery_json_payload(stdout.trim()).expect("valid discovery JSON")
+        };
+
+        let oc_res = run_sh("opencode", r#"["tailscale certificate rotation bug"]"#);
+        assert_eq!(
+            oc_res.candidates.first().map(|c| c.id.as_str()),
+            Some("oc-older"),
+            "OpenCode older session matching SQLite fingerprint should rank #1: {:?}",
+            oc_res.candidates
+        );
+        assert!(oc_res.candidates[0].fingerprint_hits >= 1);
+
+        let hm_res = run_sh("hermes", r#"["sunshine kms capture wake sequence"]"#);
+        assert_eq!(
+            hm_res.candidates.first().map(|c| c.id.as_str()),
+            Some("hm-older"),
+            "Hermes older session matching SQLite fingerprint should rank #1: {:?}",
+            hm_res.candidates
+        );
+        assert!(hm_res.candidates[0].fingerprint_hits >= 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

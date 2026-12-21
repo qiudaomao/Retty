@@ -173,6 +173,10 @@ pub struct AgentSessionCandidate {
     pub modified_ms: u64,
     pub file_bytes: u64,
     pub cwd_match: bool,
+    #[serde(default)]
+    pub fingerprint_hits: u32,
+    #[serde(default)]
+    pub exact_match: bool,
 }
 
 /// Reference to an image read, generated, or attached during the conversation.
