@@ -1695,7 +1695,7 @@ impl WorkspaceView {
                                 .group(host_group.clone())
                                 .h(px(26.0))
                                 .pl(px(11.0))
-                                .pr(px(8.0))
+                                .pr(px(11.0))
                                 .rounded(px(8.0))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(rgb(t.sidebar_hover)))
@@ -1800,7 +1800,7 @@ impl WorkspaceView {
                                     let action_btn = div()
                                         .id(SharedString::from(format!("host-act-{hid}")))
                                         .flex_shrink_0()
-                                        .w(px(20.0))
+                                        .w(px(if metrics_opt.is_some() { 20.0 } else { 24.0 }))
                                         .h(px(20.0))
                                         .rounded(px(6.0))
                                         .flex()
@@ -1841,7 +1841,15 @@ impl WorkspaceView {
                                         .flex_shrink_0()
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.0))
+                                        .gap(px(
+                                            if metrics_style
+                                                == retty_core::config::HostMetricsStyle::Bars
+                                            {
+                                                2.0
+                                            } else {
+                                                5.0
+                                            },
+                                        ))
                                         .child(action_btn);
 
                                     if let Some(m) = metrics_opt {
@@ -1876,10 +1884,11 @@ impl WorkspaceView {
                                                 div()
                                                     .id(SharedString::from(format!("host-metrics-{hid}")))
                                                     .flex_shrink_0()
-                                                    .px(px(2.0))
+                                                    .w(px(24.0))
                                                     .py(px(2.0))
                                                     .flex()
                                                     .items_center()
+                                                    .justify_center()
                                                     .gap(px(2.5))
                                                     .tooltip(hover_tooltip(tip_head, Some(tip_detail), t))
                                                     .child(
