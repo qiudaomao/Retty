@@ -1968,7 +1968,7 @@ impl Backend {
     /// Execute a read-only PowerShell script on a Windows host (`local://`, `herdr-core`
     /// `machine.exec`, or `ssh://`) using UTF-16LE `-EncodedCommand` so arbitrary quotes,
     /// paths, and UTF-8 JSON survive `cmd.exe`/OpenSSH untouched.
-    fn encode_powershell_utf16le_base64(script: &str) -> String {
+    pub(crate) fn encode_powershell_utf16le_base64(script: &str) -> String {
         use base64::Engine as _;
         let utf16_bytes: Vec<u8> = script
             .encode_utf16()
