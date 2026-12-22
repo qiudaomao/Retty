@@ -406,3 +406,12 @@ jobs:
             artifacts/Retty-linux-arm64.deb
             artifacts/Retty-linux-arm64.flatpak
             artifacts/SHA256SUMS.txt
+      - name: Generate and upload static latest.json manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/generate-latest-json.py \
+            --repo "${{ github.repository }}" \
+            --tag "${{ steps.version.outputs.tag }}" \
+            --out artifacts/latest.json
+          gh release upload "${{ steps.version.outputs.tag }}" artifacts/latest.json --clobber

@@ -118,4 +118,9 @@ echo "${MAC_SHA}  ${ASSET_NAME}" >> "$SUMS_TMP"
 sort -k2 "$SUMS_TMP" -o "$SUMS_TMP"
 cat "$SUMS_TMP"
 gh release upload "$TAG" "$SUMS_TMP" --clobber
-echo "Done: uploaded notarized $ASSET_NAME to GitHub Release $TAG"
+LATEST_JSON_TMP="$DIST_DIR/latest.json"
+REPO_SLUG="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || echo 'qiudaomao/Retty')"
+if python3 "$ROOT/scripts/generate-latest-json.py" --repo "$REPO_SLUG" --tag "$TAG" --out "$LATEST_JSON_TMP"; then
+  gh release upload "$TAG" "$LATEST_JSON_TMP" --clobber
+fi
+echo "Done: uploaded notarized $ASSET_NAME and latest.json to GitHub Release $TAG"

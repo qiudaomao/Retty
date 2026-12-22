@@ -1,8 +1,11 @@
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -75,10 +78,53 @@ struct GhRelease {
 #[derive(Deserialize)]
 struct GhAsset {
     name: String,
+    #[serde(default)]
     url: String,
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+}
+
+#[derive(Deserialize)]
+struct GhManifest {
+    #[serde(flatten)]
+    latest: GhRelease,
+    #[serde(default)]
+    history: Vec<GhRelease>,
+}
+
+#[derive(Clone)]
+struct CachedHttpBody {
+    etag: Option<String>,
+    body: String,
+}
+
+fn http_etag_cache() -> &'static Mutex<HashMap<String, CachedHttpBody>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedHttpBody>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_temp_hdr_path() -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("retty-curl-hdr-{}-{n}.txt", std::process::id()))
+}
+
+fn extract_header_value(headers: &str, name: &str) -> Option<String> {
+    let want = name.to_ascii_lowercase();
+    let mut found: Option<String> = None;
+    for line in headers.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(&want) {
+                let val = v.trim();
+                if !val.is_empty() {
+                    found = Some(val.to_string());
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Parsed semantic version (`major.minor.patch[-prerelease]`).
@@ -366,6 +412,13 @@ fn curl_get_text(
     ignore_tls_errors: bool,
     proxy: Option<&str>,
 ) -> Result<(u16, String)> {
+    let is_github_api = url.starts_with("https://api.github.com/");
+    let cached = http_etag_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(url).cloned());
+    let hdr_path = next_temp_hdr_path();
+
     let mut cmd = Command::new(curl_bin());
     cmd.args([
         "-sSL",
@@ -377,21 +430,33 @@ fn curl_get_text(
         &format!("User-Agent: Retty/{CURRENT_VERSION}"),
         "-H",
         &format!("Accept: {accept}"),
-        "-H",
-        "X-GitHub-Api-Version: 2022-11-28",
     ]);
-    apply_curl_network_flags(&mut cmd, ignore_tls_errors, proxy);
-    if let Some(tok) = token {
-        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+    if is_github_api {
+        cmd.args(["-H", "X-GitHub-Api-Version: 2022-11-28"]);
+        if let Some(tok) = token {
+            cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+        }
     }
-    cmd.args(["-w", "\n%{http_code}", url])
+    if let Some(ref entry) = cached {
+        if let Some(ref etag) = entry.etag {
+            cmd.args(["-H", &format!("If-None-Match: {etag}")]);
+        }
+    }
+    apply_curl_network_flags(&mut cmd, ignore_tls_errors, proxy);
+    cmd.arg("-D")
+        .arg(&hdr_path)
+        .args(["-w", "\n%{http_code}", url])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_no_window(&mut cmd);
     let out = cmd
         .output()
-        .with_context(|| format!("failed to invoke {} for GitHub update check", curl_bin()))?;
+        .with_context(|| format!("failed to invoke {} for GitHub update check", curl_bin()));
+    let hdr_text = fs::read_to_string(&hdr_path).unwrap_or_default();
+    let _ = fs::remove_file(&hdr_path);
+
+    let out = out?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(anyhow!(if stderr.is_empty() {
@@ -405,7 +470,119 @@ fn curl_get_text(
         .rsplit_once('\n')
         .unwrap_or(("", full.trim()));
     let status: u16 = code_str.trim().parse().unwrap_or(0);
+    if status == 304 {
+        if let Some(entry) = cached {
+            return Ok((200, entry.body));
+        }
+    }
+    if status == 200 {
+        let etag = extract_header_value(&hdr_text, "etag");
+        if etag.is_some() {
+            if let Ok(mut map) = http_etag_cache().lock() {
+                if map.len() > 32 {
+                    map.clear();
+                }
+                map.insert(
+                    url.to_string(),
+                    CachedHttpBody {
+                        etag,
+                        body: body.to_string(),
+                    },
+                );
+            }
+        }
+    }
     Ok((status, body.to_string()))
+}
+
+fn curl_resolve_latest_tag(
+    repo: &str,
+    ignore_tls_errors: bool,
+    proxy: Option<&str>,
+) -> Result<Option<String>> {
+    let url = format!("https://github.com/{repo}/releases/latest");
+    let mut cmd = Command::new(curl_bin());
+    cmd.args([
+        "-sS",
+        "-I",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "20",
+        "-H",
+        &format!("User-Agent: Retty/{CURRENT_VERSION}"),
+    ]);
+    apply_curl_network_flags(&mut cmd, ignore_tls_errors, proxy);
+    cmd.arg(&url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_no_window(&mut cmd);
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let headers = String::from_utf8_lossy(&out.stdout);
+    let loc = extract_header_value(&headers, "location");
+    Ok(loc.as_deref().and_then(extract_tag_from_redirect_location))
+}
+
+fn curl_head_ok(url: &str, ignore_tls_errors: bool, proxy: Option<&str>) -> bool {
+    let mut cmd = Command::new(curl_bin());
+    cmd.args([
+        "-fsSIL",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "20",
+        "-H",
+        &format!("User-Agent: Retty/{CURRENT_VERSION}"),
+    ]);
+    apply_curl_network_flags(&mut cmd, ignore_tls_errors, proxy);
+    cmd.arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_no_window(&mut cmd);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Extract a release tag name from a GitHub `/releases/latest` redirect `Location` URL,
+/// e.g. `"https://github.com/qiudaomao/Retty/releases/tag/v0.1.30"` -> `Some("v0.1.30")`.
+pub fn extract_tag_from_redirect_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    let idx = trimmed.find("/releases/tag/")?;
+    let after = &trimmed[idx + "/releases/tag/".len()..];
+    let raw = after
+        .split(['?', '#', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(percent_decode_simple(raw))
+    }
+}
+
+fn percent_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn curl_download_file(
@@ -416,6 +593,7 @@ fn curl_download_file(
     ignore_tls_errors: bool,
     proxy: Option<&str>,
 ) -> Result<()> {
+    let is_github_api = url.starts_with("https://api.github.com/");
     let mut cmd = Command::new(curl_bin());
     cmd.args([
         "-fsSL",
@@ -429,8 +607,10 @@ fn curl_download_file(
         &format!("Accept: {accept}"),
     ]);
     apply_curl_network_flags(&mut cmd, ignore_tls_errors, proxy);
-    if let Some(tok) = token {
-        cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+    if is_github_api {
+        if let Some(tok) = token {
+            cmd.args(["-H", &format!("Authorization: Bearer {tok}")]);
+        }
     }
     cmd.args(["-o"])
         .arg(dest)
@@ -517,7 +697,32 @@ pub fn parse_release_json(
     }))
 }
 
+fn sha256sums_asset_names(sums_text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(file) = parts.next() else { continue };
+        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            let cleaned = file.trim_start_matches('*').trim_start_matches("./");
+            if !cleaned.is_empty() {
+                names.push(cleaned.to_string());
+            }
+        }
+    }
+    names
+}
+
 /// Query GitHub Releases for the latest version of `repo` (e.g. `"qiudaomao/Retty"`).
+///
+/// Uses a 3-tier strategy to avoid anonymous `api.github.com` 403 rate limits:
+/// 1. Static release manifest `https://github.com/{repo}/releases/latest/download/latest.json`
+/// 2. Static web redirect `https://github.com/{repo}/releases/latest` + `SHA256SUMS.txt` + `releases.atom`
+/// 3. Fallback to `https://api.github.com/repos/{repo}/releases/latest` (supports private repos with token).
 pub fn check_latest_release(
     repo: &str,
     config_token: Option<&str>,
@@ -528,6 +733,91 @@ pub fn check_latest_release(
     if !repo.contains('/') {
         return Err(anyhow!("Invalid GitHub repository: {repo} (expected owner/repo)"));
     }
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+
+    // Tier 1: Static CDN manifest (`latest.json` uploaded with release — zero API rate limit)
+    let manifest_url = format!("https://github.com/{repo}/releases/latest/download/latest.json");
+    if let Ok((200, body)) = curl_get_text(&manifest_url, "application/json", None, ignore_tls_errors, proxy) {
+        if let Ok(outcome) = parse_release_json(&body, CURRENT_VERSION, os, arch) {
+            return Ok(outcome);
+        }
+    }
+
+    // Tier 2: Zero-API static redirect + SHA256SUMS.txt + releases.atom
+    if let Ok(Some(tag)) = curl_resolve_latest_tag(repo, ignore_tls_errors, proxy) {
+        let latest_clean = tag.trim_start_matches(['v', 'V']).to_string();
+        if !is_newer_version(CURRENT_VERSION, &tag) {
+            return Ok(UpdateCheckOutcome::UpToDate {
+                current: CURRENT_VERSION.to_string(),
+                latest: latest_clean,
+            });
+        }
+
+        let sums_url = format!("https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt");
+        let sums_res = curl_get_text(&sums_url, "text/plain", None, ignore_tls_errors, proxy).ok();
+        let has_sums = sums_res.as_ref().is_some_and(|(code, _)| *code == 200);
+        let sums_names: Vec<String> = sums_res
+            .as_ref()
+            .filter(|(code, _)| *code == 200)
+            .map(|(_, text)| sha256sums_asset_names(text))
+            .unwrap_or_default();
+
+        let candidates = asset_candidates_for(os, arch);
+        let matched_name = candidates
+            .iter()
+            .find_map(|&want| sums_names.iter().find(|n| n.eq_ignore_ascii_case(want)).cloned())
+            .or_else(|| {
+                let ext = if os == "windows" { ".zip" } else { ".tar.gz" };
+                sums_names
+                    .iter()
+                    .find(|n| {
+                        let low = n.to_ascii_lowercase();
+                        low.contains(os) && low.ends_with(ext)
+                    })
+                    .cloned()
+            })
+            .or_else(|| {
+                candidates.iter().find_map(|&want| {
+                    let probe_url =
+                        format!("https://github.com/{repo}/releases/download/{tag}/{want}");
+                    curl_head_ok(&probe_url, ignore_tls_errors, proxy).then(|| want.to_string())
+                })
+            });
+
+        if let Some(asset_name) = matched_name {
+            let atom_url = format!("https://github.com/{repo}/releases.atom");
+            let atom_entry = curl_get_text(&atom_url, "application/atom+xml,text/xml", None, ignore_tls_errors, proxy)
+                .ok()
+                .filter(|(code, _)| *code == 200)
+                .and_then(|(_, xml)| {
+                    parse_releases_atom(&xml, 10)
+                        .into_iter()
+                        .find(|e| e.tag_name.eq_ignore_ascii_case(&tag))
+                });
+            let (release_name, notes) = match atom_entry {
+                Some(e) => (e.release_name, e.notes),
+                None => (format!("Retty {tag}"), String::new()),
+            };
+            return Ok(UpdateCheckOutcome::Available(ReleaseUpdate {
+                version: latest_clean,
+                tag_name: tag.clone(),
+                release_name,
+                notes,
+                html_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
+                asset_browser_url: format!(
+                    "https://github.com/{repo}/releases/download/{tag}/{asset_name}"
+                ),
+                asset_name,
+                asset_api_url: String::new(),
+                asset_size: 0,
+                sha256sums_api_url: None,
+                sha256sums_browser_url: has_sums.then_some(sums_url),
+            }));
+        }
+    }
+
+    // Tier 3: Fallback to GitHub REST API (supports private repos with token)
     let token = resolve_github_token(config_token);
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let (status, body) = curl_get_text(
@@ -538,12 +828,7 @@ pub fn check_latest_release(
         proxy,
     )?;
     match status {
-        200 => parse_release_json(
-            &body,
-            CURRENT_VERSION,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-        ),
+        200 => parse_release_json(&body, CURRENT_VERSION, os, arch),
         404 => {
             if token.is_none() {
                 Err(anyhow!(
@@ -560,9 +845,7 @@ pub fn check_latest_release(
     }
 }
 
-pub fn parse_recent_releases_json(json_body: &str) -> Result<Vec<ReleaseHistoryEntry>> {
-    let releases: Vec<GhRelease> =
-        serde_json::from_str(json_body).context("failed to parse GitHub releases list JSON")?;
+fn gh_releases_to_history(releases: Vec<GhRelease>) -> Vec<ReleaseHistoryEntry> {
     let mut out = Vec::new();
     for rel in releases {
         if rel.draft || rel.tag_name.trim().is_empty() {
@@ -592,10 +875,262 @@ pub fn parse_recent_releases_json(json_body: &str) -> Result<Vec<ReleaseHistoryE
             html_url: rel.html_url,
         });
     }
-    Ok(out)
+    out
+}
+
+pub fn parse_recent_releases_json(json_body: &str) -> Result<Vec<ReleaseHistoryEntry>> {
+    let releases: Vec<GhRelease> =
+        serde_json::from_str(json_body).context("failed to parse GitHub releases list JSON")?;
+    Ok(gh_releases_to_history(releases))
+}
+
+/// Parse the `history` array from a static `latest.json` release manifest.
+pub fn parse_manifest_history_json(json_body: &str) -> Result<Vec<ReleaseHistoryEntry>> {
+    let manifest: GhManifest =
+        serde_json::from_str(json_body).context("failed to parse static latest.json manifest")?;
+    if !manifest.history.is_empty() {
+        Ok(gh_releases_to_history(manifest.history))
+    } else {
+        Ok(gh_releases_to_history(vec![manifest.latest]))
+    }
+}
+
+fn xml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        if let Some(semi) = rest.find(';') {
+            let ent = &rest[..semi];
+            let decoded = match ent {
+                "amp" => Some("&".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" => Some("'".to_string()),
+                "nbsp" => Some(" ".to_string()),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| c.to_string())
+                }
+                _ if ent.starts_with('#') => ent[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push_str(&ch);
+                rest = &rest[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Convert GitHub's simple release HTML (from `releases.atom`) back into clean Markdown.
+pub fn html_to_markdown(raw_html: &str) -> String {
+    let mut out = String::with_capacity(raw_html.len());
+    let mut i = 0;
+    let bytes = raw_html.as_bytes();
+    let mut in_pre = false;
+    let mut link_href: Option<String> = None;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(gt_rel) = raw_html[i + 1..].find('>') {
+                let tag_raw = raw_html[i + 1..i + 1 + gt_rel].trim();
+                let closing = tag_raw.starts_with('/');
+                let body = tag_raw.trim_start_matches('/').trim_end_matches('/').trim();
+                let name = body
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                match (closing, name.as_str()) {
+                    (false, "h1") => out.push_str("\n\n# "),
+                    (false, "h2") => out.push_str("\n\n## "),
+                    (false, "h3") => out.push_str("\n\n### "),
+                    (false, "h4") => out.push_str("\n\n#### "),
+                    (false, "h5") | (false, "h6") => out.push_str("\n\n#### "),
+                    (true, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => out.push('\n'),
+                    (false, "p") => out.push_str("\n\n"),
+                    (true, "p") => out.push('\n'),
+                    (false, "br") => out.push('\n'),
+                    (false, "hr") => out.push_str("\n\n---\n\n"),
+                    (false, "li") => out.push_str("\n- "),
+                    (true, "ul" | "ol") => out.push('\n'),
+                    (false, "blockquote") => out.push_str("\n> "),
+                    (true, "blockquote") => out.push('\n'),
+                    (false, "strong" | "b") => out.push_str("**"),
+                    (true, "strong" | "b") => out.push_str("**"),
+                    (false, "em" | "i") => out.push('*'),
+                    (true, "em" | "i") => out.push('*'),
+                    (false, "pre") => {
+                        in_pre = true;
+                        out.push_str("\n```\n");
+                    }
+                    (true, "pre") => {
+                        in_pre = false;
+                        out.push_str("\n```\n");
+                    }
+                    (false, "code") if !in_pre => out.push('`'),
+                    (true, "code") if !in_pre => out.push('`'),
+                    (false, "a") => {
+                        if let Some(href) = extract_xml_attr(body, "href") {
+                            link_href = Some(xml_unescape(&href));
+                            out.push('[');
+                        }
+                    }
+                    (true, "a") => {
+                        if let Some(href) = link_href.take() {
+                            out.push_str("](");
+                            out.push_str(&href);
+                            out.push(')');
+                        }
+                    }
+                    _ => {}
+                }
+                i = i + 1 + gt_rel + 1;
+                continue;
+            }
+        }
+        let next_lt = raw_html[i..]
+            .find('<')
+            .map(|r| i + r)
+            .unwrap_or(raw_html.len());
+        let chunk = xml_unescape(&raw_html[i..next_lt]);
+        if in_pre {
+            out.push_str(&chunk);
+        } else {
+            let trimmed = chunk.replace("\r\n", "\n");
+            if trimmed.trim().is_empty() {
+                if !out.ends_with('\n') && !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+            } else {
+                out.push_str(&trimmed);
+            }
+        }
+        i = next_lt;
+    }
+
+    // Collapse runs of 3+ blank lines and clean trailing spaces
+    let mut lines: Vec<String> = Vec::new();
+    let mut prev_blank = true;
+    for raw_line in out.lines() {
+        let line = raw_line.trim_end();
+        if line.is_empty() {
+            if !prev_blank {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            lines.push(line.to_string());
+            prev_blank = false;
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn extract_xml_attr(tag_body: &str, attr: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pat = format!("{attr}={quote}");
+        if let Some(pos) = tag_body.find(&pat) {
+            let after = &tag_body[pos + pat.len()..];
+            if let Some(end) = after.find(quote) {
+                return Some(after[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_xml_tag_text(block: &str, tag: &str) -> Option<String> {
+    let open_prefix = format!("<{tag}");
+    let start = block.find(&open_prefix)?;
+    let after_open = &block[start + open_prefix.len()..];
+    let gt = after_open.find('>')?;
+    let body_start = &after_open[gt + 1..];
+    let close = format!("</{tag}>");
+    let end = body_start.find(&close)?;
+    Some(body_start[..end].to_string())
+}
+
+/// Parse GitHub's public `releases.atom` XML feed into [`ReleaseHistoryEntry`] items.
+pub fn parse_releases_atom(xml: &str, limit: usize) -> Vec<ReleaseHistoryEntry> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(entry_start) = rest.find("<entry>") {
+        let after_start = &rest[entry_start + "<entry>".len()..];
+        let Some(entry_end) = after_start.find("</entry>") else {
+            break;
+        };
+        let entry = &after_start[..entry_end];
+        rest = &after_start[entry_end + "</entry>".len()..];
+
+        let html_url = entry
+            .find("<link ")
+            .and_then(|p| {
+                let sub = &entry[p..];
+                let end = sub.find('>')?;
+                extract_xml_attr(&sub[..end], "href")
+            })
+            .map(|u| xml_unescape(&u))
+            .unwrap_or_default();
+
+        let tag_name = extract_tag_from_redirect_location(&html_url).or_else(|| {
+            extract_xml_tag_text(entry, "id")
+                .and_then(|id| id.rsplit('/').next().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+        });
+        let Some(tag_name) = tag_name else { continue };
+        let version = tag_name.trim_start_matches(['v', 'V']).to_string();
+        let release_name = extract_xml_tag_text(entry, "title")
+            .map(|t| xml_unescape(t.trim()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tag_name.clone());
+        let published_at = extract_xml_tag_text(entry, "updated")
+            .and_then(|u| u.trim().split('T').next().map(String::from))
+            .unwrap_or_default();
+        let notes = extract_xml_tag_text(entry, "content")
+            .map(|c| {
+                let unescaped = xml_unescape(&c);
+                html_to_markdown(&unescaped)
+            })
+            .unwrap_or_default();
+
+        out.push(ReleaseHistoryEntry {
+            version,
+            tag_name,
+            release_name,
+            notes,
+            published_at,
+            html_url,
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
 }
 
 /// Fetch recent published GitHub releases for `repo` (e.g. `"qiudaomao/Retty"`).
+///
+/// Uses the same 3-tier zero-API-quota strategy:
+/// 1. Static `latest.json` (`history` array with raw bilingual Markdown)
+/// 2. Public `releases.atom` feed (converted cleanly to Markdown)
+/// 3. Fallback to `api.github.com/repos/{repo}/releases` (supports private repos with token).
 pub fn fetch_recent_releases(
     repo: &str,
     config_token: Option<&str>,
@@ -608,6 +1143,36 @@ pub fn fetch_recent_releases(
         return Err(anyhow!("Invalid GitHub repository: {repo} (expected owner/repo)"));
     }
     let per_page = limit.clamp(1, 30);
+
+    // Tier 1: Static `latest.json` manifest
+    let manifest_url = format!("https://github.com/{repo}/releases/latest/download/latest.json");
+    if let Ok((200, body)) =
+        curl_get_text(&manifest_url, "application/json", None, ignore_tls_errors, proxy)
+    {
+        if let Ok(mut list) = parse_manifest_history_json(&body) {
+            if !list.is_empty() {
+                list.truncate(per_page);
+                return Ok(list);
+            }
+        }
+    }
+
+    // Tier 2: Public GitHub `releases.atom` feed (no API rate limit)
+    let atom_url = format!("https://github.com/{repo}/releases.atom");
+    if let Ok((200, xml)) = curl_get_text(
+        &atom_url,
+        "application/atom+xml,text/xml",
+        None,
+        ignore_tls_errors,
+        proxy,
+    ) {
+        let list = parse_releases_atom(&xml, per_page);
+        if !list.is_empty() {
+            return Ok(list);
+        }
+    }
+
+    // Tier 3: Fallback to GitHub REST API (supports private repos with token)
     let token = resolve_github_token(config_token);
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page={per_page}");
     let (status, body) = curl_get_text(
@@ -662,17 +1227,18 @@ pub fn download_and_install(
 
     let archive_path = work_dir.join(&update.asset_name);
 
-    // 1. Download archive (use GitHub API asset URL + octet-stream when token is present so private repos work!)
+    // 1. Download archive (use GitHub API asset URL + octet-stream only when token AND api URL are present)
     on_progress(UpdateInstallStage::Downloading);
-    let (dl_url, dl_accept) = if token.is_some() {
-        (update.asset_api_url.as_str(), "application/octet-stream")
+    let use_api_asset = token.is_some() && !update.asset_api_url.is_empty();
+    let (dl_url, dl_accept, dl_token) = if use_api_asset {
+        (update.asset_api_url.as_str(), "application/octet-stream", token.as_deref())
     } else {
-        (update.asset_browser_url.as_str(), "*/*")
+        (update.asset_browser_url.as_str(), "*/*", None)
     };
     curl_download_file(
         dl_url,
         dl_accept,
-        token.as_deref(),
+        dl_token,
         &archive_path,
         ignore_tls_errors,
         proxy,
@@ -680,20 +1246,25 @@ pub fn download_and_install(
         .with_context(|| format!("downloading {}", update.asset_name))?;
 
     // 2. Verify SHA-256 if SHA256SUMS.txt is published with the release
-    if let (Some(api_url), Some(browser_url)) = (
-        update.sha256sums_api_url.as_deref(),
-        update.sha256sums_browser_url.as_deref(),
-    ) {
-        on_progress(UpdateInstallStage::Verifying);
-        let (sum_url, sum_accept) = if token.is_some() {
-            (api_url, "application/octet-stream")
+    let sha_choice: Option<(&str, &str, Option<&str>)> =
+        if token.is_some() && update.sha256sums_api_url.as_deref().is_some_and(|s| !s.is_empty()) {
+            update
+                .sha256sums_api_url
+                .as_deref()
+                .map(|u| (u, "application/octet-stream", token.as_deref()))
         } else {
-            (browser_url, "text/plain")
+            update
+                .sha256sums_browser_url
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|u| (u, "text/plain", None))
         };
+    if let Some((sum_url, sum_accept, sum_token)) = sha_choice {
+        on_progress(UpdateInstallStage::Verifying);
         let (code, sums_text) = curl_get_text(
             sum_url,
             sum_accept,
-            token.as_deref(),
+            sum_token,
             ignore_tls_errors,
             proxy,
         )?;
@@ -1352,5 +1923,116 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Retty-linux-x8
         assert_eq!(list[0].version, "0.1.18");
         assert_eq!(list[0].published_at, "2026-12-19");
         assert_eq!(select_localized_release_notes(&list[0].notes, true), "## 更新内容\n- 甲");
+    }
+
+    #[test]
+    fn parses_static_latest_manifest_for_update_and_history() {
+        let manifest = r####"{
+            "version": "0.2.1",
+            "tag_name": "v0.2.1",
+            "name": "Retty v0.2.1",
+            "published_at": "2026-12-22T12:00:00Z",
+            "html_url": "https://github.com/qiudaomao/Retty/releases/tag/v0.2.1",
+            "body": "### What's New\n- Static manifest\n---\n### 更新内容\n- 静态更新清单",
+            "assets": [
+                {
+                    "name": "Retty-macos-arm64.tar.gz",
+                    "browser_download_url": "https://github.com/qiudaomao/Retty/releases/download/v0.2.1/Retty-macos-arm64.tar.gz",
+                    "size": 987654
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/qiudaomao/Retty/releases/download/v0.2.1/SHA256SUMS.txt",
+                    "size": 256
+                }
+            ],
+            "history": [
+                {
+                    "tag_name": "v0.2.1",
+                    "name": "Retty v0.2.1",
+                    "body": "### What's New\n- Static manifest\n---\n### 更新内容\n- 静态更新清单",
+                    "published_at": "2026-12-22T12:00:00Z",
+                    "html_url": "https://github.com/qiudaomao/Retty/releases/tag/v0.2.1"
+                },
+                {
+                    "tag_name": "v0.2.0",
+                    "name": "Retty v0.2.0",
+                    "body": "Prev notes",
+                    "published_at": "2026-12-21T10:00:00Z",
+                    "html_url": "https://github.com/qiudaomao/Retty/releases/tag/v0.2.0"
+                }
+            ]
+        }"####;
+
+        let outcome = parse_release_json(manifest, "0.2.0", "macos", "aarch64").unwrap();
+        match outcome {
+            UpdateCheckOutcome::Available(u) => {
+                assert_eq!(u.version, "0.2.1");
+                assert_eq!(u.asset_name, "Retty-macos-arm64.tar.gz");
+                assert!(u.asset_api_url.is_empty());
+                assert!(u.sha256sums_browser_url.as_deref().unwrap().ends_with("SHA256SUMS.txt"));
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+
+        let hist = parse_manifest_history_json(manifest).unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].version, "0.2.1");
+        assert_eq!(hist[1].version, "0.2.0");
+    }
+
+    #[test]
+    fn parses_github_releases_atom_and_converts_bilingual_html_to_markdown() {
+        let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.1.30</id>
+    <updated>2026-12-21T22:46:39Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/qiudaomao/Retty/releases/tag/v0.1.30"/>
+    <title>Retty v0.1.30</title>
+    <content type="html">&lt;h3&gt;What&#39;s New&lt;/h3&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;Feature A&lt;/strong&gt;: Uses &lt;code&gt;latest.json&lt;/code&gt;.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;hr&gt;
+&lt;h3&gt;更新内容&lt;/h3&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;功能甲&lt;/strong&gt;：使用 &lt;code&gt;latest.json&lt;/code&gt; 避免限流。&lt;/li&gt;
+&lt;/ul&gt;</content>
+  </entry>
+</feed>"#;
+        let entries = parse_releases_atom(atom, 10);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tag_name, "v0.1.30");
+        assert_eq!(entries[0].version, "0.1.30");
+        assert_eq!(entries[0].published_at, "2026-12-21");
+        let en = select_localized_release_notes(&entries[0].notes, false);
+        let zh = select_localized_release_notes(&entries[0].notes, true);
+        assert!(en.contains("**Feature A**"), "en={en}");
+        assert!(en.contains("`latest.json`"), "en={en}");
+        assert!(!en.contains("功能甲"), "en={en}");
+        assert!(zh.contains("**功能甲**"), "zh={zh}");
+        assert!(zh.contains("`latest.json`"), "zh={zh}");
+        assert!(!zh.contains("Feature A"), "zh={zh}");
+    }
+
+    #[test]
+    fn extracts_tag_from_github_latest_redirect_location() {
+        assert_eq!(
+            extract_tag_from_redirect_location(
+                "https://github.com/qiudaomao/Retty/releases/tag/v0.1.30"
+            ),
+            Some("v0.1.30".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_redirect_location(
+                "https://github.com/qiudaomao/Retty/releases/tag/v0.2.0-beta.1?foo=bar"
+            ),
+            Some("v0.2.0-beta.1".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_redirect_location("https://github.com/qiudaomao/Retty/releases"),
+            None
+        );
     }
 }

@@ -1775,6 +1775,17 @@ impl WorkspaceView {
                                 .child({
                                     let hid_btn = hid.clone();
                                     let is_online = host.status == ConnStatus::Online;
+                                    let metrics_style =
+                                        retty_core::config::HostMetricsStyle::from_str_lossy(
+                                            &self.config.host_metrics_style,
+                                        );
+                                    let metrics_opt = if is_online
+                                        && metrics_style != retty_core::config::HostMetricsStyle::Off
+                                    {
+                                        host.metrics.clone()
+                                    } else {
+                                        None
+                                    };
                                     let tip_text = if is_online {
                                         format!(
                                             "{} ({host_lbl_tip})",
@@ -1786,11 +1797,11 @@ impl WorkspaceView {
                                             lang.pick("Reconnect", "重新连接")
                                         )
                                     };
-                                    div()
+                                    let action_btn = div()
                                         .id(SharedString::from(format!("host-act-{hid}")))
                                         .flex_shrink_0()
-                                        .w(px(22.0))
-                                        .h(px(22.0))
+                                        .w(px(20.0))
+                                        .h(px(20.0))
                                         .rounded(px(6.0))
                                         .flex()
                                         .items_center()
@@ -1821,10 +1832,199 @@ impl WorkspaceView {
                                             }
                                         }))
                                         .child(if is_online {
-                                            icon_plus(t.text_faint, 13.0).into_any_element()
+                                            icon_plus(t.text_faint, 12.5).into_any_element()
                                         } else {
                                             icon_refresh(t.text_faint, 12.5).into_any_element()
-                                        })
+                                        });
+
+                                    let mut right_row = div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(action_btn);
+
+                                    if let Some(m) = metrics_opt {
+                                        let heat_color = |pct: u8| -> u32 {
+                                            if pct >= 85 {
+                                                t.error
+                                            } else if pct >= 60 {
+                                                t.blocked
+                                            } else {
+                                                t.online
+                                            }
+                                        };
+                                        let cpu_pct = m.cpu_percent.min(100);
+                                        let mem_pct = m.mem_percent.min(100);
+                                        let cpu_col = heat_color(cpu_pct);
+                                        let mem_col = heat_color(mem_pct);
+                                        let track_rgba = if t.dark { 0xFFFFFF1F } else { 0x00000018 };
+                                        let tip_head = format!(
+                                            "{host_lbl_tip} · CPU {cpu_pct}% · MEM {mem_pct}%"
+                                        );
+                                        let tip_detail =
+                                            retty_core::host_metrics::format_host_metrics_detail(
+                                                &m,
+                                                matches!(lang, Lang::Zh),
+                                            );
+
+                                        let meter_el: AnyElement = match metrics_style {
+                                            retty_core::config::HostMetricsStyle::Bars => {
+                                                let bar_h = 15.0_f32;
+                                                let cpu_h = ((cpu_pct as f32 / 100.0) * bar_h).max(2.0);
+                                                let mem_h = ((mem_pct as f32 / 100.0) * bar_h).max(2.0);
+                                                div()
+                                                    .id(SharedString::from(format!("host-metrics-{hid}")))
+                                                    .flex_shrink_0()
+                                                    .px(px(2.0))
+                                                    .py(px(2.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(2.5))
+                                                    .tooltip(hover_tooltip(tip_head, Some(tip_detail), t))
+                                                    .child(
+                                                        div()
+                                                            .w(px(4.0))
+                                                            .h(px(bar_h))
+                                                            .rounded(px(99.0))
+                                                            .bg(rgba(track_rgba))
+                                                            .overflow_hidden()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .justify_end()
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .h(px(cpu_h))
+                                                                    .rounded(px(99.0))
+                                                                    .bg(rgb(cpu_col)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(4.0))
+                                                            .h(px(bar_h))
+                                                            .rounded(px(99.0))
+                                                            .bg(rgba(track_rgba))
+                                                            .overflow_hidden()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .justify_end()
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .h(px(mem_h))
+                                                                    .rounded(px(99.0))
+                                                                    .bg(rgb(mem_col)),
+                                                            ),
+                                                    )
+                                                    .into_any_element()
+                                            }
+                                            retty_core::config::HostMetricsStyle::Ring => {
+                                                let make_ring = |pct: u8, col: u32, lbl: &'static str| {
+                                                    let clamped = pct.min(100);
+                                                    div()
+                                                        .relative()
+                                                        .w(px(15.0))
+                                                        .h(px(15.0))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            gpui::canvas(
+                                                                |_, _, _| (),
+                                                                move |bounds, _, window, _| {
+                                                                    let cx = f32::from(bounds.origin.x)
+                                                                        + f32::from(bounds.size.width) * 0.5;
+                                                                    let cy = f32::from(bounds.origin.y)
+                                                                        + f32::from(bounds.size.height) * 0.5;
+                                                                    let rad = (f32::from(bounds.size.width)
+                                                                        .min(f32::from(bounds.size.height))
+                                                                        * 0.5)
+                                                                        - 1.2;
+                                                                    if rad <= 1.0 {
+                                                                        return;
+                                                                    }
+                                                                    let segs = 28usize;
+                                                                    let mut track =
+                                                                        gpui::PathBuilder::stroke(px(1.75));
+                                                                    for i in 0..=segs {
+                                                                        let a = -std::f32::consts::FRAC_PI_2
+                                                                            + (i as f32 / segs as f32)
+                                                                                * std::f32::consts::TAU;
+                                                                        let pt = point(
+                                                                            px(cx + rad * a.cos()),
+                                                                            px(cy + rad * a.sin()),
+                                                                        );
+                                                                        if i == 0 {
+                                                                            track.move_to(pt);
+                                                                        } else {
+                                                                            track.line_to(pt);
+                                                                        }
+                                                                    }
+                                                                    if let Ok(path) = track.build() {
+                                                                        window.paint_path(
+                                                                            path,
+                                                                            rgba(track_rgba),
+                                                                        );
+                                                                    }
+                                                                    let frac = (clamped.max(2) as f32) / 100.0;
+                                                                    let arc_segs =
+                                                                        ((segs as f32 * frac).ceil() as usize)
+                                                                            .max(2);
+                                                                    let mut arc =
+                                                                        gpui::PathBuilder::stroke(px(1.75));
+                                                                    for i in 0..=arc_segs {
+                                                                        let a = -std::f32::consts::FRAC_PI_2
+                                                                            + (i as f32 / arc_segs as f32)
+                                                                                * frac
+                                                                                * std::f32::consts::TAU;
+                                                                        let pt = point(
+                                                                            px(cx + rad * a.cos()),
+                                                                            px(cy + rad * a.sin()),
+                                                                        );
+                                                                        if i == 0 {
+                                                                            arc.move_to(pt);
+                                                                        } else {
+                                                                            arc.line_to(pt);
+                                                                        }
+                                                                    }
+                                                                    if let Ok(path) = arc.build() {
+                                                                        window.paint_path(path, rgb(col));
+                                                                    }
+                                                                },
+                                                            )
+                                                            .absolute()
+                                                            .inset_0(),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(6.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(t.text_dim))
+                                                                .child(lbl),
+                                                        )
+                                                };
+                                                div()
+                                                    .id(SharedString::from(format!("host-metrics-{hid}")))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .tooltip(hover_tooltip(tip_head, Some(tip_detail), t))
+                                                    .child(make_ring(cpu_pct, cpu_col, "C"))
+                                                    .child(make_ring(mem_pct, mem_col, "M"))
+                                                    .into_any_element()
+                                            }
+                                            retty_core::config::HostMetricsStyle::Off => {
+                                                div().into_any_element()
+                                            }
+                                        };
+                                        right_row = right_row.child(meter_el);
+                                    }
+
+                                    right_row
                                 }),
                         )
                         .when_some(animated_sessions, |el, s| el.child(s))

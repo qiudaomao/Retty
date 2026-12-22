@@ -3,6 +3,7 @@ pub mod config;
 pub mod discovery;
 pub mod git;
 pub mod herdr;
+pub mod host_metrics;
 pub mod i18n;
 pub mod image_preview;
 pub mod mobile;

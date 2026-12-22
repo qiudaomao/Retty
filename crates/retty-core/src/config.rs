@@ -436,6 +436,40 @@ pub struct AppConfig {
     /// streaming updates arrive.
     #[serde(default = "default_true")]
     pub chat_follow_latest: bool,
+    /// Sidebar host CPU/MEM utilization indicator style: `"bars"` (default), `"ring"`, or `"off"`.
+    #[serde(default = "default_host_metrics_style")]
+    pub host_metrics_style: String,
+}
+
+/// Visual style for the sidebar host CPU & memory utilization meter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostMetricsStyle {
+    Off,
+    Ring,
+    #[default]
+    Bars,
+}
+
+impl HostMetricsStyle {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Self::Off,
+            "ring" | "rings" => Self::Ring,
+            _ => Self::Bars,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Ring => "ring",
+            Self::Bars => "bars",
+        }
+    }
+}
+
+fn default_host_metrics_style() -> String {
+    HostMetricsStyle::Bars.as_str().to_string()
 }
 
 fn deserialize_keybindings<'de, D>(deserializer: D) -> Result<HashMap<String, Vec<String>>, D::Error>
@@ -569,6 +603,7 @@ impl Default for AppConfig {
             agent_chat_panes: Vec::new(),
             auto_switch_agent_chat: false,
             chat_follow_latest: true,
+            host_metrics_style: default_host_metrics_style(),
         }
     }
 }

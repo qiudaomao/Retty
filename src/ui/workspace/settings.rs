@@ -321,6 +321,109 @@ impl WorkspaceView {
                                             ),
                                     )
                             })
+                            // Sidebar Host CPU/MEM Utilization Indicator
+                            .child({
+                                use retty_core::config::HostMetricsStyle;
+                                let cur_style = HostMetricsStyle::from_str_lossy(
+                                    &self.config.host_metrics_style,
+                                );
+                                let options: [(HostMetricsStyle, &str, &str); 3] = [
+                                    (HostMetricsStyle::Off, "Off", "无"),
+                                    (HostMetricsStyle::Ring, "Rings", "独立圆环"),
+                                    (HostMetricsStyle::Bars, "Bars", "垂直进度条"),
+                                ];
+                                div()
+                                    .w_full()
+                                    .p(px(12.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(t.pane_bg))
+                                    .border_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text))
+                                                    .child(lang.pick(
+                                                        "Sidebar host CPU & memory meter",
+                                                        "侧边栏主机 CPU / 内存监控",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(lang.pick(
+                                                        "Show live CPU & memory load on the right of each online host (Off disables polling)",
+                                                        "在侧边栏在线主机右侧显示实时 CPU 与内存利用率（选「无」完全停止采样）",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .p(px(2.5))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(t.sidebar_bg))
+                                            .border_1()
+                                            .border_color(rgb(t.border_subtle))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .children(options.into_iter().map(|(st, en, zh)| {
+                                                let active = cur_style == st;
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "host-metrics-opt-{}",
+                                                        st.as_str()
+                                                    )))
+                                                    .px(px(9.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .cursor_pointer()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(if active {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(rgb(if active {
+                                                        t.accent
+                                                    } else {
+                                                        t.text_dim
+                                                    }))
+                                                    .when(active, |el| {
+                                                        el.bg(rgb(t.pane_bg))
+                                                            .border_1()
+                                                            .border_color(rgb(t.border_subtle))
+                                                    })
+                                                    .when(!active, |el| {
+                                                        el.hover(move |s| s.text_color(rgb(t.text)))
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.config.host_metrics_style =
+                                                            st.as_str().to_string();
+                                                        let _ = this.config.save();
+                                                        this.backend.set_host_metrics_enabled(
+                                                            st != HostMetricsStyle::Off,
+                                                        );
+                                                        cx.notify();
+                                                    }))
+                                                    .child(lang.pick(en, zh))
+                                            })),
+                                    )
+                            })
                             // Desktop Notifications card
                             .child({
                                 let notify_blocked = self.config.notify_on_blocked;

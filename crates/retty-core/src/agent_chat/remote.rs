@@ -79,8 +79,21 @@ pub struct TranscriptTailCache {
     quotas: Mutex<HashMap<(String, AgentKind, String), CachedQuota>>,
     slash_usage_in_flight: Mutex<HashSet<(String, String)>>,
     slash_usage_last_auto: Mutex<HashMap<(String, String), Instant>>,
-    last_pane_pids: Mutex<HashMap<(String, String), Vec<i32>>>,
+    pane_bindings: Mutex<HashMap<(String, String), PaneBindingState>>,
     quota_storage_path: Option<std::path::PathBuf>,
+}
+
+#[derive(Clone, Default)]
+struct PaneBindingState {
+    pane_pids: Vec<i32>,
+    cwd: Option<String>,
+    bound_session_id: Option<String>,
+    bound_session_path: Option<String>,
+    bound_cwd: Option<String>,
+    bound_with_pids: bool,
+    bound_with_exact_pid: bool,
+    bound_with_cwd: bool,
+    last_verify_at: Option<Instant>,
 }
 
 impl Default for TranscriptTailCache {
@@ -171,7 +184,7 @@ impl TranscriptTailCache {
             quotas: Mutex::new(initial_quotas),
             slash_usage_in_flight: Mutex::new(HashSet::new()),
             slash_usage_last_auto: Mutex::new(HashMap::new()),
-            last_pane_pids: Mutex::new(HashMap::new()),
+            pane_bindings: Mutex::new(HashMap::new()),
             quota_storage_path: path,
         }
     }
@@ -185,20 +198,183 @@ impl TranscriptTailCache {
         block_id: &str,
         current_pids: &[i32],
     ) -> bool {
-        let Ok(mut guard) = self.last_pane_pids.lock() else {
+        let Ok(mut guard) = self.pane_bindings.lock() else {
             return false;
         };
         let key = (host_id.to_string(), block_id.to_string());
+        let state = guard.entry(key).or_default();
         if current_pids.is_empty() {
-            guard.remove(&key);
+            state.pane_pids.clear();
             return false;
         }
-        let changed = match guard.get(&key) {
-            Some(prev) if !prev.is_empty() => !prev.iter().any(|p| current_pids.contains(p)),
-            _ => false,
-        };
-        guard.insert(key, current_pids.to_vec());
+        let changed = !state.pane_pids.is_empty()
+            && !state.pane_pids.iter().any(|p| current_pids.contains(p));
+        state.pane_pids = current_pids.to_vec();
         changed
+    }
+
+    /// Evaluate whether the pane's current auto-binding must be dropped and re-discovered
+    /// based on PID changes, late-arriving PIDs/CWD, directory changes, or CWD conflict
+    /// against the bound transcript.
+    pub fn evaluate_pane_binding_invalidation(
+        &self,
+        host_id: &str,
+        block_id: &str,
+        current_pids: &[i32],
+        current_cwd: Option<&str>,
+        current_session_path: Option<&str>,
+    ) -> bool {
+        let Ok(mut guard) = self.pane_bindings.lock() else {
+            return false;
+        };
+        let key = (host_id.to_string(), block_id.to_string());
+        let state = guard.entry(key).or_default();
+
+        let cur_cwd = current_cwd
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cur_path = current_session_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut invalidate = false;
+
+        // 1. Live agent process restarted (previous non-empty PID set has zero overlap).
+        if !current_pids.is_empty()
+            && !state.pane_pids.is_empty()
+            && !state.pane_pids.iter().any(|p| current_pids.contains(p))
+        {
+            invalidate = true;
+        }
+
+        // 2. Pane working directory changed from a previously known directory.
+        if let (Some(prev_c), Some(now_c)) = (state.cwd.as_deref(), cur_cwd) {
+            if !paths_match_cwd(prev_c, now_c) {
+                invalidate = true;
+            }
+        }
+
+        // 3. Upgrade/reject an existing auto-binding when metadata arrives late or conflicts.
+        if let Some(active_path) = cur_path {
+            let matches_recorded = state
+                .bound_session_path
+                .as_deref()
+                .is_some_and(|bp| bp == active_path);
+            if matches_recorded {
+                if !state.bound_with_pids && !current_pids.is_empty() {
+                    invalidate = true;
+                }
+                if !state.bound_with_cwd && cur_cwd.is_some() {
+                    invalidate = true;
+                }
+                if let (Some(bc), Some(now_c)) = (state.bound_cwd.as_deref(), cur_cwd) {
+                    if !state.bound_with_exact_pid && !paths_match_cwd(bc, now_c) {
+                        invalidate = true;
+                    }
+                }
+            }
+        }
+
+        // Update tracked live pane metadata.
+        if current_pids.is_empty() {
+            state.pane_pids.clear();
+        } else {
+            state.pane_pids = current_pids.to_vec();
+        }
+        if let Some(now_c) = cur_cwd {
+            state.cwd = Some(now_c.to_string());
+        }
+
+        invalidate
+    }
+
+    /// Record the provenance of an auto-discovered pane session binding (or clear it when unbound).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_pane_auto_binding(
+        &self,
+        host_id: &str,
+        block_id: &str,
+        session_id: Option<&str>,
+        session_path: Option<&str>,
+        bound_cwd: Option<&str>,
+        pane_pids: &[i32],
+        pane_cwd: Option<&str>,
+        exact_pid: bool,
+    ) {
+        let Ok(mut guard) = self.pane_bindings.lock() else {
+            return;
+        };
+        let key = (host_id.to_string(), block_id.to_string());
+        let state = guard.entry(key).or_default();
+
+        if !pane_pids.is_empty() {
+            state.pane_pids = pane_pids.to_vec();
+        }
+        if let Some(c) = pane_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+            state.cwd = Some(c.to_string());
+        }
+
+        if let Some(path) = session_path.map(str::trim).filter(|s| !s.is_empty()) {
+            state.bound_session_id = session_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            state.bound_session_path = Some(path.to_string());
+            state.bound_cwd = bound_cwd
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            state.bound_with_pids = !pane_pids.is_empty();
+            state.bound_with_exact_pid = exact_pid;
+            state.bound_with_cwd = pane_cwd.is_some_and(|s| !s.trim().is_empty());
+            state.last_verify_at = Some(Instant::now());
+        } else {
+            state.bound_session_id = None;
+            state.bound_session_path = None;
+            state.bound_cwd = None;
+            state.bound_with_pids = false;
+            state.bound_with_exact_pid = false;
+            state.bound_with_cwd = false;
+        }
+    }
+
+    /// Returns `true` if `session_path` was bound to this pane via a deterministic OS-level PID match.
+    pub fn is_binding_exact_pid(&self, host_id: &str, block_id: &str, session_path: &str) -> bool {
+        let Ok(guard) = self.pane_bindings.lock() else {
+            return false;
+        };
+        guard
+            .get(&(host_id.to_string(), block_id.to_string()))
+            .is_some_and(|st| {
+                st.bound_with_exact_pid
+                    && st.bound_session_path.as_deref() == Some(session_path)
+            })
+    }
+
+    /// Check whether at least `min_interval` has elapsed since the last binding verification probe.
+    pub fn should_verify_binding_now(
+        &self,
+        host_id: &str,
+        block_id: &str,
+        min_interval: std::time::Duration,
+    ) -> bool {
+        let Ok(guard) = self.pane_bindings.lock() else {
+            return false;
+        };
+        guard
+            .get(&(host_id.to_string(), block_id.to_string()))
+            .and_then(|st| st.last_verify_at)
+            .is_none_or(|t| t.elapsed() >= min_interval)
+    }
+
+    /// Record that a binding verification check just ran for `(host_id, block_id)`.
+    pub fn mark_binding_verified(&self, host_id: &str, block_id: &str) {
+        if let Ok(mut guard) = self.pane_bindings.lock() {
+            let state = guard
+                .entry((host_id.to_string(), block_id.to_string()))
+                .or_default();
+            state.last_verify_at = Some(Instant::now());
+        }
     }
 
     fn persist_quotas_locked(&self, map: &HashMap<(String, AgentKind, String), CachedQuota>) {
@@ -1089,7 +1265,7 @@ pub fn resolve_local_claude_session_for_pids(
 /// Best-effort local lookup of Antigravity (`agy`) exact conversation ID via open
 /// `~/.gemini/antigravity-cli/presence/<uuid>.lock` file descriptors held by `pane_pids`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn resolve_local_agy_session_for_pids(pane_pids: &[i32]) -> Option<String> {
+pub fn resolve_local_agy_session_for_pids(pane_pids: &[i32]) -> Option<String> {
     let extract_lock_id = |path: &str| -> Option<String> {
         let marker = "/presence/";
         let pos = path.find(marker)?;
@@ -1130,7 +1306,7 @@ fn resolve_local_agy_session_for_pids(pane_pids: &[i32]) -> Option<String> {
             .iter()
             .copied()
             .filter(|&p| p > 0)
-            .take(4)
+            .take(8)
             .map(|p| p.to_string())
             .collect();
         if !valid_pids.is_empty() {
@@ -1164,7 +1340,7 @@ fn resolve_local_agy_session_for_pids(pane_pids: &[i32]) -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn resolve_local_agy_session_for_pids(_pane_pids: &[i32]) -> Option<String> {
+pub fn resolve_local_agy_session_for_pids(_pane_pids: &[i32]) -> Option<String> {
     None
 }
 
@@ -2198,7 +2374,7 @@ if not exact_session_id and pane_pids and (not hint or hint == "agy"):
             break
     if not exact_session_id:
         try:
-            pid_csv = ",".join(str(p) for p in pane_pids[:4])
+            pid_csv = ",".join(str(p) for p in pane_pids[:8])
             lsof_bin = (
                 "/usr/sbin/lsof"
                 if os.path.isfile("/usr/sbin/lsof")
@@ -2208,7 +2384,7 @@ if not exact_session_id and pane_pids and (not hint or hint == "agy"):
                 [lsof_bin, "-nP", "-Fn", "-p", pid_csv],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                timeout=2.0,
+                timeout=4.0,
             )
             out = (proc.stdout or b"").decode("utf-8", errors="replace")
             for ln in out.splitlines():
@@ -3288,6 +3464,15 @@ fn strip_home_prefix_to_tilde(norm_path: &str) -> Option<String> {
         });
     }
     None
+}
+
+/// Returns `true` if two working directory paths match (exact or parent/child),
+/// handling `file://` URIs, `~/` home shorthand, trailing slashes, and Windows case/separators.
+pub fn paths_match_cwd(a: &str, b: &str) -> bool {
+    if a.trim().is_empty() || b.trim().is_empty() {
+        return false;
+    }
+    cwd_match_rank(Some(a), b) > 0
 }
 
 pub(crate) fn cwd_match_rank(cand_cwd: Option<&str>, target_cwd: &str) -> i32 {
@@ -10322,6 +10507,111 @@ mod tests {
         assert!(
             !large.contains('$'),
             "compressed PS wrapper must be dollar-free for PowerShell DefaultShell compatibility"
+        );
+    }
+
+    #[test]
+    fn pane_binding_invalidation_catches_late_pids_late_cwd_and_cwd_conflict() {
+        let cache = TranscriptTailCache::with_storage_path(None);
+        let h = "host-mbp";
+        let b = "block-retty";
+        let ros_path = "/tmp/508b403a.jsonl";
+        let retty_path = "/tmp/6ddbb913.jsonl";
+
+        // 1. Initial binding before PIDs or CWD arrived
+        assert!(!cache.evaluate_pane_binding_invalidation(h, b, &[], None, None));
+        cache.record_pane_auto_binding(
+            h,
+            b,
+            Some("508b403a"),
+            Some(ros_path),
+            Some("/Users/zfu/Downloads/ros"),
+            &[],
+            None,
+            false,
+        );
+
+        // 2. PIDs arrive later (`[] -> [34851]`): MUST invalidate pre-PID binding!
+        assert!(
+            cache.evaluate_pane_binding_invalidation(h, b, &[34851], None, Some(ros_path)),
+            "late-arriving PIDs must invalidate a pre-PID binding"
+        );
+
+        // 3. Re-bound with PIDs but still without CWD; then CWD arrives (`None -> Some(retty)`): MUST invalidate!
+        cache.record_pane_auto_binding(
+            h,
+            b,
+            Some("508b403a"),
+            Some(ros_path),
+            Some("/Users/zfu/Downloads/ros"),
+            &[34851],
+            None,
+            false,
+        );
+        assert!(
+            cache.evaluate_pane_binding_invalidation(
+                h,
+                b,
+                &[34851],
+                Some("/Users/zfu/proj/android_proj/retty"),
+                Some(ros_path),
+            ),
+            "late-arriving CWD must invalidate a pre-CWD binding"
+        );
+
+        // 4. Bound with matching CWD & exact PID: overlapping PID + same CWD stays valid!
+        cache.record_pane_auto_binding(
+            h,
+            b,
+            Some("6ddbb913"),
+            Some(retty_path),
+            Some("/Users/zfu/proj/android_proj/retty"),
+            &[34851],
+            Some("/Users/zfu/proj/android_proj/retty"),
+            true,
+        );
+        assert!(cache.is_binding_exact_pid(h, b, retty_path));
+        assert!(!cache.evaluate_pane_binding_invalidation(
+            h,
+            b,
+            &[34851, 7369],
+            Some("/Users/zfu/proj/android_proj/retty/"),
+            Some(retty_path),
+        ));
+
+        // 5. Non-exact binding whose transcript CWD conflicts with pane CWD: MUST invalidate!
+        let b2 = "block-conflict";
+        cache.record_pane_auto_binding(
+            h,
+            b2,
+            Some("508b403a"),
+            Some(ros_path),
+            Some("/Users/zfu/Downloads/ros"),
+            &[34851],
+            Some("/Users/zfu/proj/android_proj/retty"),
+            false,
+        );
+        assert!(
+            cache.evaluate_pane_binding_invalidation(
+                h,
+                b2,
+                &[34851],
+                Some("/Users/zfu/proj/android_proj/retty"),
+                Some(ros_path),
+            ),
+            "non-exact binding with conflicting transcript CWD must invalidate"
+        );
+
+        // 6. Pane changes directory `/a -> /b`: MUST invalidate!
+        assert!(
+            cache.evaluate_pane_binding_invalidation(
+                h,
+                b,
+                &[34851],
+                Some("/Users/zfu/Downloads/ros"),
+                Some(retty_path),
+            ),
+            "pane directory change must invalidate auto-binding"
         );
     }
 }

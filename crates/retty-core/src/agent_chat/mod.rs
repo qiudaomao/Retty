@@ -20,12 +20,14 @@ pub use model::{
     AgentTaskStatus, AgentToolCall, AgentTurn, AgentUsageSummary, QuotaWindow, SlashCommandKind,
     SlashCommandSpec, TimelineBlock, ToolCategory, TurnWorkSummary,
 };
-pub use parser::{detect_agent_from_jsonl, format_duration, parse_transcript};
+pub use parser::{
+    detect_agent_from_jsonl, extract_image_refs_from_markdown, format_duration, parse_transcript,
+};
 pub use remote::{
     discover_host_sessions, discover_host_sessions_for_pane, encode_thumbnail_jpeg,
     fetch_transcript_snapshot, fetch_transcript_snapshot_with_options, list_workspace_files,
-    resolve_local_claude_session_for_pids, resolve_local_omp_session_for_pids,
-    SessionDiscoveryResult, TranscriptTailCache,
+    paths_match_cwd, resolve_local_agy_session_for_pids, resolve_local_claude_session_for_pids,
+    resolve_local_omp_session_for_pids, SessionDiscoveryResult, TranscriptTailCache,
 };
 
 /// A workspace file candidate surfaced by `@` file-mention autocomplete in Agent Chat.
@@ -925,11 +927,176 @@ pub fn select_best_session_candidate<'a>(
                     .find(|c| agent_ok(c) && c.fingerprint_hits > 0)
             })
     } else {
+        // Without a known pane CWD or deterministic PID match, NEVER blindly pick the
+        // globally newest transcript from another workspace — require verified live
+        // terminal screen fingerprint overlap.
         candidates
             .iter()
             .find(|c| agent_ok(c) && c.fingerprint_hits > 0)
-            .or_else(|| candidates.iter().find(|c| agent_ok(c)))
     }
+}
+
+/// Normalize whitespace and lowercase text for live VT screen fingerprint comparison.
+fn normalize_fingerprint_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Count how many live terminal screen fingerprints appear in the bound conversation snapshot's
+/// recent turns (last 6 turns + title). Used for fast, pure-in-memory cross-binding detection.
+pub fn snapshot_matches_screen_fingerprints(
+    snap: &AgentConversationSnapshot,
+    fingerprints: &[String],
+) -> u32 {
+    let norm_fps: Vec<String> = fingerprints
+        .iter()
+        .map(|fp| normalize_fingerprint_text(fp))
+        .filter(|s| s.chars().count() >= 4)
+        .collect();
+    if norm_fps.is_empty() {
+        return 0;
+    }
+
+    let mut raw_buf = String::with_capacity(4096);
+    if !snap.title.trim().is_empty() {
+        raw_buf.push_str(&snap.title);
+        raw_buf.push('\n');
+    }
+    let start = snap.turns.len().saturating_sub(6);
+    for turn in &snap.turns[start..] {
+        if !turn.user_text.trim().is_empty() {
+            raw_buf.push_str(&turn.user_text);
+            raw_buf.push('\n');
+        }
+        if let Some(ref resp) = turn.final_response {
+            if !resp.trim().is_empty() {
+                raw_buf.push_str(resp);
+                raw_buf.push('\n');
+            }
+        }
+        for blk in &turn.timeline {
+            match blk {
+                TimelineBlock::AgentNote { text, .. } => {
+                    if !text.trim().is_empty() {
+                        raw_buf.push_str(text);
+                        raw_buf.push('\n');
+                    }
+                }
+                TimelineBlock::StepGroup {
+                    summary,
+                    tool_calls,
+                    ..
+                } => {
+                    if !summary.trim().is_empty() {
+                        raw_buf.push_str(summary);
+                        raw_buf.push('\n');
+                    }
+                    for tc in tool_calls.iter().take(12) {
+                        if !tc.title.trim().is_empty() {
+                            raw_buf.push_str(&tc.title);
+                            raw_buf.push('\n');
+                        }
+                        if !tc.input_preview.trim().is_empty() {
+                            raw_buf.push_str(&tc.input_preview);
+                            raw_buf.push('\n');
+                        }
+                        if let Some(ref out) = tc.output_preview {
+                            if !out.trim().is_empty() {
+                                raw_buf.push_str(out);
+                                raw_buf.push('\n');
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if raw_buf.is_empty() {
+        return 0;
+    }
+    let haystack = normalize_fingerprint_text(&raw_buf);
+    norm_fps
+        .iter()
+        .filter(|fp| haystack.contains(fp.as_str()))
+        .count() as u32
+}
+
+/// Decide whether a non-destructive verification discovery probe should switch or drop
+/// an existing auto-bound session.
+///
+/// - Returns `None`: keep the current binding untouched (no change / false alarm).
+/// - Returns `Some(None)`: drop the current binding (e.g., deterministic `exact_session_id`
+///   points to a brand-new session not yet written to disk).
+/// - Returns `Some(Some(cand))`: switch to `cand` (always a different session path).
+pub fn pick_verified_rebind_candidate<'a>(
+    current_session_id: &str,
+    current_session_path: &str,
+    disc: &'a SessionDiscoveryResult,
+    agent_hint: AgentKind,
+    target_cwd: Option<&str>,
+    screen_state: LiveScreenSessionState,
+    fp_conflict: bool,
+) -> Option<Option<&'a AgentSessionCandidate>> {
+    if let Some(exact_sid) = disc
+        .exact_session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        if exact_sid == current_session_id {
+            return None;
+        }
+        let picked = select_best_session_candidate(
+            &disc.candidates,
+            agent_hint,
+            target_cwd,
+            None,
+            Some(exact_sid),
+            screen_state,
+        );
+        if picked.is_some_and(|c| c.path == current_session_path) {
+            return None;
+        }
+        return Some(picked);
+    }
+
+    if fp_conflict {
+        let picked = select_best_session_candidate(
+            &disc.candidates,
+            agent_hint,
+            target_cwd,
+            None,
+            None,
+            screen_state,
+        );
+        if let Some(cand) = picked {
+            let strongly_proven = cand.exact_match
+                || cand.fingerprint_hits >= 2
+                || (cand.cwd_match && cand.fingerprint_hits > 0);
+            if strongly_proven && cand.path != current_session_path {
+                return Some(Some(cand));
+            }
+        }
+    }
+
+    None
 }
 
 /// Extract distinctive text fingerprints from a live terminal screen (`RenderedFrame::plain_text`)
@@ -1309,7 +1476,7 @@ pub fn extract_vt_screen_lines(plain_text: &str, max_lines: usize) -> Vec<String
 pub fn default_context_window_for_model(model: Option<&str>, agent: AgentKind) -> Option<u64> {
     if let Some(m) = model {
         let low = m.to_ascii_lowercase();
-        if low.contains("1m") || low.contains("gemini") {
+        if low.contains("1m") || low.contains("gemini") || low.contains("orchestrator") {
             return Some(1_000_000);
         }
         if low.contains("opus-4-6")
@@ -1406,6 +1573,9 @@ pub fn extract_vt_usage_and_limits(plain_text: &str, agent: AgentKind) -> AgentU
 pub fn is_agy_third_party_model(model: Option<&str>) -> bool {
     model.is_some_and(|m| {
         let low = m.to_ascii_lowercase();
+        if low.contains("orchestrator") {
+            return false;
+        }
         low.contains("claude")
             || low.contains("opus")
             || low.contains("sonnet")
@@ -1933,9 +2103,9 @@ fn extract_vt_footer_thinking_level(line: &str) -> Option<String> {
             return Some(norm.to_string());
         }
     }
-    // Delimited status-bar segments (e.g. Pi/OMP `claude-sonnet-4-6 • high`, Codex `gpt-5-codex · medium`)
-    for seg in line.split(['·', '|', '•', '│']) {
-        let seg_trim = seg.trim();
+    // Delimited status-bar segments (e.g. Pi/OMP `claude-sonnet-4-6 • high`, Codex `gpt-5-codex · medium`,
+    // Agy `esc to cancel   auto · Orchestrator · Gemini Neon · xhigh`)
+    for seg_trim in split_footer_segments(line) {
         if let Some(norm) = normalize_thinking_level(seg_trim) {
             return Some(norm.to_string());
         }
@@ -1953,6 +2123,7 @@ fn extract_vt_footer_thinking_level(line: &str) -> Option<String> {
                     if seg_low.contains("claude")
                         || seg_low.contains("gpt")
                         || seg_low.contains("gemini")
+                        || seg_low.contains("orchestrator")
                         || seg_low.contains("opus")
                         || seg_low.contains("sonnet")
                         || seg_low.contains("haiku")
@@ -1974,53 +2145,273 @@ fn extract_vt_footer_thinking_level(line: &str) -> Option<String> {
     None
 }
 
-fn extract_vt_footer_model(line: &str) -> Option<String> {
-    for seg in line.split(['·', '|', '•', '│']) {
-        let s = seg.trim();
-        if s.is_empty() || s.len() > 72 {
-            continue;
-        }
-        let low = s.to_ascii_lowercase();
-        // Skip noisy prose / shortcuts / prompts
-        if low.contains("shift+tab")
-            || low.contains("esc to")
-            || low.contains("ctrl+")
-            || low.contains("http://")
-            || low.contains("https://")
-            || low.contains("error")
-        {
-            continue;
-        }
-        // Friendly display names (e.g. `Gemini 4 Neon (High)`, `Claude Opus 4.6`, `GPT-5.2`)
-        if (low.starts_with("gemini ")
-            || low.starts_with("claude ")
-            || low.starts_with("gpt-")
-            || low.starts_with("opus ")
-            || low.starts_with("sonnet ")
-            || low.starts_with("haiku "))
-            && s.split_whitespace().count() <= 5
-        {
-            return Some(s.to_string());
-        }
-        // Scan individual tokens for provider/model IDs (e.g. `(anthropic) claude-sonnet-4-6`, `openai/gpt-5.2-codex`)
-        for raw_tok in s.split_whitespace() {
-            let tok = raw_tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '`'));
-            let tlow = tok.to_ascii_lowercase();
-            let tail = tlow.rsplit('/').next().unwrap_or(&tlow);
-            let is_model_id = (tail.starts_with("claude-")
-                || tail.starts_with("gpt-")
-                || tail.starts_with("gemini-")
-                || tail.starts_with("o3-")
-                || tail.starts_with("o4-")
-                || tail.starts_with("qwen")
-                || tail.starts_with("deepseek-")
-                || tail.starts_with("kimi-")
-                || tail.starts_with("glm-"))
-                && tail.len() >= 5
-                && tail.chars().any(|c| c.is_ascii_digit());
-            if is_model_id {
-                return Some(tok.to_string());
+/// Split a terminal footer line by status-bar delimiters (`·`, `|`, `•`, `│`) AND by runs
+/// of 2+ ASCII spaces so left-aligned key hints (`? for shortcuts`, `esc to cancel`) are
+/// cleanly separated from right-aligned model / mode / effort segments.
+fn split_footer_segments(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for primary in line.split(['·', '|', '•', '│']) {
+        let mut rest = primary.trim();
+        while !rest.is_empty() {
+            if let Some(gap) = rest.find("  ") {
+                let head = rest[..gap].trim();
+                if !head.is_empty() {
+                    out.push(head);
+                }
+                rest = rest[gap..].trim_start_matches(' ');
+            } else {
+                let tail = rest.trim();
+                if !tail.is_empty() {
+                    out.push(tail);
+                }
+                break;
             }
+        }
+    }
+    out
+}
+
+/// Strip a bare trailing effort token (e.g. `"Gemini Neon xhigh"` -> `"Gemini Neon"`),
+/// preserving parenthesized suffixes like `"(Neon)"` or `"(High)"`.
+fn strip_trailing_bare_effort(s: &str) -> &str {
+    let trimmed = s.trim();
+    let Some((head, last)) = trimmed.rsplit_once(char::is_whitespace) else {
+        return trimmed;
+    };
+    if !last.starts_with('(') && !last.ends_with(')') && normalize_thinking_level(last).is_some() {
+        head.trim_end()
+    } else {
+        trimmed
+    }
+}
+
+/// Extract a concise Orchestrator sub-model variant label (e.g. `"Neon"`, `"Carbon"`,
+/// `"Helium"`, `"Hydrogen"`, `"Opus 4.6"`) from a model display name or ID.
+pub fn extract_orchestrator_variant(raw: &str) -> Option<String> {
+    let trimmed = strip_trailing_bare_effort(raw);
+    let low = trimmed.to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    // Already formatted like `Orchestrator (Neon)` -> extract inside parens.
+    if let (Some(lp), Some(rp)) = (trimmed.find('('), trimmed.rfind(')')) {
+        if lp < rp && low.starts_with("orchestrator") {
+            let inner = trimmed[lp + 1..rp].trim();
+            if !inner.is_empty() && normalize_thinking_level(inner).is_none() {
+                return Some(inner.to_string());
+            }
+        }
+    }
+    for (needle, label) in [
+        ("neon", "Neon"),
+        ("carbon", "Carbon"),
+        ("helium", "Helium"),
+        ("hydrogen", "Hydrogen"),
+    ] {
+        if low.contains(needle) {
+            return Some(label.to_string());
+        }
+    }
+    if let Some(rest) = low.strip_prefix("claude-") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if parts.len() >= 3 && parts[1].chars().all(|c| c.is_ascii_digit()) {
+            let fam = match parts[0] {
+                "opus" => "Opus",
+                "sonnet" => "Sonnet",
+                "haiku" => "Haiku",
+                other => other,
+            };
+            return Some(format!("{fam} {}.{}", parts[1], parts[2]));
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("Claude ")
+        .or_else(|| trimmed.strip_prefix("claude "))
+    {
+        let r = rest.trim();
+        if !r.is_empty() {
+            return Some(r.to_string());
+        }
+    }
+    if low.starts_with("opus ")
+        || low.starts_with("sonnet ")
+        || low.starts_with("haiku ")
+        || low.starts_with("gpt-")
+        || low.starts_with("gpt ")
+    {
+        return Some(trimmed.to_string());
+    }
+    if is_orchestrator_segment(&low) {
+        return None;
+    }
+    if trimmed.len() <= 24 {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+/// Format an Orchestrator model display name with an optional sub-model variant
+/// (e.g. `"Orchestrator (Neon)"`, `"Orchestrator (Carbon)"`, or `"Orchestrator"`).
+pub fn format_orchestrator_model_name(sub_model: Option<&str>) -> String {
+    if let Some(variant) = sub_model.and_then(extract_orchestrator_variant) {
+        format!("Orchestrator ({variant})")
+    } else {
+        "Orchestrator".to_string()
+    }
+}
+
+fn is_noisy_footer_segment(low: &str) -> bool {
+    low.contains("shift+tab")
+        || low.contains("esc to")
+        || low.contains("ctrl+")
+        || low.contains("http://")
+        || low.contains("https://")
+        || low.contains("error")
+        || low.contains("for shortcuts")
+        || low.contains("for commands")
+        || low.contains("press up")
+        || low.contains("models within")
+        || low.contains("navigate")
+        || low.contains("pgup")
+        || low.contains("esc close")
+        || low.contains("to dismiss")
+}
+
+fn is_orchestrator_segment(low: &str) -> bool {
+    if low == "orchestrator"
+        || low.starts_with("orchestrator ")
+        || low.starts_with("orchestrator(")
+        || low.starts_with("orchestrator-")
+        || low.starts_with("orchestrator/")
+    {
+        return true;
+    }
+    if low.ends_with('…') || low.ends_with("...") {
+        let stem = low.trim_end_matches('…').trim_end_matches('.');
+        if stem.len() >= 6 && "orchestrator".starts_with(stem) {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_non_orchestrator_model_segment(s: &str) -> Option<String> {
+    let cleaned = strip_trailing_bare_effort(s);
+    let low = cleaned.to_ascii_lowercase();
+    if cleaned.is_empty() || cleaned.len() > 72 || is_noisy_footer_segment(&low) {
+        return None;
+    }
+    // Friendly display names (e.g. `Gemini 4 Neon (High)`, `Claude Opus 4.6`, `GPT-5.2`)
+    if (low.starts_with("gemini ")
+        || low.starts_with("claude ")
+        || low.starts_with("gpt-")
+        || low.starts_with("gpt ")
+        || low.starts_with("opus ")
+        || low.starts_with("sonnet ")
+        || low.starts_with("haiku ")
+        || low.starts_with("deepseek ")
+        || low.starts_with("qwen ")
+        || low.starts_with("kimi ")
+        || low.starts_with("glm ")
+        || low.starts_with("minimax ")
+        || low.starts_with("grok ")
+        || low.starts_with("llama "))
+        && cleaned.split_whitespace().count() <= 5
+    {
+        return Some(cleaned.to_string());
+    }
+    // Scan individual tokens for provider/model IDs (e.g. `(anthropic) claude-sonnet-4-6`, `openai/gpt-5.2-codex`)
+    for raw_tok in cleaned.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '`'));
+        let tlow = tok.to_ascii_lowercase();
+        let tail = tlow.rsplit('/').next().unwrap_or(&tlow);
+        let is_model_id = (tail.starts_with("claude-")
+            || tail.starts_with("gpt-")
+            || tail.starts_with("gemini-")
+            || tail.starts_with("o1-")
+            || tail.starts_with("o3-")
+            || tail.starts_with("o4-")
+            || tail.starts_with("qwen")
+            || tail.starts_with("deepseek-")
+            || tail.starts_with("kimi-")
+            || tail.starts_with("glm-")
+            || tail.starts_with("minimax-")
+            || tail.starts_with("grok-")
+            || tail.starts_with("llama-")
+            || tail.starts_with("mistral-")
+            || tail.starts_with("codestral-"))
+            && tail.len() >= 5
+            && tail.chars().any(|c| c.is_ascii_digit());
+        if is_model_id {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+fn extract_vt_footer_model(line: &str) -> Option<String> {
+    let segs: Vec<&str> = split_footer_segments(line)
+        .into_iter()
+        .filter(|s| !s.is_empty() && s.len() <= 72 && !is_noisy_footer_segment(&s.to_ascii_lowercase()))
+        .collect();
+    if segs.is_empty() {
+        return None;
+    }
+
+    // 1. Prioritize Orchestrator segments (e.g. `auto · Orchestrator · Gemini Neon · xhigh`,
+    //    `Orchestrator (Neon)`, or narrow-screen truncated `auto · Orchest...`).
+    if let Some((orch_idx, orch_seg)) = segs
+        .iter()
+        .enumerate()
+        .find(|(_, s)| is_orchestrator_segment(&s.to_ascii_lowercase()))
+    {
+        let orch_clean = strip_trailing_bare_effort(orch_seg);
+        if let Some(variant) = extract_orchestrator_variant(orch_clean) {
+            return Some(format!("Orchestrator ({variant})"));
+        }
+        // Look for a sibling sub-model segment on the same footer line (e.g. `Gemini Neon` / `Gemini Carbon`)
+        for (idx, other) in segs.iter().enumerate() {
+            if idx == orch_idx {
+                continue;
+            }
+            if let Some(sibling) = match_non_orchestrator_model_segment(other) {
+                return Some(format_orchestrator_model_name(Some(&sibling)));
+            }
+        }
+        return Some("Orchestrator".to_string());
+    }
+
+    // 2. Standard single-model footer segments
+    for seg in segs {
+        if let Some(m) = match_non_orchestrator_model_segment(seg) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// Extract the live active model name from the bottom status footer lines of a `libghostty-vt` screen.
+pub fn extract_vt_live_model(plain_text: &str) -> Option<String> {
+    let non_empty: Vec<&str> = plain_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let footer_start = non_empty.len().saturating_sub(6);
+    for raw_line in non_empty[footer_start..].iter().rev() {
+        let line = raw_line
+            .trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '│' | '┃' | '║' | '┌' | '┐' | '└' | '┘' | '╭' | '╮' | '╰' | '╯' | '─' | '═'
+                )
+            })
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(m) = extract_vt_footer_model(line) {
+            return Some(m);
         }
     }
     None
@@ -2424,9 +2815,25 @@ pub fn merge_usage(
     fallback_model: Option<&str>,
     agent: AgentKind,
 ) -> Option<AgentUsageSummary> {
+    let orig_model = base
+        .as_ref()
+        .and_then(|b| b.model.clone())
+        .or_else(|| fallback_model.map(String::from));
     let mut merged = base.unwrap_or_default();
-    if vt.model.is_some() {
-        merged.model = vt.model;
+    if let Some(vt_model) = vt.model {
+        if vt_model.eq_ignore_ascii_case("orchestrator") {
+            if let Some(ref orig) = orig_model {
+                if extract_orchestrator_variant(orig).is_some() {
+                    merged.model = Some(format_orchestrator_model_name(Some(orig)));
+                } else {
+                    merged.model = Some(vt_model);
+                }
+            } else {
+                merged.model = Some(vt_model);
+            }
+        } else {
+            merged.model = Some(vt_model);
+        }
     } else if merged.model.is_none() {
         merged.model = fallback_model.map(String::from);
     }
@@ -2434,9 +2841,11 @@ pub fn merge_usage(
         merged.thinking_level = vt.thinking_level;
     }
     if merged.thinking_level.is_none() {
-        if let Some(ref m) = merged.model {
-            merged.thinking_level = infer_thinking_level_from_model(m);
-        }
+        merged.thinking_level = merged
+            .model
+            .as_deref()
+            .and_then(infer_thinking_level_from_model)
+            .or_else(|| orig_model.as_deref().and_then(infer_thinking_level_from_model));
     }
     if vt.mode_label.is_some() {
         merged.mode_label = vt.mode_label;
@@ -4200,5 +4609,254 @@ GEMINI MODELS
             parsed.quota_windows[1].reset_hint.as_deref(),
             Some("5d 19h 57m")
         );
+    }
+
+    #[test]
+    fn select_best_session_candidate_refuses_blind_cross_workspace_guess_without_cwd_or_fingerprints() {
+        let ros_other = AgentSessionCandidate {
+            id: "508b403a-acc6-414c-953f-33e75af2bff3".into(),
+            agent: AgentKind::Agy,
+            path: "/Users/zfu/.gemini/antigravity-cli/brain/508b403a/transcript.jsonl".into(),
+            title: "Debugging Tailscale Auth Log in Mihomo Container".into(),
+            cwd: Some("/Users/zfu/Downloads/ros".into()),
+            modified_ms: 9999,
+            file_bytes: 1_500_000,
+            cwd_match: false,
+            fingerprint_hits: 0,
+            exact_match: false,
+        };
+        let retty_fp = AgentSessionCandidate {
+            id: "6ddbb913-4ef3-49b3-b64a-2871bab7070a".into(),
+            agent: AgentKind::Agy,
+            path: "/Users/zfu/.gemini/antigravity-cli/brain/6ddbb913/transcript.jsonl".into(),
+            title: "Evaluating ACP Protocol UI Integration".into(),
+            cwd: Some("/Users/zfu/proj/android_proj/retty".into()),
+            modified_ms: 8888,
+            file_bytes: 18_800_000,
+            cwd_match: false,
+            fingerprint_hits: 2,
+            exact_match: false,
+        };
+
+        // Without CWD, PID, or fingerprint overlap, NEVER blindly bind to another workspace!
+        assert!(
+            select_best_session_candidate(
+                &[ros_other.clone()],
+                AgentKind::Agy,
+                None,
+                None,
+                None,
+                LiveScreenSessionState::Ongoing,
+            )
+            .is_none(),
+            "must not blindly bind across workspaces when cwd, exact pid, and fingerprints are all missing"
+        );
+
+        // Once live terminal screen fingerprints match, binding succeeds even without CWD.
+        let cands = [ros_other, retty_fp];
+        let picked = select_best_session_candidate(
+            &cands,
+            AgentKind::Agy,
+            None,
+            None,
+            None,
+            LiveScreenSessionState::Ongoing,
+        )
+        .expect("should bind when live screen fingerprints match");
+        assert_eq!(picked.id, "6ddbb913-4ef3-49b3-b64a-2871bab7070a");
+    }
+
+    #[test]
+    fn snapshot_matches_screen_fingerprints_and_verification_rebind_rules() {
+        let ros_snap = AgentConversationSnapshot {
+            session_id: "508b403a".into(),
+            session_path: "/tmp/508b403a.jsonl".into(),
+            agent: AgentKind::Agy,
+            driver: AgentChatDriverKind::TranscriptPty,
+            title: "Debugging Tailscale Auth Log in Mihomo Container".into(),
+            model: None,
+            cwd: Some("/Users/zfu/Downloads/ros".into()),
+            file_bytes: 1000,
+            total_steps: 1,
+            turns: vec![AgentTurn {
+                id: "t1".into(),
+                user_text: "check mihomo-speed and meowby routing".into(),
+                user_images: Vec::new(),
+                started_at_ms: None,
+                finished_at_ms: None,
+                duration_secs: None,
+                work_summary: None,
+                timeline: Vec::new(),
+                final_response: Some("Tailscale auth log shows container bridge ok.".into()),
+                in_progress: false,
+            }],
+            available_sessions: Vec::new(),
+            live_tail_lines: Vec::new(),
+            tasks: Vec::new(),
+            usage: None,
+            vt_screen_lines: Vec::new(),
+            pending_approval: None,
+            has_earlier_history: false,
+            earlier_bytes: 0,
+        };
+
+        let retty_fps = vec![
+            "fix Retty agent_chat cross-binding".to_string(),
+            "select_best_session_candidate in mod.rs".to_string(),
+        ];
+        let ros_fps = vec![
+            "mihomo-speed and meowby".to_string(),
+            "container bridge ok".to_string(),
+        ];
+
+        assert_eq!(snapshot_matches_screen_fingerprints(&ros_snap, &retty_fps), 0);
+        assert_eq!(snapshot_matches_screen_fingerprints(&ros_snap, &ros_fps), 2);
+
+        let ros_cand = AgentSessionCandidate {
+            id: "508b403a".into(),
+            agent: AgentKind::Agy,
+            path: "/tmp/508b403a.jsonl".into(),
+            title: "ros".into(),
+            cwd: Some("/Users/zfu/Downloads/ros".into()),
+            modified_ms: 2000,
+            file_bytes: 1000,
+            cwd_match: false,
+            fingerprint_hits: 0,
+            exact_match: false,
+        };
+        let retty_cand = AgentSessionCandidate {
+            id: "6ddbb913".into(),
+            agent: AgentKind::Agy,
+            path: "/tmp/6ddbb913.jsonl".into(),
+            title: "retty".into(),
+            cwd: Some("/Users/zfu/proj/android_proj/retty".into()),
+            modified_ms: 1500,
+            file_bytes: 2000,
+            cwd_match: true,
+            fingerprint_hits: 2,
+            exact_match: false,
+        };
+
+        // 1) Exact PID match pointing to a different session switches immediately
+        let disc_exact = SessionDiscoveryResult {
+            exact_session_id: Some("6ddbb913".into()),
+            candidates: vec![ros_cand.clone(), retty_cand.clone()],
+        };
+        let sw = pick_verified_rebind_candidate(
+            "508b403a",
+            "/tmp/508b403a.jsonl",
+            &disc_exact,
+            AgentKind::Agy,
+            Some("/Users/zfu/proj/android_proj/retty"),
+            LiveScreenSessionState::Ongoing,
+            false,
+        );
+        assert_eq!(sw.flatten().map(|c| c.id.as_str()), Some("6ddbb913"));
+
+        // 2) Exact PID match pointing to a brand-new session not on disk yet drops the stale binding
+        let disc_fresh = SessionDiscoveryResult {
+            exact_session_id: Some("brand-new-uuid".into()),
+            candidates: vec![ros_cand.clone()],
+        };
+        let drop_res = pick_verified_rebind_candidate(
+            "508b403a",
+            "/tmp/508b403a.jsonl",
+            &disc_fresh,
+            AgentKind::Agy,
+            Some("/Users/zfu/proj/android_proj/retty"),
+            LiveScreenSessionState::Ongoing,
+            false,
+        );
+        assert_eq!(drop_res, Some(None));
+
+        // 3) Strong fingerprint conflict switches to proven candidate even without exact PID
+        let disc_fp = SessionDiscoveryResult {
+            exact_session_id: None,
+            candidates: vec![ros_cand.clone(), retty_cand.clone()],
+        };
+        let fp_sw = pick_verified_rebind_candidate(
+            "508b403a",
+            "/tmp/508b403a.jsonl",
+            &disc_fp,
+            AgentKind::Agy,
+            Some("/Users/zfu/proj/android_proj/retty"),
+            LiveScreenSessionState::Ongoing,
+            true,
+        );
+        assert_eq!(fp_sw.flatten().map(|c| c.id.as_str()), Some("6ddbb913"));
+
+        // 4) False-alarm 0-hit probe (e.g. /model overlay on screen) with no proven alternative keeps current binding
+        let unproven_other = AgentSessionCandidate {
+            fingerprint_hits: 0,
+            ..retty_cand
+        };
+        let disc_false_alarm = SessionDiscoveryResult {
+            exact_session_id: None,
+            candidates: vec![unproven_other, ros_cand],
+        };
+        let keep = pick_verified_rebind_candidate(
+            "508b403a",
+            "/tmp/508b403a.jsonl",
+            &disc_false_alarm,
+            AgentKind::Agy,
+            Some("/Users/zfu/proj/android_proj/retty"),
+            LiveScreenSessionState::Ongoing,
+            true,
+        );
+        assert!(keep.is_none(), "false-alarm probe without proven alternative must keep current binding");
+    }
+
+    #[test]
+    fn extracts_orchestrator_and_live_footer_models_across_wide_and_narrow_screens() {
+        let wide_neon = "\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+esc to cancel                           auto · Orchestrator · Gemini Neon · xhigh";
+        let u1 = extract_vt_usage_and_limits(wide_neon, AgentKind::Agy);
+        assert_eq!(u1.model.as_deref(), Some("Orchestrator (Neon)"));
+        assert_eq!(u1.thinking_level.as_deref(), Some("XHigh"));
+        assert_eq!(
+            extract_vt_live_model(wide_neon).as_deref(),
+            Some("Orchestrator (Neon)")
+        );
+
+        let no_auto_carbon = "\
+────────────────────────────────────────────────────────────
+esc to cancel                                Orchestrator · Gemini Carbon · high";
+        let u2 = extract_vt_usage_and_limits(no_auto_carbon, AgentKind::Agy);
+        assert_eq!(u2.model.as_deref(), Some("Orchestrator (Carbon)"));
+        assert_eq!(u2.thinking_level.as_deref(), Some("High"));
+
+        let narrow_phone = "\
+────────────────────────────────────────
+Press up to edit queued messages      auto · Orchest...";
+        assert_eq!(
+            extract_vt_live_model(narrow_phone).as_deref(),
+            Some("Orchestrator")
+        );
+        let vt_narrow = extract_vt_usage_and_limits(narrow_phone, AgentKind::Agy);
+        let merged = merge_usage(
+            None,
+            vt_narrow,
+            Some("gemini-4-neon-xhigh"),
+            AgentKind::Agy,
+        )
+        .expect("merged usage");
+        assert_eq!(merged.model.as_deref(), Some("Orchestrator (Neon)"));
+        assert_eq!(merged.thinking_level.as_deref(), Some("XHigh"));
+        assert_eq!(merged.context_window, Some(1_000_000));
+        assert!(!is_agy_third_party_model(merged.model.as_deref()));
+
+        let plain_gemini = "? for shortcuts            auto · Gemini Neon · high";
+        let u3 = extract_vt_usage_and_limits(plain_gemini, AgentKind::Agy);
+        assert_eq!(u3.model.as_deref(), Some("Gemini Neon"));
+        assert_eq!(u3.thinking_level.as_deref(), Some("High"));
+
+        let claude_switch = "esc to cancel                              Claude Opus 4.6 · high";
+        let u4 = extract_vt_usage_and_limits(claude_switch, AgentKind::Agy);
+        assert_eq!(u4.model.as_deref(), Some("Claude Opus 4.6"));
+        assert_eq!(u4.thinking_level.as_deref(), Some("High"));
+        assert!(is_agy_third_party_model(u4.model.as_deref()));
     }
 }

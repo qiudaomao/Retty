@@ -9,7 +9,7 @@ use crate::agent_chat::model::{
     AgentTaskStatus, AgentToolCall, AgentTurn, AgentUsageSummary, QuotaWindow, TimelineBlock,
     ToolCategory, TurnWorkSummary,
 };
-use crate::image_preview::{decode_file_url_to_path, is_image_extension};
+use crate::image_preview::{decode_file_url_to_path, is_image_extension, is_image_url};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -34,6 +34,7 @@ enum TaskMutation {
 enum RawEvent {
     Title(String),
     Model(String),
+    OrchestratorDetected,
     ThinkingLevel(String),
     ModeLabel(String),
     CostLabel(String),
@@ -1106,6 +1107,16 @@ impl AgyParserState {
                     images: Vec::new(),
                     ts_ms,
                 });
+            }
+            "SYSTEM_MESSAGE" => {
+                if let Some(content) = v.get("content").and_then(|c| c.as_str()) {
+                    if content.contains("this turn runs on the execution model")
+                        || content.contains("this turn runs on the planning model")
+                        || content.contains("[plan review]")
+                    {
+                        events.push(RawEvent::OrchestratorDetected);
+                    }
+                }
             }
             _ => {}
         }
@@ -2954,16 +2965,97 @@ fn make_image_ref(raw: &str, mime_type: Option<String>) -> Option<AgentImageRef>
     })
 }
 
-fn extract_image_refs_from_text(text: &str) -> Vec<AgentImageRef> {
+fn clean_markdown_link_target(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let unwrapped = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed);
+    // Optional Markdown title after whitespace (e.g., `path.png "title"`), only if no unencoded space in file path
+    if let Some((before, after)) = unwrapped.split_once(" \"") {
+        if after.ends_with('"') {
+            return before.trim();
+        }
+    }
+    unwrapped.trim()
+}
+
+/// Extract deduplicated raster image references from Markdown text — matching:
+/// - Markdown images `![alt](target)`
+/// - Markdown image links `[label](file:///.../img.png)` or `[label](/path/img.png)` or `[label](https://.../img.png)`
+/// - Raw whitespace-delimited image paths/URLs (`/path/a.png`, `~/a.jpg`, `file:///a.webp`)
+pub fn extract_image_refs_from_markdown(text: &str) -> Vec<AgentImageRef> {
     let mut out = Vec::new();
+    let mut visible_lines: Vec<&str> = Vec::new();
+    let mut in_code_fence = false;
     for line in text.lines() {
-        // Common attachment lines like "- /path/to/image.jpg" or "file:///path/image.png"
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if !in_code_fence {
+            visible_lines.push(line);
+        }
+    }
+
+    // Pass 1: Markdown links & images `[label](target)` / `![alt](target)`
+    for line in &visible_lines {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'[' {
+                if let Some(close_br) = line[i + 1..].find("](") {
+                    let target_start = i + 1 + close_br + 2;
+                    // Find matching `)` (allowing one level of balanced parens inside paths)
+                    let mut depth = 1usize;
+                    let mut j = target_start;
+                    while j < bytes.len() && depth > 0 {
+                        match bytes[j] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            b'\n' | b'\r' => break,
+                            _ => {}
+                        }
+                        if depth > 0 {
+                            j += 1;
+                        }
+                    }
+                    if depth == 0 && j > target_start {
+                        let raw_target = clean_markdown_link_target(&line[target_start..j]);
+                        if !raw_target.is_empty() {
+                            let decoded_opt = decode_file_url_to_path(raw_target);
+                            let is_img = is_image_url(raw_target)
+                                || is_image_extension(raw_target)
+                                || decoded_opt.as_deref().is_some_and(is_image_extension);
+                            if is_img {
+                                if let Some(img) = make_image_ref(raw_target, None) {
+                                    out.push(img);
+                                }
+                            }
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+            let ch = line[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+    }
+
+    // Pass 2: Raw whitespace-delimited paths/URLs
+    for line in &visible_lines {
         for tok in line.split_whitespace() {
             let cleaned = tok.trim_matches(|c| {
                 matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';')
             });
-            if (cleaned.starts_with('/') || cleaned.starts_with("~/") || cleaned.starts_with("file://"))
-                && is_image_extension(cleaned)
+            if (cleaned.starts_with('/')
+                || cleaned.starts_with("~/")
+                || cleaned.starts_with("file://")
+                || cleaned.starts_with("http://")
+                || cleaned.starts_with("https://"))
+                && (is_image_extension(cleaned) || is_image_url(cleaned))
             {
                 if let Some(img) = make_image_ref(cleaned, None) {
                     out.push(img);
@@ -2972,6 +3064,10 @@ fn extract_image_refs_from_text(text: &str) -> Vec<AgentImageRef> {
         }
     }
     dedup_images(out)
+}
+
+fn extract_image_refs_from_text(text: &str) -> Vec<AgentImageRef> {
+    extract_image_refs_from_markdown(text)
 }
 
 fn dedup_images(imgs: Vec<AgentImageRef>) -> Vec<AgentImageRef> {
@@ -3016,6 +3112,7 @@ fn build_snapshot(
 ) -> AgentConversationSnapshot {
     let mut explicit_title: Option<String> = None;
     let mut model: Option<String> = None;
+    let mut last_orchestrator_turn_idx: Option<usize> = None;
     let mut cwd: Option<String> = None;
     let mut drafts: Vec<DraftTurn> = Vec::new();
     let mut tasks: Vec<AgentTaskItem> = Vec::new();
@@ -3027,6 +3124,7 @@ fn build_snapshot(
         match ev {
             RawEvent::Title(t) => explicit_title = Some(t),
             RawEvent::Model(m) => model = Some(m),
+            RawEvent::OrchestratorDetected => last_orchestrator_turn_idx = Some(drafts.len()),
             RawEvent::ThinkingLevel(lvl) => usage.thinking_level = Some(lvl),
             RawEvent::ModeLabel(mode) => usage.mode_label = Some(mode),
             RawEvent::CostLabel(cost) => usage.cost_label = Some(cost),
@@ -3240,6 +3338,19 @@ fn build_snapshot(
                 fallback_title.trim().to_string()
             }
         });
+
+    if agent == AgentKind::Agy
+        && last_orchestrator_turn_idx.is_some_and(|idx| total_turns.saturating_sub(idx) <= 3)
+    {
+        if usage.thinking_level.is_none() {
+            usage.thinking_level = model
+                .as_deref()
+                .and_then(crate::agent_chat::infer_thinking_level_from_model);
+        }
+        model = Some(crate::agent_chat::format_orchestrator_model_name(
+            model.as_deref(),
+        ));
+    }
 
     let usage_opt = crate::agent_chat::merge_usage(
         if usage.is_empty() { None } else { Some(usage) },
@@ -4215,5 +4326,49 @@ mod tests {
         assert_eq!(snap_prepended.turns[3].id, tail_ok_id);
         assert_ne!(snap_prepended.turns[0].id, snap_prepended.turns[3].id);
         assert_eq!(snap_prepended, snap_full);
+    }
+
+    #[test]
+    fn extract_image_refs_from_markdown_finds_md_images_and_file_links() {
+        let md = concat!(
+            "Here is the mockup:\n",
+            "![Dark Compare](/tmp/sidebar_cpu_mem_dark_compare.png)\n",
+            "Also see [light preview](file:///Users/zfu/Desktop/light%20shot%20(1).png) and [docs](https://example.com/guide).\n",
+            "```\n![ignored inside code](/tmp/ignored.png)\n```\n",
+            "Raw path: /var/tmp/raw_capture.webp\n"
+        );
+        let refs = extract_image_refs_from_markdown(md);
+        let paths: Vec<&str> = refs.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/tmp/sidebar_cpu_mem_dark_compare.png",
+                "/Users/zfu/Desktop/light shot (1).png",
+                "/var/tmp/raw_capture.webp",
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_agy_orchestrator_transcript_model_and_thinking_level() {
+        let raw = concat!(
+            "{\"type\":\"USER_INPUT\",\"content\":\"Fix bug\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\"content\":\"Planning...\"}\n",
+            "{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Plan mode is off: this turn runs on the execution model.\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",\"content\":\"Done.\"}\n"
+        );
+        let snap = parse_transcript(
+            AgentKind::Agy,
+            "orch-1",
+            "/tmp/orch.jsonl",
+            "Agy",
+            raw,
+            raw.len() as u64,
+            false,
+        );
+        assert_eq!(snap.model.as_deref(), Some("Orchestrator (Neon)"));
+        let usage = snap.usage.expect("usage summary");
+        assert_eq!(usage.model.as_deref(), Some("Orchestrator (Neon)"));
+        assert_eq!(usage.thinking_level.as_deref(), Some("XHigh"));
     }
 }

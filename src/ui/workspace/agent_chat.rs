@@ -40,10 +40,17 @@ fn should_consume_horizontal_scroll(ev: &ScrollEvent) -> bool {
     ev.modifiers.shift || (dx != 0.0 && dx.abs() > dy.abs())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InlineLinkSpan {
+    range: Range<usize>,
+    url: String,
+}
+
 #[derive(Clone)]
 struct CachedStyledText {
     plain: String,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
+    links: Vec<InlineLinkSpan>,
 }
 
 #[derive(Clone)]
@@ -60,6 +67,10 @@ enum CachedMdBlock {
     Code {
         language: String,
         code: String,
+    },
+    Image {
+        alt: String,
+        path: String,
     },
     Table {
         col_widths: Vec<f32>,
@@ -80,8 +91,12 @@ struct CachedMarkdownEntry {
 
 fn build_cached_markdown_blocks(markdown: &str, theme: Theme) -> Vec<CachedMdBlock> {
     let parse_styled = |input: &str| -> CachedStyledText {
-        let (plain, highlights) = parse_inline_markdown(input, theme);
-        CachedStyledText { plain, highlights }
+        let (plain, highlights, links) = parse_inline_markdown(input, theme);
+        CachedStyledText {
+            plain,
+            highlights,
+            links,
+        }
     };
     let blocks = parse_markdown_blocks(markdown);
     let mut out = Vec::with_capacity(blocks.len());
@@ -104,6 +119,11 @@ fn build_cached_markdown_blocks(markdown: &str, theme: Theme) -> Vec<CachedMdBlo
             MdBlock::Quote(text) => out.push(CachedMdBlock::Quote(parse_styled(&text))),
             MdBlock::Rule => out.push(CachedMdBlock::Rule),
             MdBlock::Code { language, code } => out.push(CachedMdBlock::Code { language, code }),
+            MdBlock::Image { alt, target } => {
+                let path = retty_core::image_preview::decode_file_url_to_path(&target)
+                    .unwrap_or(target);
+                out.push(CachedMdBlock::Image { alt, path });
+            }
             MdBlock::Table { headers, rows } => {
                 let col_count = headers
                     .len()
@@ -160,7 +180,7 @@ pub(super) fn render_compact_markdown(
     font_family: SharedString,
 ) -> AnyElement {
     let styled_text = |input: &str| -> StyledText {
-        let (plain, highlights) = parse_inline_markdown(input, t);
+        let (plain, highlights, _links) = parse_inline_markdown(input, t);
         if highlights.is_empty() {
             StyledText::new(plain)
         } else {
@@ -319,6 +339,20 @@ pub(super) fn render_compact_markdown(
                 );
                 root = root.child(code_box);
             }
+            MdBlock::Image { alt, target } => {
+                let caption = if alt.trim().is_empty() {
+                    retty_core::image_preview::display_filename(&target)
+                } else {
+                    alt
+                };
+                root = root.child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.0))
+                        .text_color(rgb(t.accent))
+                        .child(caption),
+                );
+            }
             MdBlock::Table { headers, rows } => {
                 let col_count = headers
                     .len()
@@ -447,6 +481,8 @@ struct LiveSelectableBlock {
     key: String,
     plain: String,
     layout: gpui::TextLayout,
+    #[allow(dead_code)]
+    links: Vec<InlineLinkSpan>,
 }
 
 #[derive(Clone, Debug)]
@@ -645,6 +681,11 @@ pub(super) struct AgentChatPaneView {
     // Decoded GPU thumbnails keyed by image path
     thumb_cache: HashMap<String, Arc<RenderImage>>,
     thumb_in_flight: HashSet<String>,
+    thumb_failed: HashSet<String>,
+
+    /// Recorded on left mouse-down inside an inline Markdown link span so mouse-up can activate
+    /// the link without conflicting with text drag-selection.
+    pending_link_click: Option<(Point<Pixels>, String)>,
 
     _poll_task: gpui::Task<()>,
 }
@@ -919,6 +960,8 @@ impl AgentChatPaneView {
             md_cache: HashMap::new(),
             thumb_cache: HashMap::new(),
             thumb_in_flight: HashSet::new(),
+            thumb_failed: HashSet::new(),
+            pending_link_click: None,
             _poll_task: poll_task,
         }
     }
@@ -965,6 +1008,7 @@ impl AgentChatPaneView {
         let status_changed = self.status_state != status_state;
         let lang_changed = self.lang != lang;
         let kind_changed = self.agent_kind_hint != agent_kind_hint;
+        let cwd_changed = self.cwd != cwd;
         self.session_id = session_id.to_string();
         self.theme = theme;
         self.lang = lang;
@@ -982,6 +1026,7 @@ impl AgentChatPaneView {
             self.live_activity_expanded = false;
         }
 
+        let mut did_rebind_refresh = false;
         // If the live pane's detected agent exited to a shell or disagrees with an auto-discovered
         // session, drop the stale binding and re-discover.
         if !self.user_selected_session
@@ -1003,7 +1048,39 @@ impl AgentChatPaneView {
             self.md_cache.clear();
             self.needs_scroll_bottom = true;
             if agent_kind_hint != AgentKind::Unknown {
+                did_rebind_refresh = true;
                 self.trigger_refresh(true, true, cx);
+            }
+        }
+
+        // React immediately when BlockMeta.pwd arrives or switches directories so a pane that
+        // opened before metadata settled binds right away and stale cross-workspace bindings drop.
+        if !did_rebind_refresh && !self.user_selected_session && cwd_changed {
+            if let Some(ref new_cwd) = self.cwd {
+                let cwd_conflicts = self.selected_session_path.is_some()
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.cwd.as_deref())
+                        .is_some_and(|sc| !retty_core::agent_chat::paths_match_cwd(sc, new_cwd));
+                if cwd_conflicts {
+                    self.selected_session_id = None;
+                    self.selected_session_path = None;
+                    self.selected_agent_kind = None;
+                    self.snapshot = None;
+                    self.last_turn_count = 0;
+                    self.visible_turn_limit = DEFAULT_VISIBLE_TURNS;
+                    self.has_completed_initial_scroll = false;
+                    self.pending_prepend_anchor = None;
+                    self.load_earlier_error = None;
+                    self.md_cache.clear();
+                    self.needs_scroll_bottom = true;
+                    did_rebind_refresh = true;
+                    self.trigger_refresh(true, true, cx);
+                } else if is_visible && self.selected_session_path.is_none() {
+                    did_rebind_refresh = true;
+                    self.trigger_refresh(false, self.snapshot.is_none(), cx);
+                }
             }
         }
 
@@ -1022,7 +1099,7 @@ impl AgentChatPaneView {
                 cx.notify();
             });
         }
-        if is_visible && (became_visible || status_changed) {
+        if !did_rebind_refresh && is_visible && (became_visible || status_changed) {
             self.trigger_refresh(false, self.snapshot.is_none(), cx);
         }
         if !self.is_agent_busy()
@@ -1090,7 +1167,7 @@ impl AgentChatPaneView {
         let active_model = self
             .snapshot
             .as_ref()
-            .and_then(|s| s.model.clone().or_else(|| s.usage.as_ref().and_then(|u| u.model.clone())));
+            .and_then(|s| s.usage.as_ref().and_then(|u| u.model.clone()).or_else(|| s.model.clone()));
         let rx = self.backend.agent_chat_probe_usage_via_slash(
             self.cache.clone(),
             self.host_id.clone(),
@@ -1294,8 +1371,8 @@ impl AgentChatPaneView {
                             sessions_changed = true;
                         }
 
-                        // Queue thumbnail fetches for any images in the snapshot
-                        let mut paths_to_load: Vec<(String, Option<String>)> = Vec::new();
+                        // Queue thumbnail fetches for any images in the snapshot (user, timeline, and reply Markdown)
+                        let mut paths_to_load: Vec<(String, Option<String>, u32)> = Vec::new();
                         let cwd = snap.cwd.clone().or_else(|| view.cwd.clone());
                         for turn in &snap.turns {
                             for img in turn.user_images.iter().chain(turn.timeline.iter().flat_map(|b| match b {
@@ -1304,8 +1381,19 @@ impl AgentChatPaneView {
                             })) {
                                 if !view.thumb_cache.contains_key(&img.path)
                                     && !view.thumb_in_flight.contains(&img.path)
+                                    && !view.thumb_failed.contains(&img.path)
                                 {
-                                    paths_to_load.push((img.path.clone(), cwd.clone()));
+                                    paths_to_load.push((img.path.clone(), cwd.clone(), 360));
+                                }
+                            }
+                            if let Some(ref reply) = turn.final_response {
+                                for img in retty_core::agent_chat::extract_image_refs_from_markdown(reply) {
+                                    if !view.thumb_cache.contains_key(&img.path)
+                                        && !view.thumb_in_flight.contains(&img.path)
+                                        && !view.thumb_failed.contains(&img.path)
+                                    {
+                                        paths_to_load.push((img.path, cwd.clone(), 720));
+                                    }
                                 }
                             }
                         }
@@ -1334,8 +1422,8 @@ impl AgentChatPaneView {
                         {
                             should_notify = true;
                         }
-                        for (path, cwd_opt) in paths_to_load {
-                            view.request_thumbnail(path, cwd_opt, cx);
+                        for (path, cwd_opt, max_dim) in paths_to_load {
+                            view.request_thumbnail_sized(path, cwd_opt, max_dim, cx);
                         }
                         if !view.is_agent_busy()
                             && view.pending_prompts.is_empty()
@@ -1525,18 +1613,22 @@ impl AgentChatPaneView {
         .detach();
     }
 
-    fn request_thumbnail(
+    fn request_thumbnail_sized(
         &mut self,
         path: String,
         cwd: Option<String>,
+        max_dim: u32,
         cx: &mut Context<Self>,
     ) {
-        if self.thumb_cache.contains_key(&path) || !self.thumb_in_flight.insert(path.clone()) {
+        if self.thumb_cache.contains_key(&path)
+            || self.thumb_failed.contains(&path)
+            || !self.thumb_in_flight.insert(path.clone())
+        {
             return;
         }
         let rx = self
             .backend
-            .agent_chat_fetch_thumb(self.host_id.clone(), path.clone(), cwd, 360);
+            .agent_chat_fetch_thumb(self.host_id.clone(), path.clone(), cwd, max_dim);
         cx.spawn(async move |this, cx| {
             let decoded = match rx.recv().await {
                 Ok(Ok(bytes)) => cx
@@ -1552,10 +1644,54 @@ impl AgentChatPaneView {
                 if let Some(img) = decoded {
                     view.thumb_cache.insert(path, img);
                     cx.notify();
+                } else {
+                    view.thumb_failed.insert(path);
                 }
             });
         })
         .detach();
+    }
+
+    fn activate_markdown_link(&mut self, raw_url: String, cx: &mut Context<Self>) {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let decoded_file = retty_core::image_preview::decode_file_url_to_path(trimmed);
+        let is_img = retty_core::image_preview::is_image_url(trimmed)
+            || retty_core::image_preview::is_image_extension(trimmed)
+            || decoded_file
+                .as_deref()
+                .is_some_and(retty_core::image_preview::is_image_extension);
+        if is_img {
+            let target_path = decoded_file.unwrap_or_else(|| trimmed.to_string());
+            let cwd = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.cwd.clone())
+                .or_else(|| self.cwd.clone());
+            cx.emit(AgentChatPaneEvent::OpenImagePreview {
+                host_id: self.host_id.clone(),
+                block_id: self.block_id.clone(),
+                path: target_path,
+                cwd,
+            });
+            return;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("http://") || low.starts_with("https://") {
+            cx.open_url(trimmed);
+            return;
+        }
+        if let Some(file_path) = decoded_file {
+            if self.backend.is_local_host(&self.host_id) {
+                cx.open_url(trimmed);
+            } else {
+                self.copy_with_feedback("__selection__".to_string(), file_path, cx);
+            }
+            return;
+        }
+        self.copy_with_feedback("__selection__".to_string(), trimmed.to_string(), cx);
     }
 
     pub(super) fn copy_selected_to_clipboard(
@@ -2195,6 +2331,7 @@ impl AgentChatPaneView {
         block_key: String,
         plain: String,
         base_highlights: Vec<(Range<usize>, HighlightStyle)>,
+        links: Vec<InlineLinkSpan>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
@@ -2224,11 +2361,13 @@ impl AgentChatPaneView {
                 key: block_key.clone(),
                 plain: plain.clone(),
                 layout: layout.clone(),
+                links: links.clone(),
             });
 
         let key_down = block_key.clone();
         let plain_down = plain.clone();
         let layout_down = layout;
+        let links_down = links;
         let key_right = block_key;
         let plain_right = plain;
 
@@ -2249,6 +2388,14 @@ impl AgentChatPaneView {
                         block_id: this.block_id.clone(),
                     });
                     let idx = closest_char_index(&layout_down, &plain_down, ev.position);
+                    this.pending_link_click = if ev.click_count == 1 && !ev.modifiers.shift {
+                        links_down
+                            .iter()
+                            .find(|l| idx >= l.range.start && idx <= l.range.end)
+                            .map(|l| (ev.position, l.url.clone()))
+                    } else {
+                        None
+                    };
                     if ev.click_count >= 3 {
                         this.selection = Some(ChatTextSelection::single_block(
                             key_down.clone(),
@@ -2517,7 +2664,7 @@ impl AgentChatPaneView {
         text: String,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_selectable_styled(block_key, text, Vec::new(), cx)
+        self.render_selectable_styled(block_key, text, Vec::new(), Vec::new(), cx)
     }
 
     fn render_blocked_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2848,6 +2995,8 @@ impl AgentChatPaneView {
             let cwd_u = cwd.clone();
             let mut bubble = div()
                 .max_w(px(560.0))
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .px(px(13.0))
                 .py(px(8.5))
                 .rounded(px(14.0))
@@ -2919,6 +3068,8 @@ impl AgentChatPaneView {
             if has_user_text {
                 bubble = bubble.child(
                     div()
+                        .min_w(px(0.0))
+                        .max_w_full()
                         .text_size(px(13.0))
                         .line_height(px(19.0))
                         .text_color(rgb(t.text))
@@ -2930,7 +3081,15 @@ impl AgentChatPaneView {
                 );
             }
 
-            col = col.child(div().w_full().flex().justify_end().child(bubble));
+            col = col.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .pl(px(42.0))
+                    .flex()
+                    .justify_end()
+                    .child(bubble),
+            );
         }
 
         // 2. Collapsible Sheprd-style Turn Work Summary Header
@@ -3164,7 +3323,7 @@ impl AgentChatPaneView {
             }
         }
         if !turn_images.is_empty() {
-            col = col.child(self.render_image_carousel(&turn.id, &turn_images, cwd, cx));
+            col = col.child(self.render_image_carousel(&turn.id, &turn_images, cwd.clone(), cx));
         }
 
         // 5. Final Assistant Markdown Answer
@@ -3174,6 +3333,16 @@ impl AgentChatPaneView {
                 let is_copied = self.copied_key.as_deref() == Some(copy_id.as_str());
                 let md_clone = final_md.clone();
                 let copy_id_click = copy_id.clone();
+                let (md_el, inline_img_paths) =
+                    self.render_markdown(final_md, &turn.id, cwd.clone(), cx);
+                let linked_reply_images: Vec<AgentImageRef> =
+                    retty_core::agent_chat::extract_image_refs_from_markdown(final_md)
+                        .into_iter()
+                        .filter(|img| !inline_img_paths.contains(&img.path))
+                        .collect();
+                for img in &linked_reply_images {
+                    self.request_thumbnail_sized(img.path.clone(), cwd.clone(), 720, cx);
+                }
                 col = col.child(
                     div()
                         .w_full()
@@ -3182,7 +3351,15 @@ impl AgentChatPaneView {
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
-                        .child(self.render_markdown(final_md, &turn.id, cx))
+                        .child(md_el)
+                        .when(!linked_reply_images.is_empty(), |el| {
+                            el.child(self.render_reply_image_gallery(
+                                &turn.id,
+                                &linked_reply_images,
+                                cwd.clone(),
+                                cx,
+                            ))
+                        })
                         .child(
                             div()
                                 .flex()
@@ -3314,12 +3491,101 @@ impl AgentChatPaneView {
             }))
     }
 
+    fn render_reply_image_gallery(
+        &self,
+        turn_id: &str,
+        images: &[AgentImageRef],
+        cwd: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let hid = self.host_id.clone();
+        let bid = self.block_id.clone();
+
+        div()
+            .id(SharedString::from(format!("reply-img-gallery-{turn_id}")))
+            .w_full()
+            .min_w(px(0.0))
+            .pt(px(2.0))
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .gap(px(8.0))
+            .children(images.iter().enumerate().map(|(i, img_ref)| {
+                let path = img_ref.path.clone();
+                let caption = if !img_ref.filename.is_empty() {
+                    img_ref.filename.clone()
+                } else {
+                    retty_core::image_preview::display_filename(&path)
+                };
+                let decoded = self.thumb_cache.get(&path).cloned();
+                let hid_c = hid.clone();
+                let bid_c = bid.clone();
+                let cwd_c = cwd.clone();
+                let path_c = path.clone();
+
+                div()
+                    .id(SharedString::from(format!("reply-img-{turn_id}-{i}")))
+                    .w(px(236.0))
+                    .rounded(px(10.0))
+                    .overflow_hidden()
+                    .bg(rgb(t.sidebar_bg))
+                    .border_1()
+                    .border_color(rgb(t.border_subtle))
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(rgb(t.accent)))
+                    .tooltip(hover_tooltip(caption.clone(), Some(path.clone()), t))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(AgentChatPaneEvent::OpenImagePreview {
+                            host_id: hid_c.clone(),
+                            block_id: bid_c.clone(),
+                            path: path_c.clone(),
+                            cwd: cwd_c.clone(),
+                        });
+                    }))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(142.0))
+                            .bg(rgba(if t.dark { 0x00000038 } else { 0x00000008 }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(if let Some(render_img) = decoded {
+                                gpui::img(render_img)
+                                    .size_full()
+                                    .object_fit(gpui::ObjectFit::Contain)
+                                    .into_any_element()
+                            } else {
+                                icon_image(t.text_faint, 22.0).into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(4.5))
+                            .border_t_1()
+                            .border_color(rgb(t.border_subtle))
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.text_dim))
+                            .truncate()
+                            .child(caption),
+                    )
+            }))
+    }
+
     fn render_markdown(
         &mut self,
         markdown: &str,
         scope_id: &str,
+        cwd: Option<String>,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, HashSet<String>) {
         let t = self.theme;
         let lang = self.lang;
         let content_hash = hash_md_str(markdown);
@@ -3363,6 +3629,7 @@ impl AgentChatPaneView {
             built
         };
         let mut root = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(7.0));
+        let mut inline_img_paths: HashSet<String> = HashSet::new();
 
         for (idx, block) in blocks.iter().enumerate() {
             match block {
@@ -3385,6 +3652,7 @@ impl AgentChatPaneView {
                                 format!("md-{scope_id}-h-{idx}"),
                                 styled.plain.clone(),
                                 styled.highlights.clone(),
+                                styled.links.clone(),
                                 cx,
                             )),
                     );
@@ -3400,6 +3668,7 @@ impl AgentChatPaneView {
                                 format!("md-{scope_id}-p-{idx}"),
                                 styled.plain.clone(),
                                 styled.highlights.clone(),
+                                styled.links.clone(),
                                 cx,
                             )),
                     );
@@ -3432,6 +3701,7 @@ impl AgentChatPaneView {
                                             format!("md-{scope_id}-bl-{idx}-{li}"),
                                             styled.plain.clone(),
                                             styled.highlights.clone(),
+                                            styled.links.clone(),
                                             cx,
                                         )),
                                 ),
@@ -3468,6 +3738,7 @@ impl AgentChatPaneView {
                                             format!("md-{scope_id}-ol-{idx}-{li}"),
                                             styled.plain.clone(),
                                             styled.highlights.clone(),
+                                            styled.links.clone(),
                                             cx,
                                         )),
                                 ),
@@ -3490,8 +3761,78 @@ impl AgentChatPaneView {
                                 format!("md-{scope_id}-q-{idx}"),
                                 styled.plain.clone(),
                                 styled.highlights.clone(),
+                                styled.links.clone(),
                                 cx,
                             )),
+                    );
+                }
+                CachedMdBlock::Image { alt, path } => {
+                    inline_img_paths.insert(path.clone());
+                    self.request_thumbnail_sized(path.clone(), cwd.clone(), 720, cx);
+                    let decoded = self.thumb_cache.get(path).cloned();
+                    let caption = if !alt.trim().is_empty() {
+                        alt.clone()
+                    } else {
+                        retty_core::image_preview::display_filename(path)
+                    };
+                    let hid_c = self.host_id.clone();
+                    let bid_c = self.block_id.clone();
+                    let cwd_c = cwd.clone();
+                    let path_c = path.clone();
+                    root = root.child(
+                        div()
+                            .id(SharedString::from(format!("md-{scope_id}-img-{idx}")))
+                            .max_w(px(460.0))
+                            .w_full()
+                            .rounded(px(10.0))
+                            .overflow_hidden()
+                            .bg(rgb(t.sidebar_bg))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(rgb(t.accent)))
+                            .tooltip(hover_tooltip(caption.clone(), Some(path.clone()), t))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(AgentChatPaneEvent::OpenImagePreview {
+                                    host_id: hid_c.clone(),
+                                    block_id: bid_c.clone(),
+                                    path: path_c.clone(),
+                                    cwd: cwd_c.clone(),
+                                });
+                            }))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(230.0))
+                                    .bg(rgba(if t.dark { 0x00000038 } else { 0x00000008 }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .overflow_hidden()
+                                    .child(if let Some(render_img) = decoded {
+                                        gpui::img(render_img)
+                                            .size_full()
+                                            .object_fit(gpui::ObjectFit::Contain)
+                                            .into_any_element()
+                                    } else {
+                                        icon_image(t.text_faint, 24.0).into_any_element()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .border_t_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(t.text_dim))
+                                    .truncate()
+                                    .child(caption),
+                            ),
                     );
                 }
                 CachedMdBlock::Rule => {
@@ -3651,6 +3992,7 @@ impl AgentChatPaneView {
                                     format!("md-{scope_id}-th-{idx}-{ci}"),
                                     cell.plain.clone(),
                                     cell.highlights.clone(),
+                                    cell.links.clone(),
                                     cx,
                                 )),
                         );
@@ -3685,6 +4027,7 @@ impl AgentChatPaneView {
                                         format!("md-{scope_id}-td-{idx}-{ri}-{ci}"),
                                         cell.plain.clone(),
                                         cell.highlights.clone(),
+                                        cell.links.clone(),
                                         cx,
                                     )),
                             );
@@ -3712,7 +4055,7 @@ impl AgentChatPaneView {
             }
         }
 
-        root.into_any_element()
+        (root.into_any_element(), inline_img_paths)
     }
 
     fn live_vt_screen_lines(&self, max_lines: usize) -> Vec<String> {
@@ -7080,11 +7423,15 @@ impl Render for AgentChatPaneView {
                 div()
                     .id(SharedString::from(format!("pending-{}", pending.id)))
                     .w_full()
+                    .min_w(px(0.0))
+                    .pl(px(42.0))
                     .flex()
                     .justify_end()
                     .child(
                         div()
                             .max_w(px(560.0))
+                            .min_w(px(0.0))
+                            .overflow_hidden()
                             .px(px(13.0))
                             .py(px(8.5))
                             .rounded(px(14.0))
@@ -7142,38 +7489,47 @@ impl Render for AgentChatPaneView {
                                         })),
                                 )
                             })
+                            .when(!pending.text.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .max_w_full()
+                                        .text_size(px(13.0))
+                                        .line_height(px(19.0))
+                                        .text_color(rgb(t.text))
+                                        .child(pending.text.clone()),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(7.0))
-                                    .when(!pending.text.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .line_height(px(19.0))
-                                                .text_color(rgb(t.text))
-                                                .child(pending.text.clone()),
-                                        )
-                                    })
-                                    .when(pending.text.is_empty() && !pending.attachments.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(rgb(t.text_dim))
-                                                .child(lang.pick(
-                                                    "Uploading & sending…",
-                                                    "正在上传并发送…",
-                                                )),
-                                        )
-                                    })
+                                    .justify_end()
+                                    .gap(px(5.0))
                                     .child(
                                         div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
+                                            .w(px(5.5))
+                                            .h(px(5.5))
                                             .flex_shrink_0()
                                             .rounded_full()
                                             .bg(rgb(t.accent)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(t.text_dim))
+                                            .child(
+                                                if pending.text.is_empty()
+                                                    && !pending.attachments.is_empty()
+                                                {
+                                                    lang.pick(
+                                                        "Uploading & sending…",
+                                                        "正在上传并发送…",
+                                                    )
+                                                } else {
+                                                    lang.pick("Sending…", "发送中…")
+                                                },
+                                            ),
                                     ),
                             ),
                     ),
@@ -7298,7 +7654,8 @@ impl Render for AgentChatPaneView {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    let pending_link = this.pending_link_click.take();
                     let clear = if let Some(ref mut sel) = this.selection {
                         if sel.dragging {
                             sel.dragging = false;
@@ -7313,12 +7670,21 @@ impl Render for AgentChatPaneView {
                     if clear {
                         this.selection = None;
                     }
+                    if let Some((down_pos, url)) = pending_link {
+                        let dx = f32::from(ev.position.x - down_pos.x);
+                        let dy = f32::from(ev.position.y - down_pos.y);
+                        let is_click = (dx * dx + dy * dy) <= 25.0 && this.selection.is_none();
+                        if is_click {
+                            this.activate_markdown_link(url, cx);
+                        }
+                    }
                     cx.notify();
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.pending_link_click = None;
                     let clear = if let Some(ref mut sel) = this.selection {
                         if sel.dragging {
                             sel.dragging = false;
@@ -7763,7 +8129,27 @@ enum MdBlock {
     Quote(String),
     Rule,
     Code { language: String, code: String },
+    Image { alt: String, target: String },
     Table { headers: Vec<String>, rows: Vec<Vec<String>> },
+}
+
+fn parse_standalone_markdown_image(trimmed: &str) -> Option<(String, String)> {
+    let rest = trimmed.strip_prefix("![")?;
+    let close_br = rest.find("](")?;
+    let alt = rest[..close_br].trim().to_string();
+    let after = &rest[close_br + 2..];
+    let target_raw = after.strip_suffix(')')?;
+    let target = target_raw
+        .trim()
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(target_raw.trim())
+        .trim()
+        .to_string();
+    if target.is_empty() {
+        return None;
+    }
+    Some((alt, target))
 }
 
 fn is_table_separator(line: &str) -> bool {
@@ -7829,6 +8215,13 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
                 || trimmed.chars().all(|c| c == '*' || c == ' ') && trimmed.contains("***"))
         {
             blocks.push(MdBlock::Rule);
+            i += 1;
+            continue;
+        }
+
+        // Standalone Markdown image: ![alt](target)
+        if let Some((alt, target)) = parse_standalone_markdown_image(trimmed) {
+            blocks.push(MdBlock::Image { alt, target });
             i += 1;
             continue;
         }
@@ -7926,6 +8319,7 @@ fn parse_markdown_blocks(input: &str) -> Vec<MdBlock> {
                 || lt.starts_with('>')
                 || lt.starts_with("- ")
                 || lt.starts_with("* ")
+                || parse_standalone_markdown_image(lt).is_some()
                 || parse_ordered_list_item(lt).is_some()
                 || (lt.contains('|') && i + 1 < lines.len() && is_table_separator(lines[i + 1]))
             {
@@ -8140,9 +8534,13 @@ fn merge_selection_highlight(
     out
 }
 
-fn parse_inline_markdown(input: &str, t: Theme) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+fn parse_inline_markdown(
+    input: &str,
+    t: Theme,
+) -> (String, Vec<(Range<usize>, HighlightStyle)>, Vec<InlineLinkSpan>) {
     let mut plain = String::with_capacity(input.len());
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut links: Vec<InlineLinkSpan> = Vec::new();
     let bytes = input.as_bytes();
     let mut i = 0;
 
@@ -8223,13 +8621,40 @@ fn parse_inline_markdown(input: &str, t: Theme) -> (String, Vec<(Range<usize>, H
                 continue;
             }
         }
-        // Link: [label](url)
-        if bytes[i] == b'[' {
-            if let Some(close_br) = input[i + 1..].find("](") {
-                let after = i + 1 + close_br + 2;
-                if let Some(close_par) = input[after..].find(')') {
+        // Inline image or link: ![alt](url) or [label](url)
+        let is_img_syntax = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
+        if is_img_syntax || bytes[i] == b'[' {
+            let open_br = if is_img_syntax { i + 1 } else { i };
+            if let Some(close_br) = input[open_br + 1..].find("](") {
+                let after = open_br + 1 + close_br + 2;
+                let mut depth = 1usize;
+                let mut j = after;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        b'\n' | b'\r' => break,
+                        _ => {}
+                    }
+                    if depth > 0 {
+                        j += 1;
+                    }
+                }
+                if depth == 0 && j > after {
+                    let raw_label = &input[open_br + 1..open_br + 1 + close_br];
+                    let raw_url = input[after..j]
+                        .trim()
+                        .strip_prefix('<')
+                        .and_then(|s| s.strip_suffix('>'))
+                        .unwrap_or(input[after..j].trim())
+                        .trim();
+                    let label = if raw_label.is_empty() {
+                        retty_core::image_preview::display_filename(raw_url)
+                    } else {
+                        raw_label.to_string()
+                    };
                     let start = plain.len();
-                    plain.push_str(&input[i + 1..i + 1 + close_br]);
+                    plain.push_str(&label);
                     let end = plain.len();
                     if end > start {
                         highlights.push((
@@ -8244,8 +8669,14 @@ fn parse_inline_markdown(input: &str, t: Theme) -> (String, Vec<(Range<usize>, H
                                 ..Default::default()
                             },
                         ));
+                        if !raw_url.is_empty() {
+                            links.push(InlineLinkSpan {
+                                range: start..end,
+                                url: raw_url.to_string(),
+                            });
+                        }
                     }
-                    i = after + close_par + 1;
+                    i = j + 1;
                     continue;
                 }
             }
@@ -8277,7 +8708,7 @@ fn parse_inline_markdown(input: &str, t: Theme) -> (String, Vec<(Range<usize>, H
         i += ch.len_utf8();
     }
 
-    (plain, highlights)
+    (plain, highlights, links)
 }
 
 #[cfg(test)]
@@ -8289,6 +8720,7 @@ mod tests {
             key: key.to_string(),
             plain: plain.to_string(),
             layout: gpui::TextLayout::default(),
+            links: Vec::new(),
         }
     }
 
@@ -8412,5 +8844,34 @@ mod tests {
             ScrollDelta::Pixels(gpui::point(px(5.0), px(5.0))),
             false,
         )));
+    }
+
+    #[test]
+    fn parse_markdown_blocks_and_inline_links_capture_images_and_link_spans() {
+        let md = concat!(
+            "Look at [mockup.png](file:///tmp/mockup.png) and [site](https://retty.dev).\n\n",
+            "![Preview](/tmp/preview.png)\n"
+        );
+        let blocks = parse_markdown_blocks(md);
+        assert_eq!(blocks.len(), 2);
+        match &blocks[0] {
+            MdBlock::Paragraph(p) => {
+                let (plain, _hl, links) = parse_inline_markdown(p, Theme::REX_DARK);
+                assert_eq!(plain, "Look at mockup.png and site.");
+                assert_eq!(links.len(), 2);
+                assert_eq!(&plain[links[0].range.clone()], "mockup.png");
+                assert_eq!(links[0].url, "file:///tmp/mockup.png");
+                assert_eq!(&plain[links[1].range.clone()], "site");
+                assert_eq!(links[1].url, "https://retty.dev");
+            }
+            other => panic!("expected Paragraph, got {:?}", std::mem::discriminant(other)),
+        }
+        match &blocks[1] {
+            MdBlock::Image { alt, target } => {
+                assert_eq!(alt, "Preview");
+                assert_eq!(target, "/tmp/preview.png");
+            }
+            other => panic!("expected Image, got {:?}", std::mem::discriminant(other)),
+        }
     }
 }

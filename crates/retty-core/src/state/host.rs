@@ -487,6 +487,8 @@ pub struct HostSnapshot {
     pub cwd_to_repo: HashMap<String, Option<String>>,
     /// Discovered OS and available shell / WSL profiles on this host (local or remote).
     pub shell_catalog: HostShellCatalog,
+    /// Latest host CPU and memory utilization sample (populated when sidebar metrics are enabled).
+    pub metrics: Option<crate::host_metrics::HostMetrics>,
 }
 
 impl HostSnapshot {
@@ -506,6 +508,7 @@ impl HostSnapshot {
             git_repos: HashMap::new(),
             cwd_to_repo: HashMap::new(),
             shell_catalog: HostShellCatalog::default(),
+            metrics: None,
         }
     }
 
@@ -921,6 +924,10 @@ pub struct Backend {
     server_install_cancel: Arc<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>>,
     next_server_install_id: std::sync::atomic::AtomicU64,
     pub rex_fs: Arc<crate::rex::fs::RexFsPool>,
+    metrics_enabled: Arc<std::sync::atomic::AtomicBool>,
+    metrics_wake: Arc<tokio::sync::Notify>,
+    metrics_prev_ticks: Arc<std::sync::Mutex<HashMap<String, crate::host_metrics::CpuTickSample>>>,
+    metrics_cache: Arc<std::sync::Mutex<HashMap<String, crate::host_metrics::HostMetrics>>>,
 }
 
 impl Backend {
@@ -945,6 +952,9 @@ impl Backend {
             .map(HostSnapshot::new)
             .collect();
 
+        let initial_metrics_enabled =
+            crate::config::HostMetricsStyle::from_str_lossy(&initial_config.host_metrics_style)
+                != crate::config::HostMetricsStyle::Off;
         let backend = Arc::new(Self {
             rt,
             snapshots: Arc::new(RwLock::new(initial_snaps)),
@@ -964,6 +974,10 @@ impl Backend {
             server_install_cancel: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_server_install_id: std::sync::atomic::AtomicU64::new(1),
             rex_fs: Arc::new(crate::rex::fs::RexFsPool::new()),
+            metrics_enabled: Arc::new(std::sync::atomic::AtomicBool::new(initial_metrics_enabled)),
+            metrics_wake: Arc::new(tokio::sync::Notify::new()),
+            metrics_prev_ticks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            metrics_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
         });
 
         // Register SSH credentials (target + multi-hop jump passwords) in memory and start host loops
@@ -998,7 +1012,156 @@ impl Backend {
             }
         });
 
+        // Lightweight background poller for sidebar host CPU/MEM utilization (dormant when Off).
+        let bm = backend.clone();
+        backend.rt.spawn(async move {
+            bm.run_host_metrics_loop().await;
+        });
+
         backend
+    }
+
+    /// Enable or disable background host CPU/MEM telemetry polling.
+    /// When disabled (`HostMetricsStyle::Off`), stops all polling immediately and clears cached metrics.
+    pub fn set_host_metrics_enabled(&self, enabled: bool) {
+        let prev = self
+            .metrics_enabled
+            .swap(enabled, std::sync::atomic::Ordering::SeqCst);
+        if enabled {
+            if !prev {
+                self.metrics_wake.notify_one();
+            }
+        } else {
+            if let Ok(mut ticks) = self.metrics_prev_ticks.lock() {
+                ticks.clear();
+            }
+            if let Ok(mut cache) = self.metrics_cache.lock() {
+                cache.clear();
+            }
+            let mut cleared = false;
+            if let Ok(mut snaps) = self.snapshots.write() {
+                for h in snaps.iter_mut() {
+                    if h.metrics.take().is_some() {
+                        cleared = true;
+                    }
+                }
+            }
+            if cleared {
+                self.notify_ui();
+            }
+        }
+    }
+
+    fn cached_metrics_for_host(&self, host_id: &str) -> Option<crate::host_metrics::HostMetrics> {
+        const HOST_METRICS_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
+        if !self.metrics_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let guard = self.metrics_cache.lock().ok()?;
+        let cached = guard.get(host_id)?;
+        if now_ms.saturating_sub(cached.updated_at_ms) <= HOST_METRICS_CACHE_TTL_MS {
+            Some(cached.clone())
+        } else {
+            None
+        }
+    }
+
+    async fn run_host_metrics_loop(self: Arc<Self>) {
+        // Brief startup grace period so initial host connections settle first.
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+            _ = self.metrics_wake.notified() => {}
+        }
+        loop {
+            if !self.metrics_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                self.metrics_wake.notified().await;
+                continue;
+            }
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let online_hosts: Vec<String> = self
+                .snapshots()
+                .into_iter()
+                .filter(|h| {
+                    h.status == ConnStatus::Online
+                        && h.metrics
+                            .as_ref()
+                            .is_none_or(|m| now_ms.saturating_sub(m.updated_at_ms) >= 2_500)
+                })
+                .map(|h| h.config.id)
+                .collect();
+
+            if !online_hosts.is_empty() {
+                let mut futs = Vec::with_capacity(online_hosts.len());
+                for hid in online_hosts {
+                    let prev_tick = self
+                        .metrics_prev_ticks
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&hid).copied());
+                    let b = self.clone();
+                    futs.push(async move {
+                        let res = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            crate::host_metrics::probe_host_metrics(&b, &hid, prev_tick),
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                        (hid, res)
+                    });
+                }
+                let results = futures_util::future::join_all(futs).await;
+
+                if self.metrics_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut changed = false;
+                    for (hid, res) in results {
+                        let Some((metrics, next_tick)) = res else {
+                            continue;
+                        };
+                        if let Some(tick) = next_tick {
+                            if let Ok(mut map) = self.metrics_prev_ticks.lock() {
+                                map.insert(hid.clone(), tick);
+                            }
+                        }
+                        if let Ok(mut cache) = self.metrics_cache.lock() {
+                            cache.insert(hid.clone(), metrics.clone());
+                        }
+                        if let Ok(mut snaps) = self.snapshots.write() {
+                            if let Some(h) = snaps.iter_mut().find(|h| h.config.id == hid) {
+                                if h.status == ConnStatus::Online {
+                                    let visually_changed = match h.metrics.as_ref() {
+                                        Some(prev) => {
+                                            prev.cpu_percent != metrics.cpu_percent
+                                                || prev.mem_percent != metrics.mem_percent
+                                        }
+                                        None => true,
+                                    };
+                                    h.metrics = Some(metrics);
+                                    if visually_changed {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        self.notify_ui();
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => {}
+                _ = self.metrics_wake.notified() => {}
+            }
+        }
     }
 
     pub fn notify_ui(&self) {
@@ -1261,6 +1424,12 @@ impl Backend {
                 }
             }
             snaps.retain(|h| h.config.id != host_id);
+        }
+        if let Ok(mut cache) = self.metrics_cache.lock() {
+            cache.remove(host_id);
+        }
+        if let Ok(mut ticks) = self.metrics_prev_ticks.lock() {
+            ticks.remove(host_id);
         }
         for url in removed_urls {
             crate::ssh::clear_host_auth(&url);
@@ -2412,7 +2581,13 @@ impl Backend {
                     }
                 }
                 let pane_pids = crate::agent_chat::extract_pane_agent_pids(meta.as_ref(), kind);
-                let pid_changed = cache.pane_agent_pid_changed(&host_id, &block_id, &pane_pids);
+                let binding_invalidated = cache.evaluate_pane_binding_invalidation(
+                    &host_id,
+                    &block_id,
+                    &pane_pids,
+                    cwd.as_deref(),
+                    session_path.as_deref(),
+                );
                 let screen_state = live_plain
                     .as_deref()
                     .map(|p| crate::agent_chat::classify_live_agent_screen(p, kind))
@@ -2434,11 +2609,34 @@ impl Backend {
                                 )
                                 .map(|(sid, _)| sid)
                             }
+                            crate::agent_chat::AgentKind::Agy => {
+                                if cache.should_verify_binding_now(
+                                    &host_id,
+                                    &block_id,
+                                    std::time::Duration::from_secs(3),
+                                ) {
+                                    cache.mark_binding_verified(&host_id, &block_id);
+                                    crate::agent_chat::resolve_local_agy_session_for_pids(
+                                        &pane_pids,
+                                    )
+                                } else {
+                                    None
+                                }
+                            }
                             crate::agent_chat::AgentKind::Omp => {
-                                crate::agent_chat::resolve_local_omp_session_for_pids(
-                                    &home, &pane_pids,
-                                )
-                                .map(|(sid, _)| sid)
+                                if cache.should_verify_binding_now(
+                                    &host_id,
+                                    &block_id,
+                                    std::time::Duration::from_secs(3),
+                                ) {
+                                    cache.mark_binding_verified(&host_id, &block_id);
+                                    crate::agent_chat::resolve_local_omp_session_for_pids(
+                                        &home, &pane_pids,
+                                    )
+                                    .map(|(sid, _)| sid)
+                                } else {
+                                    None
+                                }
                             }
                             _ => None,
                         };
@@ -2452,7 +2650,7 @@ impl Backend {
 
                 let drop_auto_binding = !user_selected
                     && (screen_state == crate::agent_chat::LiveScreenSessionState::FreshEmpty
-                        || pid_changed
+                        || binding_invalidated
                         || local_exact_changed
                         || (force_reload && session_path.is_some()));
                 let (effective_session_id, effective_session_path) = if drop_auto_binding {
@@ -2460,6 +2658,9 @@ impl Backend {
                 } else {
                     (session_id, session_path)
                 };
+                let did_discover = effective_session_path
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty());
 
                 let mut available_sessions = Vec::new();
                 let resolved: Option<(String, String, crate::agent_chat::AgentKind, String)> =
@@ -2490,6 +2691,22 @@ impl Backend {
                             screen_state,
                         );
                         let picked_owned = picked.cloned();
+                        if !user_selected {
+                            let exact_pid = disc.exact_session_id.is_some()
+                                && picked_owned
+                                    .as_ref()
+                                    .is_some_and(|c| Some(c.id.as_str()) == disc.exact_session_id.as_deref());
+                            cache.record_pane_auto_binding(
+                                &host_id,
+                                &block_id,
+                                picked_owned.as_ref().map(|c| c.id.as_str()),
+                                picked_owned.as_ref().map(|c| c.path.as_str()),
+                                picked_owned.as_ref().and_then(|c| c.cwd.as_deref()),
+                                &pane_pids,
+                                cwd.as_deref(),
+                                exact_pid,
+                            );
+                        }
                         available_sessions = disc.candidates;
                         picked_owned.map(|cand| {
                             let ft = if cand.title.trim().is_empty() {
@@ -2500,6 +2717,27 @@ impl Backend {
                             (cand.path, cand.id, cand.agent, ft)
                         })
                     };
+
+                let make_empty_snap = || crate::agent_chat::AgentConversationSnapshot {
+                    session_id: String::new(),
+                    session_path: String::new(),
+                    agent: kind,
+                    driver: crate::agent_chat::AgentChatDriverKind::TranscriptPty,
+                    title: title.clone().unwrap_or_default(),
+                    model: None,
+                    cwd: cwd.clone(),
+                    file_bytes: 0,
+                    total_steps: 0,
+                    turns: Vec::new(),
+                    available_sessions: Vec::new(),
+                    live_tail_lines: Vec::new(),
+                    tasks: Vec::new(),
+                    usage: None,
+                    vt_screen_lines: Vec::new(),
+                    pending_approval: None,
+                    has_earlier_history: false,
+                    earlier_bytes: 0,
+                };
 
                 let mut snap = if let Some((
                     resolved_path,
@@ -2522,27 +2760,214 @@ impl Backend {
                     )
                     .await?
                 } else {
-                    crate::agent_chat::AgentConversationSnapshot {
-                        session_id: String::new(),
-                        session_path: String::new(),
-                        agent: kind,
-                        driver: crate::agent_chat::AgentChatDriverKind::TranscriptPty,
-                        title: title.clone().unwrap_or_default(),
-                        model: None,
-                        cwd: cwd.clone(),
-                        file_bytes: 0,
-                        total_steps: 0,
-                        turns: Vec::new(),
-                        available_sessions: Vec::new(),
-                        live_tail_lines: Vec::new(),
-                        tasks: Vec::new(),
-                        usage: None,
-                        vt_screen_lines: Vec::new(),
-                        pending_approval: None,
-                        has_earlier_history: false,
-                        earlier_bytes: 0,
-                    }
+                    make_empty_snap()
                 };
+
+                // Self-healing post-fetch verification for existing auto-bound sessions:
+                // 1) Guard 1: parsed transcript CWD conflicts with the live pane's known CWD.
+                // 2) Guard 2: live VT screen fingerprints disagree with bound turns, or a non-exact
+                //    binding can be upgraded to a deterministic OS-level PID match.
+                if !user_selected && !did_discover && !snap.session_path.is_empty() {
+                    let is_exact = cache.is_binding_exact_pid(&host_id, &block_id, &snap.session_path);
+                    let cwd_conflict = !is_exact
+                        && cwd.as_deref().is_some_and(|pane_cwd| {
+                            snap.cwd
+                                .as_deref()
+                                .is_some_and(|sc| !crate::agent_chat::paths_match_cwd(sc, pane_cwd))
+                        });
+                    if cwd_conflict {
+                        if let Ok(disc) = crate::agent_chat::discover_host_sessions_for_pane(
+                            &b,
+                            &host_id,
+                            cwd.as_deref(),
+                            kind,
+                            title.as_deref(),
+                            &fingerprints,
+                            &pane_pids,
+                        )
+                        .await
+                        {
+                            let picked = crate::agent_chat::select_best_session_candidate(
+                                &disc.candidates,
+                                kind,
+                                cwd.as_deref(),
+                                None,
+                                disc.exact_session_id.as_deref(),
+                                screen_state,
+                            )
+                            .cloned();
+                            let exact_pid = disc.exact_session_id.is_some()
+                                && picked
+                                    .as_ref()
+                                    .is_some_and(|c| Some(c.id.as_str()) == disc.exact_session_id.as_deref());
+                            cache.record_pane_auto_binding(
+                                &host_id,
+                                &block_id,
+                                picked.as_ref().map(|c| c.id.as_str()),
+                                picked.as_ref().map(|c| c.path.as_str()),
+                                picked.as_ref().and_then(|c| c.cwd.as_deref()),
+                                &pane_pids,
+                                cwd.as_deref(),
+                                exact_pid,
+                            );
+                            available_sessions = disc.candidates;
+                            match picked {
+                                Some(cand) if cand.path != snap.session_path => {
+                                    let ft = if cand.title.trim().is_empty() {
+                                        title.clone().unwrap_or_default()
+                                    } else {
+                                        cand.title.clone()
+                                    };
+                                    if let Ok(rebound) =
+                                        crate::agent_chat::fetch_transcript_snapshot_with_options(
+                                            &b,
+                                            &cache,
+                                            &host_id,
+                                            &cand.id,
+                                            &cand.path,
+                                            cand.agent,
+                                            &ft,
+                                            is_working,
+                                            true,
+                                            false,
+                                        )
+                                        .await
+                                    {
+                                        snap = rebound;
+                                    }
+                                }
+                                None => {
+                                    snap = make_empty_snap();
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        let fp_conflict = screen_state
+                            == crate::agent_chat::LiveScreenSessionState::Ongoing
+                            && fingerprints.len() >= 2
+                            && !snap.turns.is_empty()
+                            && crate::agent_chat::snapshot_matches_screen_fingerprints(
+                                &snap,
+                                &fingerprints,
+                            ) == 0;
+                        let needs_exact_upgrade = !is_exact
+                            && !pane_pids.is_empty()
+                            && matches!(
+                                kind,
+                                crate::agent_chat::AgentKind::Agy
+                                    | crate::agent_chat::AgentKind::Claude
+                                    | crate::agent_chat::AgentKind::Omp
+                            );
+                        let should_probe = (fp_conflict
+                            && cache.should_verify_binding_now(
+                                &host_id,
+                                &block_id,
+                                std::time::Duration::from_secs(6),
+                            ))
+                            || (needs_exact_upgrade
+                                && cache.should_verify_binding_now(
+                                    &host_id,
+                                    &block_id,
+                                    std::time::Duration::from_secs(8),
+                                ));
+                        if should_probe {
+                            cache.mark_binding_verified(&host_id, &block_id);
+                            if let Ok(disc) = crate::agent_chat::discover_host_sessions_for_pane(
+                                &b,
+                                &host_id,
+                                cwd.as_deref(),
+                                kind,
+                                title.as_deref(),
+                                &fingerprints,
+                                &pane_pids,
+                            )
+                            .await
+                            {
+                                let decision = crate::agent_chat::pick_verified_rebind_candidate(
+                                    &snap.session_id,
+                                    &snap.session_path,
+                                    &disc,
+                                    kind,
+                                    cwd.as_deref(),
+                                    screen_state,
+                                    fp_conflict,
+                                )
+                                .map(|opt| opt.cloned());
+                                match decision {
+                                    None => {
+                                        if disc.exact_session_id.as_deref()
+                                            == Some(snap.session_id.as_str())
+                                        {
+                                            cache.record_pane_auto_binding(
+                                                &host_id,
+                                                &block_id,
+                                                Some(&snap.session_id),
+                                                Some(&snap.session_path),
+                                                snap.cwd.as_deref(),
+                                                &pane_pids,
+                                                cwd.as_deref(),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                    Some(None) => {
+                                        cache.record_pane_auto_binding(
+                                            &host_id,
+                                            &block_id,
+                                            None,
+                                            None,
+                                            None,
+                                            &pane_pids,
+                                            cwd.as_deref(),
+                                            false,
+                                        );
+                                        available_sessions = disc.candidates;
+                                        snap = make_empty_snap();
+                                    }
+                                    Some(Some(cand)) => {
+                                        let exact_pid = disc.exact_session_id.as_deref()
+                                            == Some(cand.id.as_str());
+                                        cache.record_pane_auto_binding(
+                                            &host_id,
+                                            &block_id,
+                                            Some(&cand.id),
+                                            Some(&cand.path),
+                                            cand.cwd.as_deref(),
+                                            &pane_pids,
+                                            cwd.as_deref(),
+                                            exact_pid,
+                                        );
+                                        available_sessions = disc.candidates;
+                                        let ft = if cand.title.trim().is_empty() {
+                                            title.clone().unwrap_or_default()
+                                        } else {
+                                            cand.title.clone()
+                                        };
+                                        if let Ok(rebound) =
+                                            crate::agent_chat::fetch_transcript_snapshot_with_options(
+                                                &b,
+                                                &cache,
+                                                &host_id,
+                                                &cand.id,
+                                                &cand.path,
+                                                cand.agent,
+                                                &ft,
+                                                is_working,
+                                                true,
+                                                false,
+                                            )
+                                            .await
+                                        {
+                                            snap = rebound;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if snap.cwd.is_none() {
                     snap.cwd = cwd;
                 }
@@ -2551,10 +2976,12 @@ impl Backend {
                 }
                 if let Some(ref plain) = live_plain {
                     snap.vt_screen_lines = crate::agent_chat::extract_vt_screen_lines(plain, 26);
+                    let live_model = crate::agent_chat::extract_vt_live_model(plain);
+                    let effective_model = live_model.as_deref().or(snap.model.as_deref());
                     let vt_usage = crate::agent_chat::extract_vt_usage_and_limits_for_model(
                         plain,
                         snap.agent,
-                        snap.model.as_deref(),
+                        effective_model,
                     );
                     snap.usage = crate::agent_chat::merge_usage(
                         snap.usage.take(),
@@ -2562,6 +2989,11 @@ impl Backend {
                         snap.model.as_deref(),
                         snap.agent,
                     );
+                    if let Some(resolved_model) =
+                        snap.usage.as_ref().and_then(|u| u.model.clone())
+                    {
+                        snap.model = Some(resolved_model);
+                    }
                     if matches!(status_state.as_deref(), Some("working") | Some("blocked")) {
                         snap.live_tail_lines =
                             crate::agent_chat::extract_live_activity_lines(plain, 6);
@@ -2577,9 +3009,10 @@ impl Backend {
                     );
                 }
                 let quota_model = snap
-                    .model
-                    .clone()
-                    .or_else(|| snap.usage.as_ref().and_then(|u| u.model.clone()));
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.model.clone())
+                    .or_else(|| snap.model.clone());
                 cache.merge_and_cache_quota(
                     &host_id,
                     snap.agent,
@@ -3375,13 +3808,25 @@ impl Backend {
                                     .collect();
                                 let view_list: Vec<SessionView> = views.values().cloned().collect();
                                 let self_cid = client.welcome.client_id.clone();
+                                let cached_m = b.cached_metrics_for_host(&host_id);
+                                let mut came_online = false;
                                 b.update_host(&host_id, |h| {
+                                    came_online = h.status != ConnStatus::Online;
                                     h.status = ConnStatus::Online;
                                     h.error = None;
+                                    if h.metrics.is_none() {
+                                        h.metrics = cached_m.clone();
+                                    }
                                     h.self_client_id = self_cid;
                                     h.sessions = sessions;
                                     h.views = views;
                                 });
+                                if came_online
+                                    && b.metrics_enabled
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    b.metrics_wake.notify_one();
+                                }
                                 b.spawn_refresh_clients(host_id.clone(), client.clone());
                                 b.spawn_probe_shell_catalog(host_id.clone());
                                 b.bump_host_terminals_gen(&host_id);
@@ -4953,6 +5398,8 @@ impl Backend {
             (sessions, views, blocks, to_push)
         };
 
+        let cached_m = self.cached_metrics_for_host(host_id);
+        let mut came_online = false;
         self.update_host(host_id, |h| {
             let mut merged_blocks = blocks;
             for (bid, meta) in &mut merged_blocks {
@@ -4966,13 +5413,24 @@ impl Backend {
                     }
                 }
             }
+            came_online = h.status != ConnStatus::Online;
             h.status = ConnStatus::Online;
             h.error = None;
+            if h.metrics.is_none() {
+                h.metrics = cached_m.clone();
+            }
             h.self_client_id = Some(local_peer_summary());
             h.sessions = sessions;
             h.views = views;
             h.blocks = merged_blocks;
         });
+        if came_online
+            && self
+                .metrics_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.metrics_wake.notify_one();
+        }
 
         for term in &terms_snapshot {
             if let Some(cwd) = term.effective_cwd().and_then(normalize_pwd_path) {
@@ -5215,6 +5673,12 @@ impl Backend {
                             }
                             needs_reconnect = true;
                             *h = HostSnapshot::new(config.clone());
+                            if let Ok(mut cache) = self.metrics_cache.lock() {
+                                cache.remove(&config.id);
+                            }
+                            if let Ok(mut ticks) = self.metrics_prev_ticks.lock() {
+                                ticks.remove(&config.id);
+                            }
                         } else {
                             h.config = config.clone();
                         }
@@ -5291,6 +5755,12 @@ impl Backend {
                         }
                     }
                     snaps.retain(|h| h.config.id != host_id);
+                }
+                if let Ok(mut cache) = self.metrics_cache.lock() {
+                    cache.remove(&host_id);
+                }
+                if let Ok(mut ticks) = self.metrics_prev_ticks.lock() {
+                    ticks.remove(&host_id);
                 }
                 for url in removed_urls {
                     crate::ssh::clear_host_auth(&url);
@@ -9112,5 +9582,39 @@ mod tests {
         let (hc_unix, hc_win) = ssh_install_commands_for_backend(HostBackend::HerdrCore);
         assert!(hc_unix.contains("releases.herdr.dev/core/install.sh"));
         assert!(hc_win.contains("releases.herdr.dev/core/install.ps1"));
+    }
+
+    #[test]
+    fn host_metrics_in_memory_cache_survives_offline_and_clears_when_disabled() {
+        let mut cfg = AppConfig::default();
+        cfg.hosts.clear();
+        cfg.host_metrics_style = "bars".to_string();
+        let backend = Backend::start(cfg, crate::theme::Theme::REX_DARK.terminal_spec());
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let sample = crate::host_metrics::HostMetrics {
+            cpu_percent: 42,
+            mem_percent: 68,
+            cpu_cores: Some(8),
+            mem_used_bytes: Some(16 * 1024 * 1024 * 1024),
+            mem_total_bytes: Some(24 * 1024 * 1024 * 1024),
+            load_avg_1m: Some(1.5),
+            updated_at_ms: now_ms,
+        };
+        backend
+            .metrics_cache
+            .lock()
+            .unwrap()
+            .insert("h1".to_string(), sample.clone());
+
+        assert_eq!(backend.cached_metrics_for_host("h1"), Some(sample));
+
+        // Disabling metrics immediately clears the in-memory cache
+        backend.set_host_metrics_enabled(false);
+        assert_eq!(backend.cached_metrics_for_host("h1"), None);
+        assert!(backend.metrics_cache.lock().unwrap().is_empty());
     }
 }
