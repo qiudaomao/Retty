@@ -22,6 +22,72 @@ use gpui::{
     WindowDecorations, WindowOptions, prelude::*,
 };
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn retty_macos_supports_blur_radius() -> std::ffi::c_int;
+    fn retty_macos_set_window_blur_radius(radius: i32);
+}
+
+pub(crate) fn supports_custom_blur_radius() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { retty_macos_supports_blur_radius() != 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+pub(crate) fn desired_window_background(opacity: f32, blur: u32) -> WindowBackgroundAppearance {
+    let clamped_opacity = config::clamp_window_opacity(opacity);
+    let clamped_blur = config::clamp_window_blur(blur);
+    // Keep a transparent surface on Linux CSD so client-side rounded corners stay clean;
+    // alpha 0xFF on `retty-root` already paints the interior 100% solid.
+    if clamped_opacity >= 0.995 && !cfg!(target_os = "linux") {
+        WindowBackgroundAppearance::Opaque
+    } else if clamped_blur == 0 {
+        WindowBackgroundAppearance::Transparent
+    } else if cfg!(target_os = "macos") {
+        // When CGS per-window Gaussian blur radius is available, use `Transparent` so GPUI
+        // does not stack a fixed-radius NSVisualEffectView on top of our chosen blur radius.
+        if supports_custom_blur_radius() {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Blurred
+        }
+    } else if cfg!(target_os = "windows") {
+        if clamped_blur <= 25 {
+            WindowBackgroundAppearance::MicaBackdrop
+        } else {
+            WindowBackgroundAppearance::Blurred
+        }
+    } else {
+        WindowBackgroundAppearance::Blurred
+    }
+}
+
+pub(crate) fn apply_native_window_blur(opacity: f32, blur: u32) {
+    #[cfg(target_os = "macos")]
+    {
+        if supports_custom_blur_radius() {
+            let clamped_opacity = config::clamp_window_opacity(opacity);
+            let effective_radius = if clamped_opacity >= 0.995 {
+                0
+            } else {
+                config::clamp_window_blur(blur) as i32
+            };
+            unsafe {
+                retty_macos_set_window_blur_radius(effective_radius);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (opacity, blur);
+    }
+}
+
 fn main() {
     if ssh::maybe_run_askpass_helper() {
         return;
@@ -64,11 +130,10 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(initial_bounds),
                 display_id: initial_display,
-                window_background: if cfg!(target_os = "windows") {
-                    WindowBackgroundAppearance::MicaBackdrop
-                } else {
-                    WindowBackgroundAppearance::Blurred
-                },
+                window_background: desired_window_background(
+                    config.window_opacity,
+                    config.window_blur,
+                ),
                 window_decorations: if cfg!(target_os = "linux") {
                     Some(WindowDecorations::Client)
                 } else {

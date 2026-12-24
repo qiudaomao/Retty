@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <dlfcn.h>
 #import <objc/runtime.h>
 
 static BOOL (*g_orig_should_handle_reopen)(id, SEL, NSApplication *, BOOL) = NULL;
@@ -257,6 +258,67 @@ void retty_macos_free_bytes(uint8_t *ptr) {
     if (ptr) {
         free(ptr);
     }
+}
+
+typedef uint32_t RettyCGSConnectionID;
+typedef RettyCGSConnectionID (*RettyCGSMainConnectionIDFn)(void);
+typedef int32_t (*RettyCGSSetWindowBackgroundBlurRadiusFn)(RettyCGSConnectionID cid, NSInteger wid, int radius);
+
+static int32_t g_retty_target_blur_radius = -1;
+
+static int retty_macos_apply_cgs_blur_now(int32_t radius) {
+    static RettyCGSMainConnectionIDFn fn_main_conn = NULL;
+    static RettyCGSSetWindowBackgroundBlurRadiusFn fn_set_blur = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fn_main_conn = (RettyCGSMainConnectionIDFn)dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
+        fn_set_blur = (RettyCGSSetWindowBackgroundBlurRadiusFn)dlsym(
+            RTLD_DEFAULT, "CGSSetWindowBackgroundBlurRadius"
+        );
+    });
+    if (!fn_main_conn || !fn_set_blur) {
+        return 0;
+    }
+    RettyCGSConnectionID cid = fn_main_conn();
+    if (cid == 0) {
+        return 0;
+    }
+    int clamped = radius < 0 ? 0 : (radius > 80 ? 80 : radius);
+    int applied = 0;
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        for (NSWindow *win in [app windows]) {
+            NSInteger wid = [win windowNumber];
+            if (wid > 0) {
+                fn_set_blur(cid, wid, clamped);
+                applied = 1;
+            }
+        }
+    }
+    return applied;
+}
+
+/// Returns `1` when macOS WindowServer supports per-window Gaussian blur radius adjustment.
+int retty_macos_supports_blur_radius(void) {
+    static int supported = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *c = dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
+        void *b = dlsym(RTLD_DEFAULT, "CGSSetWindowBackgroundBlurRadius");
+        supported = (c != NULL && b != NULL) ? 1 : 0;
+    });
+    return supported;
+}
+
+/// Apply an exact Gaussian blur radius (`0..=80` px) to all Retty NSWindows via SkyLight / CGS.
+void retty_macos_set_window_blur_radius(int32_t radius) {
+    g_retty_target_blur_radius = radius;
+    retty_macos_apply_cgs_blur_now(radius);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_retty_target_blur_radius == radius) {
+            retty_macos_apply_cgs_blur_now(radius);
+        }
+    });
 }
 
 typedef void (*RettyTextMenuCallback)(int32_t action_id, void *user_data);

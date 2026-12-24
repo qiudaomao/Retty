@@ -2146,6 +2146,79 @@ impl WorkspaceView {
         self.refresh_from_backend(cx);
     }
 
+    pub(super) fn sync_window_backdrop(&mut self, window: &Window) {
+        let opacity = crate::config::clamp_window_opacity(self.config.window_opacity);
+        let blur = crate::config::clamp_window_blur(self.config.window_blur);
+        let desired_bg = crate::desired_window_background(opacity, blur);
+        let effective_blur = if opacity >= 0.995 { 0 } else { blur };
+        if self.applied_window_bg != desired_bg {
+            window.set_background_appearance(desired_bg);
+            self.applied_window_bg = desired_bg;
+            self.applied_window_blur = None;
+        }
+        if self.applied_window_blur != Some(effective_blur) {
+            crate::apply_native_window_blur(opacity, blur);
+            self.applied_window_blur = Some(effective_blur);
+        }
+    }
+
+    pub(super) fn set_window_opacity(
+        &mut self,
+        opacity: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = crate::config::clamp_window_opacity(opacity);
+        if (self.config.window_opacity - clamped).abs() < 0.001 {
+            return;
+        }
+        self.config.window_opacity = clamped;
+        let _ = self.config.save();
+        self.sync_window_backdrop(window);
+        cx.notify();
+    }
+
+    pub(super) fn step_window_opacity(
+        &mut self,
+        delta: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = ((self.config.window_opacity + delta) * 20.0).round() / 20.0;
+        self.set_window_opacity(next, window, cx);
+    }
+
+    pub(super) fn set_window_blur(
+        &mut self,
+        blur: u32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped = crate::config::clamp_window_blur(blur);
+        if self.config.window_blur == clamped {
+            return;
+        }
+        self.config.window_blur = clamped;
+        let _ = self.config.save();
+        self.sync_window_backdrop(window);
+        cx.notify();
+    }
+
+    pub(super) fn step_window_blur(
+        &mut self,
+        delta: i32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = crate::config::clamp_window_blur(self.config.window_blur) as i32;
+        let next = ((cur + delta) as f32 / 5.0).round() as i32 * 5;
+        let clamped = next.clamp(
+            crate::config::WINDOW_BLUR_MIN as i32,
+            crate::config::WINDOW_BLUR_MAX as i32,
+        ) as u32;
+        self.set_window_blur(clamped, window, cx);
+    }
+
     pub(super) fn toggle_copy_on_select(&mut self, cx: &mut Context<Self>) {
         self.config.copy_on_select = !self.config.copy_on_select;
         let mut disk = AppConfig::load();

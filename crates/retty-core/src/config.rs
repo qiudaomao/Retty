@@ -439,6 +439,41 @@ pub struct AppConfig {
     /// Sidebar host CPU/MEM utilization indicator style: `"bars"` (default), `"ring"`, or `"off"`.
     #[serde(default = "default_host_metrics_style")]
     pub host_metrics_style: String,
+    /// Window and sidebar backdrop opacity in `[0.50, 1.00]`.
+    /// `1.00` switches the native window backdrop to solid opaque (disabling vibrancy / Mica blur).
+    #[serde(default = "default_window_opacity")]
+    pub window_opacity: f32,
+    /// Window and sidebar backdrop Gaussian blur radius in `[0, 80]` px (`0` = no blur / clear).
+    /// macOS applies the exact pixel radius; Windows maps to Off / Mica / Acrylic; Linux maps to Off / Blur.
+    #[serde(default = "default_window_blur")]
+    pub window_blur: u32,
+}
+
+pub const WINDOW_OPACITY_MIN: f32 = 0.50;
+pub const WINDOW_OPACITY_MAX: f32 = 1.00;
+pub const WINDOW_OPACITY_DEFAULT: f32 = 0.90;
+
+pub const WINDOW_BLUR_MIN: u32 = 0;
+pub const WINDOW_BLUR_MAX: u32 = 80;
+pub const WINDOW_BLUR_DEFAULT: u32 = 20;
+
+pub fn clamp_window_opacity(v: f32) -> f32 {
+    if !v.is_finite() {
+        return WINDOW_OPACITY_DEFAULT;
+    }
+    (v.clamp(WINDOW_OPACITY_MIN, WINDOW_OPACITY_MAX) * 100.0).round() / 100.0
+}
+
+pub fn clamp_window_blur(v: u32) -> u32 {
+    v.clamp(WINDOW_BLUR_MIN, WINDOW_BLUR_MAX)
+}
+
+fn default_window_opacity() -> f32 {
+    WINDOW_OPACITY_DEFAULT
+}
+
+fn default_window_blur() -> u32 {
+    WINDOW_BLUR_DEFAULT
 }
 
 /// Visual style for the sidebar host CPU & memory utilization meter.
@@ -604,6 +639,8 @@ impl Default for AppConfig {
             auto_switch_agent_chat: false,
             chat_follow_latest: true,
             host_metrics_style: default_host_metrics_style(),
+            window_opacity: default_window_opacity(),
+            window_blur: default_window_blur(),
         }
     }
 }
@@ -1354,6 +1391,8 @@ impl AppConfig {
                         cfg.appearance = if th.dark { "dark" } else { "light" }.to_string();
                     }
                 }
+                cfg.window_opacity = clamp_window_opacity(cfg.window_opacity);
+                cfg.window_blur = clamp_window_blur(cfg.window_blur);
                 return cfg;
             }
         }
@@ -1998,5 +2037,30 @@ mod tests {
         let json = serde_json::to_string(&h).unwrap();
         let reloaded: HostConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(reloaded.backup_url, h.backup_url);
+    }
+
+    #[test]
+    fn window_opacity_defaults_clamps_and_roundtrips() {
+        assert!((AppConfig::default().window_opacity - WINDOW_OPACITY_DEFAULT).abs() < 1e-6);
+        assert!((clamp_window_opacity(0.10) - WINDOW_OPACITY_MIN).abs() < 1e-6);
+        assert!((clamp_window_opacity(1.50) - WINDOW_OPACITY_MAX).abs() < 1e-6);
+        assert!((clamp_window_opacity(f32::NAN) - WINDOW_OPACITY_DEFAULT).abs() < 1e-6);
+        assert!((clamp_window_opacity(0.849) - 0.85).abs() < 1e-6);
+
+        // Legacy config without window_opacity / window_blur falls back to defaults
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!((legacy.window_opacity - WINDOW_OPACITY_DEFAULT).abs() < 1e-6);
+        assert_eq!(legacy.window_blur, WINDOW_BLUR_DEFAULT);
+        assert_eq!(clamp_window_blur(0), 0);
+        assert_eq!(clamp_window_blur(120), WINDOW_BLUR_MAX);
+
+        // Explicit values round-trip cleanly
+        let mut cfg = AppConfig::default();
+        cfg.window_opacity = 1.0;
+        cfg.window_blur = 40;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!((reloaded.window_opacity - 1.0).abs() < 1e-6);
+        assert_eq!(reloaded.window_blur, 40);
     }
 }

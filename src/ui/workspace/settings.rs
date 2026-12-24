@@ -1352,6 +1352,16 @@ impl WorkspaceView {
                 let current_appearance = self.config.appearance.clone();
                 let current_light_id = self.config.light_theme.clone();
                 let current_dark_id = self.config.dark_theme.clone();
+                let window_opacity = crate::config::clamp_window_opacity(self.config.window_opacity);
+                let window_opacity_pct = (window_opacity * 100.0).round() as i32;
+                let opacity_fill = ((window_opacity - crate::config::WINDOW_OPACITY_MIN)
+                    / (crate::config::WINDOW_OPACITY_MAX - crate::config::WINDOW_OPACITY_MIN))
+                    .clamp(0.0, 1.0);
+                let window_blur = crate::config::clamp_window_blur(self.config.window_blur);
+                let blur_fill = (window_blur as f32 / crate::config::WINDOW_BLUR_MAX as f32)
+                    .clamp(0.0, 1.0);
+                let supports_custom_blur = crate::supports_custom_blur_radius();
+                let opacity_is_solid = window_opacity >= 0.995;
                 let font_size = self.config.font_size;
                 let current_font = self.config.font_family.clone();
                 let pane_icon_cutout = self.config.pane_icon_cutout;
@@ -1575,6 +1585,405 @@ impl WorkspaceView {
                                     .children(Theme::DARK_THEMES.iter().copied().map(|th| {
                                         render_theme_card(th, th.id == current_dark_id, true, t, cx)
                                     })),
+                            ),
+                    )
+                    // Window & sidebar opacity control
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(rgb(t.pane_bg))
+                            .border_1()
+                            .border_color(rgb(t.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text))
+                                                    .child(lang.pick(
+                                                        "Window & sidebar opacity",
+                                                        "窗口与侧边栏不透明度",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(rgb(t.text_dim))
+                                                    .child(lang.pick(
+                                                        "Adjust sidebar backdrop translucency · 100% disables blur for deeper darks",
+                                                        "调节侧边栏与窗口背景不透明度 · 100% 关闭毛玻璃透底，暗色更深邃",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("opacity-dec")
+                                                    .w(px(28.0))
+                                                    .h(px(26.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(rgb(t.sidebar_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_color(rgb(t.text))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.step_window_opacity(-0.05, window, cx);
+                                                    }))
+                                                    .child("−"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(44.0))
+                                                    .flex()
+                                                    .justify_center()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text))
+                                                    .child(format!("{window_opacity_pct}%")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("opacity-inc")
+                                                    .w(px(28.0))
+                                                    .h(px(26.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(rgb(t.sidebar_hover))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_color(rgb(t.text))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.step_window_opacity(0.05, window, cx);
+                                                    }))
+                                                    .child("+"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(5.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgb(t.sidebar_hover))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(opacity_fill))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(t.accent)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .children(
+                                        [
+                                            (0.70_f32, "opacity-70", lang.pick("70% Frosted", "70% 通透")),
+                                            (0.85_f32, "opacity-85", lang.pick("85% Soft", "85% 柔和")),
+                                            (0.90_f32, "opacity-90", lang.pick("90% Default", "90% 默认")),
+                                            (0.95_f32, "opacity-95", lang.pick("95% Deep", "95% 深邃")),
+                                            (1.00_f32, "opacity-100", lang.pick("100% Opaque", "100% 不透明")),
+                                        ]
+                                        .into_iter()
+                                        .map(|(preset, id, label)| {
+                                            let active = (window_opacity - preset).abs() < 0.005;
+                                            div()
+                                                .id(id)
+                                                .px(px(9.0))
+                                                .py(px(4.5))
+                                                .rounded(px(7.0))
+                                                .bg(rgb(if active {
+                                                    t.sidebar_active
+                                                } else {
+                                                    t.sidebar_hover
+                                                }))
+                                                .border_1()
+                                                .border_color(rgb(if active {
+                                                    t.accent
+                                                } else {
+                                                    t.border_subtle
+                                                }))
+                                                .text_size(px(11.0))
+                                                .font_weight(if active {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(rgb(if active {
+                                                    t.text
+                                                } else {
+                                                    t.text_dim
+                                                }))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.set_window_opacity(preset, window, cx);
+                                                }))
+                                                .child(label)
+                                        }),
+                                    ),
+                            )
+                            // Gaussian blur divider + control
+                            .child(
+                                div()
+                                    .w_full()
+                                    .pt(px(10.0))
+                                    .border_t_1()
+                                    .border_color(rgb(t.border_subtle))
+                                    .when(opacity_is_solid, |el| el.opacity(0.6))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(rgb(t.text))
+                                                                    .child(if supports_custom_blur {
+                                                                        lang.pick(
+                                                                            "Gaussian blur radius",
+                                                                            "高斯模糊强度",
+                                                                        )
+                                                                    } else {
+                                                                        lang.pick(
+                                                                            "Backdrop blur",
+                                                                            "背景模糊样式",
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .when(opacity_is_solid, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .px(px(6.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded(px(99.0))
+                                                                        .bg(rgb(t.sidebar_hover))
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(rgb(t.text_dim))
+                                                                        .child(lang.pick(
+                                                                            "Paused at 100% opacity",
+                                                                            "100% 不透明时暂停",
+                                                                        )),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(rgb(t.text_dim))
+                                                            .child(if supports_custom_blur {
+                                                                lang.pick(
+                                                                    "Control background Gaussian blur strength (0 = clear transparency, 80 = heavy frost)",
+                                                                    "调节窗口背后的高斯模糊半径（0 为纯透明无模糊，80 为重度磨砂）",
+                                                                )
+                                                            } else if cfg!(target_os = "windows") {
+                                                                lang.pick(
+                                                                    "Switch between clear transparency, Windows Mica, or Acrylic blur",
+                                                                    "在纯透明、Windows Mica 材质与 Acrylic 模糊之间切换",
+                                                                )
+                                                            } else {
+                                                                lang.pick(
+                                                                    "Toggle compositor backdrop blur behind translucent window regions",
+                                                                    "开关半透明窗口背后的合成器背景模糊",
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .when(supports_custom_blur, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div()
+                                                                .id("blur-dec")
+                                                                .w(px(28.0))
+                                                                .h(px(26.0))
+                                                                .rounded(px(7.0))
+                                                                .bg(rgb(t.sidebar_hover))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_color(rgb(t.text))
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    this.step_window_blur(-5, window, cx);
+                                                                }))
+                                                                .child("−"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(48.0))
+                                                                .flex()
+                                                                .justify_center()
+                                                                .text_size(px(12.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(t.text))
+                                                                .child(if window_blur == 0 {
+                                                                    lang.pick("Off", "关闭").to_string()
+                                                                } else {
+                                                                    format!("{window_blur} px")
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("blur-inc")
+                                                                .w(px(28.0))
+                                                                .h(px(26.0))
+                                                                .rounded(px(7.0))
+                                                                .bg(rgb(t.sidebar_hover))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .text_color(rgb(t.text))
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    this.step_window_blur(5, window, cx);
+                                                                }))
+                                                                .child("+"),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                    .when(supports_custom_blur, |el| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .h(px(5.0))
+                                                .rounded(px(999.0))
+                                                .bg(rgb(t.sidebar_hover))
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(blur_fill))
+                                                        .rounded(px(999.0))
+                                                        .bg(rgb(t.accent)),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .children({
+                                                let presets: Vec<(u32, &'static str, &'static str)> =
+                                                    if supports_custom_blur {
+                                                        vec![
+                                                            (0, "blur-0", lang.pick("0 Off", "0 无模糊")),
+                                                            (10, "blur-10", lang.pick("10 Light", "10 轻柔")),
+                                                            (20, "blur-20", lang.pick("20 Default", "20 默认")),
+                                                            (40, "blur-40", lang.pick("40 Strong", "40 较强")),
+                                                            (65, "blur-65", lang.pick("65 Heavy", "65 重度")),
+                                                        ]
+                                                    } else if cfg!(target_os = "windows") {
+                                                        vec![
+                                                            (0, "blur-0", lang.pick("Off (Clear)", "关闭（纯透明）")),
+                                                            (20, "blur-20", lang.pick("Mica", "Mica 材质")),
+                                                            (45, "blur-45", lang.pick("Acrylic Blur", "Acrylic 模糊")),
+                                                        ]
+                                                    } else {
+                                                        vec![
+                                                            (0, "blur-0", lang.pick("Off", "关闭")),
+                                                            (20, "blur-20", lang.pick("Blur", "开启模糊")),
+                                                        ]
+                                                    };
+                                                presets.into_iter().map(|(preset, id, label)| {
+                                                    let active = if supports_custom_blur {
+                                                        window_blur == preset
+                                                    } else if cfg!(target_os = "windows") {
+                                                        (preset == 0 && window_blur == 0)
+                                                            || (preset == 20 && (1..=25).contains(&window_blur))
+                                                            || (preset == 45 && window_blur > 25)
+                                                    } else {
+                                                        (preset == 0 && window_blur == 0)
+                                                            || (preset > 0 && window_blur > 0)
+                                                    };
+                                                    div()
+                                                        .id(id)
+                                                        .px(px(9.0))
+                                                        .py(px(4.5))
+                                                        .rounded(px(7.0))
+                                                        .bg(rgb(if active {
+                                                            t.sidebar_active
+                                                        } else {
+                                                            t.sidebar_hover
+                                                        }))
+                                                        .border_1()
+                                                        .border_color(rgb(if active {
+                                                            t.accent
+                                                        } else {
+                                                            t.border_subtle
+                                                        }))
+                                                        .text_size(px(11.0))
+                                                        .font_weight(if active {
+                                                            FontWeight::MEDIUM
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(rgb(if active {
+                                                            t.text
+                                                        } else {
+                                                            t.text_dim
+                                                        }))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.set_window_blur(preset, window, cx);
+                                                        }))
+                                                        .child(label)
+                                                })
+                                            }),
+                                    ),
                             ),
                     )
                     // App Icon selector (Classic vs Triceratops variants)

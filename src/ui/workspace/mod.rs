@@ -210,6 +210,8 @@ pub struct WorkspaceView {
     shell_picker_open: bool,
     last_window_active: bool,
     window_visible: bool,
+    applied_window_bg: gpui::WindowBackgroundAppearance,
+    applied_window_blur: Option<u32>,
     window_save_task: Option<gpui::Task<()>>,
     anim_epoch: std::time::Instant,
     anim_clock_task: Option<gpui::Task<()>>,
@@ -508,6 +510,8 @@ impl WorkspaceView {
         })
         .detach();
 
+        let initial_window_bg =
+            crate::desired_window_background(config.window_opacity, config.window_blur);
         let mut view = Self {
             backend,
             config,
@@ -602,6 +606,8 @@ impl WorkspaceView {
             shell_picker_open: false,
             last_window_active: window.is_window_active(),
             window_visible: window.is_visible(),
+            applied_window_bg: initial_window_bg,
+            applied_window_blur: None,
             window_save_task: None,
             anim_epoch: std::time::Instant::now(),
             anim_clock_task: None,
@@ -1410,19 +1416,21 @@ impl Render for WorkspaceView {
         let active_drag_mode = self.floating_drag.as_ref().map(|d| d.mode);
         let active_split_horiz = self.split_drag.as_ref().map(|d| d.is_horizontal);
 
-        let root_glass_bg = if cfg!(target_os = "macos") {
-            if t.dark {
-                rgba((t.workspace_bg << 8) | 0xC6)
-            } else {
-                // Higher frosted milk opacity in macOS Light mode so sidebar/tab text stays crisp
-                // even when dark windows or colorful wallpapers sit behind Retty.
-                rgba((t.workspace_bg << 8) | 0xDE)
-            }
-        } else if t.dark {
-            rgba((t.workspace_bg << 8) | 0xB8)
-        } else {
-            rgba((t.workspace_bg << 8) | 0xCC)
-        };
+        let window_opacity = crate::config::clamp_window_opacity(self.config.window_opacity);
+        let window_blur = crate::config::clamp_window_blur(self.config.window_blur);
+        let desired_bg = crate::desired_window_background(window_opacity, window_blur);
+        let effective_blur = if window_opacity >= 0.995 { 0 } else { window_blur };
+        if self.applied_window_bg != desired_bg {
+            window.set_background_appearance(desired_bg);
+            self.applied_window_bg = desired_bg;
+            self.applied_window_blur = None;
+        }
+        if self.applied_window_blur != Some(effective_blur) {
+            crate::apply_native_window_blur(window_opacity, window_blur);
+            self.applied_window_blur = Some(effective_blur);
+        }
+        let root_alpha = (window_opacity * 255.0).round().clamp(0.0, 255.0) as u32;
+        let root_glass_bg = rgba((t.workspace_bg << 8) | root_alpha);
         let linux_csd_rounded = cfg!(target_os = "linux")
             && matches!(window.window_decorations(), gpui::Decorations::Client { .. })
             && !is_maximized
