@@ -1021,7 +1021,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .absolute()
-                    .top(px(44.0))
+                    .top(px(TOP_BAR_HEIGHT + 2.0))
                     .left(px(14.0))
                     .w(px(390.0))
                     .max_h(px(520.0))
@@ -1257,7 +1257,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .absolute()
-                    .top(px(44.0))
+                    .top(px(TOP_BAR_HEIGHT + 2.0))
                     .left(px(14.0))
                     .w(px(410.0))
                     .max_h(px(540.0))
@@ -2223,7 +2223,7 @@ impl WorkspaceView {
                 div()
                     .id("shell-picker-card")
                     .absolute()
-                    .top(px(44.0))
+                    .top(px(TOP_BAR_HEIGHT + 2.0))
                     .when(self.config.vertical_tabs && self.sidebar_open, |el| {
                         el.left(px(SIDEBAR_WIDTH + 6.0))
                     })
@@ -2634,7 +2634,7 @@ impl WorkspaceView {
             .child(
                 div()
                     .absolute()
-                    .top(px(46.0))
+                    .top(px(TOP_BAR_HEIGHT + 2.0))
                     .left(px(left_offset))
                     .w(px(340.0))
                     .max_h(px(500.0))

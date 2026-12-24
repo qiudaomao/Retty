@@ -142,7 +142,7 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Retty".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(14.0), px(14.0))),
+                    traffic_light_position: Some(point(px(15.0), px(16.0))),
                 }),
                 app_id: Some("com.retty.app".into()),
                 ..Default::default()

@@ -1,6 +1,9 @@
 use super::*;
 
 pub(super) const SIDEBAR_WIDTH: f32 = 244.0;
+/// Unified top titlebar / tab bar height so the 34px horizontal tab capsule sits with
+/// exact symmetrical top and bottom air gaps (7px / 7px on macOS; 5px / 5px on Windows & Linux).
+pub(super) const TOP_BAR_HEIGHT: f32 = if cfg!(target_os = "macos") { 48.0 } else { 44.0 };
 pub(super) const PANE_CORNER_RADIUS: f32 = if cfg!(target_os = "macos") { 12.0 } else { 8.0 };
 pub(super) const PANE_CORNER_ICON_SIZE: f32 = 22.0;
 pub(super) const PANE_CORNER_ICON_INSET: f32 = 4.0;

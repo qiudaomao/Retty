@@ -2053,7 +2053,7 @@ impl WorkspaceView {
             // Windows/Linux: [dino] [sidebar]                  [eye] [branch] [⌘]
             .child(
                 div()
-                    .h(px(42.0))
+                    .h(px(TOP_BAR_HEIGHT))
                     .pl(px(if cfg!(target_os = "macos") && !is_fullscreen {
                         78.0
                     } else if cfg!(target_os = "macos") {

@@ -1309,13 +1309,7 @@ impl Render for WorkspaceView {
                         .w_full()
                         .px(px(if cfg!(target_os = "macos") { 8.0 } else { 5.0 }))
                         .pb(px(if cfg!(target_os = "macos") { 8.0 } else { 5.0 }))
-                        .pt(px(if !show_top_bar {
-                            0.0
-                        } else if cfg!(target_os = "macos") {
-                            5.0
-                        } else {
-                            3.0
-                        }))
+                        .pt(px(0.0))
                         .child(animated_body),
                 )
                 .into_any_element()
@@ -1332,7 +1326,7 @@ impl Render for WorkspaceView {
                 .when(show_empty_top_bar, |el| {
                     el.child(
                         div()
-                            .h(px(42.0))
+                            .h(px(TOP_BAR_HEIGHT))
                             .w_full()
                             .pl(px(if need_empty_traffic_pad { 78.0 } else { 10.0 }))
                             .pr(px(if is_windows { 0.0 } else { 10.0 }))

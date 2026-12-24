@@ -162,7 +162,7 @@ impl WorkspaceView {
         let bar_h = if !show_horizontal_tabs && self.sidebar_open {
             32.0
         } else {
-            42.0
+            TOP_BAR_HEIGHT
         };
         let active_win_ref = sel_wid
             .as_deref()
