@@ -1236,6 +1236,11 @@ impl WorkspaceView {
                 lang.pick("Update", "更新至"),
                 rel.version
             ),
+            UpdateStatus::Downloaded(dl) => format!(
+                "{} v{}",
+                lang.pick("Install", "安装"),
+                dl.update.version
+            ),
             _ => lang.pick("Check for Updates", "检查更新").to_string(),
         };
 
@@ -1713,7 +1718,10 @@ impl WorkspaceView {
         let items: Vec<AnyElement> = match menu.kind {
             ContextMenuKind::AppMenu => {
                 let sc_settings = self.shortcut_hint(AppAction::OpenSettings);
-                let has_update = matches!(self.update_status, UpdateStatus::Available(_));
+                let has_update = matches!(
+                    self.update_status,
+                    UpdateStatus::Available(_) | UpdateStatus::Downloaded(_)
+                );
                 let sep = || {
                     div()
                         .w_full()

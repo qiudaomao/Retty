@@ -351,6 +351,43 @@ impl WorkspaceView {
             self.terminal_agent_usage.remove(&key);
             self.terminal_usage_last_poll.remove(&key);
         }
+
+        // Sync live pane status to all AgentChatPaneViews with queued messages (even when hidden
+        // in another tab, another session, or Terminal mode) so queued prompts auto-flush reliably.
+        let queued_chat_entries: Vec<((String, String), Entity<AgentChatPaneView>)> = self
+            .agent_chats
+            .iter()
+            .filter(|(_, chat)| chat.read(cx).needs_background_queue_sync())
+            .map(|(k, chat)| (k.clone(), chat.clone()))
+            .collect();
+        for ((hid, bid), chat) in queued_chat_entries {
+            let Some(host) = self.snapshots.iter().find(|h| h.config.id == hid) else {
+                chat.update(cx, |v, cx| v.clear_queued_messages(cx));
+                continue;
+            };
+            if host.status != ConnStatus::Online {
+                chat.update(cx, |v, cx| {
+                    v.sync_background_queue_state(
+                        "",
+                        false,
+                        None,
+                        retty_core::agent_chat::AgentKind::Unknown,
+                        cx,
+                    );
+                });
+                continue;
+            }
+            let Some(meta) = host.blocks.get(&bid) else {
+                chat.update(cx, |v, cx| v.clear_queued_messages(cx));
+                continue;
+            };
+            let cur_agent = retty_core::agent_chat::detect_pane_agent(Some(meta));
+            let status = meta.top_status().map(|s| s.state.clone());
+            let sid = meta.session_id.clone();
+            chat.update(cx, |v, cx| {
+                v.sync_background_queue_state(&sid, true, status, cur_agent, cx);
+            });
+        }
         for (hid, bid) in moved_block_ids {
             self.mark_block_moved(hid, bid, cx);
         }
@@ -1397,7 +1434,10 @@ impl WorkspaceView {
             self.context_menu.as_ref().map(|m| &m.kind),
             Some(ContextMenuKind::AppMenu)
         );
-        let has_update = matches!(self.update_status, UpdateStatus::Available(_));
+        let has_update = matches!(
+            self.update_status,
+            UpdateStatus::Available(_) | UpdateStatus::Downloaded(_)
+        );
         div()
             .id(id)
             .relative()
@@ -2151,7 +2191,9 @@ impl WorkspaceView {
     pub(super) fn check_for_updates(&mut self, silent: bool, cx: &mut Context<Self>) {
         if matches!(
             self.update_status,
-            UpdateStatus::Checking | UpdateStatus::Installing(_)
+            UpdateStatus::Checking
+                | UpdateStatus::Installing(_)
+                | UpdateStatus::DownloadingOnly(_)
         ) {
             return;
         }
@@ -2173,9 +2215,11 @@ impl WorkspaceView {
             let _ = this.update(cx, |view, cx| {
                 match result {
                     Ok(UpdateCheckOutcome::Available(upd)) => {
+                        view.last_available_update = Some(upd.clone());
                         view.update_status = UpdateStatus::Available(upd);
                     }
                     Ok(UpdateCheckOutcome::UpToDate { latest, .. }) => {
+                        view.last_available_update = None;
                         if !silent {
                             view.update_status = UpdateStatus::UpToDate { latest };
                         }
@@ -2193,9 +2237,13 @@ impl WorkspaceView {
     }
 
     pub(super) fn install_available_update(&mut self, update: ReleaseUpdate, cx: &mut Context<Self>) {
-        if matches!(self.update_status, UpdateStatus::Installing(_)) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Installing(_) | UpdateStatus::DownloadingOnly(_)
+        ) {
             return;
         }
+        self.last_available_update = Some(update.clone());
         self.update_status = UpdateStatus::Installing(UpdateInstallStage::Downloading);
         cx.notify();
         let token = self.config.github_token.clone();
@@ -2242,6 +2290,137 @@ impl WorkspaceView {
                     cx.notify();
                 }
             });
+        })
+        .detach();
+    }
+
+    pub(super) fn download_available_update_only(
+        &mut self,
+        update: ReleaseUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.update_status,
+            UpdateStatus::Installing(_) | UpdateStatus::DownloadingOnly(_)
+        ) {
+            return;
+        }
+        self.last_available_update = Some(update.clone());
+        self.update_status = UpdateStatus::DownloadingOnly(UpdateInstallStage::Downloading);
+        cx.notify();
+        let token = self.config.github_token.clone();
+        let ignore_tls = self.config.update_ignore_tls_errors;
+        let proxy = self.config.update_proxy.clone();
+        let (stage_tx, stage_rx) = async_channel::unbounded::<UpdateInstallStage>();
+        cx.spawn(async move |this, cx| {
+            while let Ok(stage) = stage_rx.recv().await {
+                if this
+                    .update(cx, |view, cx| {
+                        view.update_status = UpdateStatus::DownloadingOnly(stage);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = download_update_only(
+                        &update,
+                        token.as_deref(),
+                        ignore_tls,
+                        proxy.as_deref(),
+                        |stage| {
+                            let _ = stage_tx.try_send(stage);
+                        },
+                    );
+                    drop(stage_tx);
+                    match r {
+                        Ok(saved_path) => {
+                            let (auto_opened, open_error) = match open_downloaded_file(&saved_path)
+                            {
+                                Ok(()) => (true, None),
+                                Err(open_err) => {
+                                    let _ = reveal_in_file_manager(&saved_path);
+                                    (false, Some(open_err.to_string()))
+                                }
+                            };
+                            Ok(DownloadedUpdate {
+                                update,
+                                saved_path,
+                                auto_opened,
+                                open_error,
+                            })
+                        }
+                        Err(err) => Err(err),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(downloaded) => {
+                        view.update_status = UpdateStatus::Downloaded(downloaded);
+                    }
+                    Err(err) => {
+                        view.update_status = UpdateStatus::Error(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_downloaded_update_file(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { open_downloaded_file(&path) })
+                .await;
+            if let Err(err) = res {
+                let _ = this.update(cx, |view, cx| {
+                    if let UpdateStatus::Downloaded(ref mut dl) = view.update_status {
+                        dl.auto_opened = false;
+                        dl.open_error = Some(err.to_string());
+                    } else {
+                        view.update_status = UpdateStatus::Error(err.to_string());
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn reveal_downloaded_update_file(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { reveal_in_file_manager(&path) })
+                .await;
+            if let Err(err) = res {
+                let _ = this.update(cx, |view, cx| {
+                    if let UpdateStatus::Downloaded(ref mut dl) = view.update_status {
+                        dl.open_error = Some(err.to_string());
+                    } else {
+                        view.update_status = UpdateStatus::Error(err.to_string());
+                    }
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }

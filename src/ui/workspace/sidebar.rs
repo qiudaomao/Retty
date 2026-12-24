@@ -2387,6 +2387,7 @@ impl WorkspaceView {
                             .when_some(
                                 match &self.update_status {
                                     UpdateStatus::Available(u) => Some(u.version.clone()),
+                                    UpdateStatus::Downloaded(dl) => Some(dl.update.version.clone()),
                                     _ => None,
                                 },
                                 |slot, ver| {

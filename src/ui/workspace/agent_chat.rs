@@ -651,6 +651,9 @@ pub(super) struct AgentChatPaneView {
     queued_messages: Vec<QueuedUserMessage>,
     next_queued_id: u64,
     queue_flush_scheduled: bool,
+    bg_dispatch_at: Option<Instant>,
+    bg_saw_busy: bool,
+    host_online: bool,
     pending_attachments: Vec<PendingChatAttachment>,
     next_attachment_id: u64,
     burst_until: Option<Instant>,
@@ -936,6 +939,9 @@ impl AgentChatPaneView {
             queued_messages: Vec::new(),
             next_queued_id: 1,
             queue_flush_scheduled: false,
+            bg_dispatch_at: None,
+            bg_saw_busy: false,
+            host_online: true,
             pending_attachments: Vec::new(),
             next_attachment_id: 1,
             burst_until: None,
@@ -1017,10 +1023,19 @@ impl AgentChatPaneView {
         self.cwd = cwd;
         self.pane_title = pane_title;
         self.is_visible = is_visible;
+        self.host_online = true;
 
         if self.is_agent_busy() {
             // Cancel any pending post-turn `/usage` probe once a new turn starts.
             self.post_turn_usage_gen = self.post_turn_usage_gen.wrapping_add(1);
+            if self.bg_dispatch_at.is_some() {
+                self.bg_saw_busy = true;
+            }
+        } else if let Some(at) = self.bg_dispatch_at {
+            if should_release_bg_dispatch_gate(self.bg_saw_busy, at.elapsed()) {
+                self.bg_dispatch_at = None;
+                self.bg_saw_busy = false;
+            }
         }
         if prev_working && self.status_state.as_deref() != Some("working") {
             self.live_activity_expanded = false;
@@ -1103,6 +1118,9 @@ impl AgentChatPaneView {
             self.trigger_refresh(false, self.snapshot.is_none(), cx);
         }
         if !self.is_agent_busy()
+            && self.host_online
+            && self.agent_kind_hint != AgentKind::Unknown
+            && self.bg_dispatch_at.is_none()
             && self.pending_prompts.is_empty()
             && !self.queued_messages.is_empty()
             && !self.queue_flush_scheduled
@@ -1116,6 +1134,81 @@ impl AgentChatPaneView {
             && self.pending_prompts.is_empty()
         {
             self.schedule_post_turn_usage_probe(cx);
+        }
+    }
+
+    pub(super) fn needs_background_queue_sync(&self) -> bool {
+        !self.queued_messages.is_empty() || self.bg_dispatch_at.is_some()
+    }
+
+    pub(super) fn clear_queued_messages(&mut self, cx: &mut Context<Self>) {
+        if self.queued_messages.is_empty() && self.bg_dispatch_at.is_none() {
+            return;
+        }
+        self.queued_messages.clear();
+        self.bg_dispatch_at = None;
+        self.bg_saw_busy = false;
+        cx.notify();
+    }
+
+    /// Synchronize live pane status for background (hidden/unrendered) Chat panes that have
+    /// queued messages or an in-flight background turn, so queues drain reliably in order even
+    /// after switching tabs, sessions, or to Terminal mode.
+    pub(super) fn sync_background_queue_state(
+        &mut self,
+        session_id: &str,
+        host_online: bool,
+        status_state: Option<String>,
+        agent_kind_hint: AgentKind,
+        cx: &mut Context<Self>,
+    ) {
+        if !session_id.is_empty() {
+            self.session_id = session_id.to_string();
+        }
+        self.host_online = host_online;
+        self.status_state = status_state;
+        if host_online {
+            self.agent_kind_hint = agent_kind_hint;
+        }
+
+        if host_online && agent_kind_hint == AgentKind::Unknown {
+            // Foreground agent exited back to a raw shell — never type queued AI prompts into shell.
+            self.queued_messages.clear();
+            self.pending_prompts.clear();
+            self.bg_dispatch_at = None;
+            self.bg_saw_busy = false;
+            cx.notify();
+            return;
+        }
+
+        if self.is_agent_busy() {
+            if self.bg_dispatch_at.is_some() {
+                self.bg_saw_busy = true;
+            }
+            return;
+        }
+
+        if let Some(at) = self.bg_dispatch_at {
+            if should_release_bg_dispatch_gate(self.bg_saw_busy, at.elapsed()) {
+                self.bg_dispatch_at = None;
+                self.bg_saw_busy = false;
+                if !self.is_visible {
+                    self.pending_prompts.clear();
+                }
+            }
+        }
+
+        if can_flush_queued_message(
+            self.host_online,
+            self.agent_kind_hint != AgentKind::Unknown,
+            self.is_agent_busy(),
+            !self.queued_messages.is_empty(),
+            self.bg_dispatch_at.is_none(),
+            self.is_visible,
+            self.pending_prompts.is_empty(),
+        ) && !self.queue_flush_scheduled
+        {
+            self.schedule_queue_flush(cx);
         }
     }
 
@@ -1210,8 +1303,15 @@ impl AgentChatPaneView {
 
     fn schedule_queue_flush(&mut self, cx: &mut Context<Self>) {
         if self.queue_flush_scheduled
-            || self.queued_messages.is_empty()
-            || !self.pending_prompts.is_empty()
+            || !can_flush_queued_message(
+                self.host_online,
+                self.agent_kind_hint != AgentKind::Unknown,
+                self.is_agent_busy(),
+                !self.queued_messages.is_empty(),
+                self.bg_dispatch_at.is_none(),
+                self.is_visible,
+                self.pending_prompts.is_empty(),
+            )
         {
             return;
         }
@@ -1222,10 +1322,15 @@ impl AgentChatPaneView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.queue_flush_scheduled = false;
-                if view.is_agent_busy()
-                    || !view.pending_prompts.is_empty()
-                    || view.queued_messages.is_empty()
-                {
+                if !can_flush_queued_message(
+                    view.host_online,
+                    view.agent_kind_hint != AgentKind::Unknown,
+                    view.is_agent_busy(),
+                    !view.queued_messages.is_empty(),
+                    view.bg_dispatch_at.is_none(),
+                    view.is_visible,
+                    view.pending_prompts.is_empty(),
+                ) {
                     return;
                 }
                 let next = view.queued_messages.remove(0);
@@ -1425,10 +1530,25 @@ impl AgentChatPaneView {
                         for (path, cwd_opt, max_dim) in paths_to_load {
                             view.request_thumbnail_sized(path, cwd_opt, max_dim, cx);
                         }
-                        if !view.is_agent_busy()
-                            && view.pending_prompts.is_empty()
-                            && !view.queued_messages.is_empty()
-                            && !view.queue_flush_scheduled
+                        if view.pending_prompts.is_empty() && !view.is_agent_busy() {
+                            if let Some(at) = view.bg_dispatch_at {
+                                if new_turn_count > prev_turns
+                                    || should_release_bg_dispatch_gate(view.bg_saw_busy, at.elapsed())
+                                {
+                                    view.bg_dispatch_at = None;
+                                    view.bg_saw_busy = false;
+                                }
+                            }
+                        }
+                        if can_flush_queued_message(
+                            view.host_online,
+                            view.agent_kind_hint != AgentKind::Unknown,
+                            view.is_agent_busy(),
+                            !view.queued_messages.is_empty(),
+                            view.bg_dispatch_at.is_none(),
+                            view.is_visible,
+                            view.pending_prompts.is_empty(),
+                        ) && !view.queue_flush_scheduled
                         {
                             view.schedule_queue_flush(cx);
                         }
@@ -2085,6 +2205,8 @@ impl AgentChatPaneView {
             self.inline_vt_cmd_label = None;
             self.pending_prompts.clear();
             self.queued_messages.clear();
+            self.bg_dispatch_at = None;
+            self.bg_saw_busy = false;
             self.backend.agent_chat_send_prompt(
                 self.host_id.clone(),
                 self.session_id.clone(),
@@ -2231,6 +2353,29 @@ impl AgentChatPaneView {
                 file_attachments,
                 submit_seq,
             );
+        }
+        let dispatched_at = Instant::now();
+        self.bg_dispatch_at = Some(dispatched_at);
+        self.bg_saw_busy = false;
+        if !self.queued_messages.is_empty() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(6_500))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.bg_dispatch_at == Some(dispatched_at) && !view.is_agent_busy() {
+                        view.bg_dispatch_at = None;
+                        view.bg_saw_busy = false;
+                        if !view.is_visible {
+                            view.pending_prompts.clear();
+                        }
+                        if !view.queued_messages.is_empty() {
+                            view.schedule_queue_flush(cx);
+                        }
+                    }
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -8874,4 +9019,48 @@ mod tests {
             other => panic!("expected Image, got {:?}", std::mem::discriminant(other)),
         }
     }
+
+    #[test]
+    fn background_queue_gate_and_flush_invariants() {
+        // Gate stays closed immediately after dispatch before agent turns busy
+        assert!(!should_release_bg_dispatch_gate(false, Duration::from_millis(500)));
+        assert!(!should_release_bg_dispatch_gate(false, Duration::from_secs(5)));
+        // Gate releases once agent actually became busy and then returned to idle
+        assert!(should_release_bg_dispatch_gate(true, Duration::from_millis(100)));
+        // Fallback timeout releases gate after 6s for instant replies without `working` state
+        assert!(should_release_bg_dispatch_gate(false, Duration::from_secs(6)));
+
+        // Hidden pane can flush once online, agent alive, idle, and gate clear (even if hidden pending_prompts non-empty)
+        assert!(can_flush_queued_message(true, true, false, true, true, false, false));
+        // Visible pane waits for pending_prompts to confirm in transcript
+        assert!(!can_flush_queued_message(true, true, false, true, true, true, false));
+        assert!(can_flush_queued_message(true, true, false, true, true, true, true));
+        // Never flush when offline, agent exited, busy, empty queue, or post-dispatch gate active
+        assert!(!can_flush_queued_message(false, true, false, true, true, false, true));
+        assert!(!can_flush_queued_message(true, false, false, true, true, false, true));
+        assert!(!can_flush_queued_message(true, true, true, true, true, false, true));
+        assert!(!can_flush_queued_message(true, true, false, false, true, false, true));
+        assert!(!can_flush_queued_message(true, true, false, true, false, false, true));
+    }
+}
+
+fn should_release_bg_dispatch_gate(saw_busy: bool, elapsed: Duration) -> bool {
+    saw_busy || elapsed >= Duration::from_secs(6)
+}
+
+fn can_flush_queued_message(
+    host_online: bool,
+    agent_alive: bool,
+    is_busy: bool,
+    has_queued: bool,
+    gate_clear: bool,
+    is_visible: bool,
+    pending_empty: bool,
+) -> bool {
+    host_online
+        && agent_alive
+        && !is_busy
+        && has_queued
+        && gate_clear
+        && (!is_visible || pending_empty)
 }

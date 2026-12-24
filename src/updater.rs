@@ -20,8 +20,46 @@ pub struct ReleaseUpdate {
     pub asset_api_url: String,
     pub asset_browser_url: String,
     pub asset_size: u64,
+    /// Preferred standalone installer for manual download & install
+    /// (e.g. `Retty-windows-x86_64-setup.exe` on Windows, `.flatpak` on Linux Flatpak).
+    pub manual_asset_name: Option<String>,
+    pub manual_asset_api_url: Option<String>,
+    pub manual_asset_browser_url: Option<String>,
+    pub manual_asset_size: u64,
     pub sha256sums_api_url: Option<String>,
     pub sha256sums_browser_url: Option<String>,
+}
+
+impl ReleaseUpdate {
+    /// Returns `(asset_name, api_url, browser_url, size)` for manual "Download Only" installs.
+    /// Prefers the platform standalone installer (e.g. Windows `-setup.exe`) and falls back to
+    /// the standard OTA archive when no dedicated installer asset is present.
+    pub fn preferred_manual_asset(&self) -> (&str, &str, &str, u64) {
+        if let (Some(name), Some(browser_url)) = (
+            self.manual_asset_name.as_deref().filter(|s| !s.is_empty()),
+            self.manual_asset_browser_url
+                .as_deref()
+                .filter(|s| !s.is_empty()),
+        ) {
+            let api_url = self.manual_asset_api_url.as_deref().unwrap_or("");
+            (name, api_url, browser_url, self.manual_asset_size)
+        } else {
+            (
+                self.asset_name.as_str(),
+                self.asset_api_url.as_str(),
+                self.asset_browser_url.as_str(),
+                self.asset_size,
+            )
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadedUpdate {
+    pub update: ReleaseUpdate,
+    pub saved_path: PathBuf,
+    pub auto_opened: bool,
+    pub open_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +83,8 @@ pub enum UpdateStatus {
     UpToDate { latest: String },
     Available(ReleaseUpdate),
     Installing(UpdateInstallStage),
+    DownloadingOnly(UpdateInstallStage),
+    Downloaded(DownloadedUpdate),
     Error(String),
 }
 
@@ -322,6 +362,20 @@ pub fn asset_candidates_for(os: &str, arch: &str) -> &'static [&'static str] {
         ("windows", "aarch64") => &["Retty-windows-arm64.zip", "Retty-windows-aarch64.zip"],
         ("linux", "x86_64") => &["Retty-linux-x86_64.tar.gz", "Retty-linux-amd64.tar.gz"],
         ("linux", "aarch64") => &["Retty-linux-arm64.tar.gz", "Retty-linux-aarch64.tar.gz"],
+        _ => &[],
+    }
+}
+
+/// Preferred standalone installer filenames for manual "Download Only" installs.
+pub fn installer_candidates_for(os: &str, arch: &str, flatpak: bool) -> &'static [&'static str] {
+    match (os, arch) {
+        ("windows", "x86_64") => &["Retty-windows-x86_64-setup.exe", "Retty-win64-setup.exe"],
+        ("windows", "aarch64") => &[
+            "Retty-windows-arm64-setup.exe",
+            "Retty-windows-aarch64-setup.exe",
+        ],
+        ("linux", "x86_64") if flatpak => &["Retty-linux-x86_64.flatpak"],
+        ("linux", "aarch64") if flatpak => &["Retty-linux-arm64.flatpak"],
         _ => &[],
     }
 }
@@ -674,6 +728,24 @@ pub fn parse_release_json(
             )
         })?;
 
+    let manual_candidates = installer_candidates_for(os, arch, os == "linux" && is_flatpak());
+    let manual_matched = manual_candidates
+        .iter()
+        .find_map(|&want| rel.assets.iter().find(|a| a.name.eq_ignore_ascii_case(want)))
+        .or_else(|| {
+            if os == "windows" {
+                let arch_kw = if arch == "aarch64" { "arm64" } else { "x86_64" };
+                rel.assets.iter().find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    lower.contains("windows")
+                        && lower.contains(arch_kw)
+                        && lower.ends_with("-setup.exe")
+                })
+            } else {
+                None
+            }
+        });
+
     let sha_asset = rel.assets.iter().find(|a| {
         let n = a.name.to_ascii_lowercase();
         n == "sha256sums.txt" || n == "checksums.txt"
@@ -692,6 +764,10 @@ pub fn parse_release_json(
         asset_api_url: matched.url.clone(),
         asset_browser_url: matched.browser_download_url.clone(),
         asset_size: matched.size,
+        manual_asset_name: manual_matched.map(|a| a.name.clone()),
+        manual_asset_api_url: manual_matched.map(|a| a.url.clone()),
+        manual_asset_browser_url: manual_matched.map(|a| a.browser_download_url.clone()),
+        manual_asset_size: manual_matched.map(|a| a.size).unwrap_or(0),
         sha256sums_api_url: sha_asset.map(|a| a.url.clone()),
         sha256sums_browser_url: sha_asset.map(|a| a.browser_download_url.clone()),
     }))
@@ -786,6 +862,26 @@ pub fn check_latest_release(
             });
 
         if let Some(asset_name) = matched_name {
+            let manual_candidates = installer_candidates_for(os, arch, is_flatpak());
+            let manual_asset_name = manual_candidates
+                .iter()
+                .find_map(|&want| sums_names.iter().find(|n| n.eq_ignore_ascii_case(want)).cloned())
+                .or_else(|| {
+                    if sums_names.is_empty() {
+                        manual_candidates.iter().find_map(|&want| {
+                            let probe_url =
+                                format!("https://github.com/{repo}/releases/download/{tag}/{want}");
+                            curl_head_ok(&probe_url, ignore_tls_errors, proxy)
+                                .then(|| want.to_string())
+                        })
+                    } else {
+                        None
+                    }
+                });
+            let manual_asset_browser_url = manual_asset_name
+                .as_ref()
+                .map(|m| format!("https://github.com/{repo}/releases/download/{tag}/{m}"));
+
             let atom_url = format!("https://github.com/{repo}/releases.atom");
             let atom_entry = curl_get_text(&atom_url, "application/atom+xml,text/xml", None, ignore_tls_errors, proxy)
                 .ok()
@@ -811,6 +907,10 @@ pub fn check_latest_release(
                 asset_name,
                 asset_api_url: String::new(),
                 asset_size: 0,
+                manual_asset_name,
+                manual_asset_api_url: None,
+                manual_asset_browser_url,
+                manual_asset_size: 0,
                 sha256sums_api_url: None,
                 sha256sums_browser_url: has_sums.then_some(sums_url),
             }));
@@ -1294,6 +1394,299 @@ pub fn download_and_install(
     let current_exe = std::env::current_exe().context("resolve current executable path")?;
     apply_staged_update(&staging_dir, &work_dir, &current_exe)?;
     Ok(())
+}
+
+/// User Downloads directory used for manual "Download Only" update packages.
+pub fn manual_download_dir() -> PathBuf {
+    dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Build a readable version-tagged filename for manual downloads while keeping original
+/// asset extensions intact (e.g. `Retty-windows-x86_64-setup.exe` + `v0.1.32` ->
+/// `Retty-v0.1.32-windows-x86_64-setup.exe`).
+pub fn versioned_download_filename(asset_name: &str, tag_name: &str) -> String {
+    let base = asset_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(asset_name)
+        .trim();
+    let safe_base: String = base
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    let base_name = if safe_base.is_empty() {
+        "Retty-update".to_string()
+    } else {
+        safe_base
+    };
+
+    let raw_tag = tag_name.trim();
+    if raw_tag.is_empty() {
+        return base_name;
+    }
+    let clean_ver = raw_tag.trim_start_matches(['v', 'V']);
+    let tag_display = if raw_tag.starts_with(['v', 'V']) {
+        format!("v{clean_ver}")
+    } else {
+        format!("v{raw_tag}")
+    };
+    let lower_base = base_name.to_ascii_lowercase();
+    if (!clean_ver.is_empty() && lower_base.contains(&clean_ver.to_ascii_lowercase()))
+        || lower_base.contains(&tag_display.to_ascii_lowercase())
+    {
+        return base_name;
+    }
+    if lower_base.starts_with("retty-") && base_name.len() > 6 {
+        format!("Retty-{tag_display}-{}", &base_name[6..])
+    } else {
+        format!("{tag_display}-{base_name}")
+    }
+}
+
+fn split_filename_stem_and_ext(filename: &str) -> (&str, &str) {
+    let lower = filename.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"] {
+        if lower.ends_with(compound) && filename.len() > compound.len() {
+            let cut = filename.len() - compound.len();
+            return (&filename[..cut], &filename[cut..]);
+        }
+    }
+    if let Some(dot) = filename.rfind('.') {
+        if dot > 0 {
+            return (&filename[..dot], &filename[dot..]);
+        }
+    }
+    (filename, "")
+}
+
+/// Resolve a writable destination path in `dir` for `filename`.
+/// Removes an existing file of the same name when writable; if it is locked (e.g. an open
+/// installer on Windows), appends ` (1)`, ` (2)`, ... before the extension.
+fn resolve_writable_dest_path(dir: &Path, filename: &str) -> PathBuf {
+    let primary = dir.join(filename);
+    if !primary.exists() || fs::remove_file(&primary).is_ok() {
+        return primary;
+    }
+    let (stem, ext) = split_filename_stem_and_ext(filename);
+    for n in 1..=99 {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() || fs::remove_file(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}-{}{ext}", std::process::id()))
+}
+
+/// Download the preferred manual installer (or archive fallback) into the user's Downloads
+/// directory and verify its SHA-256 checksum without executing any self-modification scripts.
+pub fn download_update_only(
+    update: &ReleaseUpdate,
+    config_token: Option<&str>,
+    ignore_tls_errors: bool,
+    proxy: Option<&str>,
+    on_progress: impl Fn(UpdateInstallStage),
+) -> Result<PathBuf> {
+    let token = resolve_github_token(config_token);
+    let (asset_name, api_url, browser_url, _) = update.preferred_manual_asset();
+    let download_dir = manual_download_dir();
+    fs::create_dir_all(&download_dir).context("create Downloads directory")?;
+
+    let final_name = versioned_download_filename(asset_name, &update.tag_name);
+    let part_path = download_dir.join(format!(".{final_name}.part.{}", std::process::id()));
+    let _ = fs::remove_file(&part_path);
+
+    // 1. Download installer / package
+    on_progress(UpdateInstallStage::Downloading);
+    let use_api_asset = token.is_some() && !api_url.is_empty();
+    let (dl_url, dl_accept, dl_token) = if use_api_asset {
+        (api_url, "application/octet-stream", token.as_deref())
+    } else {
+        (browser_url, "*/*", None)
+    };
+    if let Err(err) = curl_download_file(
+        dl_url,
+        dl_accept,
+        dl_token,
+        &part_path,
+        ignore_tls_errors,
+        proxy,
+    )
+    .with_context(|| format!("downloading {asset_name}"))
+    {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    // 2. Verify SHA-256 against SHA256SUMS.txt using the original release asset name
+    let sha_choice: Option<(&str, &str, Option<&str>)> =
+        if token.is_some() && update.sha256sums_api_url.as_deref().is_some_and(|s| !s.is_empty()) {
+            update
+                .sha256sums_api_url
+                .as_deref()
+                .map(|u| (u, "application/octet-stream", token.as_deref()))
+        } else {
+            update
+                .sha256sums_browser_url
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|u| (u, "text/plain", None))
+        };
+    if let Some((sum_url, sum_accept, sum_token)) = sha_choice {
+        on_progress(UpdateInstallStage::Verifying);
+        if let Ok((200, sums_text)) = curl_get_text(
+            sum_url,
+            sum_accept,
+            sum_token,
+            ignore_tls_errors,
+            proxy,
+        ) {
+            if let Some(expected_hex) = parse_sha256sums(&sums_text, asset_name) {
+                let bytes = match fs::read(&part_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(anyhow!(e).context("read downloaded installer for checksum"));
+                    }
+                };
+                let actual_hex = sha256_hex(&bytes);
+                if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(anyhow!(
+                        "SHA-256 checksum mismatch for {asset_name} (expected {expected_hex}, got {actual_hex})"
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Move verified file into final Downloads path
+    let dest_path = resolve_writable_dest_path(&download_dir, &final_name);
+    if fs::rename(&part_path, &dest_path).is_err() {
+        fs::copy(&part_path, &dest_path)
+            .with_context(|| format!("save downloaded update to {}", dest_path.display()))?;
+        let _ = fs::remove_file(&part_path);
+    }
+    Ok(dest_path)
+}
+
+/// Ask the OS shell to open a downloaded update file so the user can proceed with installation
+/// (no PowerShell, no `cmd.exe`, no self-modifying scripts).
+pub fn open_downloaded_file(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Err(anyhow!("Downloaded file no longer exists: {}", path.display()));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer.exe")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("open {} via Windows Explorer", path.display()))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("open {} via macOS open", path.display()))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("open {} via xdg-open", path.display()))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Err(anyhow!("Opening files is not supported on this platform"))
+    }
+}
+
+/// Reveal a downloaded update file in the system file manager (selecting it on Windows/macOS).
+pub fn reveal_in_file_manager(path: &Path) -> Result<()> {
+    let target = if path.exists() {
+        path
+    } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+        parent
+    } else {
+        return Err(anyhow!("Downloaded path does not exist: {}", path.display()));
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("explorer.exe");
+        if target.is_file() {
+            cmd.raw_arg(format!("/select,\"{}\"", target.display()));
+        } else {
+            cmd.arg(target);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("reveal {} in Windows Explorer", target.display()))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        if target.is_file() {
+            cmd.arg("-R").arg(target);
+        } else {
+            cmd.arg(target);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("reveal {} in Finder", target.display()))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let dir = if target.is_dir() {
+            target
+        } else {
+            target.parent().unwrap_or(target)
+        };
+        Command::new("xdg-open")
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("open {} in file manager", dir.display()))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        Err(anyhow!("Revealing files is not supported on this platform"))
+    }
 }
 
 fn extract_archive(archive: &Path, dest_dir: &Path) -> Result<()> {
@@ -2014,6 +2407,106 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  Retty-linux-x8
         assert!(zh.contains("**功能甲**"), "zh={zh}");
         assert!(zh.contains("`latest.json`"), "zh={zh}");
         assert!(!zh.contains("Feature A"), "zh={zh}");
+    }
+
+    #[test]
+    fn selects_manual_setup_installer_for_windows_and_falls_back_cleanly() {
+        let with_setup = r#"{
+            "tag_name": "v0.1.32",
+            "name": "Retty v0.1.32",
+            "body": "notes",
+            "html_url": "https://github.com/qiudaomao/Retty/releases/tag/v0.1.32",
+            "assets": [
+                {
+                    "name": "Retty-windows-x86_64.zip",
+                    "browser_download_url": "https://github.com/qiudaomao/Retty/releases/download/v0.1.32/Retty-windows-x86_64.zip",
+                    "size": 15000000
+                },
+                {
+                    "name": "Retty-windows-x86_64-setup.exe",
+                    "browser_download_url": "https://github.com/qiudaomao/Retty/releases/download/v0.1.32/Retty-windows-x86_64-setup.exe",
+                    "size": 14000000
+                },
+                {
+                    "name": "Retty-windows-arm64.zip",
+                    "browser_download_url": "https://github.com/qiudaomao/Retty/releases/download/v0.1.32/Retty-windows-arm64.zip",
+                    "size": 14500000
+                },
+                {
+                    "name": "Retty-windows-arm64-setup.exe",
+                    "browser_download_url": "https://github.com/qiudaomao/Retty/releases/download/v0.1.32/Retty-windows-arm64-setup.exe",
+                    "size": 13500000
+                },
+                {
+                    "name": "Retty-macos-arm64.tar.gz",
+                    "browser_download_url": "https://github.com/qiudaomao/Retty/releases/download/v0.1.32/Retty-macos-arm64.tar.gz",
+                    "size": 12000000
+                }
+            ]
+        }"#;
+
+        match parse_release_json(with_setup, "0.1.31", "windows", "x86_64").unwrap() {
+            UpdateCheckOutcome::Available(u) => {
+                assert_eq!(u.asset_name, "Retty-windows-x86_64.zip");
+                assert_eq!(
+                    u.manual_asset_name.as_deref(),
+                    Some("Retty-windows-x86_64-setup.exe")
+                );
+                let (m_name, _, m_url, m_sz) = u.preferred_manual_asset();
+                assert_eq!(m_name, "Retty-windows-x86_64-setup.exe");
+                assert!(m_url.ends_with("Retty-windows-x86_64-setup.exe"));
+                assert_eq!(m_sz, 14000000);
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+
+        match parse_release_json(with_setup, "0.1.31", "windows", "aarch64").unwrap() {
+            UpdateCheckOutcome::Available(u) => {
+                assert_eq!(u.asset_name, "Retty-windows-arm64.zip");
+                assert_eq!(
+                    u.preferred_manual_asset().0,
+                    "Retty-windows-arm64-setup.exe"
+                );
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+
+        // macOS falls back to the standard .tar.gz asset
+        match parse_release_json(with_setup, "0.1.31", "macos", "aarch64").unwrap() {
+            UpdateCheckOutcome::Available(u) => {
+                assert_eq!(u.manual_asset_name, None);
+                assert_eq!(u.preferred_manual_asset().0, "Retty-macos-arm64.tar.gz");
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn builds_versioned_download_filenames_and_preserves_compound_extensions() {
+        assert_eq!(
+            versioned_download_filename("Retty-windows-x86_64-setup.exe", "v0.1.32"),
+            "Retty-v0.1.32-windows-x86_64-setup.exe"
+        );
+        assert_eq!(
+            versioned_download_filename("Retty-macos-arm64.tar.gz", "0.1.32"),
+            "Retty-v0.1.32-macos-arm64.tar.gz"
+        );
+        assert_eq!(
+            versioned_download_filename("Retty-v0.1.32-windows-x86_64.zip", "v0.1.32"),
+            "Retty-v0.1.32-windows-x86_64.zip"
+        );
+        assert_eq!(
+            versioned_download_filename("custom-pkg.exe", "v0.1.32"),
+            "v0.1.32-custom-pkg.exe"
+        );
+        assert_eq!(
+            split_filename_stem_and_ext("Retty-v0.1.32-macos-arm64.tar.gz"),
+            ("Retty-v0.1.32-macos-arm64", ".tar.gz")
+        );
+        assert_eq!(
+            split_filename_stem_and_ext("Retty-v0.1.32-windows-x86_64-setup.exe"),
+            ("Retty-v0.1.32-windows-x86_64-setup", ".exe")
+        );
     }
 
     #[test]

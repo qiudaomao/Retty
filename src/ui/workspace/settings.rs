@@ -574,7 +574,9 @@ impl WorkspaceView {
                                 let upd_status = self.update_status.clone();
                                 let busy = matches!(
                                     upd_status,
-                                    UpdateStatus::Checking | UpdateStatus::Installing(_)
+                                    UpdateStatus::Checking
+                                        | UpdateStatus::Installing(_)
+                                        | UpdateStatus::DownloadingOnly(_)
                                 );
                                 let (status_text, status_color) = match &upd_status {
                                     UpdateStatus::Idle => (
@@ -637,14 +639,73 @@ impl WorkspaceView {
                                         };
                                         (s.to_string(), t.accent)
                                     }
+                                    UpdateStatus::DownloadingOnly(stage) => {
+                                        let s = match stage {
+                                            UpdateInstallStage::Verifying => lang.pick(
+                                                "Verifying SHA-256 checksum…",
+                                                "正在校验 SHA-256 完整性…",
+                                            ),
+                                            _ => lang.pick(
+                                                "Downloading installer to Downloads…",
+                                                "正在下载安装包至「下载」目录…",
+                                            ),
+                                        };
+                                        (s.to_string(), t.accent)
+                                    }
+                                    UpdateStatus::Downloaded(dl) => {
+                                        let fname = dl
+                                            .saved_path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .map(String::from)
+                                            .unwrap_or_else(|| dl.saved_path.display().to_string());
+                                        if dl.auto_opened {
+                                            (
+                                                if matches!(lang, Lang::Zh) {
+                                                    format!(
+                                                        "已下载至「下载」/{fname}（已尝试自动打开，请点击继续安装）"
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Downloaded {fname} — opened for manual install"
+                                                    )
+                                                },
+                                                t.online,
+                                            )
+                                        } else {
+                                            (
+                                                if matches!(lang, Lang::Zh) {
+                                                    format!(
+                                                        "已下载至「下载」/{fname}（自动打开失败，请点击下方按钮手动打开）"
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "Downloaded {fname} (auto-open failed; open manually below)"
+                                                    )
+                                                },
+                                                t.blocked,
+                                            )
+                                        }
+                                    }
                                     UpdateStatus::Error(err) => (err.clone(), t.error),
                                 };
                                 let available_update = match &upd_status {
                                     UpdateStatus::Available(u) => Some(u.clone()),
                                     _ => None,
                                 };
-                                let release_notes = available_update
+                                let downloaded_update = match &upd_status {
+                                    UpdateStatus::Downloaded(dl) => Some(dl.clone()),
+                                    _ => None,
+                                };
+                                let error_fallback_update = match &upd_status {
+                                    UpdateStatus::Error(_) => self.last_available_update.clone(),
+                                    _ => None,
+                                };
+                                let notes_source = available_update
                                     .as_ref()
+                                    .or_else(|| downloaded_update.as_ref().map(|d| &d.update))
+                                    .or(error_fallback_update.as_ref());
+                                let release_notes = notes_source
                                     .map(|u| {
                                         crate::updater::select_localized_release_notes(
                                             &u.notes,
@@ -696,25 +757,6 @@ impl WorkspaceView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(6.0))
-                                                    .when_some(available_update, |el, upd| {
-                                                        el.child(
-                                                            div()
-                                                                .id("btn-install-update")
-                                                                .px(px(11.0))
-                                                                .py(px(5.0))
-                                                                .rounded(px(7.0))
-                                                                .bg(rgb(t.accent))
-                                                                .text_size(px(11.5))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(rgb(0xFFFFFF))
-                                                                .cursor_pointer()
-                                                                .hover(|s| s.opacity(0.9))
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    this.install_available_update(upd.clone(), cx);
-                                                                }))
-                                                                .child(lang.pick("Download & Install", "下载并安装")),
-                                                        )
-                                                    })
                                                     .child(
                                                         div()
                                                             .id("btn-recent-updates")
@@ -759,6 +801,272 @@ impl WorkspaceView {
                                                     ),
                                             ),
                                     )
+                                    .when_some(available_update, |el, upd| {
+                                        let (manual_name, _, manual_url, _) = upd.preferred_manual_asset();
+                                        let manual_tip = if matches!(lang, Lang::Zh) {
+                                            format!(
+                                                "下载 {manual_name} 至「下载」目录并自动打开，由您手动点击安装（适合公司安全拦截 OTA 时使用）"
+                                            )
+                                        } else {
+                                            format!(
+                                                "Download {manual_name} to Downloads and open it for manual install"
+                                            )
+                                        };
+                                        let browser_url = if !manual_url.is_empty() {
+                                            manual_url.to_string()
+                                        } else {
+                                            upd.html_url.clone()
+                                        };
+                                        let upd_install = upd.clone();
+                                        let upd_dl = upd.clone();
+                                        el.child(
+                                            div()
+                                                .px(px(14.0))
+                                                .pb(px(10.0))
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("btn-install-update")
+                                                        .px(px(11.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(rgb(t.accent))
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(0xFFFFFF))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.9))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.install_available_update(
+                                                                upd_install.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(lang.pick("Download & Install", "下载并安装")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-download-only")
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(rgb(t.sidebar_bg))
+                                                        .border_1()
+                                                        .border_color(rgb(t.border))
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(t.text))
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                        .tooltip(hover_tooltip(manual_tip, None, t))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.download_available_update_only(
+                                                                upd_dl.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(lang.pick("Download Only", "仅下载安装包")),
+                                                )
+                                                .when(!browser_url.is_empty(), |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id("btn-browser-download")
+                                                            .px(px(9.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(rgb(t.sidebar_bg))
+                                                            .border_1()
+                                                            .border_color(rgb(t.border))
+                                                            .text_size(px(11.5))
+                                                            .text_color(rgb(t.text_dim))
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.bg(rgb(t.sidebar_hover))
+                                                                    .text_color(rgb(t.text))
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |_, _, _, cx| {
+                                                                    cx.open_url(&browser_url);
+                                                                },
+                                                            ))
+                                                            .child(lang.pick("Browser ↗", "浏览器下载 ↗")),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .when_some(downloaded_update, |el, dl| {
+                                        let open_path = dl.saved_path.clone();
+                                        let reveal_path = dl.saved_path.clone();
+                                        let (_, _, manual_url, _) = dl.update.preferred_manual_asset();
+                                        let browser_url = if !manual_url.is_empty() {
+                                            manual_url.to_string()
+                                        } else {
+                                            dl.update.html_url.clone()
+                                        };
+                                        el.child(
+                                            div()
+                                                .px(px(14.0))
+                                                .pb(px(10.0))
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("btn-open-downloaded")
+                                                        .px(px(11.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(rgb(t.accent))
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(0xFFFFFF))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.9))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.open_downloaded_update_file(
+                                                                open_path.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(lang.pick("Open Installer", "打开安装包")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-reveal-downloaded")
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(rgb(t.sidebar_bg))
+                                                        .border_1()
+                                                        .border_color(rgb(t.border))
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgb(t.text))
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.reveal_downloaded_update_file(
+                                                                reveal_path.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(lang.pick("Show in Folder", "打开所在目录")),
+                                                )
+                                                .when(!browser_url.is_empty(), |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id("btn-browser-download-done")
+                                                            .px(px(9.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(rgb(t.sidebar_bg))
+                                                            .border_1()
+                                                            .border_color(rgb(t.border))
+                                                            .text_size(px(11.5))
+                                                            .text_color(rgb(t.text_dim))
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.bg(rgb(t.sidebar_hover))
+                                                                    .text_color(rgb(t.text))
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |_, _, _, cx| {
+                                                                    cx.open_url(&browser_url);
+                                                                },
+                                                            ))
+                                                            .child(lang.pick("Browser ↗", "浏览器下载 ↗")),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .when_some(error_fallback_update, |el, upd| {
+                                        let (_, _, manual_url, _) = upd.preferred_manual_asset();
+                                        let browser_url = if !manual_url.is_empty() {
+                                            manual_url.to_string()
+                                        } else {
+                                            upd.html_url.clone()
+                                        };
+                                        let upd_dl = upd.clone();
+                                        let upd_retry = upd.clone();
+                                        el.child(
+                                            div()
+                                                .px(px(14.0))
+                                                .pb(px(10.0))
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("btn-download-only-fallback")
+                                                        .px(px(11.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(rgb(t.accent))
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(0xFFFFFF))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.9))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.download_available_update_only(
+                                                                upd_dl.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(lang.pick("Download Only", "仅下载安装包")),
+                                                )
+                                                .when(!browser_url.is_empty(), |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id("btn-browser-download-fallback")
+                                                            .px(px(10.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(rgb(t.sidebar_bg))
+                                                            .border_1()
+                                                            .border_color(rgb(t.border))
+                                                            .text_size(px(11.5))
+                                                            .text_color(rgb(t.text))
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                            .on_click(cx.listener(
+                                                                move |_, _, _, cx| {
+                                                                    cx.open_url(&browser_url);
+                                                                },
+                                                            ))
+                                                            .child(lang.pick("Browser ↗", "浏览器下载 ↗")),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id("btn-retry-ota")
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(rgb(t.sidebar_bg))
+                                                        .border_1()
+                                                        .border_color(rgb(t.border))
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgb(t.text_dim))
+                                                        .cursor_pointer()
+                                                        .hover(move |s| {
+                                                            s.bg(rgb(t.sidebar_hover))
+                                                                .text_color(rgb(t.text))
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.install_available_update(
+                                                                upd_retry.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(lang.pick("Retry OTA", "重试自动安装")),
+                                                ),
+                                        )
+                                    })
                                     .when_some(release_notes, |el, notes| {
                                         let mono_font = SharedString::from(self.config.font_family.clone());
                                         el.child(

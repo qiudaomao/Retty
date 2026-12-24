@@ -40,7 +40,8 @@ use crate::ui::theme::{
     pane_corner_badge, program_badge, stacked_program_badges, vertical_session_badges, Theme,
 };
 use crate::updater::{
-    check_latest_release, download_and_install, fetch_recent_releases, ReleaseHistoryEntry,
+    check_latest_release, download_and_install, download_update_only, fetch_recent_releases,
+    open_downloaded_file, reveal_in_file_manager, DownloadedUpdate, ReleaseHistoryEntry,
     ReleaseUpdate, UpdateCheckOutcome, UpdateInstallStage, UpdateStatus, CURRENT_VERSION,
 };
 use gpui::{
@@ -223,6 +224,7 @@ pub struct WorkspaceView {
     pending_install_guide_hosts: HashSet<String>,
     server_install_guide: Option<ServerInstallGuideState>,
     update_status: UpdateStatus,
+    last_available_update: Option<ReleaseUpdate>,
     update_proxy_input: Entity<TextInputView>,
     onboarding_grace_done: bool,
     local_probe: LocalDaemonProbe,
@@ -614,6 +616,7 @@ impl WorkspaceView {
             pending_install_guide_hosts: HashSet::new(),
             server_install_guide: None,
             update_status: UpdateStatus::Idle,
+            last_available_update: None,
             update_proxy_input,
             onboarding_grace_done: false,
             local_probe: LocalDaemonProbe::default(),
