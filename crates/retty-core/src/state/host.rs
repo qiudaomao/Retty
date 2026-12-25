@@ -3618,13 +3618,17 @@ impl Backend {
         };
         let b = self.clone();
         self.rt.spawn(async move {
-            b.handle_attach_files(
+            if b.handle_attach_files(
                 host_id.clone(),
                 session_id.clone(),
                 block_id.clone(),
                 attachments,
             )
-            .await;
+            .await
+            .is_err()
+            {
+                return;
+            }
             // Give Claude Code / Codex / agy time to ingest the pasted image path(s)
             // before sending accompanying prompt text and submit key (`\r` or `\x1bm`).
             tokio::time::sleep(Duration::from_millis(450)).await;
@@ -3645,6 +3649,24 @@ impl Backend {
                 text: submit,
             });
         });
+    }
+
+    /// Upload and paste attachments synchronously on the backend Tokio runtime, returning only
+    /// after remote upload and terminal paste have completed (or failing with an error message).
+    pub fn attach_files_blocking(
+        self: &Arc<Self>,
+        host_id: String,
+        session_id: String,
+        block_id: String,
+        items: Vec<FileAttachment>,
+    ) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let b = self.clone();
+        self.rt.block_on(async move {
+            b.handle_attach_files(host_id, session_id, block_id, items).await
+        })
     }
 
     pub fn mark_seen(self: &Arc<Self>, host_id: &str, block_id: &str) {
@@ -7250,7 +7272,7 @@ impl Backend {
                 if items.is_empty() {
                     return;
                 }
-                self.handle_attach_files(host_id, session_id, block_id, items).await;
+                let _ = self.handle_attach_files(host_id, session_id, block_id, items).await;
             }
             HostCommand::WheelBlock { host_id, session_id, block_id, x, y, delta_y } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
@@ -7546,9 +7568,9 @@ impl Backend {
         session_id: String,
         block_id: String,
         items: Vec<FileAttachment>,
-    ) {
+    ) -> Result<(), String> {
         let Some(host_snap) = self.snapshots().into_iter().find(|h| h.config.id == host_id) else {
-            return;
+            return Err("Host not found".into());
         };
         let term_state = self.terminal_state(&host_id, &block_id);
         let is_local = host_snap.active_url.starts_with("local://")
@@ -7609,8 +7631,9 @@ impl Backend {
                             match save_local_upload(&name, &bytes) {
                                 Ok(p) => saved = Some(p.to_string_lossy().into_owned()),
                                 Err(e) => {
-                                    show_temp_error(format!("Paste failed: {e}"));
-                                    return;
+                                    let msg = format!("Paste failed: {e}");
+                                    show_temp_error(msg.clone());
+                                    return Err(msg);
                                 }
                             }
                         }
@@ -7629,8 +7652,9 @@ impl Backend {
                     block_id,
                     text,
                 });
+                sleep(Duration::from_millis(80)).await;
             }
-            return;
+            return Ok(());
         }
 
         // 2. Remote hosts (ssh://, http://, https://): read local files into memory and upload!
@@ -7661,12 +7685,13 @@ impl Backend {
                     let bytes = match read_res {
                         Ok(Ok(b)) => b,
                         Ok(Err(msg)) => {
-                            show_temp_error(msg);
-                            return;
+                            show_temp_error(msg.clone());
+                            return Err(msg);
                         }
                         Err(e) => {
-                            show_temp_error(format!("Read failed: {e}"));
-                            return;
+                            let msg = format!("Read failed: {e}");
+                            show_temp_error(msg.clone());
+                            return Err(msg);
                         }
                     };
                     let name = path
@@ -7679,7 +7704,7 @@ impl Backend {
             }
         }
         if upload_files.is_empty() {
-            return;
+            return Ok(());
         }
 
         let total = upload_files.len();
@@ -7711,6 +7736,7 @@ impl Backend {
                     Ok(()) => {
                         // Rex automatically pastes the uploaded path(s) into the terminal block.
                         set_status(None);
+                        Ok(())
                     }
                     Err(rex_err) => {
                         // Fallback for older ssh:// Rex servers without API rev 11 upload_begin.
@@ -7726,13 +7752,19 @@ impl Backend {
                                         block_id,
                                         text,
                                     });
+                                    sleep(Duration::from_millis(80)).await;
+                                    Ok(())
                                 }
                                 Err(ssh_err) => {
-                                    show_temp_error(format!("Upload failed: {rex_err} / {ssh_err}"));
+                                    let msg = format!("Upload failed: {rex_err} / {ssh_err}");
+                                    show_temp_error(msg.clone());
+                                    Err(msg)
                                 }
                             }
                         } else {
-                            show_temp_error(format!("Upload failed: {rex_err}"));
+                            let msg = format!("Upload failed: {rex_err}");
+                            show_temp_error(msg.clone());
+                            Err(msg)
                         }
                     }
                 }
@@ -7744,14 +7776,16 @@ impl Backend {
                     None
                 };
                 let Some(c) = client else {
-                    show_temp_error("Upload failed: host offline".into());
-                    return;
+                    let msg = "Upload failed: host offline".to_string();
+                    show_temp_error(msg.clone());
+                    return Err(msg);
                 };
                 let mut remote_paths = Vec::with_capacity(upload_files.len());
                 for (idx, file) in upload_files.iter().enumerate() {
                     if file.bytes.len() > MAX_HERDR_PUT_BYTES {
-                        show_temp_error(format!("{} exceeds 8 MB herdr-core limit", file.name));
-                        return;
+                        let msg = format!("{} exceeds 8 MB herdr-core limit", file.name);
+                        show_temp_error(msg.clone());
+                        return Err(msg);
                     }
                     match c.put_terminal(&block_id, &file.name, &file.bytes).await {
                         Ok(p) => {
@@ -7761,8 +7795,9 @@ impl Backend {
                             }
                         }
                         Err(e) => {
-                            show_temp_error(format!("Upload failed: {e}"));
-                            return;
+                            let msg = format!("Upload failed: {e}");
+                            show_temp_error(msg.clone());
+                            return Err(msg);
                         }
                     }
                 }
@@ -7776,7 +7811,9 @@ impl Backend {
                         block_id,
                         text,
                     });
+                    sleep(Duration::from_millis(80)).await;
                 }
+                Ok(())
             }
         }
     }
