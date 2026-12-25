@@ -76,7 +76,13 @@ const SVG_COPY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" h
 
 const SVG_CHECK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="3.5 8.4 6.6 11.5 12.6 4.8"/></svg>"#;
 
+const SVG_CHEVRON_LEFT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9.8 4.3 6.1 8 9.8 11.7"/></svg>"#;
+
 const SVG_CHEVRON_RIGHT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6.2 4.3 9.9 8 6.2 11.7"/></svg>"#;
+
+const SVG_PHONE_MODE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="4.2" y="1.8" width="7.6" height="12.4" rx="1.6"/><line x1="6.8" y1="11.9" x2="9.2" y2="11.9"/></svg>"#;
+
+const SVG_DESKTOP_MODE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="5.6" y1="2.5" x2="5.6" y2="13.5"/><line x1="5.6" y1="8" x2="14" y2="8"/></svg>"#;
 
 const SVG_PAPERCLIP: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12.6 7.4L7.1 12.9a3.1 3.1 0 0 1-4.4-4.4l5.8-5.8a2.1 2.1 0 0 1 3 3L5.7 11.5a1.1 1.1 0 0 1-1.5-1.5l5.1-5.1"/></svg>"#;
 
@@ -211,8 +217,20 @@ pub fn icon_check(color: u32, size_px: f32) -> impl IntoElement {
     svg_icon(SVG_CHECK, size_px, color)
 }
 
+pub fn icon_chevron_left(color: u32, size_px: f32) -> impl IntoElement {
+    svg_icon(SVG_CHEVRON_LEFT, size_px, color)
+}
+
 pub fn icon_chevron_right(color: u32, size_px: f32) -> impl IntoElement {
     svg_icon(SVG_CHEVRON_RIGHT, size_px, color)
+}
+
+pub fn icon_phone_mode(color: u32) -> impl IntoElement {
+    svg_icon(SVG_PHONE_MODE, 15.0, color)
+}
+
+pub fn icon_desktop_mode(color: u32) -> impl IntoElement {
+    svg_icon(SVG_DESKTOP_MODE, 15.0, color)
 }
 
 pub fn icon_paperclip(color: u32, size_px: f32) -> impl IntoElement {

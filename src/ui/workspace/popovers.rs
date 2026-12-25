@@ -2224,10 +2224,10 @@ impl WorkspaceView {
                     .id("shell-picker-card")
                     .absolute()
                     .top(px(TOP_BAR_HEIGHT + 2.0))
-                    .when(self.config.vertical_tabs && self.sidebar_open, |el| {
+                    .when(self.config.vertical_tabs && self.sidebar_open && !self.config.phone_mode, |el| {
                         el.left(px(SIDEBAR_WIDTH + 6.0))
                     })
-                    .when(!(self.config.vertical_tabs && self.sidebar_open), |el| {
+                    .when(!(self.config.vertical_tabs && self.sidebar_open && !self.config.phone_mode), |el| {
                         el.right(px(right_offset))
                     })
                     .w(px(270.0))

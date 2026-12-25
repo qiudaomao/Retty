@@ -2099,6 +2099,29 @@ impl WorkspaceView {
                             .flex()
                             .items_center()
                             .gap(px(2.0))
+                            .when(vertical_tabs && !self.config.phone_mode, |el| {
+                                el.child(
+                                    div()
+                                        .id("sidebar-phone-mode-btn")
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .rounded(px(7.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                        .tooltip(hover_tooltip(
+                                            lang.pick("Phone Mode", "手机模式"),
+                                            None,
+                                            t,
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_phone_mode(cx)
+                                        }))
+                                        .child(icon_phone_mode(t.text_dim)),
+                                )
+                            })
                             .child(
                                 // Eye icon: opens the Waiting / Needs-Attention agents popover across all hosts,
                                 // or stays highlighted when pinned to the sidebar (click to unpin back to Sessions).

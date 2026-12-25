@@ -2507,6 +2507,9 @@ target_title = norm_title(pane_title_in)
 def clean_title(s, limit=64):
     if not s:
         return ""
+    ls = s.lstrip()
+    if ls.startswith(("<task-notification>", "<local-command-", "<command-name>", "<system-reminder>", "<teammate-message")):
+        return ""
     if "<USER_REQUEST>" in s:
         s = s.split("<USER_REQUEST>", 1)[1]
         if "</USER_REQUEST>" in s:
@@ -3622,6 +3625,15 @@ fn collect_json_strings(v: &serde_json::Value, out: &mut Vec<String>, depth: usi
 }
 
 fn first_line_clean(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim_start();
+    if trimmed.starts_with("<task-notification>")
+        || trimmed.starts_with("<local-command-")
+        || trimmed.starts_with("<command-name>")
+        || trimmed.starts_with("<system-reminder>")
+        || trimmed.starts_with("<teammate-message")
+    {
+        return String::new();
+    }
     let line = s
         .lines()
         .map(str::trim)

@@ -917,7 +917,31 @@ impl TerminalView {
     }
 
     fn handle_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        cx.stop_propagation();
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Lines(pt) => (pt.x, pt.y),
+            ScrollDelta::Pixels(pt) => (f32::from(pt.x), f32::from(pt.y)),
+        };
+        let is_gesture_boundary = matches!(
+            event.touch_phase,
+            gpui::TouchPhase::Started | gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled
+        );
+        // Never swallow horizontal two-finger swipes (or Shift+wheel when not mouse-tracking)
+        // so parent horizontal pagers (e.g. Phone Mode) receive continuous trackpad gestures.
+        let is_horizontal_swipe = (dx.abs() > dy.abs() * 1.15 && dx.abs() > 0.1)
+            || (event.modifiers.shift
+                && dy.abs() > 0.0
+                && dx.abs() < 0.1
+                && !self.state.mouse_tracking());
+        if is_horizontal_swipe {
+            return;
+        }
+        // Only stop propagation on vertical scrolling; let Started/Ended/Cancelled boundaries
+        // bubble so parent trackpad gesture recognizers always see touch begin & finger lift.
+        if !is_gesture_boundary {
+            cx.stop_propagation();
+        } else if dy.abs() < 0.01 {
+            return;
+        }
         let line_h = self.metrics.cell_h.max(self.font_size * 1.4).max(12.0);
         // In GPUI: positive delta.y = scroll up (into history / wheel up), negative = scroll down.
         // Ghostty & Rex wheel both use: negative = scroll up, positive = scroll down.

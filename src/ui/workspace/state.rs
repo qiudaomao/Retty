@@ -1131,9 +1131,415 @@ impl WorkspaceView {
             self.session_switcher_open = false;
         }
         self.trigger_sidebar_anim();
-        self.config.sidebar_open = self.sidebar_open;
-        let _ = self.config.save();
+        if !self.config.phone_mode {
+            self.config.sidebar_open = self.sidebar_open;
+            let _ = self.config.save();
+        }
         cx.notify();
+    }
+
+    pub(super) fn toggle_phone_mode(&mut self, cx: &mut Context<Self>) {
+        let next = !self.config.phone_mode;
+        self.config.phone_mode = next;
+        self.reset_phone_pager_interaction();
+        if next {
+            self.sidebar_open = false;
+            self.session_switcher_open = false;
+        } else {
+            self.sidebar_open = self.config.sidebar_open;
+        }
+        let _ = self.config.save();
+        if let (Some(hid), Some(sid)) = (
+            self.selected_host_id.clone(),
+            self.selected_session_id.clone(),
+        ) {
+            let wid = self.selected_window_id.clone();
+            self.invalidate_window_terminal_sizes(&hid, &sid, wid.as_deref(), cx);
+        }
+        self.pending_terminal_focus = true;
+        cx.notify();
+    }
+
+    pub(super) fn reset_phone_pager_interaction(&mut self) {
+        self.phone_pager_offset_x = 0.0;
+        self.phone_pager_dragging = false;
+        self.phone_pager_axis_lock = None;
+        self.phone_pager_pre_dx = 0.0;
+        self.phone_pager_pre_dy = 0.0;
+        self.phone_pager_velocity_x = 0.0;
+        self.phone_pager_ignore_inertia = false;
+        self.phone_pager_last_scroll_at = None;
+        self.phone_pager_last_wheel_step = None;
+        self.phone_pager_anim = None;
+    }
+
+    pub(super) fn phone_pager_viewport_width(&self) -> f32 {
+        f32::from(self.workspace_body_bounds.get().size.width).max(320.0)
+    }
+
+    pub(super) fn current_phone_pager_offset(&self) -> (f32, Option<(String, String)>, f32) {
+        if self.phone_pager_dragging {
+            return (self.phone_pager_offset_x, None, 0.0);
+        }
+        if let Some(ref anim) = self.phone_pager_anim {
+            let dur = anim.duration.as_secs_f32().max(0.001);
+            let t = (anim.started_at.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(5);
+            let x = anim.start_offset_x * (1.0 - eased);
+            return (x, anim.outgoing_pane.clone(), anim.outgoing_side);
+        }
+        (0.0, None, 0.0)
+    }
+
+    /// Flat ordered list of `(window_id, block_id)` across all tabs in a session,
+    /// matching mobile's `orderedPanes` sequence for bottom-frame display and swipe navigation.
+    pub(super) fn ordered_session_panes(
+        host: &HostSnapshot,
+        windows: &[WindowView],
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for w in windows {
+            let mut in_win = Vec::new();
+            if let Some(layout) = w.tiled_layout() {
+                for (bid, _) in layout.leaves() {
+                    if !in_win.contains(&bid) {
+                        in_win.push(bid);
+                    }
+                }
+            }
+            for layer in w.floating_layers() {
+                if let Some(ref layout) = layer.layout {
+                    for (bid, _) in layout.leaves() {
+                        if !in_win.contains(&bid) {
+                            in_win.push(bid);
+                        }
+                    }
+                } else if let Some(b) = layer.blocks.first() {
+                    if !in_win.contains(&b.block_id) {
+                        in_win.push(b.block_id.clone());
+                    }
+                }
+            }
+            if in_win.is_empty() {
+                if let Some(bid) = representative_block(w, &host.blocks) {
+                    in_win.push(bid);
+                }
+            }
+            for bid in in_win {
+                out.push((w.window_id.clone(), bid));
+            }
+        }
+        out
+    }
+
+    fn active_session_ordered_panes(&self) -> Option<(String, String, Vec<(String, String)>, usize)> {
+        let hid = self.selected_host_id.clone()?;
+        let sid = self.selected_session_id.clone()?;
+        let ordered = self
+            .snapshots
+            .iter()
+            .find(|h| h.config.id == hid)
+            .and_then(|h| {
+                h.views
+                    .get(&sid)
+                    .map(|v| Self::ordered_session_panes(h, &v.windows))
+            })
+            .unwrap_or_default();
+        if ordered.is_empty() {
+            return None;
+        }
+        let cur_idx = self
+            .focused_block_id
+            .as_deref()
+            .and_then(|bid| ordered.iter().position(|(_, b)| b == bid))
+            .or_else(|| {
+                self.selected_window_id
+                    .as_deref()
+                    .and_then(|wid| ordered.iter().position(|(w, _)| w == wid))
+            })
+            .unwrap_or(0);
+        Some((hid, sid, ordered, cur_idx))
+    }
+
+    /// Switch panes in Phone Mode with a full-width mobile-style horizontal page slide animation
+    /// (outgoing pane slides out while incoming pane slides in across the viewport).
+    pub(super) fn switch_phone_pane_animated(
+        &mut self,
+        host_id: String,
+        session_id: String,
+        target_wid: String,
+        target_bid: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.phone_pager_dragging = false;
+        self.phone_pager_offset_x = 0.0;
+        self.phone_pager_axis_lock = None;
+        self.phone_pager_velocity_x = 0.0;
+
+        if self.config.phone_mode {
+            if let Some((cur_hid, cur_sid, ordered, old_idx)) = self.active_session_ordered_panes() {
+                if cur_hid == host_id && cur_sid == session_id {
+                    if let Some(new_idx) = ordered
+                        .iter()
+                        .position(|(w, b)| *w == target_wid && *b == target_bid)
+                        .or_else(|| ordered.iter().position(|(_, b)| *b == target_bid))
+                    {
+                        if new_idx != old_idx {
+                            let old_pane = ordered.get(old_idx).cloned();
+                            let dir: f32 = if new_idx > old_idx { 1.0 } else { -1.0 };
+                            let stride = self.phone_pager_viewport_width() + PHONE_PAGER_GAP;
+                            self.phone_pager_anim = Some(PhonePagerAnim {
+                                outgoing_pane: old_pane,
+                                outgoing_side: -dir,
+                                start_offset_x: dir * stride,
+                                started_at: std::time::Instant::now(),
+                                duration: Duration::from_millis(260),
+                            });
+                        } else {
+                            self.phone_pager_anim = None;
+                        }
+                    }
+                }
+            }
+        }
+        self.focus_pane(host_id, session_id, target_wid, target_bid, cx);
+    }
+
+    pub(super) fn step_phone_pane(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if delta == 0 {
+            return;
+        }
+        let Some((hid, sid, ordered, cur_idx)) = self.active_session_ordered_panes() else {
+            return;
+        };
+        if ordered.len() <= 1 {
+            return;
+        }
+        let next_idx = (cur_idx as isize + delta).clamp(0, ordered.len() as isize - 1) as usize;
+        if next_idx == cur_idx {
+            return;
+        }
+        let (target_wid, target_bid) = ordered[next_idx].clone();
+        self.switch_phone_pane_animated(hid, sid, target_wid, target_bid, cx);
+    }
+
+    fn finish_phone_pager_drag(&mut self, cancelled: bool, cx: &mut Context<Self>) {
+        let offset = self.phone_pager_offset_x;
+        let vel = self.phone_pager_velocity_x;
+        self.phone_pager_dragging = false;
+        self.phone_pager_offset_x = 0.0;
+        self.phone_pager_velocity_x = 0.0;
+
+        let Some((hid, sid, ordered, cur_idx)) = self.active_session_ordered_panes() else {
+            self.phone_pager_anim = None;
+            cx.notify();
+            return;
+        };
+
+        let w = self.phone_pager_viewport_width();
+        let stride = w + PHONE_PAGER_GAP;
+        let commit_delta: isize = if cancelled {
+            0
+        } else if offset < 0.0
+            && cur_idx + 1 < ordered.len()
+            && (offset <= -w * 0.16 || (offset <= -16.0 && vel <= -3.5))
+        {
+            1
+        } else if offset > 0.0
+            && cur_idx > 0
+            && (offset >= w * 0.16 || (offset >= 16.0 && vel >= 3.5))
+        {
+            -1
+        } else {
+            0
+        };
+
+        if commit_delta != 0 {
+            let old_pane = ordered.get(cur_idx).cloned();
+            let target_idx = (cur_idx as isize + commit_delta) as usize;
+            let (target_wid, target_bid) = ordered[target_idx].clone();
+            let dir = commit_delta as f32;
+            let start_x = offset + dir * stride;
+            let frac = (start_x.abs() / stride).clamp(0.15, 1.0);
+            let dur_ms = (150.0 + 110.0 * frac) as u64;
+            self.phone_pager_anim = Some(PhonePagerAnim {
+                outgoing_pane: old_pane,
+                outgoing_side: -dir,
+                start_offset_x: start_x,
+                started_at: std::time::Instant::now(),
+                duration: Duration::from_millis(dur_ms),
+            });
+            self.focus_pane(hid, sid, target_wid, target_bid, cx);
+        } else if offset.abs() > 0.5 {
+            let (neighbor, side) = if offset < -0.5 {
+                (ordered.get(cur_idx + 1).cloned(), 1.0)
+            } else if offset > 0.5 && cur_idx > 0 {
+                (ordered.get(cur_idx - 1).cloned(), -1.0)
+            } else {
+                (None, 0.0)
+            };
+            self.phone_pager_anim = Some(PhonePagerAnim {
+                outgoing_pane: neighbor,
+                outgoing_side: side,
+                start_offset_x: offset,
+                started_at: std::time::Instant::now(),
+                duration: Duration::from_millis(200),
+            });
+            cx.notify();
+        } else {
+            self.phone_pager_anim = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_phone_mode_scroll(
+        &mut self,
+        ev: &ScrollEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.config.phone_mode {
+            return false;
+        }
+        let now = std::time::Instant::now();
+
+        // Discrete mouse wheel (or Shift + vertical wheel): trigger crisp 2-pane page slide.
+        if let ScrollDelta::Lines(pt) = ev.delta {
+            let eff_dx = if ev.modifiers.shift && pt.x.abs() < 0.05 && pt.y.abs() > 0.05 {
+                pt.y
+            } else {
+                pt.x
+            };
+            if eff_dx.abs() < 0.05 || (!ev.modifiers.shift && pt.x.abs() <= pt.y.abs() * 1.2) {
+                return false;
+            }
+            if let Some(last) = self.phone_pager_last_wheel_step {
+                if now.duration_since(last) < Duration::from_millis(260) {
+                    return true;
+                }
+            }
+            self.phone_pager_last_wheel_step = Some(now);
+            self.step_phone_pane(if eff_dx < 0.0 { 1 } else { -1 }, cx);
+            return true;
+        }
+
+        // Continuous trackpad gesture (ScrollDelta::Pixels): 1:1 follow-finger horizontal pager.
+        let ScrollDelta::Pixels(pt) = ev.delta else {
+            return false;
+        };
+        let raw_dx = f32::from(pt.x);
+        let raw_dy = f32::from(pt.y);
+
+        match ev.touch_phase {
+            TouchPhase::Started => {
+                // Fresh physical touch on trackpad: immediately clear post-lift inertia guard.
+                self.phone_pager_ignore_inertia = false;
+                self.phone_pager_axis_lock = None;
+                self.phone_pager_pre_dx = 0.0;
+                self.phone_pager_pre_dy = 0.0;
+                self.phone_pager_velocity_x = 0.0;
+                self.phone_pager_last_scroll_at = Some(now);
+                // If Started carries an initial horizontal delta, seed pre_dx cleanly.
+                if raw_dx.abs() > 0.01 || raw_dy.abs() > 0.01 {
+                    self.phone_pager_pre_dx += raw_dx;
+                    self.phone_pager_pre_dy += raw_dy;
+                }
+                return false;
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let was_dragging = self.phone_pager_dragging;
+                self.phone_pager_axis_lock = None;
+                self.phone_pager_pre_dx = 0.0;
+                self.phone_pager_pre_dy = 0.0;
+                if was_dragging {
+                    self.finish_phone_pager_drag(matches!(ev.touch_phase, TouchPhase::Cancelled), cx);
+                    self.phone_pager_ignore_inertia = true;
+                    self.phone_pager_last_scroll_at = Some(now);
+                    return true;
+                }
+                return false;
+            }
+            TouchPhase::Moved => {}
+        }
+
+        // Swallow post-lift macOS trackpad momentum events so a single flick never double-skips.
+        if self.phone_pager_ignore_inertia {
+            let expired = self
+                .phone_pager_last_scroll_at
+                .is_none_or(|ts| now.duration_since(ts) > Duration::from_millis(320));
+            if expired {
+                self.phone_pager_ignore_inertia = false;
+            } else {
+                self.phone_pager_last_scroll_at = Some(now);
+                return raw_dx.abs() > raw_dy.abs() * 1.15;
+            }
+        }
+        self.phone_pager_last_scroll_at = Some(now);
+
+        // Shift + vertical smooth scroll on mice/trackpads -> discrete page step.
+        if ev.modifiers.shift && raw_dx.abs() < 0.5 && raw_dy.abs() > 0.5 {
+            if let Some(last) = self.phone_pager_last_wheel_step {
+                if now.duration_since(last) < Duration::from_millis(260) {
+                    return true;
+                }
+            }
+            self.phone_pager_last_wheel_step = Some(now);
+            self.step_phone_pane(if raw_dy < 0.0 { 1 } else { -1 }, cx);
+            return true;
+        }
+
+        if self.phone_pager_axis_lock == Some(PhoneSwipeAxis::Vertical) {
+            return false;
+        }
+
+        if self.phone_pager_axis_lock.is_none() {
+            self.phone_pager_pre_dx += raw_dx;
+            self.phone_pager_pre_dy += raw_dy;
+            if self.phone_pager_pre_dx.abs() + self.phone_pager_pre_dy.abs() < 3.5 {
+                return false;
+            }
+            if self.phone_pager_pre_dx.abs() > self.phone_pager_pre_dy.abs() * 1.15 {
+                self.phone_pager_axis_lock = Some(PhoneSwipeAxis::Horizontal);
+                self.phone_pager_dragging = true;
+                self.phone_pager_anim = None;
+                let seed = self.phone_pager_pre_dx;
+                self.phone_pager_pre_dx = 0.0;
+                self.phone_pager_pre_dy = 0.0;
+                self.apply_phone_pager_drag_delta(seed);
+                self.phone_pager_velocity_x = raw_dx;
+                cx.notify();
+                return true;
+            } else {
+                self.phone_pager_axis_lock = Some(PhoneSwipeAxis::Vertical);
+                return false;
+            }
+        }
+
+        // Locked horizontal: follow fingers 1:1 with native edge rubber-banding.
+        self.apply_phone_pager_drag_delta(raw_dx);
+        self.phone_pager_velocity_x = self.phone_pager_velocity_x * 0.35 + raw_dx * 0.65;
+        cx.notify();
+        true
+    }
+
+    fn apply_phone_pager_drag_delta(&mut self, dx: f32) {
+        let (cur_idx, total) = self
+            .active_session_ordered_panes()
+            .map(|(_, _, ord, idx)| (idx, ord.len()))
+            .unwrap_or((0, 0));
+        let stride = self.phone_pager_viewport_width() + PHONE_PAGER_GAP;
+        let at_left_edge = cur_idx == 0 && (self.phone_pager_offset_x + dx) > 0.0;
+        let at_right_edge = cur_idx + 1 >= total && (self.phone_pager_offset_x + dx) < 0.0;
+        let eff_dx = if at_left_edge || at_right_edge {
+            dx * 0.25
+        } else {
+            dx
+        };
+        let max_pull = if at_left_edge || at_right_edge {
+            stride * 0.28
+        } else {
+            stride
+        };
+        self.phone_pager_offset_x = (self.phone_pager_offset_x + eff_dx).clamp(-max_pull, max_pull);
     }
 
     pub(super) fn apply_resolved_theme(&mut self, cx: &mut Context<Self>) {

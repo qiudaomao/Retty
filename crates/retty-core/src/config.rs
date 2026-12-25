@@ -360,6 +360,9 @@ pub struct AppConfig {
     /// Show tabs vertically inside the sidebar and hide the top horizontal tab bar (disabled by default).
     #[serde(default)]
     pub vertical_tabs: bool,
+    /// Phone-style single-pane layout with bottom miniature split-frame strip and horizontal swipe switching.
+    #[serde(default)]
+    pub phone_mode: bool,
     /// Automatically copy selected terminal text to clipboard when mouse selection ends.
     #[serde(default = "default_true")]
     pub copy_on_select: bool,
@@ -615,6 +618,7 @@ impl Default for AppConfig {
             language: default_language(),
             sidebar_open: true,
             vertical_tabs: false,
+            phone_mode: false,
             copy_on_select: true,
             pane_icon_cutout: true,
             working_icon_effect: WorkingIconEffect::default(),

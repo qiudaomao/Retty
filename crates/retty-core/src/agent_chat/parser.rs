@@ -364,8 +364,8 @@ impl ClaudeParserState {
                 let content = msg.get("content");
                 match content {
                     Some(Value::String(s)) => {
-                        let cleaned = clean_user_prompt(s);
-                        if !cleaned.is_empty() && !is_claude_synthetic_user_msg(&cleaned) {
+                        let cleaned = clean_claude_user_text(s);
+                        if !cleaned.is_empty() {
                             let images = extract_image_refs_from_text(&cleaned);
                             events.push(RawEvent::UserMessage {
                                 text: cleaned,
@@ -405,10 +405,8 @@ impl ClaudeParserState {
                                 }
                                 "text" => {
                                     if let Some(t) = block.get("text").and_then(|x| x.as_str()) {
-                                        let cleaned = clean_user_prompt(t);
-                                        if !cleaned.is_empty()
-                                            && !is_claude_synthetic_user_msg(&cleaned)
-                                        {
+                                        let cleaned = clean_claude_user_text(t);
+                                        if !cleaned.is_empty() {
                                             user_images
                                                 .extend(extract_image_refs_from_text(&cleaned));
                                             text_parts.push(cleaned);
@@ -560,7 +558,45 @@ fn is_claude_synthetic_user_msg(s: &str) -> bool {
     trimmed.starts_with("<local-command-caveat>")
         || trimmed.starts_with("<command-name>")
         || trimmed.starts_with("<local-command-stdout>")
+        || trimmed.starts_with("<local-command-stderr>")
+        || trimmed.starts_with("<task-notification>")
+        || trimmed.starts_with("<system-reminder>")
+        || trimmed.starts_with("<teammate-message")
         || trimmed == "[Request interrupted by user]"
+}
+
+fn strip_xml_tag_blocks(input: &str, open_tag: &str, close_tag: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(open_tag) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + open_tag.len()..];
+        if let Some(end) = after_open.find(close_tag) {
+            rest = &after_open[end + close_tag.len()..];
+        } else {
+            // Unclosed tag: keep remainder verbatim so a user's literal mention isn't lost.
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clean_claude_user_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_claude_synthetic_user_msg(trimmed) {
+        return String::new();
+    }
+    let stripped = strip_xml_tag_blocks(trimmed, "<task-notification>", "</task-notification>");
+    let stripped = strip_xml_tag_blocks(&stripped, "<system-reminder>", "</system-reminder>");
+    let cleaned = stripped.trim();
+    if cleaned.is_empty() || is_claude_synthetic_user_msg(cleaned) {
+        String::new()
+    } else {
+        cleaned.to_string()
+    }
 }
 
 fn extract_claude_tool_result_text(content: Option<&Value>, tool_use_result: Option<&Value>) -> String {
@@ -1139,7 +1175,11 @@ fn clean_agy_user_input(raw: &str) -> String {
 }
 
 fn clean_user_prompt(raw: &str) -> String {
-    raw.trim().to_string()
+    let trimmed = raw.trim();
+    if trimmed.starts_with("<task-notification>") || trimmed.starts_with("<system-reminder>") {
+        return String::new();
+    }
+    trimmed.to_string()
 }
 
 // ============================================================================
@@ -4370,5 +4410,30 @@ mod tests {
         let usage = snap.usage.expect("usage summary");
         assert_eq!(usage.model.as_deref(), Some("Orchestrator (Neon)"));
         assert_eq!(usage.thinking_level.as_deref(), Some("XHigh"));
+    }
+
+    #[test]
+    fn filters_claude_task_notification_synthetic_user_messages() {
+        let raw = concat!(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Run build in background\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Started background build.\"}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"<task-notification>\\n<task-id>b123</task-id>\\n<status>completed</status>\\n<summary>Build finished</summary>\\n</task-notification>\\nRead the output file to retrieve the result: /tmp/out.log\"}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<task-notification><status>completed</status></task-notification>\"}]}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Build succeeded!\"}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Why did <task-notification> show up?\"}}\n"
+        );
+        let snap = parse_transcript(
+            AgentKind::Claude,
+            "claude-tn",
+            "/tmp/claude-tn.jsonl",
+            "Claude Code",
+            raw,
+            raw.len() as u64,
+            false,
+        );
+        assert_eq!(snap.turns.len(), 2);
+        assert_eq!(snap.turns[0].user_text, "Run build in background");
+        assert_eq!(snap.turns[0].final_response.as_deref(), Some("Build succeeded!"));
+        assert_eq!(snap.turns[1].user_text, "Why did <task-notification> show up?");
     }
 }

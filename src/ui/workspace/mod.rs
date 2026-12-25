@@ -29,11 +29,12 @@ use crate::ui::glyphs::{
 use crate::ui::i18n::Lang;
 use crate::ui::icons::{
     hover_tooltip, icon_alert, icon_arrow_down, icon_arrow_up, icon_chat, icon_check,
-    icon_chevron_right, icon_close, icon_command, icon_copy, icon_edit, icon_eye, icon_file_text,
-    icon_filter, icon_float, icon_git_branch, icon_globe, icon_image, icon_laptop, icon_new_float,
-    icon_paperclip, icon_pin, icon_plus, icon_refresh, icon_search, icon_send_up, icon_settings,
-    icon_sidebar, icon_split_down, icon_split_right, icon_stop, icon_sun, icon_terminal,
-    icon_win_close, icon_win_maximize, icon_win_minimize, icon_wrench, icon_zoom,
+    icon_chevron_left, icon_chevron_right, icon_close, icon_command, icon_copy, icon_desktop_mode,
+    icon_edit, icon_eye, icon_file_text, icon_filter, icon_float, icon_git_branch, icon_globe,
+    icon_image, icon_laptop, icon_new_float, icon_paperclip, icon_phone_mode, icon_pin, icon_plus,
+    icon_refresh, icon_search, icon_send_up, icon_settings, icon_sidebar, icon_split_down,
+    icon_split_right, icon_stop, icon_sun, icon_terminal, icon_win_close, icon_win_maximize,
+    icon_win_minimize, icon_wrench, icon_zoom,
 };
 use crate::ui::terminal_view::TerminalView;
 use crate::ui::theme::{
@@ -49,8 +50,8 @@ use gpui::{
     AnimationExt, AnyElement, Bounds, BoxShadow, ClipboardItem, Context, DragMoveEvent,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, Render, ScrollHandle, ShapedLine, SharedString, TextRun,
-    UTF16Selection, Window, WindowAppearance, WindowControlArea,
+    PathBuilder, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, ShapedLine,
+    SharedString, TextRun, TouchPhase, UTF16Selection, Window, WindowAppearance, WindowControlArea,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -76,6 +77,7 @@ use agent_chat::{AgentChatPaneEvent, AgentChatPaneView};
 use effects::*;
 use helpers::*;
 use panes::{cycle_window_pane, find_pane_in_direction};
+use state::pick_rendered_window_block;
 use tab_bar::render_windows_caption_controls;
 use text_input::TextInputView;
 use types::*;
@@ -191,6 +193,17 @@ pub struct WorkspaceView {
     last_zoomed: HashMap<(String, String), Option<String>>, // (host_id, window_id) -> zoomed_block_id
     zoom_anim_gen: usize,
     zoom_anim_until: Option<std::time::Instant>,
+    // Phone-mode interactive horizontal pager (1:1 follow-finger trackpad swipe + 2-pane page slide)
+    phone_pager_offset_x: f32,
+    phone_pager_dragging: bool,
+    phone_pager_axis_lock: Option<PhoneSwipeAxis>,
+    phone_pager_pre_dx: f32,
+    phone_pager_pre_dy: f32,
+    phone_pager_velocity_x: f32,
+    phone_pager_ignore_inertia: bool,
+    phone_pager_last_scroll_at: Option<std::time::Instant>,
+    phone_pager_last_wheel_step: Option<std::time::Instant>,
+    phone_pager_anim: Option<PhonePagerAnim>,
 
     // Interactive floating pane drag (move / bottom-right resize) + split divider drag + 5-zone pane drop
     floating_drag: Option<FloatingDragState>,
@@ -331,7 +344,11 @@ impl WorkspaceView {
             .detach();
 
         let snapshots = Arc::new(backend.snapshots());
-        let sidebar_open = config.sidebar_open;
+        let sidebar_open = if config.phone_mode {
+            false
+        } else {
+            config.sidebar_open
+        };
         let pending_restore = match (config.last_host_id.clone(), config.last_session_id.clone()) {
             (Some(host_id), Some(session_id)) => Some(SavedSelection {
                 host_id,
@@ -591,6 +608,16 @@ impl WorkspaceView {
             last_zoomed: HashMap::new(),
             zoom_anim_gen: 0,
             zoom_anim_until: None,
+            phone_pager_offset_x: 0.0,
+            phone_pager_dragging: false,
+            phone_pager_axis_lock: None,
+            phone_pager_pre_dx: 0.0,
+            phone_pager_pre_dy: 0.0,
+            phone_pager_velocity_x: 0.0,
+            phone_pager_ignore_inertia: false,
+            phone_pager_last_scroll_at: None,
+            phone_pager_last_wheel_step: None,
+            phone_pager_anim: None,
             floating_drag: None,
             split_drag: None,
             pane_drop_preview: None,
@@ -1129,12 +1156,164 @@ impl Render for WorkspaceView {
                 .or_else(|| windows.first())
                 .cloned();
 
-            let show_top_bar = !self.config.vertical_tabs || !self.sidebar_open || is_windows;
+            let phone_mode = self.config.phone_mode;
+            let show_top_bar = phone_mode || !self.config.vertical_tabs || !self.sidebar_open || is_windows;
             let tab_bar = show_top_bar
                 .then(|| self.render_tab_bar(&host, &session, &windows, window, cx));
 
-        let body_bounds_cell = self.workspace_body_bounds.clone();
-            let body: AnyElement = if let Some(win) = active_win {
+            let body_bounds_cell = self.workspace_body_bounds.clone();
+            let body: AnyElement = if phone_mode {
+                let ordered = Self::ordered_session_panes(&host, &windows);
+                let target_pair: Option<(WindowView, String)> = active_win
+                    .as_ref()
+                    .and_then(|win| {
+                        let bid = self
+                            .focused_block_id
+                            .as_deref()
+                            .filter(|b| {
+                                win.terminal_blocks().iter().any(|tb| tb.block_id == *b)
+                            })
+                            .map(String::from)
+                            .or_else(|| pick_rendered_window_block(win, &host.blocks, None));
+                        bid.map(|b| (win.clone(), b))
+                    })
+                    .or_else(|| {
+                        windows.first().and_then(|win| {
+                            pick_rendered_window_block(win, &host.blocks, None)
+                                .map(|b| (win.clone(), b))
+                        })
+                    });
+
+                // Advance or finish any active page-settle / click-slide animation at native vsync.
+                if let Some(ref anim) = self.phone_pager_anim {
+                    if anim.started_at.elapsed() >= anim.duration || !self.should_animate(window) {
+                        self.phone_pager_anim = None;
+                    } else {
+                        window.request_animation_frame();
+                    }
+                }
+
+                let (pager_offset_x, anim_outgoing, anim_side) = self.current_phone_pager_offset();
+                let is_sliding = self.phone_pager_dragging || self.phone_pager_anim.is_some();
+
+                let stage_el: AnyElement = if let Some((win, bid)) = target_pair {
+                    let active_el = self
+                        .render_single_pane(&host, &session.session_id, &win, &bid, None, 1, cx)
+                        .into_any_element();
+
+                    if is_sliding && pager_offset_x.abs() > 0.25 {
+                        let vp_w = self.phone_pager_viewport_width();
+                        let stride = vp_w + PHONE_PAGER_GAP;
+
+                        let companion_spec: Option<((String, String), f32)> = if self.phone_pager_dragging {
+                            let cur_idx = ordered
+                                .iter()
+                                .position(|(w, b)| *w == win.window_id && *b == bid)
+                                .or_else(|| ordered.iter().position(|(_, b)| *b == bid));
+                            if let Some(ci) = cur_idx {
+                                if pager_offset_x < -0.5 {
+                                    ordered.get(ci + 1).cloned().map(|p| (p, 1.0))
+                                } else if pager_offset_x > 0.5 && ci > 0 {
+                                    ordered.get(ci - 1).cloned().map(|p| (p, -1.0))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            anim_outgoing.map(|p| (p, anim_side))
+                        };
+
+                        let companion_el: Option<(AnyElement, f32)> =
+                            companion_spec.and_then(|((c_wid, c_bid), side)| {
+                                if c_wid == win.window_id && c_bid == bid {
+                                    return None;
+                                }
+                                let c_win = windows.iter().find(|w| w.window_id == c_wid)?.clone();
+                                let el = self
+                                    .render_single_pane(
+                                        &host,
+                                        &session.session_id,
+                                        &c_win,
+                                        &c_bid,
+                                        None,
+                                        1,
+                                        cx,
+                                    )
+                                    .into_any_element();
+                                Some((el, pager_offset_x + side * stride))
+                            });
+
+                        div()
+                            .relative()
+                            .size_full()
+                            .overflow_hidden()
+                            .when_some(companion_el, |stage, (c_el, c_x)| {
+                                stage.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(px(c_x))
+                                        .w(px(vp_w))
+                                        .child(c_el),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(pager_offset_x))
+                                    .w(px(vp_w))
+                                    .child(active_el),
+                            )
+                            .into_any_element()
+                    } else {
+                        active_el
+                    }
+                } else {
+                    div()
+                        .size_full()
+                        .rounded(px(PANE_CORNER_RADIUS))
+                        .bg(rgb(t.pane_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .text_color(rgb(t.text_dim))
+                        .child(lang.pick(
+                            "No tabs in this session — press + or ⌘T",
+                            "当前会话暂无标签页 — 点击 + 或按 ⌘T 新建",
+                        ))
+                        .into_any_element()
+                };
+
+                div()
+                    .id("phone-mode-pane-viewport")
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        if this.handle_phone_mode_scroll(ev, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                body_bounds_cell.set(bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
+                    .child(stage_el)
+                    .into_any_element()
+            } else if let Some(win) = active_win {
                 let pane_count = win.terminal_blocks().len();
                 let floating_layers = win.floating_layers();
                 let has_floating = !floating_layers.is_empty();
@@ -1286,6 +1465,9 @@ impl Render for WorkspaceView {
                 body
             };
 
+            let phone_bottom_bar = phone_mode
+                .then(|| self.render_phone_layout_bar(&host, &session, &windows, cx));
+
             div()
                 .flex_1()
                 .h_full()
@@ -1308,13 +1490,21 @@ impl Render for WorkspaceView {
                         .flex_1()
                         .w_full()
                         .px(px(if cfg!(target_os = "macos") { 8.0 } else { 5.0 }))
-                        .pb(px(if cfg!(target_os = "macos") { 8.0 } else { 5.0 }))
+                        .pb(px(if phone_mode {
+                            4.0
+                        } else if cfg!(target_os = "macos") {
+                            8.0
+                        } else {
+                            5.0
+                        }))
                         .pt(px(0.0))
                         .child(animated_body),
                 )
+                .when_some(phone_bottom_bar, |el, bar| el.child(bar))
                 .into_any_element()
         } else {
-            let show_empty_top_bar = is_windows || !self.sidebar_open;
+            let phone_mode = self.config.phone_mode;
+            let show_empty_top_bar = phone_mode || is_windows || !self.sidebar_open;
             let need_empty_traffic_pad =
                 !self.sidebar_open && cfg!(target_os = "macos") && !is_fullscreen;
             let sc_sidebar = self.shortcut_hint(AppAction::ToggleSidebar);
@@ -1371,6 +1561,31 @@ impl Render for WorkspaceView {
                                     }),
                             )
                             .child(self.window_drag_spacer(cx))
+                            .when(phone_mode, |r| {
+                                r.child(
+                                    div()
+                                        .id("phone-mode-toggle-empty")
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded(px(999.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .bg(rgba(t.accent_soft))
+                                        .hover(move |s| s.bg(rgb(t.tab_hover_bg)))
+                                        .tooltip(hover_tooltip(
+                                            lang.pick("Desktop Mode", "桌面模式"),
+                                            None,
+                                            t,
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_phone_mode(cx)
+                                        }))
+                                        .child(icon_desktop_mode(t.accent)),
+                                )
+                            })
                             .when(is_windows, |r| {
                                 r.child(render_windows_caption_controls(is_maximized, t, lang))
                             }),

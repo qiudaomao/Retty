@@ -310,6 +310,26 @@ pub(super) enum PaneFocusDirection {
     Right,
 }
 
+pub(super) const PHONE_PAGER_GAP: f32 = 12.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PhoneSwipeAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PhonePagerAnim {
+    /// Outgoing or peeked companion pane `(window_id, block_id)` rendered beside the active pane.
+    pub(super) outgoing_pane: Option<(String, String)>,
+    /// `-1.0` = placed to the LEFT of the active pane, `+1.0` = placed to the RIGHT.
+    pub(super) outgoing_side: f32,
+    /// Initial pixel offset of the active pane (animates smoothly to `0.0`).
+    pub(super) start_offset_x: f32,
+    pub(super) started_at: std::time::Instant,
+    pub(super) duration: std::time::Duration,
+}
+
 #[derive(Clone)]
 pub(super) enum ImagePreviewStatus {
     Loading,
