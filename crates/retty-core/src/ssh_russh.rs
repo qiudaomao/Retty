@@ -11,7 +11,11 @@
 
 use anyhow::{anyhow, Context, Result};
 use russh::client::{self, AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
-use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg};
+use russh::keys::{
+    decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
+};
+use std::path::PathBuf;
+use std::sync::LazyLock;
 use russh::{ChannelMsg, Disconnect};
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -58,16 +62,146 @@ impl AsyncWrite for RusshExecStream {
     }
 }
 
-pub struct RettySshHandler;
+/// russh [`Handler`] enforcing trust-on-first-use (TOFU) server host-key verification per
+/// `host:port`, mirroring OpenSSH's `StrictHostKeyChecking=accept-new` semantics.
+///
+/// Keys are matched against a standard `known_hosts`-format file (default:
+/// `<config_dir>/retty/known_hosts`, overridable via [`set_known_hosts_path`] for mobile
+/// app sandboxes that have no platform config dir) plus an in-process first-use cache.
+/// An unknown key is trusted and recorded on first use; a *changed* key for a known host
+/// aborts the connection.
+pub struct RettySshHandler {
+    host: String,
+    port: u16,
+}
+
+impl RettySshHandler {
+    pub fn new(host: &str, port: u16) -> Self {
+        Self {
+            host: host.to_string(),
+            port,
+        }
+    }
+}
+
+/// In-process first-use cache: `"host:port"` -> OpenSSH-format key line.
+static KNOWN_HOSTS_MEM: LazyLock<std::sync::Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Optional `known_hosts` file path override (e.g. a mobile app's private data dir).
+static KNOWN_HOSTS_PATH: LazyLock<std::sync::Mutex<Option<PathBuf>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Point TOFU host-key persistence at an app-managed file. Mobile sandboxes (Android/iOS)
+/// have no `dirs::config_dir()`, so the FFI layer sets this to the app's data dir on startup;
+/// `None` restores the default `<config_dir>/retty/known_hosts`.
+pub fn set_known_hosts_path(path: Option<PathBuf>) {
+    if let Ok(mut guard) = KNOWN_HOSTS_PATH.lock() {
+        *guard = path;
+    }
+}
+
+fn known_hosts_path() -> Option<PathBuf> {
+    KNOWN_HOSTS_PATH
+        .lock()
+        .ok()
+        .and_then(|p| p.clone())
+        .or_else(|| dirs::config_dir().map(|d| d.join("retty").join("known_hosts")))
+}
+
+/// Append a trusted host key to the `known_hosts` file in standard OpenSSH format
+/// (`[host]:port keytype base64`, bare `host` for the default port).
+fn append_known_host(path: &std::path::Path, host: &str, port: u16, key_line: &str) -> Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let host_field = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{host_field} {key_line}")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Trust-on-first-use check for a server host key: accept and record on first sight,
+/// accept an exact match, and refuse a *changed* key for a known host.
+fn verify_or_trust_server_key(host: &str, port: u16, server_key: &PublicKey) -> Result<bool> {
+    let mem_key = format!("{host}:{port}");
+    let key_line = server_key
+        .to_openssh()
+        .map_err(|e| anyhow!("encoding SSH host key: {e}"))?;
+    let fingerprint = server_key.fingerprint(HashAlg::Sha256).to_string();
+
+    // 1. Trusted earlier in this process (also covers file-less sandboxed runs).
+    if let Ok(mem) = KNOWN_HOSTS_MEM.lock() {
+        if let Some(known) = mem.get(&mem_key) {
+            if known == &key_line {
+                return Ok(true);
+            }
+            return Err(anyhow!(
+                "SSH host key for {host}:{port} changed since it was trusted in this session \
+                 (got {fingerprint})"
+            ));
+        }
+    }
+
+    // 2. Persisted known_hosts file (standard OpenSSH matching, including `[host]:port`).
+    if let Some(path) = known_hosts_path() {
+        return match russh::keys::check_known_hosts_path(host, port, server_key, &path) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                append_known_host(&path, host, port, &key_line)?;
+                if let Ok(mut mem) = KNOWN_HOSTS_MEM.lock() {
+                    mem.insert(mem_key, key_line);
+                }
+                log::info!("SSH: trusting host key for {host}:{port} on first use ({fingerprint})");
+                Ok(true)
+            }
+            Err(e) => Err(anyhow!(
+                "SSH host key for {host}:{port} does not match the trusted key in {} ({e})",
+                path.display()
+            )),
+        };
+    }
+
+    // 3. No persistent storage available: session-lifetime TOFU in memory.
+    if let Ok(mut mem) = KNOWN_HOSTS_MEM.lock() {
+        mem.insert(mem_key, key_line);
+    }
+    log::warn!(
+        "SSH: no known_hosts storage configured; trusting host key for {host}:{port} for this \
+         session only ({fingerprint})"
+    );
+    Ok(true)
+}
 
 impl Handler for RettySshHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let server_key = match server_public_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
+            PublicKeyOrCertificate::Certificate(cert) => {
+                PublicKey::new(cert.public_key().clone(), "")
+            }
+        };
+        verify_or_trust_server_key(&self.host, self.port, &server_key).map_err(|e| {
+            log::error!("SSH host key verification failed: {e:#}");
+            russh::Error::UnknownKey
+        })
     }
 
     async fn disconnected(
@@ -285,7 +419,11 @@ async fn connect_fresh(ssh_authority_raw: &str) -> Result<Arc<Handle<RettySshHan
         let mut handle = match prev_handle.take() {
             None => tokio::time::timeout(
                 Duration::from_secs(12),
-                client::connect(cfg.clone(), (hop_host.as_str(), hop_port), RettySshHandler),
+                client::connect(
+                    cfg.clone(),
+                    (hop_host.as_str(), hop_port),
+                    RettySshHandler::new(&hop_host, hop_port),
+                ),
             )
             .await
             .map_err(|_| anyhow!("SSH jump hop {hop_host}:{hop_port} timed out"))?
@@ -297,7 +435,11 @@ async fn connect_fresh(ssh_authority_raw: &str) -> Result<Arc<Handle<RettySshHan
                     .with_context(|| format!("opening direct-tcpip to jump {hop_host}:{hop_port}"))?;
                 tokio::time::timeout(
                     Duration::from_secs(12),
-                    client::connect_stream(cfg.clone(), ch.into_stream(), RettySshHandler),
+                    client::connect_stream(
+                        cfg.clone(),
+                        ch.into_stream(),
+                        RettySshHandler::new(&hop_host, hop_port),
+                    ),
                 )
                 .await
                 .map_err(|_| anyhow!("SSH tunnel handshake to {hop_host}:{hop_port} timed out"))?
@@ -319,7 +461,7 @@ async fn connect_fresh(ssh_authority_raw: &str) -> Result<Arc<Handle<RettySshHan
             client::connect(
                 cfg.clone(),
                 (target_host.as_str(), target_port),
-                RettySshHandler,
+                RettySshHandler::new(&target_host, target_port),
             ),
         )
         .await
@@ -335,7 +477,11 @@ async fn connect_fresh(ssh_authority_raw: &str) -> Result<Arc<Handle<RettySshHan
                 .map_err(|e| anyhow!("SSH jump direct-tcpip {target_host}:{target_port}: {e}"))?;
             tokio::time::timeout(
                 Duration::from_secs(12),
-                client::connect_stream(cfg.clone(), ch.into_stream(), RettySshHandler),
+                client::connect_stream(
+                    cfg.clone(),
+                    ch.into_stream(),
+                    RettySshHandler::new(&target_host, target_port),
+                ),
             )
             .await
             .map_err(|_| anyhow!("SSH tunnel handshake to {target_host}:{target_port} timed out"))?
@@ -880,7 +1026,11 @@ pub async fn copy_key_to_host_and_trust(
         let mut handle = match prev_handle.take() {
             None => tokio::time::timeout(
                 Duration::from_secs(12),
-                client::connect(cfg.clone(), (hop_host.as_str(), hop_port), RettySshHandler),
+                client::connect(
+                    cfg.clone(),
+                    (hop_host.as_str(), hop_port),
+                    RettySshHandler::new(&hop_host, hop_port),
+                ),
             )
             .await
             .map_err(|_| anyhow!("SSH jump hop {hop_host}:{hop_port} timed out"))?
@@ -892,7 +1042,11 @@ pub async fn copy_key_to_host_and_trust(
                     .with_context(|| format!("opening direct-tcpip to jump {hop_host}:{hop_port}"))?;
                 tokio::time::timeout(
                     Duration::from_secs(12),
-                    client::connect_stream(cfg.clone(), ch.into_stream(), RettySshHandler),
+                    client::connect_stream(
+                        cfg.clone(),
+                        ch.into_stream(),
+                        RettySshHandler::new(&hop_host, hop_port),
+                    ),
                 )
                 .await
                 .map_err(|_| anyhow!("SSH tunnel handshake to {hop_host}:{hop_port} timed out"))?
@@ -917,7 +1071,11 @@ pub async fn copy_key_to_host_and_trust(
     let mut final_handle = match prev_handle.take() {
         None => tokio::time::timeout(
             Duration::from_secs(12),
-            client::connect(cfg.clone(), (target_host.as_str(), target_port), RettySshHandler),
+            client::connect(
+                cfg.clone(),
+                (target_host.as_str(), target_port),
+                RettySshHandler::new(&target_host, target_port),
+            ),
         )
         .await
         .map_err(|_| anyhow!("SSH connection to {target_host}:{target_port} timed out"))?
@@ -929,7 +1087,11 @@ pub async fn copy_key_to_host_and_trust(
                 .with_context(|| format!("opening direct-tcpip to {target_host}:{target_port}"))?;
             tokio::time::timeout(
                 Duration::from_secs(12),
-                client::connect_stream(cfg.clone(), ch.into_stream(), RettySshHandler),
+                client::connect_stream(
+                    cfg.clone(),
+                    ch.into_stream(),
+                    RettySshHandler::new(&target_host, target_port),
+                ),
             )
             .await
             .map_err(|_| anyhow!("SSH tunnel handshake to {target_host}:{target_port} timed out"))?
@@ -962,6 +1124,80 @@ mod tests {
     use crate::rex::data::{run_block_stream, LiveTerminalState};
     use crate::rex::protocol::{SessionList, SessionView, TicketResult, TERMINAL_SUBPROTOCOL};
     use serde_json::json;
+
+    const TEST_KEY_A: &str = "ssh-ed25519 \
+        AAAAC3NzaC1lZDI1NTE5AAAAIHZGwckQpQvcWqDhMXKFpgY6C7EimHXfz+tTrJ1cgW0q";
+    const TEST_KEY_B: &str = "ssh-ed25519 \
+        AAAAC3NzaC1lZDI1NTE5AAAAIFnjQfUNDM4k5vSgpzVHOsRmZFI7Vgz8AL3BetLM8ykI";
+
+    /// The TOFU stores are process-global; serialize tests that mutate them.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn host_key_tofu_round_trip_and_change_detection() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "retty-known-hosts-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("known_hosts");
+        set_known_hosts_path(Some(file.clone()));
+
+        let key_a = PublicKey::from_openssh(TEST_KEY_A).unwrap();
+        let key_b = PublicKey::from_openssh(TEST_KEY_B).unwrap();
+
+        // First use: trust + persist (non-default ports record as `[host]:port`).
+        assert!(verify_or_trust_server_key("example.com", 2222, &key_a).unwrap());
+        assert!(file.exists());
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("[example.com]:2222"));
+
+        // Same key: still accepted; changed key for the same host: refused.
+        assert!(verify_or_trust_server_key("example.com", 2222, &key_a).unwrap());
+        assert!(verify_or_trust_server_key("example.com", 2222, &key_b).is_err());
+
+        // A different host starts a fresh trust chain (bare `host` for port 22).
+        assert!(verify_or_trust_server_key("other.example.com", 22, &key_b).unwrap());
+        assert!(std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("other.example.com ssh-ed25519"));
+
+        set_known_hosts_path(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_key_rejects_changed_key_from_persisted_known_hosts() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "retty-known-hosts-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("known_hosts");
+
+        // Simulate a key trusted before a "restart": write the standard known_hosts
+        // line directly and use a host not yet seen by the in-process cache.
+        let key_a = PublicKey::from_openssh(TEST_KEY_A).unwrap();
+        let key_b = PublicKey::from_openssh(TEST_KEY_B).unwrap();
+        std::fs::write(
+            &file,
+            format!("[persist.example.com]:2200 {}\n", key_a.to_openssh().unwrap()),
+        )
+        .unwrap();
+        set_known_hosts_path(Some(file.clone()));
+
+        // Matching key accepted; changed key refused even with a cold in-process cache.
+        assert!(verify_or_trust_server_key("persist.example.com", 2200, &key_a).unwrap());
+        assert!(verify_or_trust_server_key("persist.example.com", 2200, &key_b).is_err());
+
+        set_known_hosts_path(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     #[ignore]
