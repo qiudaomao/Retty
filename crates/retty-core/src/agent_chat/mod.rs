@@ -1789,7 +1789,7 @@ pub fn extract_vt_usage_and_limits_for_model(
                 Some("3p") => wants_third_party,
                 Some("gemini") => !wants_third_party,
                 Some(_) => false,
-                None => true,
+                None => !(wants_third_party && agy_overlay_start.is_some()),
             };
         // Strict isolation: inside Antigravity `/usage`, never parse quota rows, headers,
         // or reset lines from another model group (e.g. Claude/GPT when on Gemini, or vice versa)
@@ -1947,11 +1947,30 @@ pub fn extract_vt_usage_and_limits_for_model(
             }
         }
 
-        // 5. If a progress-bar line carried only `% used` / `% left` right under a section header
-        //    (e.g. Claude Code `/usage`: `████████░░░░  32% used`), bind it to `pending_section`.
+        // 5. If a progress-bar line carried only `% used` / `% left` (or a right-edge-clipped
+        //    decimal bar on narrow `agy 1.6.4+` terminals like `[████░] 98.17` / `[████░] 98.`)
+        //    right under a section header, bind it to `pending_section`.
         if allow_quota_scrape && !matched_on_line {
-            if let Some((lbl, hdr_remaining)) = pending_section {
-                if let Some(pct) = find_percent_value(&low) {
+            let effective_section = pending_section.or_else(|| {
+                // When an `agy` `/usage` viewport is scrolled past `Five Hour Limit Remaining`
+                // on a short terminal, its bar can appear right under `└ Models & Quota` before
+                // `CLAUDE AND GPT MODELS` with `agy_group == None`.
+                if agent == AgentKind::Agy
+                    && !wants_third_party
+                    && agy_overlay_start.is_some()
+                    && agy_group.is_none()
+                    && is_progress_bar_line(line)
+                    && !out.quota_windows.iter().any(|w| w.label == "5h")
+                {
+                    Some(("5h", true))
+                } else {
+                    None
+                }
+            });
+            if let Some((lbl, hdr_remaining)) = effective_section {
+                if let Some(pct) =
+                    find_percent_value(&low).or_else(|| find_bar_clipped_percent_value(line))
+                {
                     let is_remaining =
                         low.contains("left") || low.contains("remaining") || hdr_remaining;
                     let used = if is_remaining {
@@ -2879,6 +2898,70 @@ pub fn merge_usage(
         None
     } else {
         Some(merged)
+    }
+}
+
+fn is_progress_bar_line(line: &str) -> bool {
+    let mut glyphs = 0usize;
+    for ch in line.chars() {
+        if matches!(ch, '█' | '░' | '▓' | '▒' | '▰' | '▱') {
+            glyphs += 1;
+            if glyphs >= 6 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extract percentage from a quota progress-bar line whose trailing `%` (and possibly decimal
+/// digits) was clipped at the right terminal edge — e.g. `agy 1.6.4+` on `<= 64`-col terminals:
+/// `[█████████████████████████████████████████████████░] 98.17`
+/// `[██████████████████████████████████████████████████] 100.0`
+/// `[███████████████████████████░] 98.`
+fn find_bar_clipped_percent_value(line: &str) -> Option<u8> {
+    let mut filled = 0usize;
+    let mut empty = 0usize;
+    for ch in line.chars() {
+        match ch {
+            '█' | '▓' | '▰' => filled += 1,
+            '░' | '▒' | '▱' => empty += 1,
+            _ => {}
+        }
+    }
+    let total = filled + empty;
+    if total < 6 {
+        return None;
+    }
+    let bar_pct = (filled as f32 / total as f32) * 100.0;
+
+    if let Some(after_bracket) = line.rsplit(']').next() {
+        let token = after_bracket
+            .trim()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['%', '.']);
+        if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            if let Ok(val) = token.parse::<f32>() {
+                if (0.0..=100.0).contains(&val) {
+                    // Guard against mid-integer clipping (e.g. `98.17%` clipped to `9`):
+                    // if the parsed number diverges sharply from the rendered bar fill ratio,
+                    // prefer the bar ratio instead of an obviously truncated prefix digit.
+                    if total >= 10 && (val - bar_pct).abs() > 12.0 {
+                        return Some(bar_pct.round().clamp(0.0, 100.0) as u8);
+                    }
+                    return Some(val.round().clamp(0.0, 100.0) as u8);
+                }
+            }
+        }
+    }
+
+    // Extreme narrow viewport where the entire numeric label after `]` was clipped off.
+    if total >= 10 {
+        Some(bar_pct.round().clamp(0.0, 100.0) as u8)
+    } else {
+        None
     }
 }
 
@@ -4030,6 +4113,114 @@ GEMINI MODELS
         assert_eq!(u.quota_windows[1].label, "7d");
         assert_eq!(u.quota_windows[1].used_percent, 9);
         assert_eq!(u.quota_windows[1].reset_hint.as_deref(), Some("6d 10h"));
+    }
+
+    #[test]
+    fn parses_agy_1_6_4_narrow_right_clipped_decimal_bars() {
+        // Real `agy 1.6.4` `/usage` at 62x36 cols: `%` (and trailing `0%` on `100.00%`) is clipped!
+        let agy_62x36 = "\
+└ Models & Quota
+  Account: fuzhuo233@gmail.com
+GEMINI MODELS
+  Models within this group: Gemini Neon, Gemini Carbon, Gemini
+  Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator
+  (Carbon)
+  Weekly Limit Remaining
+[█████████████████████████████████████████████████░] 98.17
+  Refreshes in 6d 23h 16m
+  Five Hour Limit Remaining
+[██████████████████████████████████████████████░░░░] 92.67
+  Refreshes in 4h 38m
+CLAUDE AND GPT MODELS
+  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5
+  Weekly Limit Remaining
+[██████████████████████████████████████████████████] 100.0
+  Quota available
+  Five Hour Limit Remaining
+  (1–22 of 33 lines)
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom
+  ctrl+home Top · esc Close";
+        assert!(looks_like_usage_overlay(agy_62x36, AgentKind::Agy));
+        let g = extract_vt_usage_and_limits_for_model(
+            agy_62x36,
+            AgentKind::Agy,
+            Some("Gemini Neon (XHigh)"),
+        );
+        assert_eq!(g.quota_windows.len(), 2);
+        assert_eq!(g.quota_windows[0].label, "5h");
+        assert_eq!(g.quota_windows[0].used_percent, 7);
+        assert_eq!(g.quota_windows[0].reset_hint.as_deref(), Some("4h 38m"));
+        assert_eq!(g.quota_windows[1].label, "7d");
+        assert_eq!(g.quota_windows[1].used_percent, 2);
+        assert_eq!(g.quota_windows[1].reset_hint.as_deref(), Some("6d 23h 16m"));
+
+        let c = extract_vt_usage_and_limits_for_model(
+            agy_62x36,
+            AgentKind::Agy,
+            Some("Claude Opus 5.5"),
+        );
+        assert_eq!(c.quota_windows.len(), 1);
+        assert_eq!(c.quota_windows[0].label, "7d");
+        assert_eq!(c.quota_windows[0].used_percent, 0);
+
+        // Real `agy 1.6.4` at 38x24 cols (iPhone portrait): `98.17%` clipped to `98.`!
+        let agy_38x24 = "\
+└ Models & Quota
+  Account: fuzhuo233@gmail.com
+GEMINI MODELS
+  Models within this group: Gemini Neo
+  Weekly Limit Remaining
+[███████████████████████████░] 98.
+  Refreshes in 6d 23h 16m
+  (1–9 of 39 lines)
+  ↑/↓ Scroll · pgup/pgdown Page
+  esc Close";
+        let g38 = extract_vt_usage_and_limits_for_model(
+            agy_38x24,
+            AgentKind::Agy,
+            Some("Gemini Neon"),
+        );
+        assert_eq!(g38.quota_windows.len(), 1);
+        assert_eq!(g38.quota_windows[0].label, "7d");
+        assert_eq!(g38.quota_windows[0].used_percent, 2);
+        assert_eq!(g38.quota_windows[0].reset_hint.as_deref(), Some("6d 23h 16m"));
+
+        // Scrolled `agy 1.6.4` PageDown frame at 62x24 where Gemini's 5h header scrolled off top:
+        // Gemini picks up orphaned 5h bar, while Claude must NOT mistake it for Claude's 5h!
+        let agy_scrolled_62x24 = "\
+└ Models & Quota
+[██████████████████████████████████████████████░░░░] 92.27
+  Refreshes in 4h 35m
+CLAUDE AND GPT MODELS
+  Weekly Limit Remaining
+[██████████████████████████████████████████████████] 100.0
+  Quota available
+  (11–20 of 36 lines)
+  esc Close";
+        let g_sc = extract_vt_usage_and_limits_for_model(
+            agy_scrolled_62x24,
+            AgentKind::Agy,
+            Some("Gemini Neon"),
+        );
+        assert_eq!(g_sc.quota_windows.len(), 1);
+        assert_eq!(g_sc.quota_windows[0].label, "5h");
+        assert_eq!(g_sc.quota_windows[0].used_percent, 8);
+        assert_eq!(g_sc.quota_windows[0].reset_hint.as_deref(), Some("4h 35m"));
+
+        let c_sc = extract_vt_usage_and_limits_for_model(
+            agy_scrolled_62x24,
+            AgentKind::Agy,
+            Some("Claude Opus 5.5"),
+        );
+        assert_eq!(c_sc.quota_windows.len(), 1);
+        assert_eq!(c_sc.quota_windows[0].label, "7d");
+        assert_eq!(c_sc.quota_windows[0].used_percent, 0);
+
+        // Severely clipped single digit (`98.17%` -> `9`) must fall back to bar ratio (~96% rem -> 4% used)
+        assert_eq!(
+            find_bar_clipped_percent_value("[███████████████████████████░] 9"),
+            Some(96)
+        );
     }
 
     #[test]

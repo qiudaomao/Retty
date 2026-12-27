@@ -3257,7 +3257,8 @@ impl Backend {
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 let mut scraped: Option<crate::agent_chat::AgentUsageSummary> = None;
                 let mut sent_retry_enter = false;
-                let mut sent_page_down = false;
+                let mut scroll_steps_sent: u8 = 0;
+                let mut last_scroll_at: Option<std::time::Instant> = None;
                 let wants_agy_3p = agent == crate::agent_chat::AgentKind::Agy
                     && crate::agent_chat::is_agy_third_party_model(active_model.as_deref());
                 let max_wait = Duration::from_millis(if manual { 10_000 } else { 8_000 });
@@ -3268,6 +3269,11 @@ impl Backend {
                         crate::agent_chat::looks_like_usage_overlay(&now_plain, agent)
                             || now_low.contains("loading quota")
                             || now_low.contains("fetching usage");
+                    let agy_scrollable = agent == crate::agent_chat::AgentKind::Agy
+                        && overlay_visible
+                        && (now_low.contains("pgup/pgdown")
+                            || now_low.contains("↑/↓")
+                            || now_low.contains(" lines)"));
                     // Only abort on busy status when the `/usage` overlay itself is NOT on screen,
                     // because the overlay's own loading spinner can transiently look `working`.
                     if !overlay_visible && pane_is_busy(&b, &host_id, &block_id) {
@@ -3291,6 +3297,12 @@ impl Backend {
                                         prev.quota_windows.push(qw);
                                     }
                                 }
+                                prev.quota_windows.sort_by_key(|w| match w.label.as_str() {
+                                    "5h" => 0,
+                                    "24h" => 1,
+                                    "7d" => 2,
+                                    _ => 3,
+                                });
                                 if prev.plan_label.as_deref().is_none_or(|p| p == "Sub")
                                     && parsed.plan_label.is_some()
                                 {
@@ -3309,11 +3321,13 @@ impl Backend {
                             if have_both_complete
                                 || (have_both_windows
                                     && started.elapsed() >= Duration::from_millis(1_200))
-                                || (!wants_agy_3p
+                                || (!agy_scrollable
+                                    && !wants_agy_3p
                                     && started.elapsed() >= Duration::from_millis(1_400))
-                                || (wants_agy_3p
-                                    && sent_page_down
-                                    && started.elapsed() >= Duration::from_millis(2_200))
+                                || (scroll_steps_sent >= 2
+                                    && last_scroll_at.is_some_and(|t| {
+                                        t.elapsed() >= Duration::from_millis(900)
+                                    }))
                             {
                                 break;
                             }
@@ -3335,21 +3349,34 @@ impl Backend {
                                 });
                             }
                         }
-                        // On shorter terminals, `CLAUDE AND GPT MODELS` sits near the bottom of
-                        // `agy`'s 33-line scrollable `/usage` view; PageDown once to reveal it.
-                        if wants_agy_3p
-                            && !sent_page_down
+                        // On shorter/narrower terminals (e.g. phones or 24-row split panes),
+                        // `agy`'s `/usage` view only fits 9–10 lines at a time, pushing `Five Hour
+                        // Limit Remaining` (Gemini) and `CLAUDE AND GPT MODELS` (3p) below the fold.
+                        // Scroll down gently for Gemini (5 lines keeps header+bar+reset together)
+                        // or PageDown for 3p models (up to 2 steps).
+                        let ready_to_scroll = match last_scroll_at {
+                            None => started.elapsed() >= Duration::from_millis(750),
+                            Some(t) => t.elapsed() >= Duration::from_millis(750),
+                        };
+                        if (wants_agy_3p || agy_scrollable)
+                            && scroll_steps_sent < 2
                             && overlay_visible
                             && !now_low.contains("loading quota")
-                            && started.elapsed() >= Duration::from_millis(800)
+                            && ready_to_scroll
                             && scraped.as_ref().is_none_or(|s| s.quota_windows.len() < 2)
                         {
-                            sent_page_down = true;
+                            scroll_steps_sent += 1;
+                            last_scroll_at = Some(std::time::Instant::now());
+                            let scroll_seq = if wants_agy_3p {
+                                "\x1b[6~"
+                            } else {
+                                "\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B"
+                            };
                             b.send(HostCommand::WriteBlock {
                                 host_id: host_id.clone(),
                                 session_id: session_id.clone(),
                                 block_id: block_id.clone(),
-                                text: "\x1b[6~".to_string(),
+                                text: scroll_seq.to_string(),
                             });
                         }
                     }
