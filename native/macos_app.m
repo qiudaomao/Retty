@@ -6,17 +6,33 @@ static BOOL (*g_orig_should_handle_reopen)(id, SEL, NSApplication *, BOOL) = NUL
 static id g_did_become_active_observer = nil;
 static BOOL g_activation_hooks_installed = NO;
 
+static BOOL retty_is_gpui_app_window(NSWindow *win) {
+    if (!win) {
+        return NO;
+    }
+    Class gpuiWindowClass = NSClassFromString(@"GPUIWindow");
+    if (gpuiWindowClass) {
+        return [win isKindOfClass:gpuiWindowClass];
+    }
+    // Defensive fallback if GPUI ever renames its window subclass:
+    // skip AppKit system overlays (e.g. TUINSWindow / cursor input-source indicator,
+    // tooltips, IME candidate panels, popovers) by requiring normal-level main windows.
+    return ![win isKindOfClass:[NSPanel class]]
+        && [win level] == NSNormalWindowLevel
+        && [win canBecomeMainWindow];
+}
+
 static NSWindow *retty_primary_window(NSApplication *app) {
     NSWindow *key = [app keyWindow];
-    if (key && ([key canBecomeMainWindow] || [key canBecomeKeyWindow])) {
+    if (retty_is_gpui_app_window(key) && ([key canBecomeMainWindow] || [key canBecomeKeyWindow])) {
         return key;
     }
     NSWindow *mainWin = [app mainWindow];
-    if (mainWin && ([mainWin canBecomeMainWindow] || [mainWin canBecomeKeyWindow])) {
+    if (retty_is_gpui_app_window(mainWin) && ([mainWin canBecomeMainWindow] || [mainWin canBecomeKeyWindow])) {
         return mainWin;
     }
     for (NSWindow *win in [app windows]) {
-        if ([win canBecomeMainWindow] || [win canBecomeKeyWindow]) {
+        if (retty_is_gpui_app_window(win) && ([win canBecomeMainWindow] || [win canBecomeKeyWindow])) {
             return win;
         }
     }
@@ -288,6 +304,13 @@ static int retty_macos_apply_cgs_blur_now(int32_t radius) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         for (NSWindow *win in [app windows]) {
+            // Only blur Retty's own GPUI main windows. Calling CGSSetWindowBackgroundBlurRadius
+            // on AppKit's private in-process overlay windows (such as macOS's floating input-source
+            // / Caps Lock indicator pill, tooltips, or IME panels) blurs their entire transparent
+            // square backing window over the terminal content.
+            if (!retty_is_gpui_app_window(win)) {
+                continue;
+            }
             NSInteger wid = [win windowNumber];
             if (wid > 0) {
                 fn_set_blur(cid, wid, clamped);

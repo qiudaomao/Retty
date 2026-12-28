@@ -710,28 +710,35 @@ async fn rex_download_small_text(
 
 /// Probe Git repo & worktrees directly via Rex API revision 13 (`list_dir` + `download_begin`),
 /// enabling branch/worktree discovery on `http(s)://` and `ws(s)://` Rex servers without SSH.
+/// Reuses `rex_fs` (`RexFsPool`) when provided to avoid opening a fresh `/api/control` WebSocket
+/// on every probe.
 async fn list_worktrees_via_rex_api(
     base_url: &str,
     session_id: &str,
     block_id: &str,
     cwd: &str,
+    rex_fs: Option<(&crate::rex::fs::RexFsPool, &str)>,
 ) -> Result<Option<GitRepoWorktrees>> {
     const REX_GIT_API_REVISION: u32 = 13;
-    let (client, _ev_rx, _closed_rx) = timeout(
-        Duration::from_secs(8),
-        ControlClient::connect_with_revision(base_url, None, REX_GIT_API_REVISION),
-    )
-    .await
-    .map_err(|_| anyhow!("connect Rex rev-11 control timed out"))??;
-
-    let res = async {
+    let (client, owned_client) = if let Some((pool, host_id)) = rex_fs {
+        (pool.ensure_client(host_id, base_url, session_id).await?, false)
+    } else {
+        let (c, _ev_rx, _closed_rx) = timeout(
+            Duration::from_secs(8),
+            ControlClient::connect_with_revision(base_url, None, REX_GIT_API_REVISION),
+        )
+        .await
+        .map_err(|_| anyhow!("connect Rex rev-11 control timed out"))??;
         timeout(
             Duration::from_secs(8),
-            client.call("session.attach", Some(json!({ "session_id": session_id }))),
+            c.call("session.attach", Some(json!({ "session_id": session_id }))),
         )
         .await
         .map_err(|_| anyhow!("session.attach timed out"))??;
+        (c, true)
+    };
 
+    let res = async {
         let first = rex_list_dir(&client, session_id, block_id, cwd, true, Some(".git")).await?;
         if first.status != "ok" {
             return Ok(None);
@@ -901,7 +908,9 @@ async fn list_worktrees_via_rex_api(
     }
     .await;
 
-    client.close();
+    if owned_client {
+        client.close();
+    }
     res
 }
 
@@ -1022,6 +1031,16 @@ pub async fn list_worktrees_via_herdr_client(
 
 /// Query `git worktree list --porcelain` for `cwd`. Returns `Ok(None)` if `cwd` is not a git repo.
 pub async fn list_worktrees(target: &HostGitTarget, cwd: &str) -> Result<Option<GitRepoWorktrees>> {
+    list_worktrees_with_rex_pool(target, cwd, None).await
+}
+
+/// Same as [`list_worktrees`], optionally reusing a pooled rev-13 [`crate::rex::fs::RexFsPool`]
+/// connection for `HostGitTarget::RexApi` targets.
+pub async fn list_worktrees_with_rex_pool(
+    target: &HostGitTarget,
+    cwd: &str,
+    rex_fs: Option<(&crate::rex::fs::RexFsPool, &str)>,
+) -> Result<Option<GitRepoWorktrees>> {
     if cwd.trim().is_empty() || matches!(target, HostGitTarget::Unsupported) {
         return Ok(None);
     }
@@ -1031,7 +1050,7 @@ pub async fn list_worktrees(target: &HostGitTarget, cwd: &str) -> Result<Option<
         block_id,
     } = target
     {
-        return list_worktrees_via_rex_api(base_url, session_id, block_id, cwd).await;
+        return list_worktrees_via_rex_api(base_url, session_id, block_id, cwd, rex_fs).await;
     }
     let (ok, stdout, _stderr) = run_git_command(target, cwd, &["worktree", "list", "--porcelain"]).await?;
     if !ok {

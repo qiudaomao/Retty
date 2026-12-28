@@ -4,8 +4,9 @@ use crate::discovery::{
     discover_local_ssh_config, discovered_from_remote_ssh_config, DiscoveredRemote,
 };
 use crate::git::{
-    create_worktree, list_worktrees, list_worktrees_via_herdr_client, match_worktree_for_cwd,
-    normalize_path_key, remove_worktree, GitRepoWorktrees, GitWorktree, HostGitTarget,
+    create_worktree, list_worktrees_via_herdr_client, list_worktrees_with_rex_pool,
+    match_worktree_for_cwd, normalize_path_key, remove_worktree, GitRepoWorktrees, GitWorktree,
+    HostGitTarget,
 };
 use crate::herdr::client::{
     HerdrClient, HERDR_APP_DOC_NAME, RETTY_LAYOUT_DOC_NAME, SHEPRD_SPACES_DOC_NAME,
@@ -919,6 +920,7 @@ pub struct Backend {
     discovered: Arc<RwLock<Vec<DiscoveredRemote>>>,
     discovering: Arc<RwLock<bool>>,
     git_probes: Arc<std::sync::Mutex<HashMap<(String, String), GitProbeEntry>>>,
+    git_probe_sem: Arc<tokio::sync::Semaphore>,
     last_worktree_op: Arc<std::sync::Mutex<Option<WorktreeOpResult>>>,
     server_install_tasks: Arc<std::sync::Mutex<HashMap<u64, ServerInstallTaskSnapshot>>>,
     server_install_cancel: Arc<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>>,
@@ -969,6 +971,7 @@ impl Backend {
             discovered: Arc::new(RwLock::new(Vec::new())),
             discovering: Arc::new(RwLock::new(false)),
             git_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            git_probe_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             last_worktree_op: Arc::new(std::sync::Mutex::new(None)),
             server_install_tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             server_install_cancel: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -1092,7 +1095,7 @@ impl Backend {
                     h.status == ConnStatus::Online
                         && h.metrics
                             .as_ref()
-                            .is_none_or(|m| now_ms.saturating_sub(m.updated_at_ms) >= 2_500)
+                            .is_none_or(|m| now_ms.saturating_sub(m.updated_at_ms) >= 10_000)
                 })
                 .map(|h| h.config.id)
                 .collect();
@@ -1158,7 +1161,7 @@ impl Backend {
             }
 
             tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(8)) => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
                 _ = self.metrics_wake.notified() => {}
             }
         }
@@ -1494,9 +1497,9 @@ impl Backend {
             return;
         }
         let ttl = match target {
-            HostGitTarget::Local => Duration::from_secs(12),
-            HostGitTarget::Ssh { .. } | HostGitTarget::RexApi { .. } => Duration::from_secs(30),
-            HostGitTarget::Unsupported => Duration::from_secs(30),
+            HostGitTarget::Local => Duration::from_secs(15),
+            HostGitTarget::Ssh { .. } | HostGitTarget::RexApi { .. } => Duration::from_secs(120),
+            HostGitTarget::Unsupported => Duration::from_secs(120),
         };
 
         let cache_key = (host_id.to_string(), norm_cwd.clone());
@@ -1524,11 +1527,19 @@ impl Backend {
 
         let snapshots = self.snapshots.clone();
         let probes = self.git_probes.clone();
+        let probe_sem = self.git_probe_sem.clone();
+        let rex_fs = self.rex_fs.clone();
         let running_hosts = self.running_hosts.clone();
         let notify = self.ui_notify_tx.clone();
         let hid = host_id.to_string();
         let cwd_owned = trimmed.to_string();
+        let is_remote_probe = !matches!(target, HostGitTarget::Local);
         self.rt.spawn(async move {
+            let _permit = if is_remote_probe {
+                probe_sem.acquire_owned().await.ok()
+            } else {
+                None
+            };
             let result = if use_herdr_api {
                 let hc_rt = {
                     let g = running_hosts.lock().await;
@@ -1548,7 +1559,7 @@ impl Backend {
                     Ok(None)
                 }
             } else {
-                list_worktrees(&target, &cwd_owned).await
+                list_worktrees_with_rex_pool(&target, &cwd_owned, Some((&rex_fs, &hid))).await
             };
             if let Ok(mut map) = probes.lock() {
                 if let Some(entry) = map.get_mut(&cache_key) {
@@ -4429,12 +4440,12 @@ impl Backend {
                 let m_proc = format!("{TERMINAL_CREATOR}.process");
                 let m_status = format!("{TERMINAL_CREATOR}.program_status");
                 let m_theme = format!("{TERMINAL_CREATOR}.set_theme");
-                let (title_r, pwd_r, proc_r, st_r, _) = tokio::join!(
+                client.call_no_wait(&m_theme, Some(theme_payload));
+                let (title_r, pwd_r, proc_r, st_r) = tokio::join!(
                     client.call_as::<TitleResult>(&m_title, Some(payload.clone())),
                     client.call_as::<PwdResult>(&m_pwd, Some(payload.clone())),
                     client.call_as::<ProcessResult>(&m_proc, Some(payload.clone())),
                     client.call_as::<ProgramStatusList>(&m_status, Some(payload)),
-                    client.call(&m_theme, Some(theme_payload)),
                 );
                 let mut probed_pwd: Option<String> = None;
                 b.update_host(&host_id, |h| {
@@ -6948,32 +6959,35 @@ impl Backend {
             HostCommand::OwnBlock { host_id, session_id, block_id } => {
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     rt.layout.lock().await.focus_block(&session_id, &block_id);
-                    self.sync_herdr_snapshot(&host_id, &rt, false).await;
+                    self.sync_herdr_snapshot_with_targets(
+                        &host_id,
+                        &rt,
+                        false,
+                        HerdrSyncTargets::none(),
+                        &HashSet::new(),
+                    )
+                    .await;
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
-                    let _ = c
-                        .call(
-                            "session.own_block",
-                            Some(json!({ "session_id": session_id, "block_ids": [block_id], "mode": "take" })),
-                        )
-                        .await;
+                    c.call_no_wait(
+                        "session.own_block",
+                        Some(json!({ "session_id": session_id, "block_ids": [block_id], "mode": "take" })),
+                    );
                     let theme = self.current_theme_spec();
-                    let _ = c
-                        .call(
-                            &format!("{TERMINAL_CREATOR}.set_theme"),
-                            Some(json!({
-                                "session_id": session_id,
-                                "block_id": block_id,
-                                "args": {
-                                    "foreground": theme.fg_hex(),
-                                    "background": theme.bg_hex(),
-                                    "cursor": theme.cursor_hex(),
-                                    "scheme": theme.scheme(),
-                                }
-                            })),
-                        )
-                        .await;
+                    c.call_no_wait(
+                        &format!("{TERMINAL_CREATOR}.set_theme"),
+                        Some(json!({
+                            "session_id": session_id,
+                            "block_id": block_id,
+                            "args": {
+                                "foreground": theme.fg_hex(),
+                                "background": theme.bg_hex(),
+                                "cursor": theme.cursor_hex(),
+                                "scheme": theme.scheme(),
+                            }
+                        })),
+                    );
                 }
             }
             HostCommand::TakeOverBlock {
@@ -6990,14 +7004,6 @@ impl Backend {
                     state.set_desired_cell_px(cell_w, cell_h);
                 }
                 if let Some(rt) = self.herdr_for(&host_id).await {
-                    let owner_changed = rt
-                        .layout
-                        .lock()
-                        .await
-                        .set_block_owner(&block_id, local_peer_summary());
-                    if owner_changed {
-                        self.sync_herdr_snapshot(&host_id, &rt, true).await;
-                    }
                     let client = rt.client.lock().await.clone();
                     let ch = rt.attached_channels.lock().await.get(&block_id).copied();
                     if let (Some(c), Some(ch)) = (client, ch) {
@@ -7015,46 +7021,53 @@ impl Backend {
                         }
                         state.rerender();
                     }
+                    let owner_changed = rt
+                        .layout
+                        .lock()
+                        .await
+                        .set_block_owner(&block_id, local_peer_summary());
+                    if owner_changed {
+                        let b2 = self.clone();
+                        let hid = host_id.clone();
+                        let rt2 = rt.clone();
+                        tokio::spawn(async move {
+                            b2.sync_herdr_snapshot(&hid, &rt2, true).await;
+                        });
+                    }
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
-                    let _ = c
-                        .call(
-                            "session.own_block",
-                            Some(json!({ "session_id": session_id, "block_ids": [block_id], "mode": "take" })),
-                        )
-                        .await;
-                    let _ = c
-                        .call(
-                            &format!("{TERMINAL_CREATOR}.resize"),
-                            Some(json!({
-                                "session_id": session_id,
-                                "block_id": block_id,
-                                "args": {
-                                    "columns": cols,
-                                    "rows": rows,
-                                    "cell_width_px": cell_w,
-                                    "cell_height_px": cell_h,
-                                }
-                            })),
-                        )
-                        .await;
+                    c.call_no_wait(
+                        "session.own_block",
+                        Some(json!({ "session_id": session_id, "block_ids": [block_id], "mode": "take" })),
+                    );
+                    c.call_no_wait(
+                        &format!("{TERMINAL_CREATOR}.resize"),
+                        Some(json!({
+                            "session_id": session_id,
+                            "block_id": block_id,
+                            "args": {
+                                "columns": cols,
+                                "rows": rows,
+                                "cell_width_px": cell_w,
+                                "cell_height_px": cell_h,
+                            }
+                        })),
+                    );
                     let theme = self.current_theme_spec();
-                    let _ = c
-                        .call(
-                            &format!("{TERMINAL_CREATOR}.set_theme"),
-                            Some(json!({
-                                "session_id": session_id,
-                                "block_id": block_id,
-                                "args": {
-                                    "foreground": theme.fg_hex(),
-                                    "background": theme.bg_hex(),
-                                    "cursor": theme.cursor_hex(),
-                                    "scheme": theme.scheme(),
-                                }
-                            })),
-                        )
-                        .await;
+                    c.call_no_wait(
+                        &format!("{TERMINAL_CREATOR}.set_theme"),
+                        Some(json!({
+                            "session_id": session_id,
+                            "block_id": block_id,
+                            "args": {
+                                "foreground": theme.fg_hex(),
+                                "background": theme.bg_hex(),
+                                "cursor": theme.cursor_hex(),
+                                "scheme": theme.scheme(),
+                            }
+                        })),
+                    );
                 }
             }
             HostCommand::ResizeBlock { host_id, session_id, block_id, cols, rows, cell_w, cell_h } => {
@@ -7065,16 +7078,14 @@ impl Backend {
                 if let Some(rt) = self.herdr_for(&host_id).await {
                     let client = rt.client.lock().await.clone();
                     let ch = rt.attached_channels.lock().await.get(&block_id).copied();
+                    let mut owner_changed = false;
                     if let (Some(c), Some(ch)) = (client, ch) {
                         c.send_resize(ch, cols, rows);
-                        let owner_changed = rt
+                        owner_changed = rt
                             .layout
                             .lock()
                             .await
                             .set_block_owner(&block_id, local_peer_summary());
-                        if owner_changed {
-                            self.sync_herdr_snapshot(&host_id, &rt, true).await;
-                        }
                     }
                     // Resize local libghostty-vt immediately so rendering matches without lag
                     if let Some(state) = self.terminal_state(&host_id, &block_id) {
@@ -7089,24 +7100,30 @@ impl Backend {
                         }
                         state.rerender();
                     }
+                    if owner_changed {
+                        let b2 = self.clone();
+                        let hid = host_id.clone();
+                        let rt2 = rt.clone();
+                        tokio::spawn(async move {
+                            b2.sync_herdr_snapshot(&hid, &rt2, true).await;
+                        });
+                    }
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
-                    let _ = c
-                        .call(
-                            &format!("{TERMINAL_CREATOR}.resize"),
-                            Some(json!({
-                                "session_id": session_id,
-                                "block_id": block_id,
-                                "args": {
-                                    "columns": cols,
-                                    "rows": rows,
-                                    "cell_width_px": cell_w,
-                                    "cell_height_px": cell_h,
-                                }
-                            })),
-                        )
-                        .await;
+                    c.call_no_wait(
+                        &format!("{TERMINAL_CREATOR}.resize"),
+                        Some(json!({
+                            "session_id": session_id,
+                            "block_id": block_id,
+                            "args": {
+                                "columns": cols,
+                                "rows": rows,
+                                "cell_width_px": cell_w,
+                                "cell_height_px": cell_h,
+                            }
+                        })),
+                    );
                 }
             }
             HostCommand::RenameSession { host_id, session_id, label } => {
@@ -7221,16 +7238,14 @@ impl Backend {
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
-                    let _ = c
-                        .call(
-                            &format!("{TERMINAL_CREATOR}.write"),
-                            Some(json!({
-                                "session_id": session_id,
-                                "block_id": block_id,
-                                "args": { "data": text }
-                            })),
-                        )
-                        .await;
+                    c.call_no_wait(
+                        &format!("{TERMINAL_CREATOR}.write"),
+                        Some(json!({
+                            "session_id": session_id,
+                            "block_id": block_id,
+                            "args": { "data": text }
+                        })),
+                    );
                 }
             }
             HostCommand::PasteBlock { host_id, session_id, block_id, text } => {
@@ -7248,16 +7263,14 @@ impl Backend {
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
-                    let _ = c
-                        .call(
-                            "block.event",
-                            Some(json!({
-                                "session_id": session_id,
-                                "block_id": block_id,
-                                "event": { "type": "paste", "payload": { "text": text } }
-                            })),
-                        )
-                        .await;
+                    c.call_no_wait(
+                        "block.event",
+                        Some(json!({
+                            "session_id": session_id,
+                            "block_id": block_id,
+                            "event": { "type": "paste", "payload": { "text": text } }
+                        })),
+                    );
                 }
             }
             HostCommand::ClearBlock { host_id, session_id, block_id } => {
@@ -7283,16 +7296,14 @@ impl Backend {
                     st.clear_local(false);
                 }
                 if let Some(c) = self.client_for(&host_id).await {
-                    let _ = c
-                        .call(
-                            &format!("{TERMINAL_CREATOR}.clear"),
-                            Some(json!({
-                                "session_id": session_id,
-                                "block_id": block_id,
-                                "args": {}
-                            })),
-                        )
-                        .await;
+                    c.call_no_wait(
+                        &format!("{TERMINAL_CREATOR}.clear"),
+                        Some(json!({
+                            "session_id": session_id,
+                            "block_id": block_id,
+                            "args": {}
+                        })),
+                    );
                 }
             }
             HostCommand::AttachFiles { host_id, session_id, block_id, items } => {
@@ -7315,24 +7326,22 @@ impl Backend {
                     return;
                 }
                 if let Some(c) = self.client_for(&host_id).await {
-                    let _ = c
-                        .call(
-                            "block.event",
-                            Some(json!({
-                                "session_id": session_id,
-                                "block_id": block_id,
-                                "event": {
-                                    "type": "wheel",
-                                    "payload": {
-                                        "x": x,
-                                        "y": y,
-                                        "delta_y": delta_y,
-                                        "delta_mode": "line",
-                                    }
+                    c.call_no_wait(
+                        "block.event",
+                        Some(json!({
+                            "session_id": session_id,
+                            "block_id": block_id,
+                            "event": {
+                                "type": "wheel",
+                                "payload": {
+                                    "x": x,
+                                    "y": y,
+                                    "delta_y": delta_y,
+                                    "delta_mode": "line",
                                 }
-                            })),
-                        )
-                        .await;
+                            }
+                        })),
+                    );
                 }
             }
             HostCommand::MoveBlock { host_id, session_id, block_id, anchor_block_id, direction, side } => {

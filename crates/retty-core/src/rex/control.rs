@@ -364,6 +364,26 @@ impl ControlClient {
         Ok(serde_json::from_value(val)?)
     }
 
+    /// Pipelined fire-and-forget RPC over the single FIFO-ordered `/api/control` WebSocket.
+    /// Preserves strict FIFO ordering for interactive keystrokes, mouse wheel ticks, and
+    /// `own_block` -> `resize` -> `set_theme` sequences without blocking subsequent input
+    /// behind a full network round-trip ACK.
+    pub fn call_no_wait(&self, method: &str, payload: Option<Value>) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
+        let mut req = json!({
+            "type": "request",
+            "id": id,
+            "method": method,
+        });
+        if let Some(p) = payload {
+            req["payload"] = p;
+        }
+        self.tx.send(Message::Text(req.to_string().into())).is_ok()
+    }
+
     pub fn close(&self) {
         self.alive.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Message::Close(None));

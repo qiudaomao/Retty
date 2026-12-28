@@ -642,14 +642,14 @@ impl TerminalView {
                 && (frame.cell_width_px != phys_cw || frame.cell_height_px != phys_ch);
             if (frame.cols, frame.rows) != (self.metrics.fit_cols, self.metrics.fit_rows) || cell_px_diff {
                 self.take_over_size(cx);
-            } else {
+            } else if self.peer_owner.is_some() {
                 self.backend.send(HostCommand::OwnBlock {
                     host_id: self.host_id.clone(),
                     session_id: self.session_id.clone(),
                     block_id: self.block_id.clone(),
                 });
             }
-        } else {
+        } else if self.peer_owner.is_some() {
             self.backend.send(HostCommand::OwnBlock {
                 host_id: self.host_id.clone(),
                 session_id: self.session_id.clone(),

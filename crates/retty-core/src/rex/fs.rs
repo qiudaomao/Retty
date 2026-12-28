@@ -65,6 +65,17 @@ impl RexFsPool {
         Self::default()
     }
 
+    /// Return a pooled, attached rev-13 `/api/control` client for `(host_id, base_url, session_id)`
+    /// so repeated filesystem/git/metrics probes avoid opening a fresh WebSocket per call.
+    pub async fn ensure_client(
+        &self,
+        host_id: &str,
+        base_url: &str,
+        session_id: &str,
+    ) -> Result<ControlClient> {
+        self.ensure_conn(host_id, base_url, session_id).await
+    }
+
     async fn ensure_conn(
         &self,
         host_id: &str,

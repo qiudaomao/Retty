@@ -513,24 +513,74 @@ pub async fn probe_host_metrics(
             .flatten();
     }
 
-    // Direct WebSocket / Tailscale Rex host (no SSH): try reading Linux `/proc` via Rex FS
+    // Direct WebSocket / Tailscale Rex host (no SSH): try reading Linux `/proc` via Rex FS.
+    // Once we have a previous `/proc/stat` tick sample, skip `/proc/loadavg` to cut 1/3 of
+    // per-poll WebSocket connections (CPU% is computed directly from the `/proc/stat` delta).
     if let Some((base_url, sid, bid, true)) = backend.rex_fs_anchor(host_id) {
-        let (stat_r, mem_r, load_r) = tokio::join!(
-            backend
-                .rex_fs
-                .download_file(host_id, &base_url, &sid, &bid, "/proc/stat", 16 * 1024, false, None),
-            backend
-                .rex_fs
-                .download_file(host_id, &base_url, &sid, &bid, "/proc/meminfo", 16 * 1024, false, None),
-            backend
-                .rex_fs
-                .download_file(host_id, &base_url, &sid, &bid, "/proc/loadavg", 4 * 1024, false, None),
-        );
+        let (stat_r, mem_r, load_r) = if prev_ticks.is_some() {
+            let (s, m) = tokio::join!(
+                backend.rex_fs.download_file(
+                    host_id,
+                    &base_url,
+                    &sid,
+                    &bid,
+                    "/proc/stat",
+                    16 * 1024,
+                    false,
+                    None
+                ),
+                backend.rex_fs.download_file(
+                    host_id,
+                    &base_url,
+                    &sid,
+                    &bid,
+                    "/proc/meminfo",
+                    16 * 1024,
+                    false,
+                    None
+                ),
+            );
+            (s, m, None)
+        } else {
+            let (s, m, l) = tokio::join!(
+                backend.rex_fs.download_file(
+                    host_id,
+                    &base_url,
+                    &sid,
+                    &bid,
+                    "/proc/stat",
+                    16 * 1024,
+                    false,
+                    None
+                ),
+                backend.rex_fs.download_file(
+                    host_id,
+                    &base_url,
+                    &sid,
+                    &bid,
+                    "/proc/meminfo",
+                    16 * 1024,
+                    false,
+                    None
+                ),
+                backend.rex_fs.download_file(
+                    host_id,
+                    &base_url,
+                    &sid,
+                    &bid,
+                    "/proc/loadavg",
+                    4 * 1024,
+                    false,
+                    None
+                ),
+            );
+            (s, m, Some(l))
+        };
         if let (Ok((_, _, stat_b)), Ok((_, _, mem_b))) = (stat_r, mem_r) {
             let stat = String::from_utf8_lossy(&stat_b);
             let mem = String::from_utf8_lossy(&mem_b);
             let load = load_r
-                .ok()
+                .and_then(|r| r.ok())
                 .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default();
             return parse_linux_proc_metrics(&stat, &mem, &load, None, prev_ticks);

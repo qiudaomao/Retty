@@ -1139,7 +1139,9 @@ async fn open_ssh_herdr_with_cmd(
             .arg("-o")
             .arg("ServerAliveInterval=15")
             .arg("-o")
-            .arg("ServerAliveCountMax=3");
+            .arg("ServerAliveCountMax=3")
+            .arg("-o")
+            .arg("IPQoS=none");
         crate::ssh::configure_ssh_auth(&mut cmd, ssh_target_raw);
 
         if let Some(jump) = jump_host {

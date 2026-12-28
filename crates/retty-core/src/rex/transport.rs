@@ -146,7 +146,7 @@ async fn connect_http_ws(base_url: &str, path: &str, subprotocol: &str) -> Resul
         _ => "localhost".to_string(),
     };
     let req = ws_request(&full, &host_header, subprotocol)?;
-    let (ws, _resp) = tokio_tungstenite::connect_async_with_config(req, Some(unlimited_ws_config()), false)
+    let (ws, _resp) = tokio_tungstenite::connect_async_with_config(req, Some(unlimited_ws_config()), true)
         .await
         .with_context(|| format!("connecting to {full}"))?;
     Ok(Box::pin(ws))
@@ -501,6 +501,8 @@ async fn connect_ssh_ws_with_cmd(
             "ServerAliveCountMax=3",
             "-o",
             "ConnectTimeout=10",
+            "-o",
+            "IPQoS=none",
         ]);
         crate::ssh::configure_ssh_auth(&mut cmd, ssh_authority_raw);
         if let Some(jump) = jump_host {
