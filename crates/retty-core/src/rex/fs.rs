@@ -222,8 +222,13 @@ impl RexFsPool {
             .await
             .context("send download HELLO")?;
 
+        let expected_bytes = res.size.unwrap_or(0).max(max_bytes as u64);
         let stream_timeout = if max_bytes > 4 * 1024 * 1024 {
             Duration::from_secs(60)
+        } else if max_bytes > 256 * 1024 && expected_bytes > 16 * 1024 * 1024 {
+            Duration::from_secs(45)
+        } else if max_bytes > 256 * 1024 && expected_bytes > 4 * 1024 * 1024 {
+            Duration::from_secs(25)
         } else {
             Duration::from_secs(15)
         };

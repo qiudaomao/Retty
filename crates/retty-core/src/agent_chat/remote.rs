@@ -2520,7 +2520,7 @@ def clean_title(s, limit=64):
             return (t[:limit-1] + "…") if len(t) > limit else t
     return ""
 
-def extract_tail_plain_text(path, max_bytes=65536):
+def extract_tail_plain_text(path, max_bytes=163840):
     """Read the tail of a JSONL transcript and decode JSON strings to plain normalized text
     so CJK characters, escaped quotes, and newlines match live terminal screen fingerprints."""
     try:
@@ -2551,7 +2551,7 @@ def extract_tail_plain_text(path, max_bytes=65536):
                 if depth > 4:
                     continue
                 if isinstance(cur, str):
-                    if 4 <= len(cur) <= 12000:
+                    if 4 <= len(cur) <= 32000:
                         chunks.append(cur)
                 elif isinstance(cur, dict):
                     for k, v in cur.items():
@@ -2868,14 +2868,36 @@ if not hint or hint == "agy":
             except Exception:
                 pass
 
+    def pick_agy_transcript(logs_dir):
+        fp = os.path.join(logs_dir, "transcript_full.jsonl")
+        try:
+            if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                return fp
+        except Exception:
+            pass
+        cp = os.path.join(logs_dir, "transcript.jsonl")
+        try:
+            if os.path.isfile(cp) and os.path.getsize(cp) > 0:
+                return cp
+        except Exception:
+            pass
+        return None
+
     afiles = []
+    seen_agy_dirs = set()
     for root in agy_roots:
-        afiles.extend(glob.glob(os.path.join(root, "brain", "*", ".system_generated", "logs", "transcript.jsonl")))
+        for logs_dir in glob.glob(os.path.join(root, "brain", "*", ".system_generated", "logs")):
+            if logs_dir in seen_agy_dirs:
+                continue
+            seen_agy_dirs.add(logs_dir)
+            picked = pick_agy_transcript(logs_dir)
+            if picked:
+                afiles.append(picked)
     afiles.sort(key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0, reverse=True)
     if exact_session_id:
         for root in agy_roots:
-            ep = os.path.join(root, "brain", exact_session_id, ".system_generated", "logs", "transcript.jsonl")
-            if os.path.isfile(ep):
+            ep = pick_agy_transcript(os.path.join(root, "brain", exact_session_id, ".system_generated", "logs"))
+            if ep:
                 afiles = [ep] + [p for p in afiles if p != ep]
                 break
     for f in afiles[:60]:
@@ -3985,15 +4007,18 @@ fn discover_local_sessions_in_home_inner(
         let mut files: Vec<(u64, u64, String, std::path::PathBuf)> = Vec::new();
         for ent in conv_dirs.flatten() {
             let conv_id = ent.file_name().to_string_lossy().into_owned();
-            let p = ent
-                .path()
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            if let Ok(meta) = std::fs::metadata(&p) {
-                if meta.is_file() && meta.len() > 0 {
-                    files.push((mtime_ms(&meta), meta.len(), conv_id, p));
-                }
+            let logs_dir = ent.path().join(".system_generated").join("logs");
+            let full_p = logs_dir.join("transcript_full.jsonl");
+            let compact_p = logs_dir.join("transcript.jsonl");
+            let chosen = match std::fs::metadata(&full_p) {
+                Ok(meta) if meta.is_file() && meta.len() > 0 => Some((full_p, meta)),
+                _ => match std::fs::metadata(&compact_p) {
+                    Ok(meta) if meta.is_file() && meta.len() > 0 => Some((compact_p, meta)),
+                    _ => None,
+                },
+            };
+            if let Some((p, meta)) = chosen {
+                files.push((mtime_ms(&meta), meta.len(), conv_id, p));
             }
         }
         files.sort_by(|a, b| b.0.cmp(&a.0));
@@ -4726,8 +4751,16 @@ if (Test-Path $agyHistFile) {{
 $agyRoot = Join-Path $homeDir '.gemini\antigravity-cli\brain'
 if ((-not $hint -or $hint -eq 'agy') -and (Test-Path $agyRoot)) {{
   Get-ChildItem -Path $agyRoot -Directory | ForEach-Object {{
-    $tp = Join-Path $_.FullName '.system_generated\logs\transcript.jsonl'
-    if (Test-Path $tp) {{
+    $logsDir = Join-Path $_.FullName '.system_generated\logs'
+    $tpFull = Join-Path $logsDir 'transcript_full.jsonl'
+    $tpCompact = Join-Path $logsDir 'transcript.jsonl'
+    $tp = $null
+    if ((Test-Path $tpFull) -and ((Get-Item -LiteralPath $tpFull).Length -gt 0)) {{
+      $tp = $tpFull
+    }} elseif (Test-Path $tpCompact) {{
+      $tp = $tpCompact
+    }}
+    if ($tp) {{
       $fi = Get-Item -LiteralPath $tp
       $titleVal = ''; $cwdVal = $agyHistCwd[$_.Name]
       foreach ($l in (Get-Content -LiteralPath $tp -TotalCount 12 -Encoding UTF8)) {{
@@ -5819,19 +5852,41 @@ async fn discover_rex_ws_sessions(
             let conv_dir = join_rex_path(&base_brain, &cid);
             let sys_dir = join_rex_path(&conv_dir, ".system_generated");
             let logs_dir = join_rex_path(&sys_dir, "logs");
-            let tpath = join_rex_path(&logs_dir, "transcript.jsonl");
-            let dl_res = fs
+            let full_path = join_rex_path(&logs_dir, "transcript_full.jsonl");
+            let compact_path = join_rex_path(&logs_dir, "transcript.jsonl");
+            let full_dl = fs
                 .download_file(
                     host_id,
                     base_url,
                     session_id,
                     block_id,
-                    &tpath,
-                    96 * 1024,
+                    &full_path,
+                    128 * 1024,
                     true,
                     None,
                 )
                 .await;
+            let (tpath, dl_res) = match full_dl {
+                Ok((size, truncated, bytes)) if size > 0 => {
+                    (full_path, Ok((size, truncated, bytes)))
+                }
+                Err(ref e) if e.to_string().contains("timed out") => (full_path, full_dl),
+                _ => {
+                    let compact_dl = fs
+                        .download_file(
+                            host_id,
+                            base_url,
+                            session_id,
+                            block_id,
+                            &compact_path,
+                            96 * 1024,
+                            true,
+                            None,
+                        )
+                        .await;
+                    (compact_path, compact_dl)
+                }
+            };
             let (size, truncated, tail_bytes) = match dl_res {
                 Ok(v) => v,
                 Err(_) => {
@@ -8706,6 +8761,51 @@ mod tests {
         );
         assert_eq!(lin_list.first().map(|c| c.agent), Some(AgentKind::Agy));
         assert!(lin_list[0].cwd_match);
+        assert!(
+            lin_list[0].path.ends_with("transcript.jsonl"),
+            "legacy conv without transcript_full.jsonl should fall back to transcript.jsonl"
+        );
+
+        // When transcript_full.jsonl is present alongside compact transcript.jsonl,
+        // discovery MUST prefer transcript_full.jsonl (preventing <truncated N bytes>) without duplicates.
+        let agy_full_file = agy_dir.join("transcript_full.jsonl");
+        std::fs::write(
+            &agy_full_file,
+            concat!(
+                "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>Build Linux support</USER_REQUEST>\\nCommand Working Directory: /home/dev/repo\"}\n",
+                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"Full untruncated explanation with all details intact.\"}\n"
+            ),
+        )
+        .unwrap();
+        let lin_full_list = discover_local_sessions_in_home(
+            &base,
+            Some("/home/dev/repo"),
+            AgentKind::Agy,
+            None,
+            &[],
+        );
+        assert_eq!(lin_full_list.len(), 1, "must not duplicate compact and full transcripts");
+        assert!(
+            lin_full_list[0].path.ends_with("transcript_full.jsonl"),
+            "expected transcript_full.jsonl, got {}",
+            lin_full_list[0].path
+        );
+        let full_raw = std::fs::read_to_string(&lin_full_list[0].path).unwrap();
+        let parsed = parse_transcript(
+            AgentKind::Agy,
+            &lin_full_list[0].id,
+            &lin_full_list[0].path,
+            "Agy",
+            &full_raw,
+            full_raw.len() as u64,
+            false,
+        );
+        assert_eq!(parsed.turns.len(), 1);
+        assert!(parsed.turns[0]
+            .final_response
+            .as_deref()
+            .unwrap_or("")
+            .contains("Full untruncated explanation with all details intact."));
 
         // Incremental tail: initial + append + truncation reset
         let t1 = tail_local_file(claude_file.to_str().unwrap(), 0, 1024, 1024).unwrap();
