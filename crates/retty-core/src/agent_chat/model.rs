@@ -445,6 +445,69 @@ pub struct AgentConversationSnapshot {
     pub earlier_bytes: u64,
 }
 
+/// A reasoning / thinking effort variant available for a model or agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModelEffortVariant {
+    /// Human-readable effort label (e.g. `"Low"`, `"Medium"`, `"High"`, `"XHigh"`, `"Max"`, `"Off"`).
+    pub label: String,
+    /// Canonical lowercase effort argument (e.g. `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, `"none"`).
+    pub effort: String,
+    /// Optional exact model ID to pass to `/model <id>` when selecting this effort variant
+    /// (used by Antigravity `agy` where e.g. `Gemini Neon` + `XHigh` maps to `gemini-4-neon-xhigh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+}
+
+/// A selectable model option surfaced by the graphical Chat Mode model picker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModelOption {
+    /// Primary model identifier passed when switching (e.g. `gemini-4-neon-high`, `sonnet`, `gpt-5.6-terra`).
+    pub id: String,
+    /// Human-readable label displayed in the UI (e.g. `Gemini Neon`, `Orchestrator (Neon)`, `Claude Opus 5.5`).
+    pub label: String,
+    /// Optional section/provider group heading (e.g. `"Antigravity"`, `"magpie"`, `"Built-in"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Optional short subtitle or metadata (e.g. `"via magpie"`, `"1M ctx"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Per-model effort variants (e.g. `agy` family efforts, `codex` supported_reasoning_levels, `omp` thinking.efforts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effort_variants: Vec<AgentModelEffortVariant>,
+    /// Optional default effort level (lowercase) for this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
+/// Normalized catalog of available models & effort levels for an agent on a host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModelCatalog {
+    pub agent: AgentKind,
+    /// True when selecting a model switches directly in the background without popping up an inline terminal.
+    pub supports_direct_switch: bool,
+    /// Optional default/configured model ID or label read from host config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
+    /// Selectable models (grouped/deduped cleanly).
+    #[serde(default)]
+    pub models: Vec<AgentModelOption>,
+    /// Standalone effort choices for the Thinking/Effort pill.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effort_options: Vec<AgentModelEffortVariant>,
+}
+
+impl Default for AgentModelCatalog {
+    fn default() -> Self {
+        Self {
+            agent: AgentKind::Unknown,
+            supports_direct_switch: false,
+            current_model: None,
+            models: Vec::new(),
+            effort_options: Vec::new(),
+        }
+    }
+}
+
 /// Capability flags exposed to the UI so both TranscriptPty and future ACP drivers
 /// share the same composer & permission surface gracefully.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,7 +527,7 @@ impl AgentChatCapabilities {
                 can_interrupt: true,
                 can_attach_files: true,
                 supports_structured_permissions: false,
-                supports_model_switch: false,
+                supports_model_switch: true,
             },
             AgentChatDriverKind::Acp => Self {
                 can_send_prompt: true,

@@ -3542,6 +3542,64 @@ impl Backend {
         rx
     }
 
+    /// List selectable models & effort options for the graphical Chat Mode model picker.
+    pub fn agent_chat_list_models(
+        self: &Arc<Self>,
+        host_id: String,
+        session_id: String,
+        block_id: String,
+        agent: crate::agent_chat::AgentKind,
+        force_refresh: bool,
+    ) -> async_channel::Receiver<anyhow::Result<crate::agent_chat::AgentModelCatalog>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let b = self.clone();
+        self.rt.spawn(async move {
+            let res = crate::agent_chat::list_agent_models(
+                &b,
+                &host_id,
+                &session_id,
+                &block_id,
+                agent,
+                force_refresh,
+            )
+            .await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
+    /// Switch the active model and/or thinking effort level in the background without opening
+    /// the inline terminal picker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn agent_chat_switch_model(
+        self: &Arc<Self>,
+        host_id: String,
+        session_id: String,
+        block_id: String,
+        agent: crate::agent_chat::AgentKind,
+        model_id: Option<String>,
+        model_label: Option<String>,
+        effort: Option<String>,
+    ) -> async_channel::Receiver<anyhow::Result<()>> {
+        let (tx, rx) = async_channel::bounded(1);
+        let b = self.clone();
+        self.rt.spawn(async move {
+            let res = crate::agent_chat::switch_agent_model(
+                &b,
+                &host_id,
+                &session_id,
+                &block_id,
+                agent,
+                model_id.as_deref(),
+                model_label.as_deref(),
+                effort.as_deref(),
+            )
+            .await;
+            let _ = tx.send(res).await;
+        });
+        rx
+    }
+
     /// Submit a user prompt to the pane's underlying PTY.
     ///
     /// Single-line `/commands` (e.g. `/model`, `/compact`, `/clear`, `/cost`) are typed directly via

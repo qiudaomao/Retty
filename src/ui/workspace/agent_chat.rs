@@ -7,10 +7,10 @@ use retty_core::agent_chat::{
     active_at_mention, classify_slash_command, extract_vt_screen_lines, filter_file_mentions,
     format_at_mention_replacement, format_compact_tokens, format_duration,
     resolve_quick_input_bytes, slash_commands_for_agent, AgentApprovalOption,
-    AgentConversationSnapshot, AgentImageRef, AgentKind, AgentPendingApproval,
-    AgentSessionCandidate, AgentTaskItem, AgentTaskStatus, AgentToolCall, AgentTurn,
-    FileMentionCandidate, QuotaWindow, SlashCommandKind, SlashCommandSpec, TimelineBlock,
-    ToolCategory, TranscriptTailCache,
+    AgentConversationSnapshot, AgentImageRef, AgentKind, AgentModelCatalog,
+    AgentModelEffortVariant, AgentModelOption, AgentPendingApproval, AgentSessionCandidate,
+    AgentTaskItem, AgentTaskStatus, AgentToolCall, AgentTurn, FileMentionCandidate, QuotaWindow,
+    SlashCommandKind, SlashCommandSpec, TimelineBlock, ToolCategory, TranscriptTailCache,
 };
 use retty_core::state::host::FileAttachment;
 use std::collections::hash_map::DefaultHasher;
@@ -631,6 +631,11 @@ pub(super) struct AgentChatPaneView {
     building_blocks: Rc<RefCell<Vec<LiveSelectableBlock>>>,
     session_menu_open: bool,
     thinking_menu_open: bool,
+    model_menu_open: bool,
+    model_catalog: Option<AgentModelCatalog>,
+    model_catalog_loading: bool,
+    model_catalog_error: Option<String>,
+    model_switching: bool,
     tasks_expanded: Option<bool>,
     inline_vt_open: bool,
     live_activity_expanded: bool,
@@ -789,10 +794,12 @@ impl AgentChatPaneView {
                     } else if this.inspected_group.is_some()
                         || this.session_menu_open
                         || this.thinking_menu_open
+                        || this.model_menu_open
                     {
                         this.inspected_group = None;
                         this.session_menu_open = false;
                         this.thinking_menu_open = false;
+                        this.model_menu_open = false;
                         cx.notify();
                     }
                 });
@@ -919,6 +926,11 @@ impl AgentChatPaneView {
             building_blocks: Rc::new(RefCell::new(Vec::new())),
             session_menu_open: false,
             thinking_menu_open: false,
+            model_menu_open: false,
+            model_catalog: None,
+            model_catalog_loading: false,
+            model_catalog_error: None,
+            model_switching: false,
             tasks_expanded: None,
             inline_vt_open: false,
             live_activity_expanded: false,
@@ -4503,26 +4515,30 @@ impl AgentChatPaneView {
             .map(format_short_model_name);
         let thinking_label = usage.and_then(|u| u.thinking_level.clone());
         let mode_label = usage.and_then(|u| u.mode_label.clone());
-        let model_cmd = match kind {
-            AgentKind::OpenCode => "/models",
-            _ => "/model",
-        };
         let thinking_tooltip = match kind {
             AgentKind::Pi | AgentKind::Omp => lang.pick(
                 "Click to cycle thinking level (Shift+Tab)",
                 "点击循环切换思考深度 (Shift+Tab)",
             ),
+            AgentKind::Agy => lang.pick(
+                "Select thinking effort level",
+                "选择思考深度",
+            ),
             AgentKind::Claude => lang.pick(
                 "Select effort level or cycle mode",
                 "选择思考强度或切换模式",
+            ),
+            AgentKind::Codex => lang.pick(
+                "Select reasoning effort level",
+                "选择推理强度",
             ),
             AgentKind::Hermes => lang.pick(
                 "Select reasoning effort (/reasoning)",
                 "选择推理强度 (/reasoning)",
             ),
             _ => lang.pick(
-                "Switch model & thinking level (/model)",
-                "切换模型与思考深度 (/model)",
+                "Switch model & thinking level",
+                "切换模型与思考深度",
             ),
         };
 
@@ -5000,23 +5016,15 @@ impl AgentChatPaneView {
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                                             .tooltip(hover_tooltip(
-                                                if matches!(lang, Lang::Zh) {
-                                                    format!("切换模型 ({model_cmd})")
-                                                } else {
-                                                    format!("Switch model ({model_cmd})")
-                                                },
+                                                lang.pick("Switch model", "切换模型"),
                                                 None,
                                                 t,
                                             ))
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
                                             })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_interactive_slash_command(
-                                                    model_cmd.to_string(),
-                                                    window,
-                                                    cx,
-                                                );
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_model_menu(cx);
                                             }))
                                             .flex()
                                             .items_center()
@@ -5206,23 +5214,33 @@ impl AgentChatPaneView {
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
                                             })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                 match this.active_agent_kind() {
                                                     AgentKind::Pi | AgentKind::Omp => {
                                                         this.send_shift_tab_and_refresh(cx);
                                                     }
-                                                    AgentKind::Claude | AgentKind::Hermes => {
+                                                    AgentKind::Agy
+                                                    | AgentKind::Claude
+                                                    | AgentKind::Hermes
+                                                    | AgentKind::Codex => {
                                                         this.session_menu_open = false;
+                                                        this.model_menu_open = false;
                                                         this.thinking_menu_open =
                                                             !this.thinking_menu_open;
+                                                        if this.thinking_menu_open
+                                                            && matches!(
+                                                                this.active_agent_kind(),
+                                                                AgentKind::Agy | AgentKind::Codex
+                                                            )
+                                                            && this.model_catalog.as_ref().map(|c| c.agent)
+                                                                != Some(this.active_agent_kind())
+                                                        {
+                                                            this.refresh_model_catalog(false, cx);
+                                                        }
                                                         cx.notify();
                                                     }
                                                     _ => {
-                                                        this.open_interactive_slash_command(
-                                                            model_cmd.to_string(),
-                                                            window,
-                                                            cx,
-                                                        );
+                                                        this.toggle_model_menu(cx);
                                                     }
                                                 }
                                             }))
@@ -5624,29 +5642,109 @@ impl AgentChatPaneView {
         .detach();
     }
 
-    fn send_direct_effort_command(&mut self, level: &str, cx: &mut Context<Self>) {
+    fn toggle_model_menu(&mut self, cx: &mut Context<Self>) {
+        self.session_menu_open = false;
         self.thinking_menu_open = false;
-        let cmd = match self.active_agent_kind() {
-            AgentKind::Hermes => format!("/reasoning {level}"),
-            _ => format!("/effort {level}"),
-        };
-        self.burst_until = Some(Instant::now() + Duration::from_secs(5));
-        self.backend.agent_chat_send_prompt(
+        self.model_menu_open = !self.model_menu_open;
+        if self.model_menu_open {
+            let kind = self.active_agent_kind();
+            let needs_fetch = self
+                .model_catalog
+                .as_ref()
+                .map(|c| c.agent != kind || c.models.is_empty())
+                .unwrap_or(true);
+            if needs_fetch && !self.model_catalog_loading {
+                self.refresh_model_catalog(false, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn refresh_model_catalog(&mut self, force: bool, cx: &mut Context<Self>) {
+        let kind = self.active_agent_kind();
+        self.model_catalog_loading = true;
+        self.model_catalog_error = None;
+        cx.notify();
+        let rx = self.backend.agent_chat_list_models(
             self.host_id.clone(),
             self.session_id.clone(),
             self.block_id.clone(),
-            cmd,
+            kind,
+            force,
         );
         cx.spawn(async move |weak, cx| {
+            let res = rx.recv().await;
+            let _ = cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.model_catalog_loading = false;
+                        match res {
+                            Ok(Ok(cat)) => {
+                                this.model_catalog = Some(cat);
+                                this.model_catalog_error = None;
+                            }
+                            Ok(Err(e)) => {
+                                this.model_catalog_error = Some(e.to_string());
+                            }
+                            Err(_) => {
+                                this.model_catalog_error = Some("Cancelled".to_string());
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn select_graphical_model(
+        &mut self,
+        model_id: Option<String>,
+        model_label: Option<String>,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.model_menu_open = false;
+        self.thinking_menu_open = false;
+        self.model_switching = true;
+        self.burst_until = Some(Instant::now() + Duration::from_secs(7));
+        let kind = self.active_agent_kind();
+        let rx = self.backend.agent_chat_switch_model(
+            self.host_id.clone(),
+            self.session_id.clone(),
+            self.block_id.clone(),
+            kind,
+            model_id,
+            model_label,
+            effort,
+        );
+        cx.spawn(async move |weak, cx| {
+            let _ = rx.recv().await;
             tokio::time::sleep(Duration::from_millis(350)).await;
             let _ = cx.update(|cx| {
                 if let Some(view) = weak.upgrade() {
-                    view.update(cx, |v, cx| v.trigger_refresh(false, false, cx));
+                    view.update(cx, |this, cx| {
+                        this.model_switching = false;
+                        this.trigger_refresh(false, false, cx);
+                    });
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(850)).await;
+            let _ = cx.update(|cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.trigger_refresh(false, false, cx);
+                    });
                 }
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn send_direct_effort_command(&mut self, level: &str, cx: &mut Context<Self>) {
+        self.select_graphical_model(None, None, Some(level.to_string()), cx);
     }
 
     fn render_inline_vt_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -6644,6 +6742,402 @@ impl AgentChatPaneView {
         )
     }
 
+    fn render_model_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.model_menu_open {
+            return None;
+        }
+        let t = self.theme;
+        let lang = self.lang;
+        let kind = self.active_agent_kind();
+        let model_cmd = match kind {
+            AgentKind::OpenCode => "/models",
+            _ => "/model",
+        };
+        let active_model_raw = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| {
+                s.usage
+                    .as_ref()
+                    .and_then(|u| u.model.as_deref())
+                    .or(s.model.as_deref())
+            })
+            .or_else(|| {
+                self.model_catalog
+                    .as_ref()
+                    .and_then(|c| c.current_model.as_deref())
+            })
+            .unwrap_or("");
+        let active_effort = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.usage.as_ref())
+            .and_then(|u| u.thinking_level.as_deref())
+            .unwrap_or("");
+
+        let models: &[AgentModelOption] = self
+            .model_catalog
+            .as_ref()
+            .filter(|c| c.agent == kind)
+            .map(|c| c.models.as_slice())
+            .unwrap_or(&[]);
+
+        let mut list_items: Vec<AnyElement> = Vec::new();
+        let mut last_group: Option<String> = None;
+
+        for (idx, opt) in models.iter().enumerate() {
+            if opt.group != last_group {
+                last_group = opt.group.clone();
+                if let Some(ref grp) = opt.group {
+                    list_items.push(
+                        div()
+                            .px(px(8.0))
+                            .pt(px(if idx == 0 { 2.0 } else { 6.0 }))
+                            .pb(px(2.0))
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text_faint))
+                            .child(grp.clone())
+                            .into_any_element(),
+                    );
+                }
+            }
+
+            let is_cur = model_option_matches_active(opt, active_model_raw);
+            let default_pick_variant = if !opt.effort_variants.is_empty() {
+                opt.effort_variants
+                    .iter()
+                    .find(|v| !active_effort.is_empty() && v.label.eq_ignore_ascii_case(active_effort))
+                    .or_else(|| {
+                        opt.default_effort.as_deref().and_then(|de| {
+                            opt.effort_variants
+                                .iter()
+                                .find(|v| v.effort.eq_ignore_ascii_case(de))
+                        })
+                    })
+                    .or_else(|| opt.effort_variants.first())
+            } else {
+                None
+            };
+            let click_model_id = default_pick_variant
+                .and_then(|v| v.model_id.clone())
+                .unwrap_or_else(|| opt.id.clone());
+            let click_label = opt.label.clone();
+            let click_effort = if kind == AgentKind::Codex {
+                default_pick_variant.map(|v| v.effort.clone())
+            } else {
+                None
+            };
+
+            let mut row = div()
+                .id(SharedString::from(format!(
+                    "model-opt-{idx}-{}",
+                    self.block_id
+                )))
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .cursor_pointer()
+                .when(is_cur, |el| {
+                    el.bg(rgba((t.accent << 8) | if t.dark { 0x22 } else { 0x14 }))
+                })
+                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_graphical_model(
+                        Some(click_model_id.clone()),
+                        Some(click_label.clone()),
+                        click_effort.clone(),
+                        cx,
+                    );
+                }))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(if is_cur {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(rgb(if is_cur { t.accent } else { t.text }))
+                                .child(opt.label.clone()),
+                        )
+                        .when(is_cur, |el| el.child(icon_check(t.accent, 11.0))),
+                );
+
+            if let Some(ref desc) = opt.description {
+                row = row.child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(10.0))
+                        .text_color(rgb(t.text_faint))
+                        .child(desc.clone()),
+                );
+            }
+
+            if !opt.effort_variants.is_empty() {
+                let chips = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .children(opt.effort_variants.iter().enumerate().map(|(eidx, ev)| {
+                        let ev_active = is_cur
+                            && !active_effort.is_empty()
+                            && ev.label.eq_ignore_ascii_case(active_effort);
+                        let ev_mid = ev.model_id.clone().unwrap_or_else(|| opt.id.clone());
+                        let ev_lbl = opt.label.clone();
+                        let ev_eff = if ev.model_id.is_some() {
+                            None
+                        } else {
+                            Some(ev.effort.clone())
+                        };
+                        div()
+                            .id(SharedString::from(format!(
+                                "model-opt-{idx}-eff-{eidx}-{}",
+                                self.block_id
+                            )))
+                            .px(px(6.5))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(if ev_active {
+                                rgb(t.accent).into()
+                            } else {
+                                rgba(if t.dark { 0xFFFFFF12 } else { 0x0000000D })
+                            })
+                            .hover(move |s| {
+                                s.bg(if ev_active {
+                                    rgb(t.accent).into()
+                                } else {
+                                    rgba((t.accent << 8) | if t.dark { 0x38 } else { 0x24 })
+                                })
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.select_graphical_model(
+                                    Some(ev_mid.clone()),
+                                    Some(ev_lbl.clone()),
+                                    ev_eff.clone(),
+                                    cx,
+                                );
+                            }))
+                            .text_size(px(9.5))
+                            .font_weight(if ev_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(rgb(if ev_active {
+                                0xFFFFFF
+                            } else {
+                                t.text_dim
+                            }))
+                            .child(ev.label.clone())
+                    }));
+                row = row.child(chips);
+            }
+
+            list_items.push(row.into_any_element());
+        }
+
+        Some(
+            div()
+                .id(SharedString::from(format!(
+                    "model-dd-backdrop-{}",
+                    self.block_id
+                )))
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.model_menu_open = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom(px(46.0))
+                        .px(px(12.0))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(760.0))
+                                .flex()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "model-dd-panel-{}",
+                                            self.block_id
+                                        )))
+                                        .w(px(336.0))
+                                        .rounded(px(12.0))
+                                        .bg(rgb(t.sidebar_bg))
+                                        .border_1()
+                                        .border_color(rgb(t.border_subtle))
+                                        .shadow_lg()
+                                        .p(px(6.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(3.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(t.text_dim))
+                                                        .child(lang.pick("Switch Model", "切换模型")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "model-dd-refresh-{}",
+                                                            self.block_id
+                                                        )))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.refresh_model_catalog(true, cx);
+                                                        }))
+                                                        .text_size(px(10.0))
+                                                        .text_color(rgb(t.text_faint))
+                                                        .child(if self.model_catalog_loading {
+                                                            lang.pick("Loading…", "加载中…")
+                                                        } else {
+                                                            lang.pick("Refresh", "刷新")
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "model-dd-scroll-{}",
+                                                    self.block_id
+                                                )))
+                                                .w_full()
+                                                .max_h(px(340.0))
+                                                .overflow_y_scroll()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .when(
+                                                    self.model_catalog_loading && list_items.is_empty(),
+                                                    |el| {
+                                                        el.child(
+                                                            div()
+                                                                .px(px(8.0))
+                                                                .py(px(14.0))
+                                                                .text_size(px(11.0))
+                                                                .text_color(rgb(t.text_faint))
+                                                                .child(lang.pick(
+                                                                    "Fetching available models…",
+                                                                    "正在获取可用模型…",
+                                                                )),
+                                                        )
+                                                    },
+                                                )
+                                                .when(
+                                                    !self.model_catalog_loading && list_items.is_empty(),
+                                                    |el| {
+                                                        el.child(
+                                                            div()
+                                                                .px(px(8.0))
+                                                                .py(px(10.0))
+                                                                .text_size(px(11.0))
+                                                                .text_color(rgb(t.text_faint))
+                                                                .child(
+                                                                    self.model_catalog_error
+                                                                        .clone()
+                                                                        .unwrap_or_else(|| {
+                                                                            lang.pick(
+                                                                                "No models found for this host.",
+                                                                                "未发现该主机的模型列表。",
+                                                                            )
+                                                                            .to_string()
+                                                                        }),
+                                                                ),
+                                                        )
+                                                    },
+                                                )
+                                                .children(list_items),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(1.0))
+                                                .my(px(2.0))
+                                                .bg(rgb(t.border_subtle)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "model-dd-open-term-{}",
+                                                    self.block_id
+                                                )))
+                                                .w_full()
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgb(t.sidebar_hover)))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.model_menu_open = false;
+                                                    this.open_interactive_slash_command(
+                                                        model_cmd.to_string(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(t.text_faint))
+                                                .child(if matches!(lang, Lang::Zh) {
+                                                    format!("在终端中打开 {model_cmd}…")
+                                                } else {
+                                                    format!("Open {model_cmd} in terminal…")
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_thinking_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.thinking_menu_open {
             return None;
@@ -6652,28 +7146,90 @@ impl AgentChatPaneView {
         let lang = self.lang;
         let kind = self.active_agent_kind();
         let is_hermes = kind == AgentKind::Hermes;
+        let active_model_raw = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| {
+                s.usage
+                    .as_ref()
+                    .and_then(|u| u.model.as_deref())
+                    .or(s.model.as_deref())
+            })
+            .unwrap_or("");
         let active_level = self
             .snapshot
             .as_ref()
             .and_then(|s| s.usage.as_ref())
             .and_then(|u| u.thinking_level.as_deref())
             .unwrap_or("");
-        let levels: &[(&str, &str, &str)] = if is_hermes {
-            &[
-                ("none", "Off", "关闭"),
-                ("low", "Low", "低"),
-                ("medium", "Medium", "中"),
-                ("high", "High", "高"),
-                ("xhigh", "XHigh", "极高"),
-                ("max", "Max", "最高"),
-            ]
-        } else {
-            &[
-                ("low", "Low", "低"),
-                ("medium", "Medium", "中"),
-                ("high", "High", "高"),
-                ("max", "Max", "最高"),
-            ]
+
+        // Prefer exact effort variants of the currently active model (e.g. Agy Gemini Carbon vs Neon,
+        // or Codex model-specific efforts), falling back to agent defaults.
+        let dynamic_variants: Vec<AgentModelEffortVariant> = self
+            .model_catalog
+            .as_ref()
+            .filter(|c| c.agent == kind)
+            .and_then(|c| {
+                c.models
+                    .iter()
+                    .find(|m| !m.effort_variants.is_empty() && model_option_matches_active(m, active_model_raw))
+                    .map(|m| m.effort_variants.clone())
+                    .or_else(|| (!c.effort_options.is_empty()).then(|| c.effort_options.clone()))
+            })
+            .unwrap_or_else(|| {
+                let raw: &[(&str, &str)] = match kind {
+                    AgentKind::Hermes => &[
+                        ("none", "Off"),
+                        ("low", "Low"),
+                        ("medium", "Medium"),
+                        ("high", "High"),
+                        ("xhigh", "XHigh"),
+                        ("max", "Max"),
+                    ],
+                    AgentKind::Agy => &[
+                        ("low", "Low"),
+                        ("medium", "Medium"),
+                        ("high", "High"),
+                        ("xhigh", "XHigh"),
+                    ],
+                    AgentKind::Codex => &[
+                        ("low", "Low"),
+                        ("medium", "Medium"),
+                        ("high", "High"),
+                        ("xhigh", "XHigh"),
+                        ("max", "Max"),
+                    ],
+                    _ => &[
+                        ("low", "Low"),
+                        ("medium", "Medium"),
+                        ("high", "High"),
+                        ("max", "Max"),
+                    ],
+                };
+                raw.iter()
+                    .map(|&(effort, label)| AgentModelEffortVariant {
+                        label: label.to_string(),
+                        effort: effort.to_string(),
+                        model_id: None,
+                    })
+                    .collect()
+            });
+
+        let zh_effort_label = |effort: &str, en: &str| -> String {
+            if !matches!(lang, Lang::Zh) {
+                return en.to_string();
+            }
+            match effort {
+                "none" => "关闭 (Off)".to_string(),
+                "minimal" => "极低 (Minimal)".to_string(),
+                "low" => "低 (Low)".to_string(),
+                "medium" => "中 (Medium)".to_string(),
+                "high" => "高 (High)".to_string(),
+                "xhigh" => "极高 (XHigh)".to_string(),
+                "max" => "最高 (Max)".to_string(),
+                "ultra" => "极限 (Ultra)".to_string(),
+                _ => en.to_string(),
+            }
         };
 
         Some(
@@ -6713,7 +7269,7 @@ impl AgentChatPaneView {
                                             "think-dd-panel-{}",
                                             self.block_id
                                         )))
-                                        .w(px(190.0))
+                                        .w(px(200.0))
                                         .rounded(px(10.0))
                                         .bg(rgb(t.sidebar_bg))
                                         .border_1()
@@ -6735,12 +7291,15 @@ impl AgentChatPaneView {
                                 .text_color(rgb(t.text_faint))
                                 .child(lang.pick("Effort Level", "思考强度")),
                         )
-                        .children(levels.iter().map(|&(arg, en, zh)| {
-                            let is_cur = active_level.eq_ignore_ascii_case(en);
+                        .children(dynamic_variants.into_iter().map(|ev| {
+                            let is_cur = active_level.eq_ignore_ascii_case(&ev.label);
+                            let label_text = zh_effort_label(&ev.effort, &ev.label);
+                            let arg = ev.effort.clone();
+                            let ev_mid = ev.model_id.clone();
                             div()
                                 .id(SharedString::from(format!(
-                                    "think-opt-{arg}-{}",
-                                    self.block_id
+                                    "think-opt-{}-{}",
+                                    ev.effort, self.block_id
                                 )))
                                 .w_full()
                                 .px(px(8.0))
@@ -6754,7 +7313,16 @@ impl AgentChatPaneView {
                                 })
                                 .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.send_direct_effort_command(arg, cx);
+                                    if let Some(ref mid) = ev_mid {
+                                        this.select_graphical_model(
+                                            Some(mid.clone()),
+                                            None,
+                                            None,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.send_direct_effort_command(&arg, cx);
+                                    }
                                 }))
                                 .flex()
                                 .items_center()
@@ -6768,12 +7336,12 @@ impl AgentChatPaneView {
                                             FontWeight::NORMAL
                                         })
                                         .text_color(rgb(if is_cur { t.accent } else { t.text }))
-                                        .child(lang.pick(en, zh)),
+                                        .child(label_text),
                                 )
                                 .when(is_cur, |el| el.child(icon_check(t.accent, 11.0)))
                         }))
                         .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(rgb(t.border_subtle)))
-                        .when(!is_hermes, |el| {
+                        .when(matches!(kind, AgentKind::Claude | AgentKind::Agy), |el| {
                             el.child(
                                 div()
                                     .id(SharedString::from(format!(
@@ -6807,19 +7375,25 @@ impl AgentChatPaneView {
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(rgb(t.sidebar_hover)))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    let cmd = if is_hermes { "/reasoning" } else { "/effort" };
+                                    let cmd = match kind {
+                                        AgentKind::Hermes => "/reasoning",
+                                        AgentKind::Codex => "/model",
+                                        _ => "/effort",
+                                    };
                                     this.open_interactive_slash_command(
                                         cmd.to_string(),
                                         window,
                                         cx,
                                     );
                                 }))
-                                .text_size(px(11.0))
-                                .text_color(rgb(t.text_dim))
+                                .text_size(px(10.5))
+                                .text_color(rgb(t.text_faint))
                                 .child(if is_hermes {
-                                    lang.pick("Open /reasoning…", "打开 /reasoning…")
+                                    lang.pick("Open /reasoning in terminal…", "在终端中打开 /reasoning…")
+                                } else if kind == AgentKind::Codex {
+                                    lang.pick("Open /model in terminal…", "在终端中打开 /model…")
                                 } else {
-                                    lang.pick("Open /effort picker…", "打开 /effort 选择器…")
+                                    lang.pick("Open /effort in terminal…", "在终端中打开 /effort…")
                                 }),
                         ),
                                 ),
@@ -7979,6 +8553,7 @@ impl Render for AgentChatPaneView {
                     ),
             )
             .when_some(self.render_session_dropdown(cx), |el, dd| el.child(dd))
+            .when_some(self.render_model_dropdown(cx), |el, dd| el.child(dd))
             .when_some(self.render_thinking_dropdown(cx), |el, dd| el.child(dd))
             .when_some(self.render_step_inspector(cx), |el, insp| el.child(insp))
             .when_some(
@@ -8008,6 +8583,39 @@ impl Render for AgentChatPaneView {
 
 fn normalize_prompt(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn model_option_matches_active(opt: &AgentModelOption, active_raw: &str) -> bool {
+    let active = active_raw.trim();
+    if active.is_empty() {
+        return false;
+    }
+    let a_low = active.to_ascii_lowercase();
+    let id_low = opt.id.trim().to_ascii_lowercase();
+    let lbl_low = opt.label.trim().to_ascii_lowercase();
+    if a_low == id_low || a_low == lbl_low {
+        return true;
+    }
+    if opt.effort_variants.iter().any(|v| {
+        v.model_id
+            .as_deref()
+            .is_some_and(|mid| mid.eq_ignore_ascii_case(active))
+    }) {
+        return true;
+    }
+    // Match family labels like `"Gemini Neon"` against `"Gemini Neon (High)"` or `"Gemini 4 Neon"`
+    let a_base = a_low
+        .split('(')
+        .next()
+        .unwrap_or(&a_low)
+        .trim();
+    if !a_base.is_empty() && a_base == lbl_low {
+        return true;
+    }
+    let a_short = format_short_model_name(active).to_ascii_lowercase();
+    let lbl_short = format_short_model_name(&opt.label).to_ascii_lowercase();
+    let id_short = format_short_model_name(&opt.id).to_ascii_lowercase();
+    !a_short.is_empty() && (a_short == lbl_short || a_short == id_short)
 }
 
 pub(super) fn format_short_model_name(raw: &str) -> String {

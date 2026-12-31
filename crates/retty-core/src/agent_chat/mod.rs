@@ -10,16 +10,19 @@
 //!     the exact same conversation model and UI views.
 
 pub mod model;
+pub mod models;
 pub mod parser;
 pub mod remote;
 
 use crate::state::host::{program_name, BlockMeta};
 pub use model::{
     AgentApprovalOption, AgentChatCapabilities, AgentChatDriverKind, AgentConversationSnapshot,
-    AgentImageRef, AgentKind, AgentPendingApproval, AgentSessionCandidate, AgentTaskItem,
-    AgentTaskStatus, AgentToolCall, AgentTurn, AgentUsageSummary, QuotaWindow, SlashCommandKind,
-    SlashCommandSpec, TimelineBlock, ToolCategory, TurnWorkSummary,
+    AgentImageRef, AgentKind, AgentModelCatalog, AgentModelEffortVariant, AgentModelOption,
+    AgentPendingApproval, AgentSessionCandidate, AgentTaskItem, AgentTaskStatus, AgentToolCall,
+    AgentTurn, AgentUsageSummary, QuotaWindow, SlashCommandKind, SlashCommandSpec, TimelineBlock,
+    ToolCategory, TurnWorkSummary,
 };
+pub use models::{list_agent_models, switch_agent_model};
 pub use parser::{
     detect_agent_from_jsonl, extract_image_refs_from_markdown, format_duration, parse_transcript,
 };
