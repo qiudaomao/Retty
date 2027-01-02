@@ -1111,6 +1111,123 @@ impl WorkspaceView {
             d
         }
     }
+
+    /// Transparent edge and corner resize hit zones for Linux Client-Side Decorations (CSD),
+    /// required on GNOME Wayland where Mutter does not support server-side decorations.
+    #[cfg(target_os = "linux")]
+    fn render_linux_csd_resize_handles(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let edge_thickness = px(5.0);
+        let corner_size = px(10.0);
+
+        let make_handle =
+            |edge: gpui::ResizeEdge, el: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>| -> AnyElement {
+                let el = match edge {
+                    gpui::ResizeEdge::Top | gpui::ResizeEdge::Bottom => el.cursor_ns_resize(),
+                    gpui::ResizeEdge::Left | gpui::ResizeEdge::Right => el.cursor_ew_resize(),
+                    gpui::ResizeEdge::TopLeft | gpui::ResizeEdge::BottomRight => el.cursor_nwse_resize(),
+                    gpui::ResizeEdge::TopRight | gpui::ResizeEdge::BottomLeft => el.cursor_nesw_resize(),
+                };
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_this, _ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        window.start_window_resize(edge);
+                    }),
+                )
+                .into_any_element()
+            };
+
+        vec![
+            make_handle(
+                gpui::ResizeEdge::Top,
+                div()
+                    .id("linux-csd-resize-top")
+                    .absolute()
+                    .top_0()
+                    .left(corner_size)
+                    .right(corner_size)
+                    .h(edge_thickness),
+                cx,
+            ),
+            make_handle(
+                gpui::ResizeEdge::Bottom,
+                div()
+                    .id("linux-csd-resize-bottom")
+                    .absolute()
+                    .bottom_0()
+                    .left(corner_size)
+                    .right(corner_size)
+                    .h(edge_thickness),
+                cx,
+            ),
+            make_handle(
+                gpui::ResizeEdge::Left,
+                div()
+                    .id("linux-csd-resize-left")
+                    .absolute()
+                    .left_0()
+                    .top(corner_size)
+                    .bottom(corner_size)
+                    .w(edge_thickness),
+                cx,
+            ),
+            make_handle(
+                gpui::ResizeEdge::Right,
+                div()
+                    .id("linux-csd-resize-right")
+                    .absolute()
+                    .right_0()
+                    .top(corner_size)
+                    .bottom(corner_size)
+                    .w(edge_thickness),
+                cx,
+            ),
+            make_handle(
+                gpui::ResizeEdge::TopLeft,
+                div()
+                    .id("linux-csd-resize-top-left")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(corner_size)
+                    .h(corner_size),
+                cx,
+            ),
+            make_handle(
+                gpui::ResizeEdge::TopRight,
+                div()
+                    .id("linux-csd-resize-top-right")
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .w(corner_size)
+                    .h(corner_size),
+                cx,
+            ),
+            make_handle(
+                gpui::ResizeEdge::BottomLeft,
+                div()
+                    .id("linux-csd-resize-bottom-left")
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w(corner_size)
+                    .h(corner_size),
+                cx,
+            ),
+            make_handle(
+                gpui::ResizeEdge::BottomRight,
+                div()
+                    .id("linux-csd-resize-bottom-right")
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .w(corner_size)
+                    .h(corner_size),
+                cx,
+            ),
+        ]
+    }
 }
 
 impl Focusable for WorkspaceView {
@@ -1854,6 +1971,16 @@ impl Render for WorkspaceView {
             .when(self.worktree_modal.is_some(), |el| el.child(self.render_worktree_modal(cx)))
             .when(self.image_preview.is_some(), |el| {
                 el.child(self.render_image_preview_modal(window, cx))
+            })
+            .when(linux_csd_rounded, |el| {
+                #[cfg(target_os = "linux")]
+                {
+                    el.children(self.render_linux_csd_resize_handles(cx))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    el
+                }
             })
             // Topmost drag-capture shield for smooth 60fps floating move/resize & split divider drag.
             // Because GPUI's `.occlude()` blocks hitboxes underneath from reporting `is_hovered`,
