@@ -120,7 +120,8 @@ fn build_cached_markdown_blocks(markdown: &str, theme: Theme) -> Vec<CachedMdBlo
             MdBlock::Rule => out.push(CachedMdBlock::Rule),
             MdBlock::Code { language, code } => out.push(CachedMdBlock::Code { language, code }),
             MdBlock::Image { alt, target } => {
-                let path = retty_core::image_preview::decode_file_url_to_path(&target)
+                let path = retty_core::image_preview::extract_http_url(&target)
+                    .or_else(|| retty_core::image_preview::decode_file_url_to_path(&target))
                     .unwrap_or(target);
                 out.push(CachedMdBlock::Image { alt, path });
             }
@@ -619,6 +620,8 @@ pub(super) struct AgentChatPaneView {
     draft_text: String,
     pub(super) chat_focus_handle: FocusHandle,
     pub(super) copy_on_select: bool,
+    pub(super) image_proxy: Option<String>,
+    pub(super) image_ignore_tls: bool,
     pub(super) font_family: SharedString,
     scroll_handle: ScrollHandle,
     selection: Option<ChatTextSelection>,
@@ -729,7 +732,7 @@ impl AgentChatPaneView {
             input.height = 30.0;
             input.font_size = 13.0;
             let weak_submit = weak_self.clone();
-            input.on_submit = Some(Box::new(move |text, window, cx| {
+            input.on_submit = Some(Rc::new(move |text, window, cx| {
                 let _ = weak_submit.update(cx, |this, cx| {
                     this.draft_text = text.clone();
                     // If the `@file` autocomplete menu is open, Enter inserts the selected file
@@ -746,7 +749,7 @@ impl AgentChatPaneView {
                 });
             }));
             let weak_change = weak_self.clone();
-            input.on_change = Some(Box::new(move |text, _window, cx| {
+            input.on_change = Some(Rc::new(move |text, _window, cx| {
                 let _ = weak_change.update(cx, |this, cx| {
                     this.draft_text = text;
                     this.slash_selected_idx = 0;
@@ -760,7 +763,7 @@ impl AgentChatPaneView {
                 });
             }));
             let weak_tab = weak_self.clone();
-            input.on_tab = Some(Box::new(move |_shift, window, cx| {
+            input.on_tab = Some(Rc::new(move |_shift, window, cx| {
                 let _ = weak_tab.update(cx, |this, cx| {
                     if this.try_accept_at_selection(window, cx) {
                         return;
@@ -775,7 +778,7 @@ impl AgentChatPaneView {
                     .unwrap_or(false)
             }));
             let weak_cancel = weak_self.clone();
-            input.on_cancel = Some(Box::new(move |_window, cx| {
+            input.on_cancel = Some(Rc::new(move |_window, cx| {
                 let _ = weak_cancel.update(cx, |this, cx| {
                     let has_at = this.filtered_at_mentions().is_some();
                     let has_slash = !this.filtered_slash_commands().is_empty();
@@ -811,7 +814,7 @@ impl AgentChatPaneView {
                     .unwrap_or(false)
             }));
             let weak_focus = weak_self.clone();
-            input.on_focus = Some(Box::new(move |_window, cx| {
+            input.on_focus = Some(Rc::new(move |_window, cx| {
                 let _ = weak_focus.update(cx, |this, cx| {
                     cx.emit(AgentChatPaneEvent::FocusPane {
                         host_id: this.host_id.clone(),
@@ -917,6 +920,8 @@ impl AgentChatPaneView {
             draft_text: String::new(),
             chat_focus_handle: cx.focus_handle(),
             copy_on_select: true,
+            image_proxy: None,
+            image_ignore_tls: false,
             font_family: default_mono_font_family().into(),
             scroll_handle: ScrollHandle::new(),
             selection: None,
@@ -1758,9 +1763,14 @@ impl AgentChatPaneView {
         {
             return;
         }
-        let rx = self
-            .backend
-            .agent_chat_fetch_thumb(self.host_id.clone(), path.clone(), cwd, max_dim);
+        let rx = self.backend.agent_chat_fetch_thumb(
+            self.host_id.clone(),
+            path.clone(),
+            cwd,
+            max_dim,
+            self.image_proxy.clone(),
+            self.image_ignore_tls,
+        );
         cx.spawn(async move |this, cx| {
             let decoded = match rx.recv().await {
                 Ok(Ok(bytes)) => cx
@@ -1789,30 +1799,42 @@ impl AgentChatPaneView {
         if trimmed.is_empty() {
             return;
         }
+        let cwd = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.cwd.clone())
+            .or_else(|| self.cwd.clone());
+        if let Some(url) = retty_core::image_preview::extract_http_url(trimmed) {
+            if retty_core::image_preview::is_image_extension(&url) {
+                cx.emit(AgentChatPaneEvent::OpenImagePreview {
+                    host_id: self.host_id.clone(),
+                    block_id: self.block_id.clone(),
+                    path: url,
+                    cwd,
+                });
+            } else {
+                cx.open_url(&url);
+            }
+            return;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("http://") || low.starts_with("https://") {
+            self.copy_with_feedback("__selection__".to_string(), trimmed.to_string(), cx);
+            return;
+        }
         let decoded_file = retty_core::image_preview::decode_file_url_to_path(trimmed);
-        let is_img = retty_core::image_preview::is_image_url(trimmed)
-            || retty_core::image_preview::is_image_extension(trimmed)
+        let is_img = retty_core::image_preview::is_image_extension(trimmed)
             || decoded_file
                 .as_deref()
                 .is_some_and(retty_core::image_preview::is_image_extension);
         if is_img {
             let target_path = decoded_file.unwrap_or_else(|| trimmed.to_string());
-            let cwd = self
-                .snapshot
-                .as_ref()
-                .and_then(|s| s.cwd.clone())
-                .or_else(|| self.cwd.clone());
             cx.emit(AgentChatPaneEvent::OpenImagePreview {
                 host_id: self.host_id.clone(),
                 block_id: self.block_id.clone(),
                 path: target_path,
                 cwd,
             });
-            return;
-        }
-        let low = trimmed.to_ascii_lowercase();
-        if low.starts_with("http://") || low.starts_with("https://") {
-            cx.open_url(trimmed);
             return;
         }
         if let Some(file_path) = decoded_file {

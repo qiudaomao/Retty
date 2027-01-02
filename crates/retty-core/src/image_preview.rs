@@ -31,6 +31,23 @@ pub enum ImagePreviewSource {
     },
 }
 
+impl ImagePreviewSource {
+    /// Classify a raw target (HTTP/HTTPS URL vs local/remote filesystem path or `file://` URI).
+    /// Also unwraps `file://` or CWD-prefixed HTTP(S) URLs (e.g. `file:///dir/https://host/img.png`).
+    pub fn from_raw(raw_target: impl Into<String>, cwd: Option<String>) -> Self {
+        let raw = raw_target.into();
+        let trimmed = raw.trim();
+        if let Some(url) = extract_http_url(trimmed) {
+            Self::Url(url)
+        } else {
+            Self::FilePath {
+                raw_path: trimmed.to_string(),
+                cwd,
+            }
+        }
+    }
+}
+
 #[cfg(feature = "gpui")]
 #[derive(Clone)]
 pub struct DecodedImagePreview {
@@ -40,14 +57,39 @@ pub struct DecodedImagePreview {
     pub byte_len: usize,
 }
 
+fn is_ellipsis_segment(seg: &str) -> bool {
+    let decoded = percent_decode(seg);
+    let s = decoded.trim();
+    !s.is_empty()
+        && ((s.chars().count() >= 3 && s.chars().all(|c| c == '.' || c == '…'))
+            || s.chars().all(|c| c == '…'))
+}
+
+fn has_ellipsis_path_segment(path_or_url: &str) -> bool {
+    let trimmed = path_or_url.trim();
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    no_query.split(['/', '\\']).any(is_ellipsis_segment)
+}
+
 /// Return true if `s` (a path or URL) ends with a supported raster image extension.
 pub fn is_image_extension(s: &str) -> bool {
     let trimmed = s.trim();
+    if has_ellipsis_path_segment(trimmed) {
+        return false;
+    }
     let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
-    let Some((_, ext)) = without_query.rsplit_once('.') else {
+    let filename = without_query
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(without_query);
+    let Some((stem, ext)) = filename.rsplit_once('.') else {
         return false;
     };
+    if stem.is_empty() || stem.chars().all(|c| c == '.' || c == '…') {
+        return false;
+    }
     if ext.contains('/') || ext.contains('\\') || ext.len() > 5 {
         return false;
     }
@@ -57,9 +99,65 @@ pub fn is_image_extension(s: &str) -> bool {
     )
 }
 
+pub fn is_http_url(s: &str) -> bool {
+    let trimmed = s.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if !(low.starts_with("https://") || low.starts_with("http://")) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    let host_ok = match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            !domain.is_empty()
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && !domain.contains("..")
+                && !domain.contains('…')
+                && domain
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        }
+        Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => true,
+        None => false,
+    };
+    if !host_ok {
+        return false;
+    }
+    if parsed
+        .path_segments()
+        .is_some_and(|mut segs| segs.any(is_ellipsis_segment))
+    {
+        return false;
+    }
+    true
+}
+
+/// Extract a valid `http://` or `https://` URL from a raw link/path target.
+/// Recognizes direct HTTP(S) URLs as well as `file://<cwd>/https://...` or `/<cwd>/https://...`
+/// emitted by some CLIs/TUIs that accidentally join a URL onto their working directory.
+pub fn extract_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_http_url(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let decoded = decode_file_url_to_path(trimmed);
+    let candidate = decoded.as_deref().unwrap_or(trimmed);
+    let lower = candidate.to_ascii_lowercase();
+    for needle in ["/https://", "/http://", "\\https://", "\\http://"] {
+        if let Some(idx) = lower.find(needle) {
+            let url_part = &candidate[idx + 1..];
+            if is_http_url(url_part) {
+                return Some(url_part.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn is_image_url(url: &str) -> bool {
-    let low = url.to_ascii_lowercase();
-    (low.starts_with("https://") || low.starts_with("http://")) && is_image_extension(url)
+    is_http_url(url) && is_image_extension(url)
 }
 
 /// Decode a `file://` URI into a local/remote filesystem path.
@@ -119,6 +217,9 @@ pub fn looks_like_windows_path(p: &str) -> bool {
 /// Resolve a clicked terminal path (absolute, `~/...`, `file://...`, or relative) against `cwd`.
 pub fn resolve_path_against_cwd(raw_path: &str, cwd: Option<&str>) -> String {
     let trimmed = raw_path.trim();
+    if let Some(url) = extract_http_url(trimmed) {
+        return url;
+    }
     let base = if let Some(decoded) = decode_file_url_to_path(trimmed) {
         decoded
     } else {
@@ -129,6 +230,7 @@ pub fn resolve_path_against_cwd(raw_path: &str, cwd: Option<&str>) -> String {
         || base.starts_with("~\\")
         || base == "~"
         || looks_like_windows_path(&base)
+        || is_http_url(&base)
     {
         return base;
     }
@@ -215,6 +317,52 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImagePreview> {
     })
 }
 
+/// Parse curl stderr / exit code into an actionable preview error message.
+fn format_curl_image_error(stderr: &str, exit_code: Option<i32>) -> String {
+    let trimmed = stderr.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if exit_code == Some(63) || lower.contains("maximum file size exceeded") {
+        return "Image exceeds 25 MB preview limit".to_string();
+    }
+    if exit_code == Some(28)
+        || lower.contains("operation timed out")
+        || lower.contains("timed out")
+    {
+        return "Timed out downloading image".to_string();
+    }
+    if exit_code == Some(60)
+        || lower.contains("ssl certificate")
+        || lower.contains("certificate problem")
+    {
+        return "TLS certificate verification failed (try enabling Ignore TLS errors in Settings)"
+            .to_string();
+    }
+    if let Some(pos) = lower.find("the requested url returned error:") {
+        let after = trimmed[pos + "the requested url returned error:".len()..].trim();
+        let code: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return match code.as_str() {
+            "404" => "HTTP 404 (image not found)".to_string(),
+            "403" => "HTTP 403 (access forbidden)".to_string(),
+            "401" => "HTTP 401 (authentication required)".to_string(),
+            c if !c.is_empty() => format!("HTTP {c}"),
+            _ => trimmed.to_string(),
+        };
+    }
+    if let Some(pos) = lower.find("could not resolve host:") {
+        let host = trimmed[pos + "could not resolve host:".len()..].trim();
+        if !host.is_empty() {
+            return format!("Could not resolve host: {host}");
+        }
+    } else if exit_code == Some(6) && trimmed.is_empty() {
+        return "Could not resolve host".to_string();
+    }
+    if trimmed.is_empty() {
+        "Failed to download image URL".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Download an HTTP(S) image URL using system `curl`.
 pub async fn fetch_image_url(
     url: &str,
@@ -253,18 +401,14 @@ pub async fn fetch_image_url(
         .await
         .map_err(|_| anyhow!("Timed out downloading image"))??;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(anyhow!(
-            "{}",
-            if err.is_empty() {
-                "Failed to download image URL".to_string()
-            } else {
-                err
-            }
-        ));
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("{}", format_curl_image_error(&err, out.status.code())));
     }
     if out.stdout.len() > MAX_PREVIEW_BYTES {
-        return Err(anyhow!("Image exceeds 25 MB preview limit"));
+        return Err(anyhow!(
+            "Image exceeds 25 MB preview limit ({})",
+            format_byte_size(out.stdout.len())
+        ));
     }
     Ok(out.stdout)
 }
@@ -282,18 +426,225 @@ pub async fn fetch_local_image(resolved_path: &str) -> Result<Vec<u8>> {
         PathBuf::from(resolved_path)
     };
     tokio::task::spawn_blocking(move || {
-        let meta = std::fs::metadata(&expanded)
-            .with_context(|| format!("Cannot access {}", expanded.display()))?;
+        let meta = match std::fs::metadata(&expanded) {
+            Ok(m) => m,
+            Err(e) => {
+                return Err(match e.kind() {
+                    std::io::ErrorKind::NotFound => anyhow!(
+                        "Local file not found (it may have been deleted or belongs to another host)"
+                    ),
+                    std::io::ErrorKind::PermissionDenied => {
+                        anyhow!("Permission denied when reading local file")
+                    }
+                    _ => anyhow!("Cannot access local file: {e}"),
+                });
+            }
+        };
         if !meta.is_file() {
-            return Err(anyhow!("Not a regular file: {}", expanded.display()));
+            return Err(if meta.is_dir() {
+                anyhow!("Path is a directory, not an image file")
+            } else {
+                anyhow!("Path is not a regular file")
+            });
         }
         if meta.len() as usize > MAX_PREVIEW_BYTES {
-            return Err(anyhow!("Image exceeds 25 MB preview limit"));
+            return Err(anyhow!(
+                "Image exceeds 25 MB preview limit ({})",
+                format_byte_size(meta.len() as usize)
+            ));
         }
-        std::fs::read(&expanded).with_context(|| format!("Cannot read {}", expanded.display()))
+        std::fs::read(&expanded).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow!(
+                "Local file not found (it may have been deleted or belongs to another host)"
+            ),
+            std::io::ErrorKind::PermissionDenied => {
+                anyhow!("Permission denied when reading local file")
+            }
+            _ => anyhow!("Failed to read local file: {e}"),
+        })
     })
     .await
     .map_err(|e| anyhow!("Read task failed: {e}"))?
+}
+
+fn map_remote_read_exit_code(code: i32) -> Option<anyhow::Error> {
+    match code {
+        2 => Some(anyhow!(
+            "Remote file not found (it may have been deleted or moved)"
+        )),
+        3 => Some(anyhow!("Remote image exceeds 25 MB preview limit")),
+        4 => Some(anyhow!("Permission denied on remote host")),
+        5 => Some(anyhow!("Remote path is a directory or not a regular file")),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "mobile-ssh")]
+fn map_remote_read_exit_code_u32(code: u32) -> Option<anyhow::Error> {
+    i32::try_from(code).ok().and_then(map_remote_read_exit_code)
+}
+
+/// Normalize raw Rex WebSocket filesystem error strings into canonical remote image errors.
+pub fn normalize_remote_fs_error(err: anyhow::Error) -> anyhow::Error {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("no such file")
+        || lower.contains("enoent")
+        || lower.contains("not found")
+        || lower.contains("cannot find the file")
+        || lower.contains("does not exist")
+    {
+        return anyhow!("Remote file not found (it may have been deleted or moved)");
+    }
+    if lower.contains("permission denied")
+        || lower.contains("eacces")
+        || lower.contains("access is denied")
+        || lower.contains("operation not permitted")
+    {
+        return anyhow!("Permission denied on remote host");
+    }
+    if lower.contains("is a directory")
+        || lower.contains("eisdir")
+        || lower.contains("not a file")
+    {
+        return anyhow!("Remote path is a directory or not a regular file");
+    }
+    err
+}
+
+/// Return true if `err` represents a terminal condition (file missing, permission denied, invalid
+/// file type, or >25 MB) where falling back to an alternate remote transport cannot succeed.
+pub fn is_terminal_image_error(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("file not found")
+        || msg.contains("Permission denied")
+        || msg.contains("not a regular file")
+        || msg.contains("is a directory")
+        || msg.contains("exceeds 25 MB")
+}
+
+/// Format a raw image preview error into a clear, localized message for display in the modal.
+pub fn format_image_preview_error(raw: &str, lang: crate::i18n::Lang) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("Local file not found") {
+        return lang
+            .pick(
+                "File not found on this machine (it may have been deleted or created on another host)",
+                "本机未找到该文件（可能已被删除，或该文件位于其他主机）",
+            )
+            .to_string();
+    }
+    if trimmed.contains("Remote file not found") {
+        return lang
+            .pick(
+                "File not found on remote host (it may have been deleted or moved)",
+                "远端主机未找到该文件（可能已被删除或移动）",
+            )
+            .to_string();
+    }
+    if trimmed.contains("Permission denied when reading local file") {
+        return lang
+            .pick(
+                "Permission denied when reading this file",
+                "没有读取该文件的权限",
+            )
+            .to_string();
+    }
+    if trimmed.contains("Permission denied on remote host") {
+        return lang
+            .pick(
+                "Permission denied on remote host",
+                "远端主机没有读取该文件的权限",
+            )
+            .to_string();
+    }
+    if trimmed.contains("Path is a directory")
+        || trimmed.contains("not a regular file")
+    {
+        return lang
+            .pick(
+                "Path is a directory or not a regular image file",
+                "该路径是目录或不是普通图片文件",
+            )
+            .to_string();
+    }
+    if trimmed.contains("exceeds 25 MB preview limit") {
+        let size_suffix = trimmed
+            .rsplit_once('(')
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .map(|sz| format!(" ({sz})"))
+            .unwrap_or_default();
+        return format!(
+            "{}{}",
+            lang.pick("Image exceeds 25 MB preview limit", "图片超过 25 MB 预览大小限制"),
+            size_suffix
+        );
+    }
+    if trimmed.contains("Image file is empty") {
+        return lang
+            .pick("Image file is empty (0 bytes)", "图片文件为空（0 字节）")
+            .to_string();
+    }
+    if trimmed.contains("Unsupported or corrupted image") {
+        return lang
+            .pick(
+                "Unsupported or corrupted image format",
+                "不支持的图片格式或文件已损坏",
+            )
+            .to_string();
+    }
+    if trimmed.contains("Host not found") || trimmed.contains("host is offline") {
+        return lang
+            .pick("Host is offline or unavailable", "主机已离线或不可用")
+            .to_string();
+    }
+    if trimmed.contains("Timed out") || trimmed.contains("timed out") {
+        return lang
+            .pick("Timed out while loading image", "加载图片超时")
+            .to_string();
+    }
+    if trimmed.contains("HTTP 404") {
+        return lang
+            .pick(
+                "Image URL not found (HTTP 404)",
+                "图片链接不存在（HTTP 404）",
+            )
+            .to_string();
+    }
+    if trimmed.contains("HTTP 403") {
+        return lang
+            .pick(
+                "Access forbidden for image URL (HTTP 403)",
+                "无权访问该图片链接（HTTP 403）",
+            )
+            .to_string();
+    }
+    if trimmed.contains("HTTP 401") {
+        return lang
+            .pick(
+                "Authentication required for image URL (HTTP 401)",
+                "该图片链接需要登录认证（HTTP 401）",
+            )
+            .to_string();
+    }
+    if let Some((_, host)) = trimmed.split_once("Could not resolve host:") {
+        let host = host.trim();
+        if !host.is_empty() {
+            return match lang {
+                crate::i18n::Lang::En => format!("Could not resolve host: {host}"),
+                crate::i18n::Lang::Zh => format!("无法解析图片域名：{host}"),
+            };
+        }
+    }
+    if trimmed.contains("TLS certificate verification failed") {
+        return lang
+            .pick(
+                "TLS certificate verification failed (try enabling Ignore TLS errors in Settings)",
+                "TLS 证书校验失败（可在设置中尝试开启“忽略 TLS 证书错误”）",
+            )
+            .to_string();
+    }
+    trimmed.to_string()
 }
 
 fn decode_base64_output(raw: &[u8]) -> Result<Vec<u8>> {
@@ -316,10 +667,16 @@ fn windows_read_b64_ps_script(path: &str) -> String {
     format!(
         "$p = '{esc}'; \
          if ($p.StartsWith('~/') -or $p.StartsWith('~\\')) {{ $p = Join-Path $HOME $p.Substring(2) }}; \
-         if (!(Test-Path -LiteralPath $p -PathType Leaf)) {{ exit 2 }}; \
-         $len = (Get-Item -LiteralPath $p).Length; \
-         if ($len -gt {MAX_PREVIEW_BYTES}) {{ exit 3 }}; \
-         [Convert]::ToBase64String([IO.File]::ReadAllBytes($p))"
+         if (!(Test-Path -LiteralPath $p)) {{ exit 2 }}; \
+         if (!(Test-Path -LiteralPath $p -PathType Leaf)) {{ exit 5 }}; \
+         try {{ \
+           $len = (Get-Item -LiteralPath $p -ErrorAction Stop).Length; \
+           if ($len -gt {MAX_PREVIEW_BYTES}) {{ exit 3 }}; \
+           [Convert]::ToBase64String([IO.File]::ReadAllBytes($p)) \
+         }} catch {{ \
+           if ($_.Exception -is [System.UnauthorizedAccessException] -or $_.Exception.InnerException -is [System.UnauthorizedAccessException]) {{ exit 4 }}; \
+           throw \
+         }}"
     )
 }
 
@@ -357,16 +714,22 @@ pub async fn fetch_remote_image_via_herdr(
             .await?;
         return match code {
             0 => decode_base64_output(&out),
-            2 => Err(anyhow!("Remote file not found: {resolved_path}")),
-            3 => Err(anyhow!("Remote image exceeds 25 MB preview limit")),
-            _ => Err(anyhow!("Failed to read remote Windows file (exit {code})")),
+            c => match map_remote_read_exit_code(c) {
+                Some(err) => Err(err),
+                None => Err(anyhow!("Failed to read remote Windows file (exit {c})")),
+            },
         };
     }
 
     let unix_script = format!(
         "p=\"$1\"; case \"$p\" in \"~/\"*) p=\"$HOME/${{p#\\~/}}\" ;; esac; \
-         [ -f \"$p\" ] || exit 2; \
-         sz=$(wc -c < \"$p\" | tr -d ' '); [ \"$sz\" -le {MAX_PREVIEW_BYTES} ] || exit 3; \
+         [ -e \"$p\" ] || exit 2; \
+         [ -f \"$p\" ] || exit 5; \
+         [ -r \"$p\" ] || exit 4; \
+         sz=$(wc -c < \"$p\" 2>/dev/null) || exit 4; \
+         sz=$(printf '%s' \"$sz\" | tr -d ' \\t\\r\\n'); \
+         [ -n \"$sz\" ] || exit 4; \
+         [ \"$sz\" -le {MAX_PREVIEW_BYTES} ] || exit 3; \
          base64 < \"$p\""
     );
     let (code, out) = client
@@ -374,8 +737,7 @@ pub async fn fetch_remote_image_via_herdr(
         .await?;
     match code {
         0 => decode_base64_output(&out),
-        2 => Err(anyhow!("Remote file not found: {resolved_path}")),
-        3 => Err(anyhow!("Remote image exceeds 25 MB preview limit")),
+        c if map_remote_read_exit_code(c).is_some() => Err(map_remote_read_exit_code(c).unwrap()),
         _ => {
             // Fallback in case the herdr-core host is Windows with a relative path
             let script = windows_read_b64_ps_script(resolved_path);
@@ -393,9 +755,10 @@ pub async fn fetch_remote_image_via_herdr(
                 .await?;
             match wcode {
                 0 => decode_base64_output(&wout),
-                2 => Err(anyhow!("Remote file not found: {resolved_path}")),
-                3 => Err(anyhow!("Remote image exceeds 25 MB preview limit")),
-                _ => Err(anyhow!("Failed to read remote file (exit {code})")),
+                c => match map_remote_read_exit_code(c) {
+                    Some(err) => Err(err),
+                    None => Err(anyhow!("Failed to read remote file (exit {code})")),
+                },
             }
         }
     }
@@ -419,9 +782,10 @@ pub async fn fetch_remote_image_via_ssh(
         .map_err(|_| anyhow!("Timed out reading remote image over SSH"))??;
         return match code {
             Some(0) | None if !stdout.is_empty() => decode_base64_output(&stdout),
-            Some(2) => Err(anyhow!("Remote file not found: {resolved_path}")),
-            Some(3) => Err(anyhow!("Remote image exceeds 25 MB preview limit")),
-            _ => {
+            other => {
+                if let Some(err) = other.and_then(map_remote_read_exit_code_u32) {
+                    return Err(err);
+                }
                 let err_txt = String::from_utf8_lossy(&stderr).trim().to_string();
                 Err(anyhow!(
                     "{}",
@@ -437,8 +801,13 @@ pub async fn fetch_remote_image_via_ssh(
 
     let posix_script = format!(
         "p=\"$1\"; case \"$p\" in \"~/\"*) p=\"$HOME/${{p#\\~/}}\" ;; esac; \
-         [ -f \"$p\" ] || exit 2; \
-         sz=$(wc -c < \"$p\" | tr -d ' '); [ \"$sz\" -le {MAX_PREVIEW_BYTES} ] || exit 3; \
+         [ -e \"$p\" ] || exit 2; \
+         [ -f \"$p\" ] || exit 5; \
+         [ -r \"$p\" ] || exit 4; \
+         sz=$(wc -c < \"$p\" 2>/dev/null) || exit 4; \
+         sz=$(printf '%s' \"$sz\" | tr -d ' \\t\\r\\n'); \
+         [ -n \"$sz\" ] || exit 4; \
+         [ \"$sz\" -le {MAX_PREVIEW_BYTES} ] || exit 3; \
          cat -- \"$p\""
     );
     let unix_cmd = format!(
@@ -455,24 +824,33 @@ pub async fn fetch_remote_image_via_ssh(
     match code {
         Some(0) => {
             if stdout.len() > MAX_PREVIEW_BYTES {
-                return Err(anyhow!("Remote image exceeds 25 MB preview limit"));
+                return Err(anyhow!(
+                    "Remote image exceeds 25 MB preview limit ({})",
+                    format_byte_size(stdout.len())
+                ));
             }
             Ok(stdout)
         }
-        Some(2) => Err(anyhow!("Remote file not found: {resolved_path}")),
-        Some(3) => Err(anyhow!("Remote image exceeds 25 MB preview limit")),
-        _ => {
+        other => {
+            if let Some(err) = other.and_then(map_remote_read_exit_code_u32) {
+                return Err(err);
+            }
             // Fallback for Windows OpenSSH target with a relative path
             let encoded = encode_ps_utf16le_base64(&windows_read_b64_ps_script(resolved_path));
             let wcmd =
                 format!("powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}");
-            if let Ok(Ok((Some(0), wout, _))) = timeout(
+            if let Ok(Ok((Some(wcode), wout, _))) = timeout(
                 Duration::from_secs(20),
                 crate::ssh_russh::exec_output_with_status(ssh_target_raw, &wcmd, max_b64_bytes),
             )
             .await
             {
-                return decode_base64_output(&wout);
+                if wcode == 0 {
+                    return decode_base64_output(&wout);
+                }
+                if let Some(err) = map_remote_read_exit_code_u32(wcode) {
+                    return Err(err);
+                }
             }
             let err_txt = String::from_utf8_lossy(&stderr).trim().to_string();
             Err(anyhow!(
@@ -547,8 +925,9 @@ pub async fn fetch_remote_image_via_ssh(
         .await?;
         return match out.status.code() {
             Some(0) => decode_base64_output(&out.stdout),
-            Some(2) => Err(anyhow!("Remote file not found: {resolved_path}")),
-            Some(3) => Err(anyhow!("Remote image exceeds 25 MB preview limit")),
+            Some(c) if map_remote_read_exit_code(c).is_some() => {
+                Err(map_remote_read_exit_code(c).unwrap())
+            }
             code => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 Err(anyhow!(
@@ -565,8 +944,13 @@ pub async fn fetch_remote_image_via_ssh(
 
     let posix_script = format!(
         "p=\"$1\"; case \"$p\" in \"~/\"*) p=\"$HOME/${{p#\\~/}}\" ;; esac; \
-         [ -f \"$p\" ] || exit 2; \
-         sz=$(wc -c < \"$p\" | tr -d ' '); [ \"$sz\" -le {MAX_PREVIEW_BYTES} ] || exit 3; \
+         [ -e \"$p\" ] || exit 2; \
+         [ -f \"$p\" ] || exit 5; \
+         [ -r \"$p\" ] || exit 4; \
+         sz=$(wc -c < \"$p\" 2>/dev/null) || exit 4; \
+         sz=$(printf '%s' \"$sz\" | tr -d ' \\t\\r\\n'); \
+         [ -n \"$sz\" ] || exit 4; \
+         [ \"$sz\" -le {MAX_PREVIEW_BYTES} ] || exit 3; \
          cat -- \"$p\""
     );
     let unix_cmd = format!(
@@ -584,12 +968,16 @@ pub async fn fetch_remote_image_via_ssh(
     match out.status.code() {
         Some(0) => {
             if out.stdout.len() > MAX_PREVIEW_BYTES {
-                return Err(anyhow!("Remote image exceeds 25 MB preview limit"));
+                return Err(anyhow!(
+                    "Remote image exceeds 25 MB preview limit ({})",
+                    format_byte_size(out.stdout.len())
+                ));
             }
             Ok(out.stdout)
         }
-        Some(2) => Err(anyhow!("Remote file not found: {resolved_path}")),
-        Some(3) => Err(anyhow!("Remote image exceeds 25 MB preview limit")),
+        Some(c) if map_remote_read_exit_code(c).is_some() => {
+            Err(map_remote_read_exit_code(c).unwrap())
+        }
         code => {
             // Fallback for Windows OpenSSH target with a relative path
             let encoded = encode_ps_utf16le_base64(&windows_read_b64_ps_script(resolved_path));
@@ -605,6 +993,9 @@ pub async fn fetch_remote_image_via_ssh(
             {
                 if wout.status.success() {
                     return decode_base64_output(&wout.stdout);
+                }
+                if let Some(err) = wout.status.code().and_then(map_remote_read_exit_code) {
+                    return Err(err);
                 }
             }
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -663,6 +1054,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn classifies_http_urls_and_never_joins_cwd() {
+        let gh = "https://github.com/qiudaomao/iDroid/releases/download/pr-assets/pr6376-mac-hardware-after.png";
+        assert!(is_http_url(gh));
+        assert!(is_http_url("  HTTP://example.com/a.png "));
+        assert!(!is_http_url("file:///tmp/a.png"));
+        assert!(!is_http_url("./shots/ui.png"));
+        assert!(!is_http_url("https://...png"));
+        assert!(!is_http_url("https://.../foo.png"));
+        assert!(!is_http_url("https://…/a.png"));
+        assert!(!is_http_url("https://github.com/.../a.png"));
+        assert!(!is_http_url("https://github.com/…/a.png"));
+        assert!(is_http_url("https://github.com/org/repo/compare/v1.0...v2.0"));
+        assert!(extract_http_url("file:///Users/zfu/proj/https://github.com/.../a.png").is_none());
+        assert!(!is_image_url("https://...png"));
+        assert!(!is_image_url("https://github.com/.../a.png"));
+        assert!(!is_image_extension("https://github.com/.../a.png"));
+        assert!(!is_image_extension("/Users/zfu/.../shot.png"));
+        assert!(is_image_extension("../shots/ui.png"));
+        assert!(is_image_extension("./shots/ui.png"));
+        assert!(!is_image_extension("...png"));
+        assert!(!is_image_extension(".png"));
+        assert!(is_image_extension("/dir/.hidden.png"));
+        assert!(is_image_extension("/dir/shot.png"));
+
+        assert_eq!(
+            resolve_path_against_cwd(gh, Some("/Users/zfu/proj/ios_proj/iDroid")),
+            gh
+        );
+        assert_eq!(
+            ImagePreviewSource::from_raw(format!("  {gh}  "), Some("/Users/zfu/proj/ios_proj/iDroid".into())),
+            ImagePreviewSource::Url(gh.to_string())
+        );
+
+        let wrapped_file = format!("file:///Users/zfu/proj/ios_proj/iDroid/{gh}");
+        let wrapped_dir = format!("/Users/zfu/proj/ios_proj/iDroid/{gh}");
+        assert_eq!(extract_http_url(&wrapped_file).as_deref(), Some(gh));
+        assert_eq!(extract_http_url(&wrapped_dir).as_deref(), Some(gh));
+        assert_eq!(
+            resolve_path_against_cwd(&wrapped_file, Some("/Users/zfu/proj/ios_proj/iDroid")),
+            gh
+        );
+        assert_eq!(
+            ImagePreviewSource::from_raw(&wrapped_file, Some("/Users/zfu/proj/ios_proj/iDroid".into())),
+            ImagePreviewSource::Url(gh.to_string())
+        );
+        assert_eq!(
+            ImagePreviewSource::from_raw(&wrapped_dir, Some("/Users/zfu/proj/ios_proj/iDroid".into())),
+            ImagePreviewSource::Url(gh.to_string())
+        );
+
+        let proxy = "https://proxy.example.com/get/https://cdn.example.com/a.png";
+        assert_eq!(extract_http_url(proxy).as_deref(), Some(proxy));
+
+        assert_eq!(
+            ImagePreviewSource::from_raw("file:///tmp/a.png", Some("/home/dev".into())),
+            ImagePreviewSource::FilePath {
+                raw_path: "file:///tmp/a.png".to_string(),
+                cwd: Some("/home/dev".into()),
+            }
+        );
+        assert_eq!(
+            ImagePreviewSource::from_raw("./shots/ui.png", Some("/home/dev".into())),
+            ImagePreviewSource::FilePath {
+                raw_path: "./shots/ui.png".to_string(),
+                cwd: Some("/home/dev".into()),
+            }
+        );
+    }
+
     #[cfg(not(feature = "mobile-ssh"))]
     #[test]
     fn ssh_image_command_uses_ssh_uri_scheme_and_jump() {
@@ -699,5 +1160,185 @@ mod tests {
         let decoded = decode_image_bytes(&buf).expect("decode preview");
         assert_eq!((decoded.width, decoded.height), (2, 3));
         assert_eq!(decoded.byte_len, buf.len());
+    }
+
+    #[tokio::test]
+    async fn fetch_local_image_reports_missing_and_directory_clearly() {
+        let missing = std::env::temp_dir().join("retty_nonexistent_preview_test_12345.png");
+        let _ = std::fs::remove_file(&missing);
+        let err = fetch_local_image(&missing.to_string_lossy())
+            .await
+            .expect_err("missing file should fail");
+        assert!(
+            err.to_string().contains("Local file not found"),
+            "unexpected missing error: {err}"
+        );
+
+        let dir = std::env::temp_dir();
+        let dir_err = fetch_local_image(&dir.to_string_lossy())
+            .await
+            .expect_err("directory should fail");
+        assert!(
+            dir_err.to_string().contains("Path is a directory"),
+            "unexpected dir error: {dir_err}"
+        );
+    }
+
+    #[test]
+    fn maps_remote_exit_codes_and_curl_and_rex_errors() {
+        assert!(map_remote_read_exit_code(2)
+            .unwrap()
+            .to_string()
+            .contains("Remote file not found"));
+        assert!(map_remote_read_exit_code(3)
+            .unwrap()
+            .to_string()
+            .contains("exceeds 25 MB preview limit"));
+        assert!(map_remote_read_exit_code(4)
+            .unwrap()
+            .to_string()
+            .contains("Permission denied on remote host"));
+        assert!(map_remote_read_exit_code(5)
+            .unwrap()
+            .to_string()
+            .contains("not a regular file"));
+        assert!(map_remote_read_exit_code(1).is_none());
+
+        assert_eq!(
+            format_curl_image_error("curl: (22) The requested URL returned error: 404", Some(22)),
+            "HTTP 404 (image not found)"
+        );
+        assert_eq!(
+            format_curl_image_error("curl: (22) The requested URL returned error: 403 Forbidden", Some(22)),
+            "HTTP 403 (access forbidden)"
+        );
+        assert_eq!(
+            format_curl_image_error("curl: (22) The requested URL returned error: 401", Some(22)),
+            "HTTP 401 (authentication required)"
+        );
+        assert_eq!(
+            format_curl_image_error("curl: (63) Maximum file size exceeded", Some(63)),
+            "Image exceeds 25 MB preview limit"
+        );
+        assert_eq!(
+            format_curl_image_error("curl: (28) Operation timed out after 15000 ms", Some(28)),
+            "Timed out downloading image"
+        );
+        assert_eq!(
+            format_curl_image_error("curl: (6) Could not resolve host: cdn.example.com", Some(6)),
+            "Could not resolve host: cdn.example.com"
+        );
+        assert!(
+            format_curl_image_error("curl: (60) SSL certificate problem: self signed", Some(60))
+                .contains("TLS certificate verification failed")
+        );
+
+        assert!(normalize_remote_fs_error(anyhow!("ENOENT: no such file"))
+            .to_string()
+            .contains("Remote file not found"));
+        assert!(normalize_remote_fs_error(anyhow!("EACCES: permission denied"))
+            .to_string()
+            .contains("Permission denied on remote host"));
+        assert!(normalize_remote_fs_error(anyhow!("EISDIR: illegal operation on a directory"))
+            .to_string()
+            .contains("not a regular file"));
+        assert_eq!(
+            normalize_remote_fs_error(anyhow!("transient ws closed")).to_string(),
+            "transient ws closed"
+        );
+    }
+
+    #[test]
+    fn formats_localized_preview_errors() {
+        use crate::i18n::Lang;
+
+        let cases = [
+            (
+                "Local file not found (it may have been deleted or belongs to another host)",
+                "File not found on this machine",
+                "本机未找到该文件",
+            ),
+            (
+                "Remote file not found (it may have been deleted or moved)",
+                "File not found on remote host",
+                "远端主机未找到该文件",
+            ),
+            (
+                "Permission denied when reading local file",
+                "Permission denied when reading this file",
+                "没有读取该文件的权限",
+            ),
+            (
+                "Permission denied on remote host",
+                "Permission denied on remote host",
+                "远端主机没有读取该文件的权限",
+            ),
+            (
+                "Path is a directory, not an image file",
+                "Path is a directory or not a regular image file",
+                "该路径是目录或不是普通图片文件",
+            ),
+            (
+                "Image exceeds 25 MB preview limit (32.4 MB)",
+                "Image exceeds 25 MB preview limit (32.4 MB)",
+                "图片超过 25 MB 预览大小限制 (32.4 MB)",
+            ),
+            (
+                "Image file is empty",
+                "Image file is empty (0 bytes)",
+                "图片文件为空（0 字节）",
+            ),
+            (
+                "Unsupported or corrupted image format",
+                "Unsupported or corrupted image format",
+                "不支持的图片格式或文件已损坏",
+            ),
+            (
+                "herdr-core host is offline",
+                "Host is offline or unavailable",
+                "主机已离线或不可用",
+            ),
+            (
+                "Timed out reading remote image over SSH",
+                "Timed out while loading image",
+                "加载图片超时",
+            ),
+            (
+                "HTTP 404 (image not found)",
+                "Image URL not found (HTTP 404)",
+                "图片链接不存在（HTTP 404）",
+            ),
+            (
+                "HTTP 403 (access forbidden)",
+                "Access forbidden for image URL (HTTP 403)",
+                "无权访问该图片链接（HTTP 403）",
+            ),
+            (
+                "HTTP 401 (authentication required)",
+                "Authentication required for image URL (HTTP 401)",
+                "该图片链接需要登录认证（HTTP 401）",
+            ),
+            (
+                "Could not resolve host: cdn.example.com",
+                "Could not resolve host: cdn.example.com",
+                "无法解析图片域名：cdn.example.com",
+            ),
+            (
+                "TLS certificate verification failed (try enabling Ignore TLS errors in Settings)",
+                "TLS certificate verification failed",
+                "TLS 证书校验失败",
+            ),
+        ];
+
+        for (raw, expected_en, expected_zh) in cases {
+            let en = format_image_preview_error(raw, Lang::En);
+            let zh = format_image_preview_error(raw, Lang::Zh);
+            assert!(en.contains(expected_en), "EN mismatch for {raw}: {en}");
+            assert!(zh.contains(expected_zh), "ZH mismatch for {raw}: {zh}");
+        }
+        assert_eq!(
+            format_image_preview_error("custom unexpected failure", Lang::Zh),
+            "custom unexpected failure"
+        );
     }
 }

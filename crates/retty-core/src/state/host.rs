@@ -1781,6 +1781,16 @@ impl Backend {
         let b = self.clone();
         self.rt.spawn(async move {
             let res = async {
+                let source = match source {
+                    crate::image_preview::ImagePreviewSource::FilePath { raw_path, .. }
+                        if crate::image_preview::extract_http_url(&raw_path).is_some() =>
+                    {
+                        crate::image_preview::ImagePreviewSource::Url(
+                            crate::image_preview::extract_http_url(&raw_path).unwrap(),
+                        )
+                    }
+                    other => other,
+                };
                 match source {
                     crate::image_preview::ImagePreviewSource::Url(url) => {
                         let bytes = crate::image_preview::fetch_image_url(
@@ -1801,6 +1811,35 @@ impl Backend {
                         let Some(snap) = snap else {
                             return Err(anyhow::anyhow!("Host not found"));
                         };
+                        async fn fetch_rex_image_bytes(
+                            rex_fs: &crate::rex::fs::RexFsPool,
+                            host_id: &str,
+                            base_url: &str,
+                            sid: &str,
+                            bid: &str,
+                            resolved: &str,
+                        ) -> anyhow::Result<Vec<u8>> {
+                            let (total_size, truncated, data) = rex_fs
+                                .download_file(
+                                    host_id,
+                                    base_url,
+                                    sid,
+                                    bid,
+                                    resolved,
+                                    crate::image_preview::MAX_PREVIEW_BYTES,
+                                    false,
+                                    None,
+                                )
+                                .await
+                                .map_err(crate::image_preview::normalize_remote_fs_error)?;
+                            if truncated || total_size > crate::image_preview::MAX_PREVIEW_BYTES as u64 {
+                                return Err(anyhow::anyhow!(
+                                    "Remote image exceeds 25 MB preview limit ({})",
+                                    crate::image_preview::format_byte_size(total_size as usize)
+                                ));
+                            }
+                            Ok(data)
+                        }
                         let bytes = if snap.config.url.starts_with("local://") {
                             crate::image_preview::fetch_local_image(&resolved).await?
                         } else if snap.config.backend == HostBackend::HerdrCore {
@@ -1817,20 +1856,8 @@ impl Backend {
                             crate::image_preview::fetch_remote_image_via_herdr(&client, &resolved)
                                 .await?
                         } else if let Some((base_url, sid, bid, true)) = b.rex_fs_anchor(&host_id) {
-                            let (_, _, data) = b
-                                .rex_fs
-                                .download_file(
-                                    &host_id,
-                                    &base_url,
-                                    &sid,
-                                    &bid,
-                                    &resolved,
-                                    25 * 1024 * 1024,
-                                    false,
-                                    None,
-                                )
-                                .await?;
-                            data
+                            fetch_rex_image_bytes(&b.rex_fs, &host_id, &base_url, &sid, &bid, &resolved)
+                                .await?
                         } else if let Some(ssh_target) =
                             snap.active_transport_url().strip_prefix("ssh://")
                         {
@@ -1841,26 +1868,14 @@ impl Backend {
                             {
                                 Ok(data) => data,
                                 Err(ssh_err) => {
-                                    let msg = ssh_err.to_string();
-                                    let terminal_err = msg.contains("Remote file not found")
-                                        || msg.contains("exceeds 25 MB");
-                                    if !terminal_err {
+                                    if !crate::image_preview::is_terminal_image_error(&ssh_err) {
                                         if let Some((base_url, sid, bid, _)) =
                                             b.rex_fs_anchor(&host_id)
                                         {
-                                            if let Ok((_, _, data)) = b
-                                                .rex_fs
-                                                .download_file(
-                                                    &host_id,
-                                                    &base_url,
-                                                    &sid,
-                                                    &bid,
-                                                    &resolved,
-                                                    25 * 1024 * 1024,
-                                                    false,
-                                                    None,
-                                                )
-                                                .await
+                                            if let Ok(data) = fetch_rex_image_bytes(
+                                                &b.rex_fs, &host_id, &base_url, &sid, &bid, &resolved,
+                                            )
+                                            .await
                                             {
                                                 return Ok((data, resolved));
                                             }
@@ -1870,20 +1885,8 @@ impl Backend {
                                 }
                             }
                         } else if let Some((base_url, sid, bid, _)) = b.rex_fs_anchor(&host_id) {
-                            let (_, _, data) = b
-                                .rex_fs
-                                .download_file(
-                                    &host_id,
-                                    &base_url,
-                                    &sid,
-                                    &bid,
-                                    &resolved,
-                                    25 * 1024 * 1024,
-                                    false,
-                                    None,
-                                )
-                                .await?;
-                            data
+                            fetch_rex_image_bytes(&b.rex_fs, &host_id, &base_url, &sid, &bid, &resolved)
+                                .await?
                         } else {
                             return Err(anyhow::anyhow!(
                                 "Remote file preview requires SSH, Rex WebSocket, or herdr-core transport"
@@ -3519,17 +3522,16 @@ impl Backend {
         raw_path: String,
         cwd: Option<String>,
         max_dim: u32,
+        proxy: Option<String>,
+        ignore_tls: bool,
     ) -> async_channel::Receiver<anyhow::Result<Vec<u8>>> {
         let (tx, rx) = async_channel::bounded(1);
         let b = self.clone();
         self.rt.spawn(async move {
             let res = async {
-                let source = crate::image_preview::ImagePreviewSource::FilePath {
-                    raw_path: raw_path.clone(),
-                    cwd,
-                };
+                let source = crate::image_preview::ImagePreviewSource::from_raw(raw_path, cwd);
                 let (raw_bytes, _) = b
-                    .fetch_image_preview(host_id, source, None, false)
+                    .fetch_image_preview(host_id, source, proxy, ignore_tls)
                     .recv()
                     .await??;
                 let (jpeg, _, _) =

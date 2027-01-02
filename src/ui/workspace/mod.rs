@@ -378,7 +378,7 @@ impl WorkspaceView {
             inp.height = 24.0;
             inp.font_size = 11.5;
             inp.borderless = true;
-            inp.on_change = Some(Box::new(move |val, _w, cx| {
+            inp.on_change = Some(Rc::new(move |val, _w, cx| {
                 if let Some(ws) = ws_filter_change.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.sidebar_filter_query = val;
@@ -386,7 +386,7 @@ impl WorkspaceView {
                     });
                 }
             }));
-            inp.on_cancel = Some(Box::new(move |w, cx| {
+            inp.on_cancel = Some(Rc::new(move |w, cx| {
                 if let Some(ws) = ws_filter_cancel.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.sidebar_filter_query.clear();
@@ -415,14 +415,14 @@ impl WorkspaceView {
             );
             inp.height = 28.0;
             inp.font_size = 11.5;
-            inp.on_change = Some(Box::new(move |val, _w, cx| {
+            inp.on_change = Some(Rc::new(move |val, _w, cx| {
                 if let Some(ws) = ws_proxy_change.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.set_update_proxy(val, cx);
                     });
                 }
             }));
-            inp.on_submit = Some(Box::new(move |_val, _w, cx| {
+            inp.on_submit = Some(Rc::new(move |_val, _w, cx| {
                 if let Some(ws) = ws_proxy_submit.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.check_for_updates(false, cx);

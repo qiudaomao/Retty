@@ -2074,7 +2074,7 @@ impl WorkspaceView {
             );
             inp.height = 34.0;
             inp.font_size = 13.0;
-            inp.on_submit = Some(Box::new(move |val, _w, cx| {
+            inp.on_submit = Some(Rc::new(move |val, _w, cx| {
                 if let Some(ws) = workspace.upgrade() {
                     let tgt = target_submit.clone();
                     ws.update(cx, |this, cx| {
@@ -2082,7 +2082,7 @@ impl WorkspaceView {
                     });
                 }
             }));
-            inp.on_cancel = Some(Box::new(move |_w, cx| {
+            inp.on_cancel = Some(Rc::new(move |_w, cx| {
                 if let Some(ws) = ws_cancel.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.rename_dialog = None;
@@ -2197,7 +2197,7 @@ impl WorkspaceView {
             );
             inp.height = 24.0;
             inp.font_size = 12.0;
-            inp.on_change = Some(Box::new(move |val, _, cx| {
+            inp.on_change = Some(Rc::new(move |val, _, cx| {
                 if let Some(ws) = ws_weak.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.last_search_query = val.clone();
@@ -2211,21 +2211,21 @@ impl WorkspaceView {
                     });
                 }
             }));
-            inp.on_submit = Some(Box::new(move |_, _, cx| {
+            inp.on_submit = Some(Rc::new(move |_, _, cx| {
                 if let Some(ws) = ws_next.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.step_terminal_search(true, cx);
                     });
                 }
             }));
-            inp.on_shift_submit = Some(Box::new(move |_, _, cx| {
+            inp.on_shift_submit = Some(Rc::new(move |_, _, cx| {
                 if let Some(ws) = ws_prev.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.step_terminal_search(false, cx);
                     });
                 }
             }));
-            inp.on_cancel = Some(Box::new(move |_, cx| {
+            inp.on_cancel = Some(Rc::new(move |_, cx| {
                 if let Some(ws) = ws_cancel.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.close_terminal_search(cx);
@@ -2302,7 +2302,7 @@ impl WorkspaceView {
                 false,
                 cx,
             );
-            inp.on_change = Some(Box::new(move |_, _, cx| {
+            inp.on_change = Some(Rc::new(move |_, _, cx| {
                 if let Some(ws) = ws_path_change.upgrade() {
                     ws.update(cx, |this, _| {
                         if let Some(WorktreeModalState::Create {
@@ -2317,12 +2317,12 @@ impl WorkspaceView {
                     });
                 }
             }));
-            inp.on_submit = Some(Box::new(move |_, _, cx| {
+            inp.on_submit = Some(Rc::new(move |_, _, cx| {
                 if let Some(ws) = ws_path_submit.upgrade() {
                     ws.update(cx, |this, cx| this.submit_worktree_modal(cx));
                 }
             }));
-            inp.on_cancel = Some(Box::new(move |_, cx| {
+            inp.on_cancel = Some(Rc::new(move |_, cx| {
                 if let Some(ws) = ws_path_cancel.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.worktree_modal = None;
@@ -2330,7 +2330,7 @@ impl WorkspaceView {
                     });
                 }
             }));
-            inp.on_tab = Some(Box::new(move |_, window, cx| {
+            inp.on_tab = Some(Rc::new(move |_, window, cx| {
                 if let Some(ws) = ws_path_tab.upgrade() {
                     ws.update(cx, |this, cx| {
                         if let Some(WorktreeModalState::Create { ref branch_input, .. }) =
@@ -2359,7 +2359,7 @@ impl WorkspaceView {
                 false,
                 cx,
             );
-            inp.on_change = Some(Box::new(move |val, _, cx| {
+            inp.on_change = Some(Rc::new(move |val, _, cx| {
                 if let Some(ws) = ws_branch_change.upgrade() {
                     let root_c = root_for_suggest.clone();
                     let p_ent = path_for_sync.clone();
@@ -2384,12 +2384,12 @@ impl WorkspaceView {
                     });
                 }
             }));
-            inp.on_submit = Some(Box::new(move |_, _, cx| {
+            inp.on_submit = Some(Rc::new(move |_, _, cx| {
                 if let Some(ws) = ws_branch_submit.upgrade() {
                     ws.update(cx, |this, cx| this.submit_worktree_modal(cx));
                 }
             }));
-            inp.on_cancel = Some(Box::new(move |_, cx| {
+            inp.on_cancel = Some(Rc::new(move |_, cx| {
                 if let Some(ws) = ws_branch_cancel.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.worktree_modal = None;
@@ -2397,7 +2397,7 @@ impl WorkspaceView {
                     });
                 }
             }));
-            inp.on_tab = Some(Box::new(move |_, window, cx| {
+            inp.on_tab = Some(Rc::new(move |_, window, cx| {
                 let fh = path_for_tab.read(cx).focus_handle.clone();
                 window.focus(&fh, cx);
             }));
@@ -2939,7 +2939,7 @@ impl WorkspaceView {
             inp.masked = masked;
             inp.reveal_label = lang.pick("Show", "显示").into();
             inp.hide_label = lang.pick("Hide", "隐藏").into();
-            inp.on_change = Some(Box::new(move |_val, _w, cx| {
+            inp.on_change = Some(Rc::new(move |_val, _w, cx| {
                 if let Some(ws) = ws_change.upgrade() {
                     ws.update(cx, |this, cx| {
                         if this.add_host_error.is_some() {
@@ -2949,21 +2949,21 @@ impl WorkspaceView {
                     });
                 }
             }));
-            inp.on_submit = Some(Box::new(move |_val, _w, cx| {
+            inp.on_submit = Some(Rc::new(move |_val, _w, cx| {
                 if let Some(ws) = ws_submit.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.submit_add_host(cx);
                     });
                 }
             }));
-            inp.on_cancel = Some(Box::new(move |_w, cx| {
+            inp.on_cancel = Some(Rc::new(move |_w, cx| {
                 if let Some(ws) = ws_cancel.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.cancel_host_form(cx);
                     });
                 }
             }));
-            inp.on_tab = Some(Box::new(move |shift, window, cx| {
+            inp.on_tab = Some(Rc::new(move |shift, window, cx| {
                 if let Some(ws) = ws_tab.upgrade() {
                     ws.update(cx, |this, cx| {
                         this.cycle_host_form_focus(shift, window, cx);
@@ -3753,8 +3753,18 @@ impl WorkspaceView {
             };
             if needs_update {
                 let font_family: SharedString = self.config.font_family.clone().into();
+                let image_proxy = self
+                    .config
+                    .update_proxy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let image_ignore_tls = self.config.update_ignore_tls_errors;
                 entity.update(cx, |view, cx| {
                     view.copy_on_select = copy_on_select;
+                    view.image_proxy = image_proxy;
+                    view.image_ignore_tls = image_ignore_tls;
                     if view.config_follow_latest != chat_follow_latest {
                         view.config_follow_latest = chat_follow_latest;
                         view.follow_latest = chat_follow_latest;
@@ -3787,6 +3797,14 @@ impl WorkspaceView {
         let copy_on_select = self.config.copy_on_select;
         let chat_follow_latest = self.config.chat_follow_latest;
         let font_family: SharedString = self.config.font_family.clone().into();
+        let image_proxy = self
+            .config
+            .update_proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let image_ignore_tls = self.config.update_ignore_tls_errors;
         let hid = host_id.to_string();
         let sid = session_id.to_string();
         let bid = block_id.to_string();
@@ -3806,6 +3824,8 @@ impl WorkspaceView {
                 ecx,
             );
             v.copy_on_select = copy_on_select;
+            v.image_proxy = image_proxy;
+            v.image_ignore_tls = image_ignore_tls;
             v.follow_latest = chat_follow_latest;
             v.config_follow_latest = chat_follow_latest;
             v.font_family = font_family;
@@ -3830,10 +3850,10 @@ impl WorkspaceView {
                     this.open_image_preview(
                         host_id.clone(),
                         block_id.clone(),
-                        crate::image_preview::ImagePreviewSource::FilePath {
-                            raw_path: path.clone(),
-                            cwd: cwd.clone(),
-                        },
+                        crate::image_preview::ImagePreviewSource::from_raw(
+                            path.clone(),
+                            cwd.clone(),
+                        ),
                         cx,
                     );
                 }
@@ -4092,6 +4112,11 @@ impl WorkspaceView {
         mut source: crate::image_preview::ImagePreviewSource,
         cx: &mut Context<Self>,
     ) {
+        if let crate::image_preview::ImagePreviewSource::FilePath { ref raw_path, .. } = source {
+            if let Some(url) = crate::image_preview::extract_http_url(raw_path) {
+                source = crate::image_preview::ImagePreviewSource::Url(url);
+            }
+        }
         let host_snap = self.snapshots.iter().find(|h| h.config.id == host_id);
         let host_label = host_snap
             .map(|h| h.config.label.clone())

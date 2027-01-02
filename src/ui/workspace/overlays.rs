@@ -2857,37 +2857,41 @@ impl WorkspaceView {
                         .child(source_label.clone()),
                 )
                 .into_any_element(),
-            ImagePreviewStatus::Error(err) => div()
-                .size_full()
-                .p(px(24.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(t.error))
-                        .child(lang.pick("Could not preview image", "无法预览图片")),
-                )
-                .child(
-                    div()
-                        .max_w(px(stage_w - 40.0))
-                        .text_size(px(11.5))
-                        .text_color(rgb(t.text_dim))
-                        .child(err.clone()),
-                )
-                .child(
-                    div()
-                        .max_w(px(stage_w - 40.0))
-                        .text_size(px(10.5))
-                        .text_color(rgb(t.text_faint))
-                        .truncate()
-                        .child(source_label.clone()),
-                )
-                .into_any_element(),
+            ImagePreviewStatus::Error(err) => {
+                let err_text = crate::image_preview::format_image_preview_error(err, lang);
+                div()
+                    .size_full()
+                    .p(px(24.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.error))
+                            .child(lang.pick("Could not preview image", "无法预览图片")),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(stage_w - 40.0))
+                            .text_center()
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.text_dim))
+                            .child(err_text),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(stage_w - 40.0))
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.text_faint))
+                            .truncate()
+                            .child(source_label.clone()),
+                    )
+                    .into_any_element()
+            }
             ImagePreviewStatus::Ready(decoded) => {
                 let nat_w = decoded.width.max(1) as f32;
                 let nat_h = decoded.height.max(1) as f32;

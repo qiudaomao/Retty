@@ -9,7 +9,9 @@ use crate::agent_chat::model::{
     AgentTaskStatus, AgentToolCall, AgentTurn, AgentUsageSummary, QuotaWindow, TimelineBlock,
     ToolCategory, TurnWorkSummary,
 };
-use crate::image_preview::{decode_file_url_to_path, is_image_extension, is_image_url};
+use crate::image_preview::{
+    decode_file_url_to_path, extract_http_url, is_image_extension, is_image_url,
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -2989,7 +2991,13 @@ fn make_image_ref(raw: &str, mime_type: Option<String>) -> Option<AgentImageRef>
     if trimmed.is_empty() {
         return None;
     }
-    let path = if trimmed.starts_with("file://") {
+    let path = if let Some(url) = extract_http_url(trimmed) {
+        url
+    } else if trimmed.to_ascii_lowercase().starts_with("http://")
+        || trimmed.to_ascii_lowercase().starts_with("https://")
+    {
+        return None;
+    } else if trimmed.starts_with("file://") {
         decode_file_url_to_path(trimmed)?
     } else {
         trimmed.to_string()
@@ -3064,10 +3072,19 @@ pub fn extract_image_refs_from_markdown(text: &str) -> Vec<AgentImageRef> {
                     if depth == 0 && j > target_start {
                         let raw_target = clean_markdown_link_target(&line[target_start..j]);
                         if !raw_target.is_empty() {
+                            let unwrapped_http = extract_http_url(raw_target);
                             let decoded_opt = decode_file_url_to_path(raw_target);
-                            let is_img = is_image_url(raw_target)
-                                || is_image_extension(raw_target)
-                                || decoded_opt.as_deref().is_some_and(is_image_extension);
+                            let is_img = if let Some(ref url) = unwrapped_http {
+                                is_image_extension(url)
+                            } else if raw_target.to_ascii_lowercase().starts_with("http://")
+                                || raw_target.to_ascii_lowercase().starts_with("https://")
+                            {
+                                false
+                            } else {
+                                is_image_url(raw_target)
+                                    || is_image_extension(raw_target)
+                                    || decoded_opt.as_deref().is_some_and(is_image_extension)
+                            };
                             if is_img {
                                 if let Some(img) = make_image_ref(raw_target, None) {
                                     out.push(img);
@@ -3090,13 +3107,19 @@ pub fn extract_image_refs_from_markdown(text: &str) -> Vec<AgentImageRef> {
             let cleaned = tok.trim_matches(|c| {
                 matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';')
             });
-            if (cleaned.starts_with('/')
-                || cleaned.starts_with("~/")
-                || cleaned.starts_with("file://")
-                || cleaned.starts_with("http://")
-                || cleaned.starts_with("https://"))
-                && (is_image_extension(cleaned) || is_image_url(cleaned))
+            let is_valid_tok = if let Some(url) = extract_http_url(cleaned) {
+                is_image_extension(&url)
+            } else if cleaned.to_ascii_lowercase().starts_with("http://")
+                || cleaned.to_ascii_lowercase().starts_with("https://")
             {
+                false
+            } else {
+                (cleaned.starts_with('/')
+                    || cleaned.starts_with("~/")
+                    || cleaned.starts_with("file://"))
+                    && is_image_extension(cleaned)
+            };
+            if is_valid_tok {
                 if let Some(img) = make_image_ref(cleaned, None) {
                     out.push(img);
                 }
@@ -3512,10 +3535,24 @@ fn update_turn_bounds(turn: &mut DraftTurn, ts_ms: Option<u64>) {
     }
 }
 
+fn is_substantive_assistant_reply(text: &str) -> bool {
+    let trimmed = text.trim();
+    let chars = trimmed.chars().count();
+    if chars >= 400 {
+        return true;
+    }
+    chars >= 200
+        && (trimmed.contains("\n##")
+            || trimmed.contains("\n- ")
+            || trimmed.contains("\n1. ")
+            || trimmed.starts_with("### "))
+}
+
 fn finalize_turn(draft: DraftTurn, in_progress: bool) -> AgentTurn {
     // Find the last assistant text block that has NO subsequent tool calls:
     // that becomes `final_response`; earlier assistant texts between tool bursts
-    // stay inside the collapsible timeline as `AgentNote`s (matching the screenshot!).
+    // stay inside the collapsible timeline as `AgentNote`s unless they are
+    // substantive replies paired with a brief follow-up (e.g. background task notifications).
     let last_tool_idx = draft
         .items
         .iter()
@@ -3527,6 +3564,12 @@ fn finalize_turn(draft: DraftTurn, in_progress: bool) -> AgentTurn {
             None
         }
     });
+    let final_text_chars: usize = final_text_idx
+        .and_then(|i| match &draft.items[i] {
+            DraftItem::Text { text } => Some(text.trim().chars().count()),
+            _ => None,
+        })
+        .unwrap_or(0);
 
     let mut final_response_parts: Vec<String> = Vec::new();
     let mut timeline: Vec<TimelineBlock> = Vec::new();
@@ -3577,9 +3620,19 @@ fn finalize_turn(draft: DraftTurn, in_progress: bool) -> AgentTurn {
 
     for (idx, item) in draft.items.into_iter().enumerate() {
         if let Some(ft_idx) = final_text_idx {
-            if idx >= ft_idx {
-                if let DraftItem::Text { text, .. } = item {
-                    final_response_parts.push(text);
+            if let DraftItem::Text { ref text } = item {
+                let is_post_tool = last_tool_idx.is_none_or(|lt| idx > lt);
+                let chars = text.trim().chars().count();
+                let keep_in_final = idx >= ft_idx
+                    || (is_post_tool
+                        && (is_substantive_assistant_reply(text)
+                            || (chars >= 100
+                                && final_text_chars < 100
+                                && chars >= final_text_chars * 2)));
+                if keep_in_final {
+                    if final_response_parts.last().map(|s| s.as_str()) != Some(text.as_str()) {
+                        final_response_parts.push(text.clone());
+                    }
                     continue;
                 }
             }
@@ -3663,6 +3716,34 @@ fn finalize_turn(draft: DraftTurn, in_progress: bool) -> AgentTurn {
         &mut timeline,
         &draft.id,
     );
+
+    if !in_progress {
+        let after_chars: usize = final_response_parts.iter().map(|s| s.chars().count()).sum();
+        if let Some(note_pos) = timeline.iter().rposition(|b| {
+            matches!(
+                b,
+                TimelineBlock::AgentNote {
+                    is_thinking: false,
+                    text,
+                    ..
+                } if is_substantive_assistant_reply(text)
+            )
+        }) {
+            let note_chars = match &timeline[note_pos] {
+                TimelineBlock::AgentNote { text, .. } => text.chars().count(),
+                _ => 0,
+            };
+            let should_promote =
+                after_chars == 0 || (after_chars < 350 && note_chars >= after_chars * 2);
+            if should_promote {
+                if let TimelineBlock::AgentNote { text, .. } = timeline.remove(note_pos) {
+                    if final_response_parts.first().map(|s| s.as_str()) != Some(text.as_str()) {
+                        final_response_parts.insert(0, text);
+                    }
+                }
+            }
+        }
+    }
 
     let duration_secs = match (draft.started_at_ms, draft.finished_at_ms) {
         (Some(s), Some(e)) if e >= s => Some((e - s) / 1000),
@@ -4435,5 +4516,133 @@ mod tests {
         assert_eq!(snap.turns[0].user_text, "Run build in background");
         assert_eq!(snap.turns[0].final_response.as_deref(), Some("Build succeeded!"));
         assert_eq!(snap.turns[1].user_text, "Why did <task-notification> show up?");
+    }
+
+    #[test]
+    fn preserves_multi_message_agy_replies_and_promotes_buried_substantive_reports() {
+        // Case 1: Post-tool substantive report followed by SYSTEM_MESSAGE and a brief follow-up,
+        // while an earlier short status note stays in timeline (not duplicated into final_response).
+        let report_1 = format!(
+            "### 根因\n\n两阶段热替换引入了死循环问题，下面列出详细排查过程与修改方案：\n- 第一点：{}\n- 第二点：验证通过。",
+            "详细日志分析与定位过程".repeat(12)
+        );
+        let case1_raw = format!(
+            concat!(
+                "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>查查播放问题</USER_REQUEST>\"}}\n",
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"ls\"}}}}]}}\n",
+                "{{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":0,\"content\":\"ok\"}}\n",
+                "{{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"content\":\"正在构建并重启容器，稍等结果。\"}}\n",
+                "{{\"step_index\":4,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Task completed\"}}\n",
+                "{{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\",\"content\":{}}}\n",
+                "{{\"step_index\":6,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"ssh zgo done\"}}\n",
+                "{{\"step_index\":7,\"type\":\"PLANNER_RESPONSE\",\"content\":\"ssh zgo 也已同步更新启动完成。\"}}\n"
+            ),
+            serde_json::to_string(&report_1).unwrap()
+        );
+        let snap1 = parse_transcript(
+            AgentKind::Agy,
+            "agy-1",
+            "/tmp/agy-1.jsonl",
+            "Agy",
+            &case1_raw,
+            case1_raw.len() as u64,
+            false,
+        );
+        assert_eq!(snap1.turns.len(), 1);
+        let reply1 = snap1.turns[0].final_response.as_deref().unwrap();
+        assert!(reply1.contains("### 根因"), "missing main report: {reply1}");
+        assert!(
+            reply1.ends_with("ssh zgo 也已同步更新启动完成。"),
+            "missing follow-up: {reply1}"
+        );
+        assert!(
+            !reply1.contains("正在构建并重启容器"),
+            "short transient status note should remain in timeline: {reply1}"
+        );
+        let note_texts1: Vec<&str> = snap1.turns[0]
+            .timeline
+            .iter()
+            .filter_map(|b| match b {
+                TimelineBlock::AgentNote { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(note_texts1, vec!["正在构建并重启容器，稍等结果。"]);
+
+        // Case 2: Substantive pre-tool report + SYSTEM_MESSAGE + trailing verification tool + brief follow-up.
+        let report_2 = format!("### 验证报告\n\n{}", "详细测试与对比数据已确认正常。".repeat(25));
+        let case2_raw = format!(
+            concat!(
+                "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>部署并验证</USER_REQUEST>\"}}\n",
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"deploy\"}}}}]}}\n",
+                "{{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":0,\"content\":\"ok\"}}\n",
+                "{{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"content\":{}}}\n",
+                "{{\"step_index\":4,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"Task completed\"}}\n",
+                "{{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"curl /health\"}}}}]}}\n",
+                "{{\"step_index\":6,\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":0,\"content\":\"ok\"}}\n",
+                "{{\"step_index\":7,\"type\":\"PLANNER_RESPONSE\",\"content\":\"ssh rn 也已完成上线验证。\"}}\n"
+            ),
+            serde_json::to_string(&report_2).unwrap()
+        );
+        let snap2 = parse_transcript(
+            AgentKind::Agy,
+            "agy-2",
+            "/tmp/agy-2.jsonl",
+            "Agy",
+            &case2_raw,
+            case2_raw.len() as u64,
+            false,
+        );
+        let reply2 = snap2.turns[0].final_response.as_deref().unwrap();
+        assert!(reply2.starts_with("### 验证报告"), "got: {reply2}");
+        assert!(reply2.ends_with("ssh rn 也已完成上线验证。"), "got: {reply2}");
+        assert!(
+            !snap2.turns[0]
+                .timeline
+                .iter()
+                .any(|b| matches!(b, TimelineBlock::AgentNote { text, .. } if text.contains("验证报告"))),
+            "promoted report must be removed from timeline to avoid duplication"
+        );
+
+        // When in_progress = true with NO trailing text after the trailing tool, do NOT prematurely promote.
+        let report_3 = format!("### 中间结论\n\n{}", "分析过程与原因说明。".repeat(30));
+        let case3_raw = format!(
+            concat!(
+                "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>继续排查</USER_REQUEST>\"}}\n",
+                "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":{}}}\n",
+                "{{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"tail -f\"}}}}]}}\n",
+                "{{\"step_index\":3,\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":0,\"content\":\"ok\"}}\n"
+            ),
+            serde_json::to_string(&report_3).unwrap()
+        );
+        let snap3_working = parse_transcript(
+            AgentKind::Agy,
+            "agy-3",
+            "/tmp/agy-3.jsonl",
+            "Agy",
+            &case3_raw,
+            case3_raw.len() as u64,
+            true,
+        );
+        assert!(
+            snap3_working.turns[0].final_response.is_none(),
+            "must not prematurely promote while in_progress"
+        );
+
+        // Case 3: Once finished (in_progress = false) with zero post-tool text, promote the substantive report.
+        let snap3_done = parse_transcript(
+            AgentKind::Agy,
+            "agy-3",
+            "/tmp/agy-3.jsonl",
+            "Agy",
+            &case3_raw,
+            case3_raw.len() as u64,
+            false,
+        );
+        assert!(snap3_done.turns[0]
+            .final_response
+            .as_deref()
+            .unwrap()
+            .starts_with("### 中间结论"));
     }
 }

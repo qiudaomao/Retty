@@ -1,6 +1,7 @@
 use crate::config::WindowsShortcutPreset;
 use crate::image_preview::{
-    decode_file_url_to_path, is_image_extension, is_image_url, ImagePreviewSource,
+    decode_file_url_to_path, extract_http_url, is_http_url, is_image_extension,
+    ImagePreviewSource,
 };
 use crate::rex::data::{LiveTerminalState, StreamStatus};
 use crate::state::host::{Backend, FileAttachment, HostCommand};
@@ -617,10 +618,7 @@ impl TerminalView {
                         cx.emit(TerminalViewEvent::OpenImagePreview {
                             host_id: self.host_id.clone(),
                             block_id: self.block_id.clone(),
-                            source: ImagePreviewSource::FilePath {
-                                raw_path: link.url,
-                                cwd: self.state.pwd(),
-                            },
+                            source: ImagePreviewSource::from_raw(link.url, self.state.pwd()),
                         });
                     }
                 }
@@ -2299,9 +2297,13 @@ fn map_gpui_key(key: &str) -> (u32, u32) {
 }
 
 fn classify_uri(uri: &str) -> (HoveredLinkKind, String) {
-    if is_image_url(uri) {
-        (HoveredLinkKind::ImageUrl, uri.to_string())
-    } else if uri.starts_with("file://") && is_image_extension(uri) {
+    if let Some(url) = extract_http_url(uri) {
+        if is_image_extension(&url) {
+            return (HoveredLinkKind::ImageUrl, url);
+        }
+        return (HoveredLinkKind::Url, url);
+    }
+    if uri.starts_with("file://") && is_image_extension(uri) {
         let path = decode_file_url_to_path(uri).unwrap_or_else(|| uri.to_string());
         (HoveredLinkKind::ImagePath, path)
     } else {
@@ -2490,10 +2492,18 @@ fn detect_url_at_col_with_map(
             }
         }
         if end > start + scheme.len() {
-            let sc = *byte_to_col.get(start)?;
-            let ec = *byte_to_col.get(end.saturating_sub(1))?;
-            if target_col >= sc && target_col <= ec {
-                return Some((sc, ec, text[start..end].to_string()));
+            let candidate = &text[start..end];
+            let valid_scheme = if scheme == "http://" || scheme == "https://" {
+                is_http_url(candidate)
+            } else {
+                true
+            };
+            if valid_scheme {
+                let sc = *byte_to_col.get(start)?;
+                let ec = *byte_to_col.get(end.saturating_sub(1))?;
+                if target_col >= sc && target_col <= ec {
+                    return Some((sc, ec, candidate.to_string()));
+                }
             }
         }
         search_from = end.max(start + 1);
@@ -2547,5 +2557,19 @@ mod tests {
         let (_, _, p3) = detect_img("output=\"C:\\Users\\zfu\\my cap.jpg\" done", 15).expect("quoted win path");
         assert_eq!(p3, "C:\\Users\\zfu\\my cap.jpg");
         assert!(detect_img("edit src/main.rs now", 8).is_none());
+    }
+
+    #[test]
+    fn unwraps_cwd_prefixed_file_urls_and_ignores_placeholder_urls() {
+        let gh = "https://github.com/qiudaomao/iDroid/releases/download/pr-assets/pr6376-mac-hardware-after.png";
+        let wrapped = format!("file:///Users/zfu/proj/ios_proj/iDroid/{gh}");
+        assert_eq!(
+            classify_uri(&wrapped),
+            (HoveredLinkKind::ImageUrl, gh.to_string())
+        );
+        let placeholder = "see https://...png in docs";
+        let map: Vec<u16> = (0..placeholder.len() as u16).collect();
+        assert!(detect_url_at_col_with_map(placeholder, &map, 10).is_none());
+        assert!(detect_image_path_at_col_with_map(placeholder, &map, 10).is_none());
     }
 }

@@ -106,14 +106,14 @@ pub(super) struct TextInputView {
     pub(super) preferred_x: Option<Pixels>,
     #[cfg(not(target_os = "macos"))]
     pub(super) text_menu_pos: Option<Point<Pixels>>,
-    pub(super) on_change: Option<Box<dyn Fn(String, &mut Window, &mut gpui::App)>>,
-    pub(super) on_submit: Option<Box<dyn Fn(String, &mut Window, &mut gpui::App)>>,
-    pub(super) on_shift_submit: Option<Box<dyn Fn(String, &mut Window, &mut gpui::App)>>,
-    pub(super) on_cancel: Option<Box<dyn Fn(&mut Window, &mut gpui::App)>>,
-    pub(super) on_tab: Option<Box<dyn Fn(bool, &mut Window, &mut gpui::App)>>,
+    pub(super) on_change: Option<Rc<dyn Fn(String, &mut Window, &mut gpui::App)>>,
+    pub(super) on_submit: Option<Rc<dyn Fn(String, &mut Window, &mut gpui::App)>>,
+    pub(super) on_shift_submit: Option<Rc<dyn Fn(String, &mut Window, &mut gpui::App)>>,
+    pub(super) on_cancel: Option<Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
+    pub(super) on_tab: Option<Rc<dyn Fn(bool, &mut Window, &mut gpui::App)>>,
     pub(super) on_paste: Option<Box<dyn Fn(&mut Window, &mut gpui::App) -> bool>>,
     pub(super) on_arrow_up_down: Option<Box<dyn Fn(bool, &mut Window, &mut gpui::App) -> bool>>,
-    pub(super) on_focus: Option<Box<dyn Fn(&mut Window, &mut gpui::App)>>,
+    pub(super) on_focus: Option<Rc<dyn Fn(&mut Window, &mut gpui::App)>>,
 }
 
 impl TextInputView {
@@ -500,8 +500,19 @@ impl TextInputView {
     }
 
     pub(super) fn emit_change(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ref cb) = self.on_change {
-            cb(self.text.clone(), window, cx);
+        if let Some(cb) = self.on_change.as_ref().map(Rc::clone) {
+            let text = self.text.clone();
+            window.defer(cx, move |window, cx| {
+                cb(text, window, cx);
+            });
+        }
+    }
+
+    fn emit_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cb) = self.on_focus.as_ref().map(Rc::clone) {
+            window.defer(cx, move |window, cx| {
+                cb(window, cx);
+            });
         }
     }
 
@@ -584,9 +595,7 @@ impl TextInputView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        if let Some(ref cb) = self.on_focus {
-            cb(window, cx);
-        }
+        self.emit_focus(window, cx);
         if !self.has_selection() {
             let idx = self.byte_index_for_point(ev.position);
             self.move_cursor(idx, false);
@@ -723,15 +732,20 @@ impl TextInputView {
             "escape" => {
                 cx.stop_propagation();
                 self.marked_text = None;
-                if let Some(ref cb) = self.on_cancel {
-                    cb(window, cx);
+                if let Some(cb) = self.on_cancel.as_ref().map(Rc::clone) {
+                    window.defer(cx, move |window, cx| {
+                        cb(window, cx);
+                    });
                 }
             }
             "tab" => {
-                if let Some(ref cb) = self.on_tab {
+                if let Some(cb) = self.on_tab.as_ref().map(Rc::clone) {
                     cx.stop_propagation();
                     self.marked_text = None;
-                    cb(ks.modifiers.shift, window, cx);
+                    let shift = ks.modifiers.shift;
+                    window.defer(cx, move |window, cx| {
+                        cb(shift, window, cx);
+                    });
                 }
             }
             "enter" | "return" => {
@@ -745,14 +759,16 @@ impl TextInputView {
                     self.emit_change(window, cx);
                 }
                 let val = self.text.clone();
-                if ks.modifiers.shift {
-                    if let Some(ref cb) = self.on_shift_submit {
+                let cb = if ks.modifiers.shift {
+                    self.on_shift_submit.as_ref().or(self.on_submit.as_ref())
+                } else {
+                    self.on_submit.as_ref()
+                }
+                .map(Rc::clone);
+                if let Some(cb) = cb {
+                    window.defer(cx, move |window, cx| {
                         cb(val, window, cx);
-                    } else if let Some(ref cb) = self.on_submit {
-                        cb(val, window, cx);
-                    }
-                } else if let Some(ref cb) = self.on_submit {
-                    cb(val, window, cx);
+                    });
                 }
             }
             // Select All: Cmd+A on macOS, Ctrl+A on Windows/Linux
@@ -1215,9 +1231,7 @@ impl TextInputView {
                         this.text_menu_pos = None;
                     }
                     window.focus(&this.focus_handle, cx);
-                    if let Some(ref cb) = this.on_focus {
-                        cb(window, cx);
-                    }
+                    this.emit_focus(window, cx);
                     let idx = this.byte_index_for_point(ev.position);
                     if ev.click_count >= 3 {
                         this.select_line_at(idx);
@@ -1588,9 +1602,7 @@ impl Render for TextInputView {
                         this.text_menu_pos = None;
                     }
                     window.focus(&this.focus_handle, cx);
-                    if let Some(ref cb) = this.on_focus {
-                        cb(window, cx);
-                    }
+                    this.emit_focus(window, cx);
                     let idx = this.byte_index_for_x(ev.position.x);
                     if ev.click_count >= 3 {
                         this.select_all();
